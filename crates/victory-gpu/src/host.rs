@@ -162,6 +162,13 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
 /// 80 %, of which 13,000 were made and uploaded again.)
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
+    vram_keep_at(budget, used, card_keep_percent())
+}
+
+/// [`vram_keep`] with the line at `keep` percent of the budget (88 by
+/// default): ten minutes under it, the longest idle let go down to three
+/// points under it, and after 1.5 s idle from seven points over it.
+fn vram_keep_at(budget: u64, used: u64, keep: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
     const IDLE_MS: u64 = 5_000;
     const SHORT_MS: u64 = 1_500;
@@ -169,13 +176,31 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
         return (IDLE_MS, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(88) {
+    if used < share(keep) {
         (KEPT_MS, u64::MAX)
-    } else if used < share(95) {
-        (IDLE_MS, used - share(85))
+    } else if used < share((keep + 7).min(99)) {
+        (IDLE_MS, used - share(keep - 3))
     } else {
-        (SHORT_MS, used - share(85))
+        (SHORT_MS, used - share(keep - 3))
     }
+}
+
+/// The share of the card's budget, in percent, up to which host copies of
+/// textures the title fills are kept for minutes ([`vram_keep`]); empty
+/// blocks of `crate::pool` are kept up to three points under it.
+/// `VICTORY_CARD_KEEP_PERCENT` (60 to 92; 88 by default, as the line was
+/// written for a 24 GB card). On a 12 GB card whose budget the desktop
+/// shares (about 11 GB), 88 % is 9.7 GB of textures, targets and buffers
+/// kept before anything goes; 75 to 78 holds the card at about 8.3 to
+/// 8.6 GB.
+pub(crate) fn card_keep_percent() -> u64 {
+    static PERCENT: OnceLock<u64> = OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_CARD_KEEP_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(88, |p| p.clamp(60, 92))
+    })
 }
 
 /// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
@@ -10568,6 +10593,12 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!((ms, bytes), (5_000, 5 * gib));
         assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 35 * gib));
         assert_eq!(vram_keep(0, 7).0, 5_000);
+        // With the line lower (`VICTORY_CARD_KEEP_PERCENT=78`): kept under
+        // 78 %, down to 75 % from there, quickly from 85 %.
+        assert_eq!(super::vram_keep_at(100 * gib, 77 * gib, 78).0, 600_000);
+        assert_eq!(super::vram_keep_at(100 * gib, 80 * gib, 78), (5_000, 5 * gib));
+        assert_eq!(super::vram_keep_at(100 * gib, 86 * gib, 78), (1_500, 11 * gib));
+        assert_eq!(super::vram_keep_at(100 * gib, 90 * gib, 88), vram_keep(100 * gib, 90 * gib), "88: as before");
     }
 
     #[test]

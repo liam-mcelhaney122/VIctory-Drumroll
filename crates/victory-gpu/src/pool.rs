@@ -52,7 +52,9 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     if !keep {
         return SPARE;
     }
-    let ceiling = (u128::from(budget) * 85 / 100) as u64;
+    // Three points under the line textures are kept to
+    // (`crate::host::card_keep_percent`: 85 % by default).
+    let ceiling = (u128::from(budget) * u128::from(crate::host::card_keep_percent() - 3) / 100) as u64;
     let headroom = ceiling.saturating_sub(used);
     let fit = (headroom / 2 / BLOCK) as usize;
     fit.clamp(SPARE, SPARE_KEPT)
@@ -316,7 +318,18 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static STAGING: std::sync::LazyLock<Mutex<Pool<Upload>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Pool::new(staging_kept())));
+
+/// Empty blocks of staging buffers kept: [`STAGING_KEPT`] (8: 512 MB of the
+/// PC's memory the card can read, held while idle), or
+/// `VICTORY_STAGING_BLOCKS` (0 to 64).
+fn staging_kept() -> usize {
+    std::env::var("VICTORY_STAGING_BLOCKS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(STAGING_KEPT, |n| n.min(64))
+}
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -334,7 +347,7 @@ pub(crate) fn texture_room() -> u64 {
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&*STAGING).blocks() as u64 * (BLOCK >> 20)]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -342,7 +355,7 @@ pub(crate) struct StagingPiece(Piece);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        lock(&*STAGING).give(self.0, now());
     }
 }
 
@@ -354,7 +367,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
+    let (piece, memory, again) = lock(&*STAGING).take(bytes, 512, now(), || {
         let (buffer, data) = host.upload_buffer(BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
@@ -878,7 +891,7 @@ mod tests {
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
-            lock(&STAGING).rested(u64::MAX);
+            lock(&*STAGING).rested(u64::MAX);
             let (_piece, _, _, data) = staging(host, 4096).unwrap();
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.
