@@ -9450,6 +9450,53 @@ fn copy_mapped_as(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, str
     if len == 0 {
         return;
     }
+    // Pages the table shows without a view of them (`crate::tiletable`): read
+    // where the table reads them, the stretches between as below, each on its
+    // own (what is not there reads as zeros, as below).
+    if !title_dst && crate::tiletable::touches(src as usize, len) {
+        let held = crate::tiletable::reading();
+        let mut plain: Vec<(usize, usize)> = Vec::new();
+        crate::tiletable::for_pieces(src as usize, len, |offset, n, bytes| {
+            let to = dst.wrapping_add(offset);
+            match bytes {
+                // SAFETY: the destination is a host copy's mapped CPU side,
+                // or memory of ours, of `len` bytes.
+                Some(from) => unsafe {
+                    if !crate::tiletable::copy(to, from, n, stream) {
+                        to.write_bytes(0, n);
+                    }
+                },
+                None => plain.push((offset, n)),
+            }
+        });
+        drop(held);
+        for (offset, n) in plain {
+            copy_mapped_as(dst.wrapping_add(offset), src.wrapping_add(offset), n, false, stream);
+        }
+        return;
+    }
+    // A title destination in such pages: written where the table reads them
+    // (the same pages), with nothing mapped; the guards are told as below.
+    if title_dst && crate::tiletable::touches(dst as usize, len) {
+        crate::watch::filled(dst as usize, len);
+        let held = crate::tiletable::reading();
+        let mut plain: Vec<(usize, usize)> = Vec::new();
+        crate::tiletable::for_pieces(dst as usize, len, |offset, n, bytes| match bytes {
+            Some(to) => {
+                // SAFETY: a page of the title's in a view of ours that
+                // `held` keeps; the source is the caller's, `len` bytes.
+                if !unsafe { crate::tiletable::put_in(to.cast_mut(), src.wrapping_add(offset), n) } {
+                    crate::watch::lost("a copy of the title's", dst as usize + offset, n);
+                }
+            }
+            None => plain.push((offset, n)),
+        });
+        drop(held);
+        for (offset, n) in plain {
+            copy_mapped_as(dst.wrapping_add(offset), src.wrapping_add(offset), n, true, stream);
+        }
+        return;
+    }
     // A title destination that is not all mapped is left alone. Asking
     // Windows first (`VirtualQuery`) walks the page tables to the end of
     // the destination's region: in the title's big blocks that is
@@ -9620,8 +9667,18 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 }
 
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
-/// readable.
+/// readable. Pages the table shows without a view of them
+/// (`crate::tiletable`) are read where the table reads them.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    if crate::tiletable::touches(src as usize, len) {
+        // SAFETY: the destination is as [`read_plain`]'s.
+        return unsafe { crate::tiletable::copy_out(dst, src as usize, len, read_plain) };
+    }
+    read_plain(src, dst, len)
+}
+
+/// [`read`] at the addresses themselves.
+fn read_plain(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // A card-only copy there gives its bytes back first (`crate::cardonly`).

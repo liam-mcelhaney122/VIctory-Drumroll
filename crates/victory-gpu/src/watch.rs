@@ -3244,6 +3244,11 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     }
     // Ahead of the protection.
     PROTECTED.set(block);
+    if crate::tiletable::lazy(block * BLOCK) {
+        // No view: read-only as it is ([`protect_here`]).
+        g.protected.insert(block);
+        return true;
+    }
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -3269,8 +3274,54 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     false
 }
 
-/// [`protect`] for one range, without the other views of its pages.
+/// [`protect`] for one range, without the other views of its pages. Blocks
+/// the table shows without a view ([`crate::tiletable`]) are read-only as
+/// they are: nothing writes through them without a fault, which opens them
+/// ([`tabled_page_mapped`]). They are noted guarded and clean with no call.
 fn protect_here(g: &Guards, from: usize, to: usize) {
+    if !crate::tiletable::any() {
+        return protect_views(g, from, to);
+    }
+    let mut at = from;
+    while at < to {
+        let lazy = crate::tiletable::lazy(at * BLOCK);
+        let mut end = at + 1;
+        while end < to && crate::tiletable::lazy(end * BLOCK) == lazy {
+            end += 1;
+        }
+        if lazy {
+            (at..end).for_each(|block| PROTECTED.set(block));
+            g.protected.insert_all(at..end);
+            g.clean.insert_all(at..end);
+            // (Noted absent while they showed nothing.)
+            for block in at..end {
+                if g.absent.remove(block) && g.held.remove(block) {
+                    PUBLISHED.clear(block);
+                }
+            }
+        } else {
+            protect_views(g, at, end);
+        }
+        at = end;
+    }
+}
+
+/// A page the table showed without a view was touched and is a view now,
+/// read-write (`crate::tiletable::fault`): it is guarded no longer, and
+/// written as far as anyone knows, at every address its page is shown.
+pub(crate) fn tabled_page_mapped(at: usize) {
+    let block = at / BLOCK;
+    let g = guards();
+    if open(&g, at, at + BLOCK) != 0 {
+        g.opened(block);
+    }
+    if g.absent.remove(block) && g.held.remove(block) {
+        PUBLISHED.clear(block);
+    }
+}
+
+/// [`protect_here`] for blocks that are views, or nothing.
+fn protect_views(g: &Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     // Card-only blocks are closed, and stay so (`crate::cardonly`): the
     // others.
@@ -3416,8 +3467,10 @@ fn unguard(g: &Guards, blocks: &[usize]) {
         PUBLISHED.clear(block);
     }
     for &block in blocks {
-        // A card-only block is closed, and stays so (`crate::cardonly`).
-        if crate::cardonly::holds_blocks(block, block + 1) {
+        // A card-only block is closed, and stays so (`crate::cardonly`); one
+        // the table shows without a view is guarded by having none
+        // ([`protect_here`]): nothing to give back for either.
+        if crate::cardonly::holds_blocks(block, block + 1) || crate::tiletable::lazy(block * BLOCK) {
             PROTECTED.clear(block);
             continue;
         }
@@ -3448,6 +3501,21 @@ pub fn writing(at: usize, len: usize) {
     // A card-only copy there gives the rest of its bytes back first
     // (`crate::cardonly`); these are the kernel's to write.
     crate::cardonly::kernel_write(at, len);
+    // (Pages the table shows without a view: the kernel does not fault.)
+    crate::tiletable::map_all(at, len);
+    filled(at, len);
+}
+
+/// The bytes of title memory `[at, at + len)` change, or have, through
+/// another view of their pages than these addresses (the runtime's own, for
+/// what DirectStorage delivers): its guarded blocks are opened and count as
+/// written, as by [`writing`], and nothing is mapped for it (the addresses
+/// may be pages shown without a view, `crate::tiletable`, and stay so).
+pub fn filled(at: usize, len: usize) {
+    // A card-only copy there gives the rest of its bytes back first, these
+    // left to the writer (`crate::cardonly`; nothing more after
+    // [`writing`]'s).
+    crate::cardonly::kernel_write(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -3477,6 +3545,7 @@ pub struct KernelWrite(usize, usize);
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // As in [`writing`].
     crate::cardonly::kernel_write(at, len);
+    crate::tiletable::map_all(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -4025,6 +4094,11 @@ pub(crate) fn install() {
         // The tripwire of card-only copies (`crate::cardonly`): the card's
         // bytes are put back, and the instruction runs again.
         if crate::cardonly::fault(r.ExceptionCode, r.NumberParameters, &r.ExceptionInformation, r.ExceptionAddress as usize) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // A page the table shows without a view of it (`crate::tiletable`):
+        // mapped now, and the instruction runs again, whoever's it is.
+        if crate::tiletable::fault(r.ExceptionCode, r.NumberParameters, &r.ExceptionInformation, r.ExceptionAddress as usize) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         const READ: usize = 0;
@@ -5144,6 +5218,70 @@ mod tests {
         }
         // SAFETY: the section's last reference.
         unsafe { CloseHandle(section as *mut std::ffi::c_void) };
+    }
+
+    /// A texture over pages the table shows without a view of them
+    /// (`crate::tiletable`): its pages are taken in as guarded with nothing
+    /// mapped; a write through another view of a page is reported at them, a
+    /// change of what a page shows is, and so is a touch of the page itself,
+    /// after which it is a view and guarded as one.
+    #[test]
+    fn pages_shown_without_a_view_are_guarded_like_views() {
+        use windows_sys::Win32::System::Memory::{MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile2};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const SIZE: usize = 2 * BLOCK;
+        // A view of the section the table reads in (not one the title sees),
+        // a view the title writes through, and room for the pages shown.
+        let (section, window, other) = two_views(SIZE);
+        crate::inplace::views_gone(window, SIZE);
+        let lazy = crate::tiletable::placeholder_low(SIZE);
+        assert!(crate::tiletable::window(window, SIZE, section));
+        for k in 0..2 {
+            crate::tiletable::hold(lazy + k * BLOCK).expect("below 2^40").put(window + k * BLOCK);
+        }
+        crate::inplace::title_memory_view(lazy, SIZE, section, 0);
+        let pages = |block: usize| (lazy + block * BLOCK) / PAGE;
+        assert_eq!(guard(lazy, lazy + SIZE), Some(vec![pages(0), pages(1)]));
+        assert_eq!(guard(lazy, lazy + SIZE), Some(Vec::new()), "nothing written yet");
+        assert!(!writable(other + BLOCK), "the page's other view is read-only with it");
+        // SAFETY: the other view, read-write once the handler has opened it.
+        unsafe { ((other + BLOCK + 8) as *mut u8).write(1) };
+        assert_eq!(guard(lazy, lazy + SIZE), Some(vec![pages(1)]), "written through its other view");
+        assert_eq!(guard(lazy, lazy + SIZE), Some(Vec::new()));
+        // What the first page shows changes, by the runtime's word.
+        crate::tiletable::hold(lazy).expect("below 2^40").put(window + BLOCK);
+        title_memory_unmapping(lazy, BLOCK);
+        crate::inplace::title_memory_view(lazy, BLOCK, section, BLOCK as u64);
+        assert_eq!(guard(lazy, lazy + SIZE), Some(vec![pages(0)]), "it shows another page");
+        assert_eq!(guard(lazy, lazy + SIZE), Some(Vec::new()));
+        // Touched: mapped then and there, with the byte written above, and
+        // told as written; then guarded as the view it is now.
+        // SAFETY: the handler maps the page.
+        assert_eq!(unsafe { ((lazy + BLOCK + 8) as *const u8).read_volatile() }, 1);
+        assert!(writable(lazy + BLOCK) && !crate::tiletable::lazy(lazy + BLOCK));
+        assert_eq!(guard(lazy, lazy + SIZE), Some(vec![pages(1)]), "touched");
+        assert!(!writable(lazy + BLOCK));
+        assert_eq!(guard(lazy, lazy + SIZE), Some(Vec::new()));
+        // SAFETY: read-write once the handler has opened it.
+        unsafe { ((lazy + BLOCK + 9) as *mut u8).write(2) };
+        assert_eq!(guard(lazy, lazy + SIZE), Some(vec![pages(1)]), "written through its own view");
+        // As the runtime lets go of them: the view first, then the entries.
+        let held = crate::tiletable::hold(lazy + BLOCK).expect("below 2^40");
+        assert!(held.real());
+        // SAFETY: the view the table mapped.
+        unsafe {
+            UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: (lazy + BLOCK) as *mut _ }, MEM_PRESERVE_PLACEHOLDER)
+        };
+        held.clear();
+        crate::tiletable::hold(lazy).expect("below 2^40").clear();
+        title_memory_unmapping(lazy, SIZE);
+        assert!(!crate::tiletable::tabled(lazy) && !crate::tiletable::tabled(lazy + BLOCK));
+        crate::tiletable::window_gone(window);
+        drop_views(section, &[window, other], SIZE);
+        for k in 0..2 {
+            // SAFETY: the test's own placeholders.
+            unsafe { VirtualFree((lazy + k * BLOCK) as *mut _, 0, MEM_RELEASE) };
+        }
     }
 
     /// The title wrote the pages of a guarded texture through another view

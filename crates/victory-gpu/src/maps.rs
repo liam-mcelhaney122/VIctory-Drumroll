@@ -76,6 +76,18 @@ pub fn use_preparer(prepare: Prepare) {
     let _ = PREPARE.set(prepare);
 }
 
+/// Notes `(to, from, len)` ranges in the table of pages shown without a view
+/// (`crate::tiletable`) instead of mapping them; whether all of it could be
+/// done.
+pub type Note = fn(&[(u64, u64, u64)]) -> bool;
+
+static NOTE: OnceLock<Note> = OnceLock::new();
+
+/// The runtime's way to note a batch ([`Note`]).
+pub fn use_noter(note: Note) {
+    let _ = NOTE.set(note);
+}
+
 /// Pages a batch may leave the mapper behind by (`VICTORY_MAPS_ASIDE`: unset
 /// or `0`: off, the caller maps as before; `1`: on, at most 4096 pages
 /// behind; a number from 2 up: on, that many pages). `None`: off.
@@ -381,6 +393,21 @@ pub fn put(
 pub(crate) fn copy(ranges: &[(u64, u64, u64)], now: impl FnOnce(&[(u64, u64, u64)]) -> bool) -> bool {
     let began = Instant::now();
     let pages: usize = ranges.iter().map(|r| (r.2 as usize).div_ceil(PAGE)).sum();
+    // `VICTORY_TILES_TABLE`: noted in the table, here and now; nothing is
+    // mapped, so nothing is put aside and no reader waits behind it.
+    #[cfg(windows)]
+    if crate::tiletable::on()
+        && let Some(&note) = NOTE.get()
+    {
+        MAPPER.drain();
+        let ok = note(ranges);
+        let ns = began.elapsed().as_nanos() as u64;
+        STATS[CALLS].fetch_add(1, Ordering::Relaxed);
+        STATS[PAGES].fetch_add(pages as u64, Ordering::Relaxed);
+        STATS[TITLE].fetch_add(ns, Ordering::Relaxed);
+        crate::tiletable::called(false, pages, ns);
+        return ok;
+    }
     let aside = match (bound(), PREPARE.get()) {
         (Some(bound), Some(&prepare)) if line_on() => MAPPER.put(ranges, bound, prepare),
         _ => false,
