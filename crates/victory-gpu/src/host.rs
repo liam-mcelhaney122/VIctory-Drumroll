@@ -6247,7 +6247,13 @@ impl Host {
                 for step in &list.deferred().copies {
                     if let Step::Refresh(shadow, address, len) = step
                         && shadow.asked_ahead()
+                        // (A sealed copy is not asked about: `crate::seal`.)
+                        && !shadow.sealed(*address, *len)
                     {
+                        #[cfg(feature = "diagnostics")]
+                        if crate::copychanges::on() {
+                            crate::copychanges::asked(shadow, *address, *address + *len, this_submission);
+                        }
                         let span = spans
                             .entry(std::sync::Arc::as_ptr(shadow) as usize)
                             .or_insert((*address, *address + *len));
@@ -8191,7 +8197,10 @@ impl HostList {
                         refreshes += 1;
                         refreshed += *len as u64;
                     }
-                    batch.add(shadow, *address, *len);
+                    // A sealed copy holds what title memory holds.
+                    if !shadow.sealed_step(*address, *len) {
+                        batch.add(shadow, *address, *len);
+                    }
                     continue;
                 }
                 Step::Run(work) | Step::Host(work, _) => {
@@ -8684,6 +8693,8 @@ fn list_front(steps: &[Step], textures: bool) -> ListFront {
     let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
     let mut refreshed: ByCopy<()> = ByCopy::default();
     let touches = steps.iter().filter_map(|step| match step {
+        // (A sealed copy holds what title memory holds: `crate::seal`.)
+        Step::Refresh(shadow, from, len) if shadow.sealed(*from, *len) => None,
         Step::Refresh(shadow, from, len) => {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if refreshed.insert(key, ()).is_none() {
@@ -9099,6 +9110,7 @@ impl Batch {
             let mut last = 0;
             for step in &list.deferred().copies {
                 match step {
+                    Step::Refresh(shadow, at, len) if shadow.sealed(*at, *len) => {}
                     Step::Refresh(shadow, at, len) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         if key != last {
@@ -9222,6 +9234,7 @@ impl Batch {
         'steps: for list in runs {
             for (i, step) in list.deferred().copies.iter().enumerate() {
                 touches.push(match step {
+                    Step::Refresh(shadow, at, len) if shadow.sealed(*at, *len) => Touch::Nothing,
                     Step::Refresh(shadow, at, len) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         copies.entry(key).or_insert_with(|| shadow.clone());
@@ -10383,6 +10396,8 @@ impl Meter {
                         put[3]
                     );
                     traffic::line(copy_stats_frames);
+                    crate::seal::line(copy_stats_frames);
+                    crate::port_writes::line(copy_stats_frames);
                     crate::cardonly::log(copy_stats_frames);
                     crate::copystat::log(copy_stats_frames);
                     for (why, n) in drops.iter().take(40) {

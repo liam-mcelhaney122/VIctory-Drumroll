@@ -1078,9 +1078,18 @@ fn frame_ends() {
     crate::timeline::presented();
     crate::faultbook::frame();
     crate::readsites::frame();
+    crate::writers::frame();
+    crate::copychanges::frame();
+    crate::port_locks::frame();
     crate::ab::presented(|switch, was, will| {
         if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
             behind::leave();
+        }
+        if switch == "VICTORY_PORT_WRITES" {
+            crate::port_writes::copy_switched(will);
+        }
+        if switch == "VICTORY_PORT_WRITES_FLAGS" {
+            crate::port_writes::switched(will);
         }
     });
     if let Some(on) = crate::ab::pick("VICTORY_LANE_CORE") {

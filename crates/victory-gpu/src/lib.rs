@@ -33,6 +33,8 @@ mod capture;
 mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
+mod copychanges;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
@@ -64,6 +66,9 @@ mod port_cbv;
 #[cfg(windows)]
 pub mod port_descriptors;
 #[cfg(windows)]
+pub mod port_locks;
+pub mod port_writes;
+#[cfg(windows)]
 mod port_journal;
 #[cfg(windows)]
 mod land;
@@ -88,6 +93,8 @@ pub mod resource;
 pub mod root;
 #[cfg(windows)]
 mod safecopy;
+#[cfg(windows)]
+mod seal;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
@@ -119,6 +126,8 @@ pub mod titlewrite;
 mod upload;
 #[cfg(windows)]
 mod watch;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod writers;
 #[cfg(windows)]
 mod texback;
 
