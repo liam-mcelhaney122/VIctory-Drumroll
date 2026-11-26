@@ -8041,6 +8041,13 @@ fn split_line(frames: f64) {
         e[0],
         e[1] / 1e3,
     );
+    let bound = crate::draw::CARD_CONSTANTS.swap(0, Ordering::Relaxed);
+    if bound > 0 {
+        tracing::info!(
+            "constants of fresh tables bound in copies in the card's memory per frame: {:.0} (VICTORY_CARD_CONSTANTS)",
+            bound as f64 / frames
+        );
+    }
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
          written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
