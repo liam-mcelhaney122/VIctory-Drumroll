@@ -3910,6 +3910,8 @@ mod send;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
+pub(crate) use send::spare_bytes as send_spare_bytes;
+#[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
 #[cfg(feature = "diagnostics")]

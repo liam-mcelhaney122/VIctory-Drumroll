@@ -898,7 +898,7 @@ fn log_memory() {
         let idle = crate::list::idle_lists();
         let [textures, staging] = crate::pool::memory();
         tracing::info!(
-            "memory, the three big holders (profile {}): host lists alive {} (of them idle in the pool {}, whose              allocators held recordings of {} calls in all; freed because the pool was full {}, because idle {};              lists of ours parked for the thin recorder {}); windows of title memory alive {} {:.0} MB; uploads:              list scratch chunks {} {:.0} MB of them spare {:.0} MB, lists' other upload buffers {:.0} MB,              staging blocks {} MB, texture blocks (the card's) {} MB",
+            "memory, the three big holders (profile {}): host lists alive {} (of them idle in the pool {}, whose              allocators held recordings of {} calls in all; freed because the pool was full {}, because idle {};              lists of ours parked for the thin recorder {}); windows of title memory alive {} {:.0} MB; uploads:              list scratch chunks {} {:.0} MB of them spare {:.0} MB, lists' other upload buffers {:.0} MB,              staging blocks {} MB, texture blocks (the card's) {} MB, submissions' send memory kept spare {:.0} MB",
             if crate::memprofile::large() { 64 } else { 32 },
             alive[0],
             idle[0],
@@ -914,6 +914,7 @@ fn log_memory() {
             mb(alive[7]),
             staging,
             textures,
+            mb(crate::host::send_spare_bytes()),
         );
     }
     // Round 2: what the view table still holds and what goes around it,

@@ -115,12 +115,21 @@ pub(super) struct Memory {
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
-/// What submissions that have run gave back.
-static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+/// What submissions that have run gave back, and when (ms).
+static SPARE: Mutex<Vec<(Memory, u64)>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
+/// At most this much is kept (of the card's memory, with [`on_card`]). With
+/// the default `VICTORY_MEMORY_PROFILE`, 128 MB of the PC's (the perf
+/// line's upload pool: 128 MB, 5 s; a world frame sends some 73-93 MB,
+/// run card-1, in buffers of 8 MB and up), and what nobody took for
+/// [`spare_ms`] goes; with 64, 768 MB kept as long as the process runs.
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    if on_card() { 256 << 20 } else { crate::memprofile::pick(128 << 20, 768 << 20) }
+}
+
+/// A spare nobody took for this long goes (default profile; never with 64).
+fn spare_ms() -> u64 {
+    crate::memprofile::pick(5_000, u64::MAX)
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -138,9 +147,9 @@ fn on_card() -> bool {
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
+        let fit = spare.iter().enumerate().filter(|(_, (m, _))| m.size >= size).min_by_key(|(_, (m, _))| m.size).map(|(i, _)| i);
         if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
+            return Some(spare.swap_remove(i).0);
         }
     }
     // By doubles, so that the next of about this size finds it: what
@@ -161,12 +170,75 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    let now = crate::host::now_ms();
+    let gone = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push((memory, now));
+        keep_within(&mut spare, kept(), now, spare_ms())
+    };
+    // Freed outside the lock.
+    drop(gone);
+}
+
+/// Of `spare` (memory and when given back), takes out what nobody took for
+/// `idle` ms, then the biggest until the rest is at most `most` bytes.
+fn keep_within<T: Sized>(spare: &mut Vec<(T, u64)>, most: u64, now: u64, idle: u64) -> Vec<(T, u64)>
+where
+    T: Sized + SpareSize,
+{
+    let mut gone: Vec<(T, u64)> = Vec::new();
+    let mut i = 0;
+    while i < spare.len() {
+        if now.saturating_sub(spare[i].1) >= idle {
+            gone.push(spare.swap_remove(i));
+        } else {
+            i += 1;
+        }
     }
+    spare.sort_by_key(|(m, _)| std::cmp::Reverse(m.bytes()));
+    while spare.iter().map(|(m, _)| m.bytes()).sum::<u64>() > most {
+        gone.push(spare.remove(0));
+    }
+    gone
+}
+
+/// For the memory line: bytes of submissions' send memory kept spare.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn spare_bytes() -> u64 {
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(m, _)| m.size).sum()
+}
+
+/// What [`keep_within`] weighs.
+trait SpareSize {
+    fn bytes(&self) -> u64;
+}
+
+impl SpareSize for Memory {
+    fn bytes(&self) -> u64 {
+        self.size
+    }
+}
+
+#[cfg(test)]
+impl SpareSize for u64 {
+    fn bytes(&self) -> u64 {
+        *self
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn spares_go_when_idle_then_biggest_first_past_the_bound() {
+    let mut spare: Vec<(u64, u64)> = vec![(8, 0), (32, 900), (16, 950), (64, 1_000)];
+    // The one given back at 0 is idle at 1,000 (idle 1,000 ms); then the
+    // biggest go until 48 bytes are left.
+    let gone = keep_within(&mut spare, 48, 1_000, 1_000);
+    let mut gone: Vec<u64> = gone.into_iter().map(|(m, _)| m).collect();
+    gone.sort_unstable();
+    assert_eq!(gone, [8, 64]);
+    let mut left: Vec<u64> = spare.into_iter().map(|(m, _)| m).collect();
+    left.sort_unstable();
+    assert_eq!(left, [16, 32]);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
