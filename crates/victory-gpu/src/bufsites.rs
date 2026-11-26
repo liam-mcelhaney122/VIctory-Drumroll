@@ -15,13 +15,29 @@
 //! the instruction after the title's call of the device method, the next are
 //! its callers: the first one or two are usually wrappers), what it asked for
 //! ([`Asked`]), the thread and the frame. And later: whether the buffer got a
-//! host copy, a name if the title gives it one (`SetName`), its release.
+//! host copy, a name if the title gives it one (`SetName`), how often the
+//! title mapped it (`Map`: a buffer made as a committed resource and never
+//! mapped is one the title has no CPU pointer to), its release.
+//!
+//! With what it asked for go the 24 bytes of title memory that lie 0x20
+//! before the place the title wants the resource's pointer put
+//! ([`Asked::object`]). At the title's own buffer creation
+//! (game_scarlett_master.exe 1.0.2.1, the call at image +0x6dd85 in the
+//! function at +0x6dc20) that place is +0x20 of the title's buffer object,
+//! and these bytes are the object's first words: its vtable, the element
+//! count (+8), a word whose low 12 bits are the element size (+0xc), the
+//! usage word (+0xe: what the title's own code makes the buffer for), the
+//! memory flags (+0x10) and an index (+0x12). At other calls they are
+//! whatever lies there.
 //!
 //! What is said: each copy of the traffic lines carries its buffer's place of
 //! creation ([`of`]), and every [`EVERY`] traffic lines (and so last of all
 //! near the end of a run) a summary since the start ([`summary`]): per place
 //! of creation how many buffers, their bytes, and megabytes sent up and
-//! fetched a frame, then the buffers that moved most with their places.
+//! fetched a frame, then the buffers that moved most with their places. And
+//! once per place, for its first buffer of 64 KiB or more, the whole stack
+//! ([`DEEP`] return addresses), for reading the title's code from the call up
+//! to the code that decides what kind of buffer it makes.
 //!
 //! Bounded: [`MOST_SITES`] places and [`MOST_BUFFERS`] buffers (under a
 //! megabyte together). Places beyond that are counted as one; of the buffers
@@ -37,11 +53,16 @@ const MOST_SITES: usize = 512;
 /// Buffers kept.
 const MOST_BUFFERS: usize = 4096;
 /// Distinct descriptions kept per place.
-const MOST_ASKS: usize = 6;
+const MOST_ASKS: usize = 12;
 /// Characters kept of a name.
 const NAME: usize = 48;
 /// Traffic lines between summaries (a line every five seconds or so).
 const EVERY: u64 = 6;
+/// Return addresses said of a place's first buffer, and the least bytes of
+/// a buffer that is said so, and how many places are.
+const DEEP: usize = 16;
+const SAID_FROM: u64 = 64 << 10;
+const MOST_SAID: u32 = 256;
 
 /// Whether the record is kept.
 pub(crate) fn on() -> bool {
@@ -86,17 +107,41 @@ pub(crate) struct Asked {
     pub(crate) backing: Backing,
     /// Placed: the offset in the heap.
     pub(crate) offset: u64,
+    /// The three 64-bit words of title memory 0x20 before the place the
+    /// resource's pointer goes ([`before`]; zeros if not read): at the title's
+    /// own buffer creation, the first words of its buffer object.
+    pub(crate) object: [u64; 3],
 }
 
 impl Asked {
-    /// Without what differs from buffer to buffer of one kind.
+    /// Without what differs from buffer to buffer of one kind: of the
+    /// object's words the first (a vtable), the element size and usage words
+    /// and the memory flags stay, the element count and the index do not.
     fn kind(&self) -> Asked {
-        Asked { start: 0, len: 0, offset: 0, ..*self }
+        let object = [self.object[0], self.object[1] & !0xffff_ffff, self.object[2] & 0xffff];
+        Asked { start: 0, len: 0, offset: 0, object, ..*self }
     }
 
     fn said(&self) -> String {
+        let [first, second, third] = self.object;
+        let object = if self.object == [0; 3] {
+            String::new()
+        } else {
+            format!(
+                "; before its pointer's place: {} then count {} size word {:#x} usage {:#x} memory flags {:#x} index {:#x}",
+                match crate::callers::in_title(first as usize) {
+                    Some(offset) => format!("title+{offset:#x}"),
+                    None => format!("{first:#x}"),
+                },
+                second as u32,
+                (second >> 32) as u16,
+                (second >> 48) as u16,
+                third as u16,
+                (third >> 16) as u16
+            )
+        };
         format!(
-            "{} in heap kind {} flags {:#x}, resource flags {:#x}, state {:#x}, alignment {:#x}",
+            "{} in heap kind {} flags {:#x}, resource flags {:#x}, state {:#x}, alignment {:#x}{object}",
             match self.backing {
                 Backing::Committed => "committed",
                 Backing::Placed => "placed",
@@ -111,13 +156,26 @@ impl Asked {
     }
 }
 
+/// The three words of title memory 0x20 before `out`, the place the title
+/// wants a resource's pointer put ([`Asked::object`]); zeros while the record
+/// is off or the memory cannot be read.
+pub(crate) fn before(out: usize) -> [u64; 3] {
+    let mut bytes = [0u8; 24];
+    if !on() || out < 0x1_0000 || !crate::host::read_into((out - 0x20) as *const u8, &mut bytes) {
+        return [0; 3];
+    }
+    [0, 8, 16].map(|at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or_default()))
+}
+
 /// A place of creation: one stack of the title's.
 struct Site {
     stack: [usize; DEPTH],
-    /// Buffers made here, those not released, those that got a host copy.
+    /// Buffers made here, those not released, those that got a host copy,
+    /// those the title mapped.
     made: u64,
     alive: u64,
     copied: u64,
+    mapped: u64,
     /// The bytes of all made, the shortest and the longest.
     bytes: u64,
     lens: (u64, u64),
@@ -127,6 +185,8 @@ struct Site {
     asks: Vec<(Asked, u64)>,
     /// Buffers made with a description beyond [`MOST_ASKS`].
     other_asks: u64,
+    /// Whether the whole stack of one of its buffers was said.
+    said: bool,
 }
 
 /// A buffer the title made.
@@ -140,8 +200,16 @@ struct Created {
     times: u32,
     released: bool,
     copied: bool,
+    /// How often the title mapped it.
+    mapped: u32,
     name: Option<Box<str>>,
     moved: [u64; 2],
+}
+
+impl Created {
+    fn mapped_said(&self) -> String {
+        if self.mapped == 0 { ", never mapped".to_owned() } else { format!(", mapped {} times", self.mapped) }
+    }
 }
 
 /// What is kept.
@@ -176,16 +244,19 @@ impl Book {
             return i;
         }
         let i = self.sites.len() as u16;
-        self.sites.push(Site { stack, made: 0, alive: 0, copied: 0, bytes: 0, lens: (u64::MAX, 0), moved: [0; 2], asks: Vec::new(), other_asks: 0 });
+        self.sites.push(Site { stack, made: 0, alive: 0, copied: 0, mapped: 0, bytes: 0, lens: (u64::MAX, 0), moved: [0; 2], asks: Vec::new(), other_asks: 0, said: false });
         self.by_stack.insert(stack, i);
         i
     }
 
-    /// The title made the buffer `resource` as `asked`, from `stack`.
-    pub(crate) fn created(&mut self, resource: usize, asked: Asked, stack: [usize; DEPTH], thread: u32, frame: u64) {
+    /// The title made the buffer `resource` as `asked`, from `stack`. The
+    /// place's number if it is the first buffer of [`SAID_FROM`] bytes or
+    /// more made there.
+    pub(crate) fn created(&mut self, resource: usize, asked: Asked, stack: [usize; DEPTH], thread: u32, frame: u64) -> Option<u16> {
         let i = self.site(stack);
         self.made += 1;
         let site = &mut self.sites[i as usize];
+        let first = (asked.len >= SAID_FROM && !std::mem::replace(&mut site.said, true)).then_some(i);
         site.made += 1;
         site.alive += 1;
         site.bytes += asked.len;
@@ -209,8 +280,9 @@ impl Book {
         if self.buffers.len() >= MOST_BUFFERS {
             self.make_room();
         }
-        self.buffers.insert(key, Created { site: i, asked, resource, thread, frame, times, released: false, copied: false, name: None, moved: [0; 2] });
+        self.buffers.insert(key, Created { site: i, asked, resource, thread, frame, times, released: false, copied: false, mapped: 0, name: None, moved: [0; 2] });
         self.by_resource.insert(resource, key);
+        first
     }
 
     /// Puts an eighth of the buffers out: the released before the live, those
@@ -250,6 +322,16 @@ impl Book {
         }
     }
 
+    /// The title maps `resource` (`Map`).
+    pub(crate) fn mapped(&mut self, resource: usize) {
+        if let Some(b) = self.by_resource.get(&resource).and_then(|key| self.buffers.get_mut(key)) {
+            b.mapped = b.mapped.saturating_add(1);
+            if b.mapped == 1 {
+                self.sites[b.site as usize].mapped += 1;
+            }
+        }
+    }
+
     /// The title names `resource`. Whether it is a buffer of the record.
     pub(crate) fn named(&mut self, resource: usize, name: &str) -> bool {
         let Some(b) = self.by_resource.get(&resource).and_then(|key| self.buffers.get_mut(key)) else {
@@ -286,7 +368,7 @@ impl Book {
         };
         let site = &self.sites[b.site as usize];
         format!(
-            "made at site {} ({}) in frame {} by thread {}{}{}{}: {}{}",
+            "made at site {} ({}) in frame {} by thread {}{}{}{}{}: {}{}",
             b.site,
             if site.stack == OTHER { "one of the places beyond the record's room".to_owned() } else { names(&site.stack) },
             b.frame,
@@ -297,6 +379,7 @@ impl Book {
                 Some(name) => format!(", named {name:?}"),
                 None => String::new(),
             },
+            b.mapped_said(),
             b.asked.said(),
             if b.asked.backing == Backing::Placed { format!(", at {:#x} of its heap", b.asked.offset) } else { String::new() },
         )
@@ -327,11 +410,12 @@ impl Book {
         for (i, s) in sites.into_iter().take(most_sites) {
             let asks: Vec<String> = s.asks.iter().map(|(a, n)| format!("{n} {}", a.said())).collect();
             out.push(format!(
-                "  site {i}: {}: {} buffers made ({} alive, {} with a host copy), {:.2} MB ({:#x} to {:#x} bytes each), {:.2} MB up and {:.2} MB fetched a frame; asked as: {}{}",
+                "  site {i}: {}: {} buffers made ({} alive, {} with a host copy, {} mapped by the title), {:.2} MB ({:#x} to {:#x} bytes each), {:.2} MB up and {:.2} MB fetched a frame; asked as: {}{}",
                 if s.stack == OTHER { "the places beyond the record's room".to_owned() } else { names(&s.stack) },
                 s.made,
                 s.alive,
                 s.copied,
+                s.mapped,
                 mb(s.bytes),
                 s.lens.0.min(s.lens.1),
                 s.lens.1,
@@ -346,7 +430,7 @@ impl Book {
         out.push(format!("buffer sites: the {} buffers of the record whose copies moved most, of {} that moved anything:", buffers.len().min(most_buffers), buffers.len()));
         for ((start, len), b) in buffers.into_iter().take(most_buffers) {
             out.push(format!(
-                "  {start:#x}+{len:#x}: {:.2} MB up, {:.2} MB fetched a frame; site {}, frame {}, thread {}{}{}; {}{}",
+                "  {start:#x}+{len:#x}: {:.2} MB up, {:.2} MB fetched a frame; site {}, frame {}, thread {}{}{}{}; {}{}",
                 per(b.moved[0]),
                 per(b.moved[1]),
                 b.site,
@@ -357,6 +441,7 @@ impl Book {
                     Some(name) => format!(", named {name:?}"),
                     None => String::new(),
                 },
+                b.mapped_said(),
                 b.asked.said(),
                 if b.asked.backing == Backing::Placed { format!(", at {:#x} of its heap", b.asked.offset) } else { String::new() },
             ));
@@ -376,10 +461,28 @@ pub(crate) fn created(resource: usize, asked: Asked) {
     if !on() {
         return;
     }
-    let stack = crate::callers::outside::<DEPTH>();
+    let deep = crate::callers::outside::<DEEP>();
+    let mut stack = [0; DEPTH];
+    stack.copy_from_slice(&deep[..DEPTH]);
     // SAFETY: a plain query.
     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-    with(|book| book.created(resource, asked, stack, thread, crate::frame::current()));
+    let frame = crate::frame::current();
+    let first = with(|book| book.created(resource, asked, stack, thread, frame));
+    // The first buffer of a place, if it is of some size: the whole stack,
+    // for reading the title's code from the call up to what decides the kind.
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if let Some(site) = first
+        && asked.len >= SAID_FROM
+        && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < MOST_SAID
+    {
+        tracing::info!(
+            "buffer sites: site {site}, first made in frame {frame} by thread {thread}: {:#x}+{:#x}, {}; callers: {}",
+            asked.start,
+            asked.len,
+            asked.said(),
+            crate::callers::names(&deep)
+        );
+    }
 }
 
 /// The title released the buffer `resource`.
@@ -393,6 +496,13 @@ pub(crate) fn released(resource: usize) {
 pub(crate) fn copied(start: u64, len: u64) {
     if on() {
         with(|book| book.copied(start, len));
+    }
+}
+
+/// The title maps the resource `this` (`Map`).
+pub(crate) fn mapped(this: usize) {
+    if on() {
+        with(|book| book.mapped(this));
     }
 }
 
@@ -448,7 +558,7 @@ mod tests {
     }
 
     fn asked(start: u64, len: u64, flags: u32) -> Asked {
-        Asked { start, len, alignment: 0x10000, flags, state: 0, heap_kind: 1, heap_flags: 0, backing: Backing::Committed, offset: 0 }
+        Asked { start, len, alignment: 0x10000, flags, state: 0, heap_kind: 1, heap_flags: 0, backing: Backing::Committed, offset: 0, object: [0; 3] }
     }
 
     const A: [usize; DEPTH] = [0x10, 0x20, 0x30, 0, 0, 0];
@@ -491,25 +601,32 @@ mod tests {
         book.released(2);
         book.released(2);
         assert_eq!((book.sites[0].alive, book.sites[1].alive), (2, 1));
+        // The title maps one of the first place's buffers twice, and something that is no buffer.
+        book.mapped(1);
+        book.mapped(1);
+        book.mapped(99);
+        assert_eq!((book.sites[0].mapped, book.sites[1].mapped), (1, 0));
+        assert!(book.of((0x1000, 0x100), &plain).contains("by thread 7, mapped 2 times: committed"));
         // The released one still answers for its traffic.
         assert!(book.of((0x2000, 0x300), &plain).contains("released since"));
         let said = book.of((0x9000, 0x1000), &plain);
         assert!(said.starts_with("made at site 1 (0x10 < 0x21 < 0x30) in frame 5 by thread 9, named"), "{said}");
+        assert!(said.contains(", never mapped: committed"), "{said}");
         assert!(said.ends_with("committed in heap kind 1 flags 0x0, resource flags 0x4, state 0x0, alignment 0x10000"), "{said}");
         assert!(book.of((0x4000_0000, 0x40_0000), &plain).starts_with("no buffer of the record"));
 
         let lines = book.summary(8, 8, &plain);
         assert!(lines[0].contains("4 buffers made at 2 places (4 in the record, 0 put out for room); 1 names given"), "{}", lines[0]);
         // The place that moved most first: 12 MB fetched over two frames.
-        assert!(lines[1].starts_with("  site 1: 0x10 < 0x21 < 0x30: 1 buffers made (1 alive, 1 with a host copy)"), "{}", lines[1]);
+        assert!(lines[1].starts_with("  site 1: 0x10 < 0x21 < 0x30: 1 buffers made (1 alive, 1 with a host copy, 0 mapped by the title)"), "{}", lines[1]);
         assert!(lines[1].contains("0.00 MB up and 6.00 MB fetched a frame"), "{}", lines[1]);
-        assert!(lines[2].starts_with("  site 0: 0x10 < 0x20 < 0x30: 3 buffers made (2 alive, 1 with a host copy)"), "{}", lines[2]);
+        assert!(lines[2].starts_with("  site 0: 0x10 < 0x20 < 0x30: 3 buffers made (2 alive, 1 with a host copy, 1 mapped by the title)"), "{}", lines[2]);
         assert!(lines[2].contains("0.00 MB up and 1.00 MB fetched a frame"), "{}", lines[2]);
         assert!(lines[2].contains("asked as: 2 committed in heap kind 1 flags 0x0, resource flags 0x4") && lines[2].contains("; 1 committed in heap kind 1 flags 0x0, resource flags 0x0"));
         // Then the buffers that moved, most first; the one without traffic is not among them.
         assert!(lines[3].contains("the 3 buffers of the record whose copies moved most, of 3"));
         assert!(lines[4].starts_with("  0x9000+0x1000: 0.00 MB up, 6.00 MB fetched a frame; site 1, frame 5, thread 9, named"), "{}", lines[4]);
-        assert!(lines[5].starts_with("  0x2000+0x300: 0.00 MB up, 1.00 MB fetched a frame; site 0, frame 3, thread 7, released;"), "{}", lines[5]);
+        assert!(lines[5].starts_with("  0x2000+0x300: 0.00 MB up, 1.00 MB fetched a frame; site 0, frame 3, thread 7, released, never mapped;"), "{}", lines[5]);
         assert_eq!(lines.len(), 7);
     }
 
@@ -569,6 +686,17 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("the places beyond the record's room")));
     }
 
+    /// The whole stack is said once for a place: of its first buffer of some
+    /// size.
+    #[test]
+    fn a_places_first_sizeable_buffer_is_pointed_out_once() {
+        let mut book = Book::default();
+        assert_eq!(book.created(1, asked(0x1000, 0x100, 0), A, 1, 0), None, "too small to say");
+        assert_eq!(book.created(2, asked(0x10_0000, SAID_FROM, 0), A, 1, 0), Some(0));
+        assert_eq!(book.created(3, asked(0x20_0000, 4 * SAID_FROM, 0), A, 1, 0), None, "said once");
+        assert_eq!(book.created(4, asked(0x30_0000, SAID_FROM, 0), B, 1, 0), Some(1));
+    }
+
     /// The description's words that matter are told apart; lengths and
     /// addresses are not.
     #[test]
@@ -583,11 +711,37 @@ mod tests {
         assert_eq!(book.sites[0].asks.len(), 2);
         assert_eq!(book.sites[0].asks.iter().map(|a| a.1).sum::<u64>(), 10);
         assert!(book.of((3 << 16, 0x400), &plain).ends_with("resource flags 0x4, state 0x0, alignment 0x10000, at 0x30000 of its heap"));
-        // More kinds than the room for them: counted as others.
         for i in 0..10u32 {
             book.created(100 + i as usize, Asked { state: 0x100 + i, ..asked(0x9_0000_0000 + (u64::from(i) << 16), 0x40, 0) }, A, 1, 0);
         }
-        assert_eq!(book.sites[0].asks.len(), MOST_ASKS);
-        assert_eq!(book.sites[0].other_asks, 6);
+        assert_eq!(book.sites[0].asks.len(), 2 + 10);
+        // More than the room: counted as others.
+        for i in 0..5u32 {
+            book.created(200 + i as usize, Asked { state: 0x200 + i, ..asked(0xa_0000_0000 + (u64::from(i) << 16), 0x40, 0) }, A, 1, 0);
+        }
+        assert_eq!((book.sites[0].asks.len(), book.sites[0].other_asks), (MOST_ASKS, 5));
+    }
+
+    /// The words of the title's own buffer object: buffers that differ in the
+    /// element count or the index only are one description, a different
+    /// usage word is another; they are said as the object has them.
+    #[test]
+    fn the_titles_object_words_tell_kinds_apart() {
+        let mut book = Book::default();
+        let with = |count: u32, usage: u16, index: u16| {
+            // vtable; count, size word 0x10, usage; memory flags 0x12, index.
+            [0x7ff0_0000_0350, u64::from(count) | 0x10 << 32 | u64::from(usage) << 48, 0x12 | u64::from(index) << 16]
+        };
+        book.created(1, Asked { object: with(100, 0x180, 7), ..asked(0x1000, 0x640, 4) }, A, 1, 0);
+        book.created(2, Asked { object: with(900, 0x180, 8), ..asked(0x2000, 0x3840, 4) }, A, 1, 0);
+        book.created(3, Asked { object: with(100, 0x108, 9), ..asked(0x3000, 0x640, 4) }, A, 1, 0);
+        assert_eq!(book.sites[0].asks.iter().map(|a| a.1).collect::<Vec<_>>(), [2, 1]);
+        let said = book.of((0x2000, 0x3840), &plain);
+        assert!(said.ends_with("; before its pointer's place: 0x7ff000000350 then count 900 size word 0x10 usage 0x180 memory flags 0x12 index 0x8"), "{said}");
+        // Off, nothing of the title's memory is read.
+        if std::env::var_os("VICTORY_BUFFER_SITES").is_none() {
+            let words = [1u64, 2, 3, 4, 5];
+            assert_eq!(before(words.as_ptr() as usize + 0x20), [0; 3]);
+        }
     }
 }

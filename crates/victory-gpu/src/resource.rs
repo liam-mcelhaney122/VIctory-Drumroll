@@ -3176,6 +3176,7 @@ fn hand_out_resource(
                     Backing::Placed { offset, .. } => offset,
                     _ => 0,
                 },
+                object: crate::bufsites::before(out as usize),
             },
         );
     }
@@ -3618,6 +3619,8 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::bufsites::mapped(this as usize);
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };

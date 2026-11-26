@@ -23,6 +23,7 @@
 
 #[cfg(windows)]
 mod console_insn;
+pub mod buffer_sites;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
