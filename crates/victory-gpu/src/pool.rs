@@ -38,18 +38,26 @@ const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
-/// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
-/// Asked once a second.
+/// Sets how many empty blocks stay, by the card's remaining headroom below
+/// 85 % of its DXGI budget ([`crate::host::keep_freed`]), clamped to
+/// `SPARE..=SPARE_KEPT`. Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
-    match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
-        _ => SPARE,
+    let Some([budget, used, ..]) = memory else {
+        return SPARE;
+    };
+    if !keep {
+        return SPARE;
     }
+    // Three points under the line textures are kept to
+    // (`crate::host::card_keep_percent`: 85 % by default).
+    let ceiling = (u128::from(budget) * u128::from(crate::host::card_keep_percent() - 3) / 100) as u64;
+    let headroom = ceiling.saturating_sub(used);
+    let fit = (headroom / 2 / BLOCK) as usize;
+    fit.clamp(SPARE, SPARE_KEPT)
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -310,7 +318,18 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static STAGING: std::sync::LazyLock<Mutex<Pool<Upload>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Pool::new(staging_kept())));
+
+/// Empty blocks of staging buffers kept: [`STAGING_KEPT`] (8: 512 MB of the
+/// PC's memory the card can read, held while idle), or
+/// `VICTORY_STAGING_BLOCKS` (0 to 64).
+fn staging_kept() -> usize {
+    std::env::var("VICTORY_STAGING_BLOCKS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(STAGING_KEPT, |n| n.min(64))
+}
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -328,7 +347,7 @@ pub(crate) fn texture_room() -> u64 {
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&*STAGING).blocks() as u64 * (BLOCK >> 20)]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -336,7 +355,7 @@ pub(crate) struct StagingPiece(Piece);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        lock(&*STAGING).give(self.0, now());
     }
 }
 
@@ -348,7 +367,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
+    let (piece, memory, again) = lock(&*STAGING).take(bytes, 512, now(), || {
         let (buffer, data) = host.upload_buffer(BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
@@ -587,6 +606,46 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     }
 }
 
+/// A new block of texture memory, resident; `None` if the host refuses.
+fn texture_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: BLOCK,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+        tracing::warn!(error = %e, "no block of texture memory");
+    }
+    if let Some(h) = &heap
+        && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+    {
+        tracing::warn!(error = %e, "a block of texture memory is not resident");
+        return None;
+    }
+    heap
+}
+
+/// `bytes` of a block of texture memory, at a multiple of the card's 64 KiB
+/// tile, for the tiles of a reserved `texture` (`crate::resource`
+/// `skipped_texture`): the block and where in it. The piece goes back when
+/// the last reference to `texture` goes, and `texture` counts as made now
+/// ([`fresh`], [`begun_before`]): a slot shows it under the same rules as a
+/// texture cut from a block. `None`: not pooled.
+pub(crate) fn tiles(device: &ID3D12Device, texture: &ID3D12Resource, bytes: u64) -> Option<(ID3D12Heap, u64)> {
+    const TILE: u64 = 64 << 10;
+    if !on() {
+        return None;
+    }
+    let (piece, heap, _) = lock(&TEXTURES).take_ripe(bytes, TILE, now(), Ripe::now(), || texture_block(device))?;
+    HELD.fetch_add(piece.len, Ordering::Relaxed);
+    give_back_with(texture, piece);
+    made_now(texture);
+    Some((heap, piece.start))
+}
+
 /// A texture of `desc` (no target, depth or unordered access) in a block;
 /// `None`: not pooled, or the host refused.
 ///
@@ -616,26 +675,8 @@ pub(crate) unsafe fn texture(
         return None;
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            tracing::warn!(error = %e, "no block of texture memory");
-        }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-        {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
-        }
-        heap
-    })?;
+    let (piece, heap, again) =
+        lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || texture_block(device))?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -693,9 +734,20 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
+        const GIB: u64 = 1 << 30;
+        // 24 GiB card with ample headroom: unchanged at SPARE_KEPT (64 blocks = 4 GiB).
+        assert_eq!(spares(Some([24 * GIB, 10 * GIB, 0, 0]), true), SPARE_KEPT);
+        // 16 GiB-class card (15.3 GiB budget) at 12 GiB used: ~8 blocks (~512 MiB) instead of 4 GiB.
+        assert_eq!(spares(Some([15_300 << 20, 12 * GIB, 0, 0]), true), 5);
+        assert_eq!(spares(Some([15_667 << 20, 12 * GIB, 0, 0]), true), 8);
+        // 8 GiB-class card (7.25 GiB budget) at 5.5 GiB used: 5 blocks (320 MiB) instead of 4 GiB.
+        assert_eq!(spares(Some([7424 << 20, 5632 << 20, 0, 0]), true), 5);
+        // Tight headroom, at/above 85 %, zero budget, keep=false, or None: floor at SPARE (2 blocks).
+        assert_eq!(spares(Some([24 * GIB, 20 * GIB, 0, 0]), true), 3);
+        assert_eq!(spares(Some([100 * GIB, 85 * GIB, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([100 * GIB, 95 * GIB, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([0, 0, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([24 * GIB, 2 * GIB, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
     }
 
@@ -839,7 +891,7 @@ mod tests {
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
-            lock(&STAGING).rested(u64::MAX);
+            lock(&*STAGING).rested(u64::MAX);
             let (_piece, _, _, data) = staging(host, 4096).unwrap();
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.

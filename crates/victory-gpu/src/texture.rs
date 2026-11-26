@@ -1590,7 +1590,7 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         return false;
     };
     let layout = &layout.planes[0].layout;
-    if from > crate::resource::read_from(layout, first).max(copy.base) {
+    if from > crate::resource::read_from(layout, first).max(copy.kept_from()) {
         return false;
     }
     let size = layout.bytes_from(from) as usize;
@@ -1798,7 +1798,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     if let Some(s) = map.get(&(resource as usize))
-        && s.first <= first.max(copy.base)
+        && s.first <= first.max(copy.kept_from())
         && s.serial == copy.serial
     {
         return Some(s.clone());
@@ -1821,7 +1821,9 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let d = unsafe { texture.GetDesc() };
     let level0 = copy.base;
     let mips = level0 + u32::from(d.MipLevels);
-    let first = crate::resource::read_from(&layout, first).max(level0).min(mips - 1);
+    // From the first level the host copy has memory for: its levels from
+    // `base` on, less those it leaves out (`crate::resource::skip_setting`).
+    let first = crate::resource::read_from(&layout, first).max(copy.kept_from()).min(mips - 1);
     let read = layout.bytes_from(first) as usize;
     let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         mips - first

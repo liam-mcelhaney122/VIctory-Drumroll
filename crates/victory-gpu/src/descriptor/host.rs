@@ -4240,6 +4240,13 @@ fn make_twinned(
                 {
                     from_base(desc, copy.base);
                 }
+                // A host copy without its largest levels: sampled from the
+                // first it has (`crate::resource::skip_setting`), counted in
+                // its own levels as the view now is.
+                let skip = copy.skipped_levels();
+                if skip > 0 && !clamp_to_kept(desc.get_or_insert_with(|| whole_view(texture)), skip) {
+                    once!(view = ?desc.as_ref().map(|d| d.ViewDimension), "a view of a host copy without its largest levels that cannot be clamped: its largest levels read as zeros");
+                }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
                     device.CreateShaderResourceView(
@@ -4370,6 +4377,59 @@ fn make_twinned(
             } else {
                 buffer_srv(address, len, srv_desc(words), at, twin)
             }
+        }
+    }
+}
+
+/// The view a null description stands for on a 2-D texture of one slice:
+/// all its levels, in its own format.
+fn whole_view(texture: &ID3D12Resource) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    // SAFETY: a live resource.
+    let format = unsafe { texture.GetDesc() }.Format;
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: u32::MAX,
+                PlaneSlice: 0,
+                ResourceMinLODClamp: 0.0,
+            },
+        },
+    }
+}
+
+/// Clamps a 2-D view's sampling to level `skip` and below of its texture,
+/// whose `skip` largest levels have no memory
+/// (`crate::resource::skip_setting`); false for other views. A view whose
+/// first level is past them is left as it is. One whose first level is
+/// among them (only with two or more left out) gets the clamp `skip`: of
+/// the texture's levels, it is exact; if a driver counted it from the
+/// view's first level instead, it would sample that many levels smaller,
+/// never a level without memory. Size queries and loads keep naming the
+/// view's levels as they were. Ported from perf/main 8212459d0.
+pub(crate) fn clamp_to_kept(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, skip: u32) -> bool {
+    let least = skip as f32;
+    // SAFETY: the union member the dimension names.
+    unsafe {
+        match desc.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE2D => {
+                let view = &mut desc.Anonymous.Texture2D;
+                if view.MostDetailedMip < skip {
+                    view.ResourceMinLODClamp = view.ResourceMinLODClamp.max(least);
+                }
+                true
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                let view = &mut desc.Anonymous.Texture2DArray;
+                if view.MostDetailedMip < skip {
+                    view.ResourceMinLODClamp = view.ResourceMinLODClamp.max(least);
+                }
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -4893,6 +4953,46 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Views of a texture without its largest levels sample from the first
+    /// it has; a view past them, a larger clamp of the title's, and the
+    /// view's levels stay as they were; other dimensions are refused.
+    /// (Ported from perf/main 8212459d0.)
+    #[test]
+    fn views_are_clamped_to_the_levels_kept() {
+        let view = |first: u32, clamp: f32| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: first, MipLevels: 5, ResourceMinLODClamp: clamp, PlaneSlice: 0 },
+            },
+            ..Default::default()
+        };
+        // SAFETY: the union member the dimension names.
+        let tex2d = |d: &D3D12_SHADER_RESOURCE_VIEW_DESC| unsafe { d.Anonymous.Texture2D };
+        let mut d = view(0, 0.0);
+        assert!(clamp_to_kept(&mut d, 1));
+        assert_eq!((tex2d(&d).MostDetailedMip, tex2d(&d).MipLevels, tex2d(&d).ResourceMinLODClamp), (0, 5, 1.0));
+        let mut d = view(0, 3.0);
+        assert!(clamp_to_kept(&mut d, 1));
+        assert_eq!(tex2d(&d).ResourceMinLODClamp, 3.0, "the title's larger clamp stays");
+        let mut d = view(2, 0.0);
+        assert!(clamp_to_kept(&mut d, 2));
+        assert_eq!(tex2d(&d).ResourceMinLODClamp, 0.0, "a view past the levels left out");
+        let mut d = view(1, 0.0);
+        assert!(clamp_to_kept(&mut d, 2));
+        assert_eq!(tex2d(&d).ResourceMinLODClamp, 2.0);
+        // After a host copy's `base` ([`from_base`]): counted in its levels.
+        let mut d = view(3, 0.0);
+        from_base(&mut d, 2);
+        assert!(clamp_to_kept(&mut d, 1));
+        assert_eq!((tex2d(&d).MostDetailedMip, tex2d(&d).ResourceMinLODClamp), (1, 0.0), "title level 3 is kept");
+        let mut d = view(2, 0.0);
+        from_base(&mut d, 2);
+        assert!(clamp_to_kept(&mut d, 1));
+        assert_eq!((tex2d(&d).MostDetailedMip, tex2d(&d).ResourceMinLODClamp), (0, 1.0));
+        let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC { ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE, ..Default::default() };
+        assert!(!clamp_to_kept(&mut d, 1));
+    }
 
     /// A view of a host copy that begins at a later level shows the same
     /// levels of it.

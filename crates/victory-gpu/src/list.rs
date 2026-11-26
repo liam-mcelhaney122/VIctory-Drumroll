@@ -948,8 +948,38 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             ensure_state(list, src, COPY_SOURCE);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
-            // SAFETY: an open list and live textures.
-            unsafe { list.list.CopyResource(to, from) };
+            // A host copy without its largest levels
+            // (`crate::resource::skip_setting`, one layer: a level is a
+            // subresource) is reserved: copied level by level from the first
+            // both have. From the levels the source leaves out nothing is
+            // copied (said once).
+            let skips = (crate::resource::skipped_levels(dst), crate::resource::skipped_levels(src));
+            // SAFETY: live textures.
+            let levels = unsafe { (to.GetDesc().MipLevels, from.GetDesc().MipLevels) };
+            if skips == (0, 0) || levels.0 != levels.1 {
+                // SAFETY: an open list and live textures.
+                unsafe { list.list.CopyResource(to, from) };
+            } else {
+                if skips.1 > skips.0 {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| tracing::warn!(?src, ?dst, skips = ?skips, "a copy from a host copy without its largest levels into one with them: those levels stay as they were (VICTORY_TEXTURE_SKIP_MIPS)"));
+                }
+                let at = |texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, level: u32| {
+                    windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
+                        // SAFETY: a borrowed pointer the location never releases.
+                        pResource: unsafe { std::mem::transmute_copy(texture) },
+                        Type: windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: level,
+                        },
+                    }
+                };
+                for level in skips.0.max(skips.1)..u32::from(levels.0) {
+                    // SAFETY: an open list; both locations name live textures
+                    // of one description.
+                    unsafe { list.list.CopyTextureRegion(&at(to, level), 0, 0, 0, &at(from, level), None) };
+                }
+            }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
