@@ -31,6 +31,7 @@ use super::wire::{
 
 pub mod diverge;
 pub mod look;
+mod loss;
 mod merge;
 pub mod pixel;
 mod upcopies;
@@ -591,6 +592,12 @@ struct Built {
     first: u32,
     last: u32,
     stamps: Vec<Stamp>,
+    /// What it is, for a report of a lost device ([`Player::loss`]): its place among the
+    /// frame's lists as `--listing` numbers them.
+    label: String,
+    /// Its commands that run a pipeline, in order: the command's number in the list, and the
+    /// pipeline bound there.
+    runs: Vec<(usize, u32)>,
 }
 
 impl Player {
@@ -657,15 +664,27 @@ impl Player {
             *at = Instant::now();
         };
         let mut at = Instant::now();
-        player.make_resources(options.buffers, &options.only_buffers)?;
+        // (a step that fails says which it was, and why the device is gone if it is)
+        let lost = |player: &Player, what: &str| format!("loading the capture: {what}{}", player.loss(None));
+        if let Err(e) = player.make_resources(options.buffers, &options.only_buffers) {
+            return Err(e).with_context(|| lost(&player, "its resources could not be made"));
+        }
         step("resources", &mut at);
-        player.make_pipelines(options.shaders.as_deref())?;
+        if let Err(e) = player.make_pipelines(options.shaders.as_deref()) {
+            return Err(e).with_context(|| lost(&player, "its pipelines could not be made"));
+        }
         step("pipelines", &mut at);
-        player.make_descriptors()?;
+        if let Err(e) = player.make_descriptors() {
+            return Err(e).with_context(|| lost(&player, "its descriptors could not be made"));
+        }
         step("descriptors", &mut at);
-        player.load_contents()?;
+        if let Err(e) = player.load_contents() {
+            return Err(e).with_context(|| lost(&player, "the contents of the card's memory could not be put there"));
+        }
         step("contents", &mut at);
-        player.make_masters(options.buffers, options.restore)?;
+        if let Err(e) = player.make_masters(options.buffers, options.restore) {
+            return Err(e).with_context(|| lost(&player, "the copies to restore from could not be made"));
+        }
         step("copies to restore from", &mut at);
         let steps: Vec<String> = steps
             .iter()
@@ -2279,6 +2298,7 @@ impl Player {
         )?;
         let mut next = 0u32;
         let mut steps = Vec::new();
+        let mut place = 0;
         for (i, lists) in submits.iter().enumerate() {
             let parts = self.delta_parts.get(i).filter(|p| !p.is_empty());
             let delta = match (parts, &self.deltas) {
@@ -2311,7 +2331,8 @@ impl Player {
                             self.wait_for_all(&open.1);
                         }
                     }
-                    Some(self.close(open, &heap, &mut next, Vec::new())?)
+                    let label = format!("the copies of what the CPU wrote before submission {i}");
+                    Some(self.close(open, &heap, &mut next, Vec::new(), label, Vec::new())?)
                 }
                 _ => None,
             };
@@ -2325,7 +2346,18 @@ impl Player {
                     o.detailed.then_some((&heap, &mut next)),
                     o.wait_all,
                 );
-                built.push(self.close(open, &heap, &mut next, stamps)?);
+                let label = format!("list {place} of submission {i}");
+                place += 1;
+                let mut bound = NONE;
+                let mut runs = Vec::new();
+                for (n, c) in cmds.iter().enumerate() {
+                    match c {
+                        Cmd::Pipeline { pso } => bound = *pso,
+                        c if c.runs_shaders() => runs.push((n, bound)),
+                        _ => {}
+                    }
+                }
+                built.push(self.close(open, &heap, &mut next, stamps, label, runs)?);
             }
             steps.push((delta, built));
         }
@@ -2440,12 +2472,16 @@ impl Player {
         heap: &ID3D12QueryHeap,
         next: &mut u32,
         stamps: Vec<Stamp>,
+        label: String,
+        runs: Vec<(usize, u32)>,
     ) -> Result<Built> {
         // SAFETY: as above.
         unsafe {
             list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, *next);
             list.Close()
                 .context("a list of the frame could not be recorded again")?;
+            // (the system's breadcrumbs name a list that did not finish by it)
+            let _ = list.SetName(&windows::core::HSTRING::from(label.as_str()));
         }
         *next += 1;
         Ok(Built {
@@ -2454,6 +2490,8 @@ impl Player {
             first,
             last: *next - 1,
             stamps,
+            label,
+            runs,
         })
     }
 
@@ -3095,16 +3133,18 @@ impl Player {
                 }
                 for l in all {
                     self.worker.queue.ExecuteCommandLists(std::slice::from_ref(l));
-                    self.worker.idle()?;
+                    if let Err(e) = self.worker.idle() {
+                        return Err(e).with_context(|| format!("the card was lost running a list of the frame{}", self.loss(Some(s))));
+                    }
                 }
             }
             self.worker
                 .queue
                 .ExecuteCommandLists(&[cast(&s.resolve.1)?]);
         }
-        self.worker
-            .idle()
-            .context("the card was lost running the frame")?;
+        if let Err(e) = self.worker.idle() {
+            return Err(e).with_context(|| format!("the card was lost running the frame{}", self.loss(Some(s))));
+        }
         // SAFETY: the mapping of `count` resolved timestamps.
         Ok(unsafe { std::slice::from_raw_parts(s.data as *const u64, s.count as usize) }.to_vec())
     }
@@ -3138,7 +3178,9 @@ impl Player {
 
     /// One run of the frame, noted in the report; its timestamps.
     fn once(&mut self, o: &Options, (built, report): &mut (Sends, Report)) -> Result<Vec<u64>> {
-        self.restore(o.restore)?;
+        if let Err(e) = self.restore(o.restore) {
+            return Err(e).with_context(|| format!("putting back what the run before changed{}", self.loss(None)));
+        }
         self.fresh = false;
         let stamps = self.send(built, o)?;
         if let Some((db, _, hash, _)) = self.picture_now()? {
