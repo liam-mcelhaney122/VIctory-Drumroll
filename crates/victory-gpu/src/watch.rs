@@ -1768,6 +1768,27 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
     waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// `f` with the guards' lock held: no protection of ours changes meanwhile
+/// (`crate::readsites` sets and takes off its guard flags so).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn with_guards_held<R>(f: impl FnOnce() -> R) -> R {
+    let _g = guards();
+    f()
+}
+
+/// The protection `old` of `[at, at + len)` as the guards read it: the read
+/// diagnostic's guard flag (`crate::readsites`) is not theirs to see, nor to
+/// put back.
+fn plain(old: u32, at: usize, len: usize) -> u32 {
+    #[cfg(feature = "diagnostics")]
+    return crate::readsites::plain(old, at, len);
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = (at, len);
+        old
+    }
+}
+
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
 /// and the frame it last was: in pieces made when first needed and never let
 /// go. Some 20,000 pages a frame are noted by the relay and the landing
@@ -2205,7 +2226,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
         tally(5, 1);
         tally(8, started.elapsed().as_nanos() as u64);
     }
-    if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+    if done && matches!(plain(old, block * BLOCK, BLOCK), PAGE_READWRITE | PAGE_READONLY) {
         g.protected.insert(block);
         #[cfg(feature = "diagnostics")]
         crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
@@ -2236,7 +2257,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
                 &mut old,
             ) != 0
         };
-        if done && !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+        if done && !matches!(plain(old, from * BLOCK, (to - from) * BLOCK), PAGE_READWRITE | PAGE_READONLY) {
             // What is there is not for us to guard (code, or memory the
             // title protects itself): as it was.
             // SAFETY: as above.
@@ -2354,7 +2375,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
         // SAFETY: a block we made read-only.
         unsafe {
             if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
-                && !matches!(old, PAGE_READONLY | PAGE_READWRITE)
+                && !matches!(plain(old, block * BLOCK, BLOCK), PAGE_READONLY | PAGE_READWRITE)
             {
                 // Not what we left there: the address is other memory's
                 // (code's, say), which keeps its protection.
@@ -2705,7 +2726,7 @@ fn readable_view(at: usize) -> bool {
     n != 0
         && info.State == MEM_COMMIT
         && info.Type == MEM_MAPPED
-        && matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
+        && matches!(plain(info.Protect, at, 1), PAGE_READONLY | PAGE_READWRITE)
 }
 
 /// Title memory that could not be written with what was to go there (what a
@@ -2916,6 +2937,11 @@ pub(crate) fn install() {
         let _fault = crate::timeline::span("a fault looked at");
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
+        // The read diagnostic's guard pages, first (`crate::readsites`).
+        #[cfg(feature = "diagnostics")]
+        if crate::readsites::fault(r.ExceptionCode, r.NumberParameters, &r.ExceptionInformation, r.ExceptionAddress as usize) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         const READ: usize = 0;
         const WRITE: usize = 1;
         // A fault of our own copies (`crate::safecopy`): whatever it is, if
@@ -3061,7 +3087,7 @@ fn writable(at: usize) -> bool {
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
-    n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+    n != 0 && info.State == MEM_COMMIT && plain(info.Protect, at, 1) == PAGE_READWRITE
 }
 
 #[cfg(test)]

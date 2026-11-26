@@ -657,9 +657,12 @@ fn card_listed(shadow: &Arc<Shadow>) {
 }
 
 /// Of a copy whose `touched` [`card_dirty`] found set: its ranges, taken.
-fn card_take(card: &Card, sent_as: u64, fetched: u64) -> Vec<(usize, usize)> {
+/// Not what `VICTORY_CARD_ONLY` names, once shaders were declared to write
+/// the copy (`crate::cardonly`): the card's bytes there are the only current
+/// ones. (`start`: the copy's title address; `written`: [`Shadow::written`].)
+fn card_take(card: &Card, start: usize, written: bool, sent_as: u64, fetched: u64) -> Vec<(usize, usize)> {
     let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
-    let ranges = joined(std::mem::take(&mut *dirty));
+    let ranges = crate::cardonly::cut_sends(start, written, joined(std::mem::take(&mut *dirty)));
     if relay() {
         let mut sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
         sent.forget(fetched);
@@ -682,7 +685,7 @@ fn card_dirty_touched(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
             .card
             .as_ref()
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
-            .map(|c| card_take(c, sent_as, fetched))
+            .map(|c| card_take(c, shadow.start as usize, shadow.written(), sent_as, fetched))
             .unwrap_or_default();
         if !ranges.is_empty() {
             out.push((shadow, ranges));
@@ -708,7 +711,7 @@ fn card_dirty_scan(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
             .card
             .as_ref()
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
-            .map(|c| card_take(c, sent_as, fetched))
+            .map(|c| card_take(c, shadow.start as usize, shadow.written(), sent_as, fetched))
             .unwrap_or_default();
         if !ranges.is_empty() {
             out.push((shadow, ranges));
@@ -2480,6 +2483,41 @@ fn land_echo() -> bool {
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Whether a refresh of memory nobody watches (neither the kernel's write
+/// watch nor the guards say what the title wrote there: plain private
+/// memory) compares it, for a copy in the card's memory, with the CPU's side
+/// 4 KiB at a time, and sends up only the pages that differ
+/// ([`Shadow::take_compared`]; on by default, `VICTORY_UNWATCHED_COMPARE=0`:
+/// it is copied whole and all of it goes up at every refresh, as before).
+///
+/// Such memory was copied whole at every refresh, and all of it sent up,
+/// whether the title had written it or not. Of a copy shaders write that is
+/// the whole buffer over the bus both ways every frame: what shaders wrote
+/// comes down, is landed in title memory and in the CPU's side alike, and the
+/// next refresh takes the same bytes and sends them up again. In run
+/// install4-s-3 the title buffer `0x234b3960000+0x1412200` (private memory,
+/// "copied whole" 2.0x a frame, 41 MB) went 21.05 MB up in 322 pieces and
+/// 20.76 MB down in 320 a frame, 320 pieces both ways: [`land_echo`] did not
+/// catch it, as it looks only at pages a write watch or a guard reports.
+///
+/// What it rests on is what [`land_echo`] rests on: the CPU's side holds
+/// what the card's side was last known to hold, for every range no shader
+/// may be writing (no refresh touches the others). Where title memory holds
+/// those same bytes the title has nothing the card lacks; a page that
+/// differs goes up whole, as before. What it cannot know: that the title
+/// wrote a value over the same value where a shader wrote through a view
+/// nobody declared (there the shader's stays; before, the title's). It costs
+/// a read of the CPU's side beside the read of title memory, and saves the
+/// write of it and the send.
+fn unwatched_compare() -> bool {
+    crate::toggled!("VICTORY_UNWATCHED_COMPARE")
+}
+
+/// Since the last frame-rate line, of refreshes of memory nobody watches
+/// ([`unwatched_compare`]): bytes that held the same and were left, and
+/// bytes taken and sent up.
+pub(crate) static UNWATCHED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Whether a refresh of a copy in the card's memory takes, and sends up,
 /// the dwords that title memory changed and no others
 /// (`VICTORY_SEND_CHANGED=1`; off: the 64 KiB pages written since it last
@@ -3245,6 +3283,80 @@ mod landing_tests {
         copy.take_landed(from, from + 100);
         copy.take_landed(from, to);
         assert_eq!(copy.take_dirty(), []);
+        drop(room);
+    }
+
+    /// Of memory nobody watches, in a copy in the card's memory, a refresh
+    /// sends up the pages where title memory differs from the CPU's side and
+    /// no others: what a landing put into both does not go up again. (The
+    /// title buffer `0x234b3960000+0x1412200` of run install4-s-3, private
+    /// memory, went up whole and came down whole every frame: before, every
+    /// refresh here sent all eight pages.)
+    #[test]
+    fn memory_nobody_watches_sends_up_only_pages_that_differ() {
+        const PAGES: usize = 8;
+        const P: usize = KERNEL_PAGE;
+        let mut room = vec![7u8; (PAGES + 1) * P];
+        let skip = (room.as_ptr() as usize).next_multiple_of(P) - room.as_ptr() as usize;
+        // SAFETY: inside `room`, which outlives the copy's use.
+        let title = unsafe { std::slice::from_raw_parts_mut(room.as_mut_ptr().add(skip), PAGES * P) };
+        let at = title.as_ptr() as usize;
+        let mut side = vec![0u8; PAGES * P];
+        let copy = Shadow::unbacked(at as u64, side.as_mut_ptr(), side.len() as u64, true);
+        copy.watched.store(super::NOT_WATCHED, std::sync::atomic::Ordering::Relaxed);
+        let (from, to) = (at, at + PAGES * P);
+        // The first refresh: the CPU's side began as zeros, every page differs.
+        assert_eq!(copy.update_free(from, to), PAGES * P);
+        assert_eq!(super::joined(copy.take_dirty()), [(0, PAGES * P)]);
+        // A landing: what shaders wrote, into title memory and the CPU's side
+        // alike, in pages 1 to 6.
+        for page in 1..7 {
+            title[page * P + 100] = 9;
+            side[page * P + 100] = 9;
+        }
+        // The title writes page 3 too, and page 7 alone.
+        title[3 * P + 200] = 5;
+        title[7 * P + 5] = 5;
+        assert_eq!(copy.update_free(from, to), 2 * P);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        assert_eq!(dirty, [(3 * P, 4 * P), (7 * P, 8 * P)]);
+        assert_eq!((side[3 * P + 200], side[3 * P + 100], side[7 * P + 5]), (5, 9, 5));
+        // Nothing changed since: nothing goes up.
+        assert_eq!(copy.update_free(from, to), 0);
+        assert_eq!(copy.take_dirty(), []);
+        // In part: only the part asked for is looked at.
+        title[2 * P + 1] = 1;
+        title[5 * P + 1] = 1;
+        assert_eq!(copy.update_free(from + 2 * P, from + 3 * P), P);
+        assert_eq!(copy.take_dirty(), [(2 * P, 3 * P)]);
+        assert_eq!(side[5 * P + 1], 7);
+        drop(room);
+    }
+
+    /// A long range is compared in parts on several threads: the same pages
+    /// go up as one at a time.
+    #[test]
+    fn a_long_range_nobody_watches_is_compared_in_parts() {
+        const P: usize = KERNEL_PAGE;
+        const PAGES: usize = 700;
+        let mut room = vec![3u8; (PAGES + 1) * P];
+        let skip = (room.as_ptr() as usize).next_multiple_of(P) - room.as_ptr() as usize;
+        // SAFETY: inside `room`, which outlives the copy's use.
+        let title = unsafe { std::slice::from_raw_parts_mut(room.as_mut_ptr().add(skip), PAGES * P) };
+        let at = title.as_ptr() as usize;
+        let mut side = title.to_vec();
+        let copy = Shadow::unbacked(at as u64, side.as_mut_ptr(), side.len() as u64, true);
+        copy.watched.store(super::NOT_WATCHED, std::sync::atomic::Ordering::Relaxed);
+        let changed = [0usize, 63, 64, 65, 300, 699];
+        for &page in &changed {
+            title[page * P + 17] ^= 0xff;
+        }
+        assert_eq!(copy.update_free(at, at + PAGES * P), changed.len() * P);
+        let mut dirty = super::joined(copy.take_dirty());
+        dirty.sort_unstable();
+        assert_eq!(dirty, [(0, P), (63 * P, 66 * P), (300 * P, 301 * P), (699 * P, 700 * P)]);
+        assert!(side == *title);
         drop(room);
     }
 }
@@ -4468,10 +4580,88 @@ impl Shadow {
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.copy(from, to);
+        let taken = if self.card.is_some() && unwatched_compare() && !crate::host::upcheck::on() {
+            self.take_compared(from, to)
+        } else {
+            self.copy(from, to)
+        };
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
-        to - from
+        taken
+    }
+
+    /// [`Shadow::update_free`] of memory nobody watches, for a copy in the
+    /// card's memory ([`unwatched_compare`]): title memory `[from, to)` is read
+    /// and compared with the CPU's side 4 KiB at a time; a page that differs
+    /// is taken whole and goes up, one that is the same is left and nothing
+    /// of it is sent. On several threads if long, as [`Shadow::take_all`].
+    /// Returns the bytes taken.
+    fn take_compared(&self, from: usize, to: usize) -> usize {
+        const LONG: usize = 1 << 20;
+        const PART: usize = 256 << 10;
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return 0;
+        }
+        if to - from < LONG {
+            return self.take_compared_part(from, to);
+        }
+        let parts: Vec<(usize, usize)> = (from..to).step_by(PART).map(|at| (at, (at + PART).min(to))).collect();
+        let taken = std::sync::Arc::new(AtomicU64::new(0));
+        let this = std::ptr::from_ref(self) as usize;
+        let sum = taken.clone();
+        wide_each(parts.len(), move |i| {
+            // SAFETY: `wide_each` returns when every part is done, before the
+            // borrow of `self` ends. The parts lie apart.
+            let this = unsafe { &*(this as *const Shadow) };
+            let (a, b) = parts[i];
+            sum.fetch_add(this.take_compared_part(a, b) as u64, Ordering::Relaxed);
+        });
+        taken.load(Ordering::Relaxed) as usize
+    }
+
+    /// [`Shadow::take_compared`] of one part, on this thread.
+    fn take_compared_part(&self, from: usize, to: usize) -> usize {
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let start = self.start as usize;
+        TITLE.with_borrow_mut(|title| {
+            title.resize(to - from, 0);
+            // (Pages that are not there read as zeros, as `copy` takes them.)
+            crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+            let (mut same, mut taken) = (0usize, 0usize);
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            let mut at = from;
+            while at < to {
+                let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+                let title = &title[at - from..next - from];
+                // SAFETY: inside the mapping of the copy's CPU side, which
+                // nothing else writes there: no shader's range holds it
+                // (`update` cuts them out), and the parts of a refresh lie
+                // apart.
+                let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
+                if title == held {
+                    same += next - at;
+                } else {
+                    held.copy_from_slice(title);
+                    taken += next - at;
+                    match runs.last_mut() {
+                        Some(last) if last.1 == at - start => last.1 = next - start,
+                        _ => runs.push((at - start, next - start)),
+                    }
+                }
+                at = next;
+            }
+            for &(a, b) in &runs {
+                self.changed(a, b);
+            }
+            self.card_changed_runs(runs.into_iter());
+            UNWATCHED[0].fetch_add(same as u64, Ordering::Relaxed);
+            UNWATCHED[1].fetch_add(taken as u64, Ordering::Relaxed);
+            taken
+        })
     }
 
     /// Diagnostic (`VICTORY_REFRESH_CHECK=1`; off by default): after a
