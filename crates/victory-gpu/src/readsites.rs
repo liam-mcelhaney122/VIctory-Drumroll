@@ -156,6 +156,12 @@ pub(crate) fn fault(code: i32, parameters: u32, information: &[usize], instructi
     let Some((index, range)) = sites.range_of(at) else {
         return false;
     };
+    // The test's ranges are its own memory, freed when it ends: another
+    // test's memory given out there again is not ours to take faults of.
+    #[cfg(test)]
+    if tests::OVER.load(Acquire) {
+        return false;
+    }
     if !ACTIVE.load(Acquire) {
         sites.counts[2].fetch_add(1, Relaxed);
         return true;
@@ -505,6 +511,9 @@ mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
 
+    /// The test's ranges are given back ([`fault`] leaves them alone).
+    pub(super) static OVER: AtomicBool = AtomicBool::new(false);
+
     fn guarded(at: usize) -> bool {
         // SAFETY: plain data the query fills in.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -587,6 +596,7 @@ mod tests {
         write_at(from + P, 1);
         assert_eq!(take(sites).per_range, [[0, 0]]);
         assert_eq!(old, PAGE_READWRITE);
+        OVER.store(true, Release);
         // SAFETY: the test's own memory.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
