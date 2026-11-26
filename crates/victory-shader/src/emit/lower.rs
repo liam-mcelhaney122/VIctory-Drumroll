@@ -6806,6 +6806,10 @@ impl<'a> Lower<'a> {
             None => self.slot_stride(src)?,
             Some(_) => None,
         };
+        // Renderer port 5 on a host without raw twins: the slot itself is
+        // read as raw bytes, where the host's word marks a constant buffer.
+        let in_slot = super::shader::constants_in_slot();
+        let word = if in_slot && picked.is_some() { self.slot_word(src)? } else { None };
         if let Some(stride) = picked {
             let zero = self.s.m.i32(0);
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
@@ -6836,11 +6840,20 @@ impl<'a> Lower<'a> {
                 raw.push((x, zero));
             }
             let raw = self.end_guarded(at, &raw);
-            let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
+            let mut other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
+            if let Some(word) = word {
+                // (Anything else of no stride, read raw through the slot
+                // itself, would be a texture's descriptor read as a buffer's.)
+                let bit = self.s.m.i32(super::shader::VIEW_CONSTANT | super::shader::VIEW_INTEGER);
+                let marked = self.s.m.bin(self.cur, Bin::And, word, bit);
+                let constant = self.s.m.i32(super::shader::VIEW_CONSTANT);
+                let is_constant = self.s.m.cmp(self.cur, pred::EQ, marked, constant);
+                other = self.s.m.bin(self.cur, Bin::And, other, is_constant);
+            }
             let at = self.begin_guarded(Some(other));
             // (Renderer port 5: the twin of a constant buffer's slot is a
-            // raw view of its bytes, read as one.)
-            let as_raw = super::shader::constants_raw() && super::shader::raw_views() != 0;
+            // raw view of its bytes, read as one; with no twins, the slot.)
+            let as_raw = in_slot || (super::shader::constants_raw() && super::shader::raw_views() != 0);
             let h = if as_raw {
                 self.handle(site, src, false, (11, 0))?
             } else {
@@ -7425,7 +7438,9 @@ impl<'a> Lower<'a> {
     /// - a table's (or one picked from the view heap): through the raw twin
     ///   of its slot ([`super::shader::raw_views`]), which the host makes a
     ///   raw view of the same bytes; a twin's reads end where the view does,
-    ///   as a constant buffer's do;
+    ///   as a constant buffer's do. On a host without twins
+    ///   ([`super::shader::constants_in_slot`]) through the slot itself,
+    ///   which the host makes that raw view instead of a constant buffer's;
     /// - a root one: as the root SRV `t<slot>` in [`super::shader::ROOT_CBV_SPACE`],
     ///   which the host binds at the title's address like any root SRV.
     ///
@@ -7448,9 +7463,6 @@ impl<'a> Lower<'a> {
             }
             return Ok(None);
         }
-        if super::shader::raw_views() == 0 {
-            return Ok(None);
-        }
         let x = self.x;
         let scalar = &self.scalar;
         let through_heap = src.leaves().iter().all(|leaf| match leaf {
@@ -7463,7 +7475,9 @@ impl<'a> Lower<'a> {
         if !through_heap {
             return Ok(None);
         }
-        // (Raw, so `raw_twin` gives the twin's index.)
+        // (Raw, so `raw_twin` gives the twin's index; with no twins
+        // ([`super::shader::constants_in_slot`]) the slot's own, which the
+        // host makes a raw view then.)
         Ok(Some(self.handle(site, src, false, (11, 0))?))
     }
 

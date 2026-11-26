@@ -32,6 +32,11 @@ pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// Without [`VIEW_INTEGER`]: a constant buffer whose slot is a raw view of its bytes (renderer
+/// port 5 on a host without raw twins, [`constants_in_slot`]). A program that picks a slot from
+/// the heap and reads it as a constant buffer reads it only then; any other slot of no stride
+/// (a texture's, a null one) gives zeros, as its null twin did on a host with twins.
+pub const VIEW_CONSTANT: u32 = VIEW_SIGNED;
 /// Dwords of the [`SLOT_STRIDES`] buffer's strides: heap indices are
 /// clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
@@ -214,6 +219,14 @@ pub fn constants_raw() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Renderer port 5 on a host without raw twins ([`raw_views`] 0: NVIDIA refuses view heaps of
+/// 2^22): tables' constant buffers are read as raw bytes through their slots themselves, which the
+/// host makes raw views of their bytes (of the title's in place, or of the copy) instead of
+/// constant buffer views. Part of the translation: the shader cache keys on it.
+pub fn constants_in_slot() -> bool {
+    constants_raw() && raw_views() == 0
 }
 
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).

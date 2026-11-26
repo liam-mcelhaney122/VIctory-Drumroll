@@ -139,6 +139,13 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // Through the slots themselves on a host without raw twins: the
+        // translator's version did not change with it, and the translations
+        // cached with the switch on such a host before read constant buffer
+        // views there. (Hosts with twins keep their key.)
+        if victory_shader::emit::constants_in_slot() {
+            bytes.extend_from_slice(b" in the slots");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
