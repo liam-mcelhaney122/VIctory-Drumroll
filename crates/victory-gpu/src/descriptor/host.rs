@@ -5446,7 +5446,9 @@ mod tests {
         };
         for (off, raw, len) in [(8, true, 128u64), (8, false, 4 * 456)] {
             let v = view(start + off, raw);
-            assert_eq!(width(&v), len.next_multiple_of(256));
+            // A copy's buffer is asked for in whole 64 KiB, so that spare ones fit
+            // the next asking ([`crate::shadow::exact`]); its span stays the view's.
+            assert_eq!(width(&v), len.next_multiple_of(64 << 10));
             let (copy, address, bytes) = buffer_copy(&v).unwrap();
             assert_eq!((copy.span(), address, bytes), ((start + off, len), start + off, len));
         }
