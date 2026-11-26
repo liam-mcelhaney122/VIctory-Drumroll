@@ -2592,6 +2592,11 @@ impl CardPlan {
 /// What a submission does for copies in the card's memory.
 struct CardPlan {
     ranges: Vec<CardRange>,
+    /// `VICTORY_NARROW_DECLARED`: the ranges compared ahead of the sends
+    /// (`Host::card_before`), held as declared (`Shadow::writing`) from then
+    /// until the plan is done with: what the compare flags is landed like a
+    /// declared range, which no refresh may write meanwhile.
+    ahead: Vec<(std::sync::Arc<crate::shadow::Shadow>, (usize, usize))>,
     /// The compare, run after the submission's lists.
     check: Option<ID3D12CommandList>,
     /// The copies whose card side was brought up to date, alive until the
@@ -4825,6 +4830,79 @@ impl Host {
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
         card_mark(Some(4));
+        // `VICTORY_NARROW_DECLARED`: a piece of a copy named that is not compared
+        // after every submission is compared before a send goes into it (the
+        // pass after the send takes its hash anew: a shader's bytes there, not
+        // yet compared, would be part of it and never be found). In a list of
+        // its own, ahead of the sends on the queue; what it flags is fetched
+        // and landed with the plan's other ranges.
+        let mut prechecked: Vec<CardRange> = Vec::new();
+        let mut ahead = Vec::new();
+        {
+            let mut at = work.taken;
+            for (shadow, ranges) in dirty.iter().filter(|(shadow, _)| !whole.iter().any(|s| Arc::ptr_eq(s, shadow))) {
+                if !shadow.card_sides().is_some_and(|(_, before, _)| before.is_some()) {
+                    continue;
+                }
+                for (from, to) in crate::narrow::before_send(shadow, ranges) {
+                    let Some(span) = shadow.card_span(from, to) else {
+                        continue;
+                    };
+                    // shortcut: with no room for its results the piece goes
+                    // unchecked (the results hold 262,144 pieces).
+                    if u64::from(at + span.pieces) * 4 > work.differs.2 {
+                        continue;
+                    }
+                    prechecked.push(CardRange { shadow: shadow.clone(), declared: (from, to), span, at, compared: true, picked: false });
+                    at += span.pieces;
+                    shadow.writing(from, to - from);
+                    ahead.push((shadow.clone(), (from, to)));
+                }
+            }
+            work.taken = at;
+        }
+        if !prechecked.is_empty() {
+            let Some(pre) = work.check.pop().or_else(|| self.make_prelude()) else {
+                fail(format_args!("no host list for the compare ahead of what goes up to host copies in the card's memory"));
+            };
+            let (allocator, list) = &pre;
+            // SAFETY: as the compare after the lists: the list's last run was
+            // waited for; live buffers; the compare's own root signature.
+            let recorded = unsafe {
+                (|| -> windows::core::Result<()> {
+                    allocator.Reset()?;
+                    list.Reset(allocator, None)?;
+                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(None),
+                            }),
+                        },
+                    }]);
+                    list.SetComputeRootSignature(&work.root);
+                    list.SetPipelineState(&work.pso);
+                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    for r in &prechecked {
+                        let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
+                            continue;
+                        };
+                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        card_pass(list, &r.span, size as u32, r.at, if flown { 2 } else { 1 });
+                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    list.Close()?;
+                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    Ok(())
+                })()
+            };
+            if let Err(e) = recorded {
+                fail(format_args!("the compare ahead of what goes up to host copies in the card's memory could not be recorded ({e})"));
+            }
+            used.push((true, pre));
+        }
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -4960,6 +5038,7 @@ impl Host {
         card_mark(Some(5));
         let mut plan = CardPlan {
             ranges: Vec::new(),
+            ahead,
             check: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             lists: used,
@@ -4983,7 +5062,10 @@ impl Host {
             }
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             // (`VICTORY_CARD_ONLY`: what shaders write there stays on the card.)
-            for (from, to) in spans.into_iter().flat_map(|(from, to)| crate::cardonly::to_fetch(from, to)) {
+            // (`VICTORY_NARROW_DECLARED`: of a copy named, the pieces shaders were
+            // found to write and this frame's share of the others.)
+            let spans = spans.into_iter().flat_map(|(from, to)| crate::cardonly::to_fetch(from, to));
+            for (from, to) in spans.flat_map(|(from, to)| crate::narrow::spans(shadow, from, to)) {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
@@ -5067,6 +5149,10 @@ impl Host {
             }
             plan.lists.push((true, check));
         }
+        // (After the compare's list is recorded: what was compared ahead of the
+        // sends has its results, and the compare after the lists, which would
+        // find the piece as the send's own pass left it, must not take their place.)
+        plan.ranges.extend(prechecked);
         work.out += 1;
         Some(plan)
     }
@@ -5087,6 +5173,9 @@ impl Host {
     /// when nothing of ours is on the card, so the compare's results start
     /// from the beginning again.
     fn card_done(&self, plan: CardPlan) {
+        for (shadow, range) in &plan.ahead {
+            shadow.copy_back_done(&[*range]);
+        }
         if let Some(looks) = plan.looks {
             looks.read();
         }
@@ -5208,6 +5297,9 @@ impl Host {
                     for p in 0..r.span.pieces {
                         if fetched.binary_search(&(copy, r.span.first + p)).is_err() {
                             continue;
+                        }
+                        if r.compared {
+                            crate::narrow::flagged(&r.shadow, r.span.first + p);
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {

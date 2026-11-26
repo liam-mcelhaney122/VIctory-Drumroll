@@ -63,6 +63,7 @@ pub(super) fn line(frames: f64) {
         mb(crate::shadow::WRITTEN[0].swap(0, std::sync::atomic::Ordering::Relaxed)),
         mb(crate::shadow::WRITTEN[1].swap(0, std::sync::atomic::Ordering::Relaxed)),
     );
+    crate::narrow::line(frames);
     tracing::info!(
         "bytes of host copies over the bus per frame: {:.1} MB up ({:.1} of copies nothing was fetched from), {:.1} MB fetched \
          ({:.1} of copies nothing was sent up to), {} copies; the most:",

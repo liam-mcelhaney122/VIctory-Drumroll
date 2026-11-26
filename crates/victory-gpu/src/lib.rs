@@ -38,6 +38,8 @@ mod copystat;
 mod faultbook;
 #[cfg(windows)]
 mod cardonly;
+#[cfg(windows)]
+mod narrow;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod readsites;
 #[cfg(all(windows, feature = "diagnostics"))]

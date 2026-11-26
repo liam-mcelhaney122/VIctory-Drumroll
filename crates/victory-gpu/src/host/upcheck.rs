@@ -1288,4 +1288,50 @@ mod tests {
             }
         }
     }
+
+    /// `VICTORY_NARROW_DECLARED`: a piece a shader writes that is not compared
+    /// after its submission (not hot, not in the frame's share) is noticed
+    /// late, and never overwritten: the title's dwords beside the shader's
+    /// bytes go up alone, the piece is compared before that send, and what
+    /// the shader wrote reaches title memory then.
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_NARROW_DECLARED=*+0x400000 VICTORY_NARROW_DECLARED_FRAMES=1000000 and a process of its own"]
+    fn a_piece_noticed_late_is_fetched_late_and_never_overwritten() {
+        let Some(host) = host() else {
+            return;
+        };
+        let (title, start, shadow) = title(0x5555, false);
+        const AT: usize = (5 << 16) + 512;
+        // All of it declared, nothing written: the hashes are made, and the
+        // frame's share (one piece of 64, the first) is used up.
+        let a = host.new_list().unwrap();
+        shadow.refresh(&a, start as u64, LEN as u64);
+        shadow.gpu_writes(&a, start as u64, LEN as u64);
+        a.close();
+        host.execute_own(&a);
+        settle_now(WHY_SYNC);
+        // A shader writes into piece 5: declared, but that piece is not compared.
+        let b = host.new_list().unwrap();
+        shadow.refresh(&b, start as u64, LEN as u64);
+        shadow.gpu_writes(&b, start as u64, LEN as u64);
+        write(host, &b, &shadow, AT, &[0x77; 64]);
+        b.close();
+        host.execute_own(&b);
+        settle_now(WHY_SYNC);
+        assert_eq!(card(host, &shadow)[AT], 0x77);
+        assert_eq!(title[AT], 0, "not noticed yet (without the switch it is in title memory by now)");
+        // The title stores beside it in the same page, and in another page of the piece.
+        title[AT + 88] = 9;
+        title[(5 << 16) + 9000] = 1;
+        let c = host.new_list().unwrap();
+        shadow.refresh(&c, start as u64, LEN as u64);
+        c.close();
+        host.execute_own(&c);
+        settle_now(WHY_SYNC);
+        let holds = card(host, &shadow);
+        assert_eq!((holds[AT], holds[AT + 63]), (0x77, 0x77), "what the shader wrote is on the card still");
+        assert_eq!((holds[AT + 88], holds[(5 << 16) + 9000]), (9, 1), "the title's dwords went up");
+        assert_eq!((title[AT], title[AT + 63], title[AT + 88]), (0x77, 0x77, 9), "fetched late: compared before the send");
+        drop((a, b, c));
+    }
 }

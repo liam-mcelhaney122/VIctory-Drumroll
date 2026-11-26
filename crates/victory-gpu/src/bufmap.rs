@@ -1053,11 +1053,22 @@ impl State {
             // on the card would hold, and what is fetched of them.
             let (mut keep_pages, mut keep_bytes, mut keep_every) = (0u64, 0u64, 0u64);
             let mut both_pages: Vec<String> = Vec::new();
+            // Pages shaders wrote that code (not the layer's copies) touched
+            // first in some frame: by a read, by a write.
+            let (mut read_pages, mut wrote_pages) = (0u64, 0u64);
+            let mut read_said: Vec<String> = Vec::new();
             for (i, total) in b.total.iter().enumerate() {
                 let of = &b.pages[i * (BLOCK / PAGE)..(i + 1) * (BLOCK / PAGE)];
                 for (k, p) in of.iter().enumerate() {
                     let c = class(cpu(p), shader(p));
                     pages[c] += 1;
+                    if shader(p) && p.frames[flag::READ] > 0 {
+                        read_pages += 1;
+                        if read_said.len() < 16 {
+                            read_said.push(format!("+{:#x} ({} frames read, {} written by shaders)", i * BLOCK + k * PAGE, p.frames[flag::READ], p.frames[flag::NEW]));
+                        }
+                    }
+                    wrote_pages += u64::from(shader(p) && p.frames[flag::WRITE] > 0);
                     let traffic = p.frames.iter().any(|&f| f > 0);
                     if c == 3 && !traffic {
                         pages[3] -= 1;
@@ -1181,6 +1192,13 @@ impl State {
                 mb(keep_bytes),
                 blocks[2],
                 if both_pages.is_empty() { "none".to_owned() } else { both_pages.join(", ") },
+            ));
+            out.push(format!(
+                "  {name} of the {} pages shaders wrote, code that is not the layer's copies read {read_pages} first in some frame and wrote {wrote_pages} \
+                 first (only where VICTORY_READ_SITES guards them){}{}",
+                pages[1] + pages[2],
+                if read_said.is_empty() { "" } else { ": " },
+                read_said.join(", "),
             ));
             let read: Vec<String> = (0..4)
                 .filter(|&c| read_by[c].iter().any(|&n| n > 0))

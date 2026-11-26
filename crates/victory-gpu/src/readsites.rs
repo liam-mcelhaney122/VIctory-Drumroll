@@ -110,6 +110,9 @@ impl Sites {
 
 static SITES: OnceLock<Option<Sites>> = OnceLock::new();
 
+/// With ranges named by length: the ranges named by address, and the lengths.
+static BY_LENGTH: OnceLock<(Vec<(usize, usize)>, Vec<usize>)> = OnceLock::new();
+
 /// Whether the guards are set for the frames asked for.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -118,14 +121,28 @@ fn settings() -> Option<&'static (Vec<u64>, u64)> {
     static SETTINGS: OnceLock<Option<(Vec<u64>, u64)>> = OnceLock::new();
     SETTINGS
         .get_or_init(|| {
-            let ranges = crate::cardonly::parse(&std::env::var("VICTORY_READ_SITES").ok()?);
-            if ranges.is_empty() {
+            // (`*+<length>`: the copies in the card's memory of that length when
+            // the first window begins; their address is another every run.)
+            let text = std::env::var("VICTORY_READ_SITES").ok()?;
+            let (by_length, by_address): (Vec<&str>, Vec<&str>) = text.split(',').map(str::trim).filter(|t| !t.is_empty()).partition(|t| t.starts_with('*'));
+            let lengths: Vec<usize> = by_length
+                .iter()
+                .filter_map(|t| crate::cardonly::number(t.trim_start_matches('*').trim_start_matches('+')))
+                .map(|n| n as usize)
+                .collect();
+            let ranges = crate::cardonly::parse(&by_address.join(","));
+            if ranges.is_empty() && lengths.is_empty() {
                 return None;
+            }
+            if !lengths.is_empty() {
+                let _ = BY_LENGTH.set((ranges.clone(), lengths));
             }
             let times = std::env::var("VICTORY_READ_SITES_AT").unwrap_or_else(|_| "150".into());
             let times: Vec<u64> = times.split(',').filter_map(|t| t.trim().parse().ok()).collect();
             let frames = std::env::var("VICTORY_READ_SITES_FRAMES").ok().and_then(|f| f.trim().parse().ok()).unwrap_or(40u64).max(1);
-            let _ = SITES.set(Some(Sites::new(&ranges)));
+            if BY_LENGTH.get().is_none() {
+                let _ = SITES.set(Some(Sites::new(&ranges)));
+            }
             let named: Vec<String> = ranges.iter().map(|&(a, b)| format!("{a:#x}+{:#x}", b - a)).collect();
             tracing::warn!(
                 ranges = ?named,
@@ -418,6 +435,19 @@ pub(crate) fn frame() {
     let Some((times, frames)) = settings() else {
         return;
     };
+    if SITES.get().is_none()
+        && let Some((ranges, lengths)) = BY_LENGTH.get()
+        && times.get(MADE.load(Relaxed)).is_some_and(|&t| began.elapsed().as_secs() >= t)
+    {
+        let mut all = ranges.clone();
+        all.extend(
+            crate::shadow::carded_copies().iter().map(|copy| copy.span()).filter(|s| lengths.contains(&(s.1 as usize))).map(|s| (s.0 as usize, (s.0 + s.1) as usize)),
+        );
+        all.sort_unstable();
+        let named: Vec<String> = all.iter().map(|&(a, b)| format!("{a:#x}+{:#x}", b - a)).collect();
+        tracing::info!(ranges = ?named, "read sites (VICTORY_READ_SITES): the ranges, those named by length as they lie now");
+        let _ = SITES.set(Some(Sites::new(&all)));
+    }
     let Some(sites) = sites() else {
         return;
     };
