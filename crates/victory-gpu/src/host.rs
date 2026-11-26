@@ -387,11 +387,20 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     ram_idle_for(avail_phys, keep_freed())
 }
 
+/// How long [`keep_freed`] keeps windows of title memory and staging
+/// buffers with 12 GiB of the PC's memory free: five minutes with
+/// `VICTORY_MEMORY_PROFILE=64`, thirty seconds by default. The losses it
+/// guards against were reads of memory given back seconds before; five
+/// minutes of every window the world touched is what the findings name as
+/// 7 GB of windows on a PC of 64 GB.
+fn ram_kept_ms() -> u64 {
+    crate::memprofile::pick(30_000, 300_000)
+}
+
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
-    const KEPT_MS: u64 = 300_000;
     if keep && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
-        return KEPT_MS;
+        return ram_kept_ms();
     }
     const NORMAL_MS: u64 = 10_000;
     const MODERATE_MS: u64 = 5_000;
@@ -1849,8 +1858,12 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
-/// The same with [`keep_freed`].
-const SPARE_KEPT: u64 = 1 << 30;
+/// The same with [`keep_freed`]: 1 GiB with `VICTORY_MEMORY_PROFILE=64`,
+/// 256 MiB by default (sixty-four of the 4 MiB chunks; the perf line's
+/// world held 128 MB of chunks in all, 70 of them spare).
+fn spare_kept() -> u64 {
+    crate::memprofile::pick(256 << 20, 1 << 30)
+}
 
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
@@ -1931,7 +1944,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                spare.give(chunk, size, if keep_freed() { SPARE_KEPT } else { SPARE_MOST })
+                spare.give(chunk, size, if keep_freed() { spare_kept() } else { SPARE_MOST })
             } else {
                 Some(chunk)
             };
@@ -6267,6 +6280,15 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.release();
+        self.reopen();
+    }
+
+    /// The first half of [`HostList::reset`]: what the list held for its
+    /// commands is let go (title resources among it, whose release can
+    /// call the title's allocator: on the thread that calls this). The
+    /// list stays closed until [`HostList::reopen`].
+    pub(crate) fn release(&self) {
         self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -6290,6 +6312,26 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// The second half of [`HostList::reset`]: the allocator and the list
+    /// reset, open for recording. Holds nothing of the title's, so any
+    /// thread may do it (`crate::list`'s pool thread does it for lists that
+    /// wait to be used again).
+    pub(crate) fn reopen(&self) {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        self.reopen_quietly();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// [`HostList::reopen`] not counted in the frame's "lists reset" time:
+    /// for the pool's thread, which no title thread waits for.
+    pub(crate) fn reopen_quietly(&self) {
+        self.list.recorded();
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
@@ -6299,8 +6341,12 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// The calls of the largest recording this list's allocator has held:
+    /// what it keeps of the driver's memory (see `rec::Rec::peak`).
+    pub(crate) fn recorded_peak(&self) -> u64 {
+        self.list.peak()
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -10482,7 +10528,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     #[test]
     fn ram_idle_ms_scales_with_pressure() {
         let ram_idle_ms = |avail| super::ram_idle_for(avail, false);
-        assert_eq!(super::ram_idle_for(Some(12 << 30), true), 300_000);
+        assert_eq!(super::ram_idle_for(Some(12 << 30), true), super::ram_kept_ms());
         assert_eq!(super::ram_idle_for(Some((12 << 30) - 1), true), 10_000);
         assert_eq!(super::ram_idle_for(None, true), 10_000);
         let gib = 1024 * 1024 * 1024;
