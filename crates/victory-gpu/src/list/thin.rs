@@ -287,6 +287,12 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
+/// For the memory line: lists of ours parked, each with a host list.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn parked() -> usize {
+    held(&BACKS).len()
+}
+
 /// A list of ours, closed.
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
