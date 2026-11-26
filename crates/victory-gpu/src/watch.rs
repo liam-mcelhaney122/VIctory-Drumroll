@@ -3016,6 +3016,7 @@ pub(crate) fn install() {
                     let held = (began.elapsed() - waited).as_nanos() as u64;
                     crate::faultbook::note(crate::faultbook::What::Fault, block, opened << 32 | ns, held);
                     crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
+                    crate::bufmap::faulted(r.ExceptionAddress as usize, at);
                 }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }

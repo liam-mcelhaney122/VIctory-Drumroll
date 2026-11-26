@@ -906,6 +906,8 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
         }
         let busy: Vec<(usize, usize)> =
             shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+        #[cfg(feature = "diagnostics")]
+        let _why = crate::bufmap::why(crate::bufmap::Why::LayerCopy);
         for (a, b) in outside(from, to, busy) {
             shadow.copy(a, b);
         }
@@ -3774,6 +3776,8 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        #[cfg(feature = "diagnostics")]
+        crate::bufmap::declared(address as usize, len as usize);
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -4364,7 +4368,11 @@ impl Shadow {
             }
             MERGED[1].fetch_add(runs_in, Ordering::Relaxed);
             MERGED[2].fetch_add(bytes_in, Ordering::Relaxed);
-            self.card_changed_runs(changed.into_iter());
+            {
+                #[cfg(feature = "diagnostics")]
+                let _why = crate::bufmap::why(crate::bufmap::Why::Under);
+                self.card_changed_runs(changed.into_iter());
+            }
             drop(before);
             drop(merging);
             {
@@ -4564,6 +4572,8 @@ impl Shadow {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                let _why = crate::bufmap::why(if guarded { crate::bufmap::Why::Guard } else { crate::bufmap::Why::Watch });
                 let copied = self.copy_stale(from, to, now, &written);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
@@ -4580,6 +4590,8 @@ impl Shadow {
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let _why = crate::bufmap::why(crate::bufmap::Why::Unwatched);
         let taken = if self.card.is_some() && unwatched_compare() && !crate::host::upcheck::on() {
             self.take_compared(from, to)
         } else {
@@ -4611,7 +4623,11 @@ impl Shadow {
         let taken = std::sync::Arc::new(AtomicU64::new(0));
         let this = std::ptr::from_ref(self) as usize;
         let sum = taken.clone();
+        #[cfg(feature = "diagnostics")]
+        let why = crate::bufmap::why_now();
         wide_each(parts.len(), move |i| {
+            #[cfg(feature = "diagnostics")]
+            let _why = crate::bufmap::why_as(why);
             // SAFETY: `wide_each` returns when every part is done, before the
             // borrow of `self` ends. The parts lie apart.
             let this = unsafe { &*(this as *const Shadow) };
@@ -4645,6 +4661,11 @@ impl Shadow {
                 if title == held {
                     same += next - at;
                 } else {
+                    // SAFETY: the two slices, of one length.
+                    #[cfg(feature = "diagnostics")]
+                    unsafe {
+                        crate::bufmap::taking(at, title.as_ptr(), held.as_ptr(), next - at)
+                    };
                     held.copy_from_slice(title);
                     taken += next - at;
                     match runs.last_mut() {
@@ -4812,7 +4833,11 @@ impl Shadow {
             }
         }
         let this = std::ptr::from_ref(self) as usize;
+        #[cfg(feature = "diagnostics")]
+        let why = crate::bufmap::why_now();
         wide_each(parts.len(), move |i| {
+            #[cfg(feature = "diagnostics")]
+            let _why = crate::bufmap::why_as(why);
             // SAFETY: `wide_each` returns when every part is done, before
             // the borrow of `self` ends. The parts lie apart.
             let this = unsafe { &*(this as *const Shadow) };
@@ -4888,8 +4913,15 @@ impl Shadow {
                         ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
                     } else {
                         ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        // SAFETY: the two slices, of one length.
+                        #[cfg(feature = "diagnostics")]
+                        unsafe {
+                            crate::bufmap::taking(at, title.as_ptr(), held.as_ptr(), next - at)
+                        };
                         held.copy_from_slice(title);
                         self.changed(at - start, next - start);
+                        #[cfg(feature = "diagnostics")]
+                        let _why = crate::bufmap::why(crate::bufmap::Why::Landed);
                         self.card_changed(at - start, next - start);
                     }
                     at = next;
@@ -4906,6 +4938,8 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
+        #[cfg(feature = "diagnostics")]
+        let _why = (!known).then(|| crate::bufmap::why(crate::bufmap::Why::First));
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
@@ -4928,6 +4962,11 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
+                // SAFETY: the two slices, of one length.
+                #[cfg(feature = "diagnostics")]
+                unsafe {
+                    crate::bufmap::taking(at, title.as_ptr(), held.as_ptr(), n)
+                };
                 let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
@@ -4963,6 +5002,21 @@ impl Shadow {
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
         } else {
+            // (`VICTORY_BUFFER_MAP`: which dwords title memory holds otherwise,
+            // before they are taken.)
+            #[cfg(feature = "diagnostics")]
+            if from < to && crate::bufmap::watched(from, to) {
+                let mut title = vec![0u8; (to - from).min(PIECE)];
+                let mut done = from;
+                while done < to {
+                    let n = (to - done).min(PIECE);
+                    crate::host::copy_mapped(title.as_mut_ptr(), done as *const u8, n, false);
+                    // SAFETY: the scratch holds `n` bytes, and the CPU's side
+                    // `[from, to)` lies inside the mapping.
+                    unsafe { crate::bufmap::taking(done, title.as_ptr(), self.data.add(done - start), n) };
+                    done += n;
+                }
+            }
             crate::host::copy_streamed(at, from as *const u8, to - from);
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
@@ -4985,6 +5039,8 @@ impl Shadow {
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
     pub(crate) fn resend(&self, from: usize, to: usize) {
+        #[cfg(feature = "diagnostics")]
+        let _why = crate::bufmap::why(crate::bufmap::Why::Resend);
         self.card_changed(from, to);
     }
 
@@ -5006,11 +5062,22 @@ impl Shadow {
         }
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
         dirty.reserve(most);
+        // (`VICTORY_BUFFER_MAP`: what is marked to go up, and why.)
+        #[cfg(feature = "diagnostics")]
+        let mut mapped = crate::bufmap::watched(self.start as usize, (self.start + self.len) as usize).then(Vec::new);
         for (from, to) in runs {
+            #[cfg(feature = "diagnostics")]
+            if let Some(mapped) = mapped.as_mut() {
+                mapped.push((from, to));
+            }
             match dirty.last_mut() {
                 Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
                 _ => dirty.push((from, to)),
             }
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(mapped) = mapped {
+            crate::bufmap::marked(self.start as usize, self.len as usize, &mapped);
         }
         // (Under the lock: what takes the list sees it or finds it set.)
         if !card.touched.swap(true, Ordering::AcqRel)
@@ -5231,6 +5298,8 @@ impl Shadow {
             old.copy_from_slice(gpu);
         }
         // The card's side and its "before" take the result.
+        #[cfg(feature = "diagnostics")]
+        let _why = crate::bufmap::why(crate::bufmap::Why::Resend);
         self.card_changed(at, at + n);
         written
     }
@@ -5383,6 +5452,12 @@ impl Shadow {
             }
             let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
             let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            // SAFETY: the fetched bytes are the caller's, the CPU's side is
+            // inside the mapping (checked above).
+            #[cfg(feature = "diagnostics")]
+            unsafe {
+                crate::bufmap::fetched(self.id, self.start as usize + lo, now as *const u8, self.data.add(lo), hi - lo)
+            };
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.
@@ -5391,6 +5466,8 @@ impl Shadow {
             let merged =
                 unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, true, notes, self) };
             self.walls_merged(hi - lo, merged as usize);
+            #[cfg(feature = "diagnostics")]
+            crate::bufmap::landed(self.start as usize + lo, merged);
             if merged > 0 {
                 self.note_landing(lo, hi);
             }

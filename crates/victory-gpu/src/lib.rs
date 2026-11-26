@@ -40,6 +40,8 @@ mod faultbook;
 mod cardonly;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod readsites;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod bufmap;
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;

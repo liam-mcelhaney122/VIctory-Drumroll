@@ -4887,6 +4887,10 @@ impl Host {
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
+                        // SAFETY: the CPU's side of a copy in the card's memory
+                        // holds the copy's length.
+                        #[cfg(feature = "diagnostics")]
+                        crate::bufmap::sent(shadow.id(), shadow.span().0 as usize, shadow.span().1 as usize, shadow.card_data(), ranges);
                         // (Once for each buffer, however many copies lie in
                         // it: codec-d/cool_fox 641835a4.)
                         if own.is_none() && before.is_some() && !ranges.is_empty() {
@@ -4984,6 +4988,8 @@ impl Host {
                     continue;
                 };
                 let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                #[cfg(feature = "diagnostics")]
+                crate::bufmap::planned(from, to, compared);
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
@@ -8036,6 +8042,8 @@ impl HostList {
                     batch.fill();
                     batch.title_written();
                     crate::port::copied(dst, src, len);
+                    #[cfg(feature = "diagnostics")]
+                    crate::bufmap::copied(dst, src, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);

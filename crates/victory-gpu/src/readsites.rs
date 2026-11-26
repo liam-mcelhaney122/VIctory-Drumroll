@@ -178,6 +178,8 @@ pub(crate) fn fault(code: i32, parameters: u32, information: &[usize], instructi
         1 => 1,
         _ => 2,
     };
+    // (`VICTORY_BUFFER_MAP`: the page's first touch of the frame, for its block.)
+    crate::bufmap::touched(instruction, at, kind as u8);
     let bank = sites.bank.load(Acquire) & 1;
     let i = sites.next[bank].fetch_add(1, Relaxed);
     if i >= MOST {

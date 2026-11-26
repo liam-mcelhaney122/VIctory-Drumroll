@@ -1590,6 +1590,9 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // (`VICTORY_BUFFER_MAP`: whose shaders declare the writes below.)
+        #[cfg(feature = "diagnostics")]
+        let _by = crate::bufmap::by(&p.name);
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
