@@ -461,6 +461,10 @@ pub(crate) fn frame() {
         if let Some(file) = file {
             write(&format!("{file}.{}.tsv", n - 1), &recs);
         }
+        // Who writes the ones that change: `crate::writers`.
+        if crate::writers::wanted() {
+            crate::writers::begin(hot(&recs));
+        }
     } else if times.get(MADE.load(Relaxed)).is_some_and(|&t| began.elapsed().as_secs() >= t) {
         MADE.fetch_add(1, Relaxed);
         drop(take());
@@ -468,6 +472,17 @@ pub(crate) fn frame() {
         LEFT.store(*frames, Relaxed);
         ACTIVE.store(true, Relaxed);
     }
+}
+
+/// Of `recs`, for `crate::writers`: what was refreshed of the copies under
+/// the write watch that were written in one frame in ten or more, as (from,
+/// to, the copy's start and length, bytes written).
+pub(crate) fn hot(recs: &[Rec]) -> Vec<(usize, usize, usize, usize, u64)> {
+    recs.iter()
+        .filter(|r| r.refreshes != 0 && r.lo < r.hi && r.watch() == 1)
+        .filter(|r| matches!(class_of(r.changed_frames(false), r.frames), Class::Often | Class::Always))
+        .map(|r| (r.lo, r.hi, r.start, r.len, r.written))
+        .collect()
 }
 
 /// The records, taken.
@@ -625,6 +640,9 @@ mod tests {
         assert_eq!((s.never[0].copies, s.never[1].copies, s.never[2].copies, s.never[4].copies), (2, 0, 2, 0));
         // Four copies share a page (two pairs); two of them never written; one lies inside another.
         assert_eq!(s.shared, [4, 2, 1]);
+        // For the writers: those under the write watch written often or always.
+        let hot: Vec<usize> = hot(&recs).iter().map(|h| h.2).collect();
+        assert_eq!(hot, [2 * P + 8, 50 * P]);
     }
 
     #[test]

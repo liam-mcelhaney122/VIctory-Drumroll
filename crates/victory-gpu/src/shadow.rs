@@ -86,6 +86,8 @@ pub(crate) struct Shadow {
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
+    /// Its seal, if nothing wrote it for a while (`crate::seal`).
+    seal: crate::seal::Seal,
     /// For `crate::copychanges`, of the refresh under way: bytes taken again
     /// because their pages were written, bytes of them that differed from
     /// what the copy held, bytes taken for the first time.
@@ -3090,6 +3092,8 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        // Its pages are the title's to write again.
+        self.seal.open(self.id, crate::seal::Why::Gone);
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
@@ -3675,6 +3679,96 @@ impl Shadow {
         self.id
     }
 
+    /// `[address, address + len)` cut to the copy, if the copy's seal holds
+    /// it (`crate::seal`): nothing of it was written since the copy took it.
+    #[inline]
+    fn sealed_range(&self, address: usize, len: usize) -> Option<(usize, usize)> {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.clamp(start, end), address.saturating_add(len).clamp(start, end));
+        (from < to && self.seal.holds(from, to)).then_some((from, to))
+    }
+
+    /// Whether a refresh of `[address, address + len)` has nothing to do: the
+    /// copy is sealed. One atomic word, no lock, nothing asked. (Or it is no
+    /// copy but title memory in place, see [`Shadow::in_place_left_out`].)
+    #[inline]
+    pub(crate) fn sealed(&self, address: usize, len: usize) -> bool {
+        self.in_place_left_out() || self.sealed_range(address, len).is_some()
+    }
+
+    /// With `VICTORY_SEAL_COLD`: whether this is title memory in place, whose
+    /// refreshes do nothing ([`Shadow::update`] returns at once) and are left
+    /// out where a sealed copy's are: they were gathered, merged and told so
+    /// one by one at every submission.
+    #[inline]
+    fn in_place_left_out(&self) -> bool {
+        self.place.is_some() && crate::seal::on()
+    }
+
+    /// [`Shadow::sealed`], for the place where a refresh is due: counted as
+    /// a refresh the seal answered.
+    #[inline]
+    pub(crate) fn sealed_step(&self, address: usize, len: usize) -> bool {
+        if self.in_place_left_out() {
+            crate::seal::in_place();
+            return true;
+        }
+        match self.sealed_range(address, len) {
+            Some((from, to)) => {
+                self.seal_answered(from, to);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A refresh of `[from, to)` was answered by the seal.
+    fn seal_answered(&self, from: usize, to: usize) {
+        crate::seal::answered();
+        #[cfg(feature = "diagnostics")]
+        {
+            if crate::copychanges::on() {
+                crate::copychanges::nothing_new(self, from, to, true, 0);
+            }
+            if crate::seal::verify_now() {
+                let differing = self.count_differing(from, to);
+                // (A write that took the seal off meanwhile is none it missed.)
+                if self.seal.holds(from, to) {
+                    crate::seal::verified(self, from, to, differing);
+                }
+            }
+        }
+        let _ = (from, to);
+    }
+
+    /// Whether the copy may be sealed: its memory is under the write watch
+    /// (not guarded view memory, not memory nothing watches), it is a copy,
+    /// and no shader writes it. `windows`: windows outside buffers too.
+    pub(crate) fn sealable(&self, windows: bool) -> bool {
+        self.place.is_none()
+            && self.watched.load(Ordering::Relaxed) == 1
+            && !self.written()
+            && !self.changes_only.load(Ordering::Relaxed)
+            && (windows || !self.window)
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// For `crate::seal`, with `[from, to)` (inside the copy) read-only:
+    /// what the kernel says now was written of it is taken, by an asking of
+    /// the copy's own. The bytes taken; `None` if the memory is not
+    /// write-watched.
+    pub(crate) fn take_asked_now(&self, from: usize, to: usize) -> Option<usize> {
+        let (now, written) = crate::watch::ask_now(from, to)?;
+        Some(self.copy_stale(from, to, now, &written))
+    }
+
+    /// Nothing the copy took counts any more: all of it is taken anew.
+    fn retake_all(&self) {
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        copied.fill(0);
+        *self.ranged.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+    }
+
     /// What the copy is, as `crate::copychanges` keeps it.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn kind_bits(&self) -> u8 {
@@ -3696,7 +3790,7 @@ impl Shadow {
     /// (inside the buffer) differ from what the copy holds of them. Pages
     /// that are not there count as zeros, as a refresh takes them.
     #[cfg(feature = "diagnostics")]
-    fn count_differing(&self, from: usize, to: usize) -> u64 {
+    pub(crate) fn count_differing(&self, from: usize, to: usize) -> u64 {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -3787,6 +3881,7 @@ impl Shadow {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
+            seal: Default::default(),
             #[cfg(feature = "diagnostics")]
             noted: Default::default(),
             card: None,
@@ -3839,6 +3934,8 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        // What shaders write is landed in its memory: not sealed.
+        self.seal.open(self.id, crate::seal::Why::Shaders);
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // With the copy-back on its own thread: counted for this submission
@@ -4532,23 +4629,38 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.clamp(start, end), address.saturating_add(len).clamp(start, end));
+        // Sealed: nothing of it was written since the copy took it.
+        if from < to && self.seal.holds(from, to) {
+            self.seal_answered(from, to);
+            return 0;
+        }
+        if self.seal.retake() {
+            self.retake_all();
+        }
         #[cfg(feature = "diagnostics")]
-        if crate::copychanges::on() && self.place.is_none() {
+        let noting = (crate::copychanges::on() && self.place.is_none()).then(|| {
             self.noted.iter().for_each(|n| n.store(0, Ordering::Relaxed));
-            let (began, asks) = (std::time::Instant::now(), crate::watch::asked_here());
-            let copied = self.update_now(address, len);
+            (std::time::Instant::now(), crate::watch::asked_here())
+        });
+        let copied = self.update_now(address, len);
+        #[cfg(feature = "diagnostics")]
+        if let Some((began, asks)) = noting {
             let now = crate::watch::asked_here();
             let [written, differed, first] = [0, 1, 2].map(|i| self.noted[i].swap(0, Ordering::Relaxed));
-            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
             crate::copychanges::refreshed(
                 self,
-                address.clamp(start, end),
-                address.saturating_add(len).clamp(start, end),
+                from,
+                to,
                 crate::copychanges::Found { written, differed, first, ns: began.elapsed().as_nanos() as u64, asks: (now.0 - asks.0, now.1 - asks.1) },
             );
-            return copied;
         }
-        self.update_now(address, len)
+        if self.place.is_none() {
+            // Quiet for long enough, it is sealed here.
+            self.seal.refreshed(self, from, to, copied);
+        }
+        copied
     }
 
     /// [`Shadow::update`], itself.
@@ -4602,6 +4714,11 @@ impl Shadow {
         if from >= to {
             return true;
         }
+        // Sealed: nothing of it was written since the copy took it.
+        if self.seal.holds(from, to) {
+            self.seal_answered(from, to);
+            return true;
+        }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
@@ -4622,6 +4739,9 @@ impl Shadow {
             if let Some(began) = began {
                 crate::copychanges::nothing_new(self, from, to, false, began.elapsed().as_nanos() as u64);
             }
+        }
+        if same {
+            self.seal.refreshed(self, from, to, 0);
         }
         same
     }

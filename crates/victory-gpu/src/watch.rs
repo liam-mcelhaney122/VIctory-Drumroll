@@ -1012,6 +1012,36 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
+/// For `crate::seal`: asks the kernel about `[start, end)` now, whatever a
+/// submission's asking holds ([`ask_once`]: that one was made before the
+/// range became read-only), notes what it finds and answers as [`writes`]
+/// does. `None` if the memory is not write-watched.
+pub(crate) fn ask_now(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let _range = Asking::hold(first, last);
+    let pages = kernel_written(first, last)?;
+    let mut j = journal_mut();
+    let now = next_asking();
+    for &(page, parts) in &pages {
+        j.note(page, parts, now);
+    }
+    Some((now, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+}
+
+/// For `crate::seal`: `protect` (which makes `[start, end)` read-only), with
+/// the guards' lock held, unless a block of the range is guarded, or left
+/// alone: the kernel writes it now for the title ([`kernel_writing`]; the
+/// kernel does not fault into our handler, and its write would fail), or the
+/// runtime is changing what it shows. Whether it was done.
+pub(crate) fn sealing(start: usize, end: usize, protect: impl FnOnce() -> bool) -> bool {
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    let g = guards();
+    if PROTECTED.any(first, last) || g.kernel.iter().chain(&g.changing).any(|&(a, b)| a < last && first < b) {
+        return false;
+    }
+    protect()
+}
+
 /// Whether nothing of `[start, end)` was written that a copy with the notes
 /// `copied` (the asking after which each page from page `base` on was taken)
 /// and `ranged` (the asking after which a range that holds this one was
@@ -1467,6 +1497,7 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    crate::seal::forget(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     if len == 0 || !known_holes() {
         return;
@@ -2410,6 +2441,8 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // No copy of it stays sealed (`crate::seal`).
+    crate::seal::writing(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -2453,6 +2486,9 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             g.kernel.push((first, last));
         }
     }
+    // Nor sealed (`crate::seal`): no seal is made of blocks the kernel
+    // writes ([`sealing`]), and those there are go now.
+    crate::seal::writing(at, len);
     crate::descriptor::host::remapped(at, len);
     KernelWrite(first, if len == 0 { first } else { last })
 }
@@ -2846,6 +2882,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::seal::forget(at, len);
     let first = at / BLOCK;
     if len != 0 {
         forget_views(first, at.saturating_add(len).div_ceil(BLOCK));
@@ -2910,6 +2947,9 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static, Guards> {
+    if len != 0 {
+        crate::seal::forget(at, len);
+    }
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
@@ -2994,6 +3034,16 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        // A page of a sealed copy (`crate::seal`): the seal goes off, and
+        // the write is made. (Ours too: a landing that was not told.)
+        if crate::seal::fault(at, r.ExceptionAddress as usize) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // A page made read-only to find who writes it (`crate::writers`).
+        #[cfg(feature = "diagnostics")]
+        if crate::writers::fault(at, r.ExceptionAddress as usize) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.
@@ -3031,6 +3081,7 @@ pub(crate) fn install() {
                     let held = (began.elapsed() - waited).as_nanos() as u64;
                     crate::faultbook::note(crate::faultbook::What::Fault, block, opened << 32 | ns, held);
                     crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
+                    crate::writers::guarded(at, r.ExceptionAddress as usize);
                 }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
