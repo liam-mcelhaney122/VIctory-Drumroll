@@ -5868,6 +5868,12 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         Some((_, buffer, data)) => (buffer, data as *mut u8),
         None => host()?.shared_buffer(width)?,
     };
+    // Named before the lock: with device-removed data on, naming is a call
+    // into the runtime (`host::name < shadow::exact` under the write lock in
+    // two list-thread samples, fast-heavy-stacks), and every buffer view a
+    // draw reads takes this lock shared (2,800 asks a frame). A buffer that
+    // goes spare below keeps the name until it is taken again and renamed.
+    crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     let mut map = EXACT.write().unwrap_or_else(|e| e.into_inner());
     // Another thread made it meanwhile: its copy, and this buffer for the next.
     if let Some(shadow) = found(&map) {
@@ -5901,7 +5907,6 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         });
         EXACT_SWEEP_AT.store(map.len() + map.len() / 4 + MANY, Ordering::Relaxed);
     }
-    crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
@@ -6346,5 +6351,70 @@ mod quick_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use super::*;
+
+    /// Asks a second of [`exact`] for copies that are there, on four
+    /// threads, while one thread makes copies of new ranges, with
+    /// device-removed data on as the benchmark runs have it (names are calls
+    /// into the runtime then). Run alone, so that the switch is read here:
+    /// `cargo test -p victory-gpu --profile diag --features diagnostics --lib
+    /// -- exact_bench --ignored --nocapture`
+    #[test]
+    #[ignore = "a micro-benchmark on the card: run on its own"]
+    fn exact_bench() {
+        // SAFETY: before any thread of this process reads the environment
+        // (the test is run alone).
+        unsafe { std::env::set_var("VICTORY_D3D12_DRED", "light") };
+        if host().is_none() {
+            eprintln!("no host GPU; skipped");
+            return;
+        }
+        assert!(crate::host::dred_light());
+        let base = 0x7_0000_0000u64;
+        let there: Vec<Arc<Shadow>> = (0..512).map(|i| exact(base + i * 4096, 256).expect("a copy")).collect();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let took = std::time::Duration::from_millis(2000);
+        let (asked, made) = std::thread::scope(|s| {
+            let maker = s.spawn(|| {
+                let mut made = 0u64;
+                while !stop.load(Ordering::Relaxed) && made < 2_000_000 {
+                    // (Dropped at once: the sweep gives its buffer to the next.)
+                    let _ = exact(base + (1 << 30) + made * 4096, 256 + 4 * (made % 8));
+                    made += 1;
+                }
+                made
+            });
+            let askers: Vec<_> = (0..4u64)
+                .map(|t| {
+                    s.spawn(move || {
+                        let began = std::time::Instant::now();
+                        let mut asked = 0u64;
+                        let mut i = t * 97;
+                        while began.elapsed() < took {
+                            for _ in 0..64 {
+                                i = (i + 13) % 512;
+                                std::hint::black_box(exact(base + i * 4096, 256));
+                                asked += 1;
+                            }
+                        }
+                        asked
+                    })
+                })
+                .collect();
+            let asked: u64 = askers.into_iter().map(|a| a.join().unwrap()).sum();
+            stop.store(true, Ordering::Relaxed);
+            (asked, maker.join().unwrap())
+        });
+        drop(there);
+        eprintln!(
+            "exact: {:.2} M asks/s on 4 threads, {:.0} copies made a second beside them",
+            asked as f64 / took.as_secs_f64() / 1e6,
+            made as f64 / took.as_secs_f64()
+        );
     }
 }
