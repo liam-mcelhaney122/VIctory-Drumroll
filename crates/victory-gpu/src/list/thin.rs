@@ -272,7 +272,13 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            let mut backs = held(&BACKS);
+            if backs.len() < parked_most() {
+                backs.push(inner.back);
+            } else {
+                drop(backs);
+                super::park_host(inner.back as This);
+            }
         }
     }
 }
@@ -285,6 +291,21 @@ fn give_back(streams: Vec<Vec<u64>>) {
             words.push(s);
         }
     }
+}
+
+/// For the memory line: lists of ours parked, each with a host list.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn parked() -> usize {
+    held(&BACKS).len()
+}
+
+/// The most lists of ours kept parked: each holds a host list with its
+/// allocators (2-3 MB of the PC's memory shared with the card, PR #92), and
+/// nothing bounded them. 128 with the default `VICTORY_MEMORY_PROFILE`
+/// (half the 256 lists that may be in the air, `VICTORY_LATE_WAIT_LISTS`;
+/// a list made past them takes its host list from the pool), none with 64.
+fn parked_most() -> usize {
+    crate::memprofile::pick(128, usize::MAX)
 }
 
 /// A list of ours, closed.

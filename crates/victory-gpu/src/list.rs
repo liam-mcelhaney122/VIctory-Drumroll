@@ -205,10 +205,11 @@ impl Detached {
     }
 }
 
-/// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
+/// A host list that has run and waits to be used again, the bytes of
+/// upload memory it keeps, and when it was put aside
+/// (`crate::host::now_ms`).
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -222,6 +223,7 @@ unsafe impl Send for Idle {}
 /// frame in gameplay, each two command allocators and two lists, and for
 /// four in ten a budget and an argument buffer (run 61: "104 host lists
 /// made 21.2 ms" a frame, and the graphics kernel's time to free them).
+/// With the calls of their recordings' largest ([`Pool::weight`]).
 #[cfg(windows)]
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
@@ -234,6 +236,172 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// A command allocator keeps the memory of the largest recording it held
+/// until it is released; a reset keeps it. So 512 lists kept idle hold 512
+/// such high-water marks, whatever the lists record now. The pool weighs a
+/// list by the calls of its largest recording (`HostList::recorded_peak`)
+/// and keeps idle lists of at most this many calls in all (with
+/// `VICTORY_MEMORY_PROFILE=64`: no bound, as before). Past it the list
+/// going in is freed instead, by the pool's thread: the next list asked
+/// for is made new, as when the pool is empty.
+///
+/// Why this many: the title makes 45,000 to 60,000 list calls a frame
+/// (`list::thin`), so 2,000,000 is the calls of some thirty frames, more
+/// than the lists alive at once ever recorded. At an assumed 256 bytes of
+/// the driver's command memory a call (not measured: the memory line says
+/// what the idle lists weigh, to set it by), 2,000,000 calls are 0.5 GB.
+#[cfg(windows)]
+fn idle_weight_most() -> u64 {
+    crate::memprofile::pick(2_000_000, u64::MAX)
+}
+
+/// An idle list nobody took for this long is freed (with
+/// `VICTORY_MEMORY_PROFILE=64`: kept, as before). In the world the lists in
+/// use swing by some hundreds within seconds (flights sent ahead hold theirs
+/// until they land): the pool holds the swing, and shrinks back after it.
+#[cfg(windows)]
+fn idle_ms() -> u64 {
+    crate::memprofile::pick(10_000, u64::MAX)
+}
+
+/// The pool's weight now: the calls of the idle lists' largest recordings.
+#[cfg(windows)]
+static WEIGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Since the start: lists freed because the pool was full (by count or by
+/// weight), and because nobody took them in time.
+#[cfg(windows)]
+static FREED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// For the memory line: host lists kept idle now, the upload memory they
+/// keep, the calls of their recordings' largest (what their allocators
+/// hold), and since the start the lists freed because the pool was full and
+/// because they were idle too long.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn idle_lists() -> [u64; 5] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    [idle.0.len() as u64, idle.1, WEIGHT.load(Relaxed), FREED[0].load(Relaxed), FREED[1].load(Relaxed)]
+}
+
+/// A list of ours the thin recorder parks past its bound
+/// (`thin::parked_most`): its host list (closed, released at its
+/// submission) goes to the pool's thread, which reopens it into the pool or
+/// frees it, and the list itself is freed. Each parked list holds a host
+/// list, whose allocators hold 2-3 MB of the PC's memory shared with the
+/// card (PR #92's measurement on an RX 7800 XT).
+#[cfg(windows)]
+pub(crate) fn park_host(back: This) {
+    // SAFETY: a list of ours made by `boxed` and leaked (`thin::back_list`),
+    // closed, that nobody uses or will use again.
+    let mut list = unsafe { Box::from_raw(back.cast_mut().cast::<List>()) };
+    if let Some(host) = list.host.take() {
+        host.release();
+        let bytes = host.scratch_kept();
+        TO_REOPEN.lock().unwrap_or_else(|e| e.into_inner()).push((Idle(host, bytes, 0), true));
+        if pool_thread() {
+            POOL_WORK.notify_one();
+        }
+    }
+    drop(list);
+}
+
+/// For the memory line: lists of ours parked for the thin recorder.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn thin_parked() -> usize {
+    thin::parked()
+}
+
+/// How many host lists are kept idle: `VICTORY_LIST_POOL_MOST` if set, else
+/// by how full the PC's memory shared with the card is, looked at every
+/// half second. Each idle list keeps its command allocators' memory, which
+/// the driver takes from that memory (half the PC's). On a 16 GB PC 512 of
+/// them filled it with the rest (run 7900-s3: 13-14 fps, out of memory a
+/// minute in); none (s5) held it at 4.8 GB but the frame took three times
+/// as long (4.5 fps); 96 (s6) held it at 5.8 GB at 10-11 fps for eight
+/// minutes at 82 % of the budget. So: 256 below 70 %, 96 below 86 %, 32
+/// below 92 %, none above (and the idle ones go, [`trim_idle`]).
+/// (TheHoracio's PR #92, with the pool's own bounds of [`fits`] beside it.)
+#[cfg(windows)]
+fn idle_most() -> usize {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static FIXED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    if let Some(most) = *FIXED.get_or_init(|| std::env::var("VICTORY_LIST_POOL_MOST").ok().and_then(|v| v.trim().parse().ok())) {
+        return most.min(IDLE_MOST.0);
+    }
+    // The half second it was last looked at (from 1), and the answer.
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static MOST: AtomicU64 = AtomicU64::new(IDLE_MOST.0 as u64);
+    let now = crate::host::now_ms() / 500 + 1;
+    if LAST.swap(now, Relaxed) == now {
+        return MOST.load(Relaxed) as usize;
+    }
+    let most = match crate::host::host().and_then(|h| h.video_memory()) {
+        Some([_, _, budget, used]) if budget > 0 => match used * 100 / budget {
+            0..70 => 256,
+            70..86 => 96,
+            86..92 => 32,
+            _ => 0,
+        },
+        _ => IDLE_MOST.0,
+    };
+    let was = MOST.swap(most as u64, Relaxed) as usize;
+    if most < was {
+        trim_idle(most);
+    }
+    if most != was {
+        tracing::info!(idle_lists = most, "host lists kept idle (by the PC's memory shared with the card)");
+    }
+    most
+}
+
+/// The idle host lists past `most` go (the oldest; freed on this thread, as
+/// in PR #92: it runs when the pool is asked to take a list).
+#[cfg(windows)]
+fn trim_idle(most: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.0.len() <= most {
+            return;
+        }
+        let over = idle.0.len() - most;
+        let gone: Vec<Idle> = idle.0.drain(..over).collect();
+        idle.1 -= gone.iter().map(|g| g.1).sum::<u64>();
+        WEIGHT.fetch_sub(gone.iter().map(|Idle(l, _, _)| l.recorded_peak()).sum::<u64>(), Relaxed);
+        FREED[0].fetch_add(gone.len() as u64, Relaxed);
+        gone
+    };
+    // What they held of the PC's memory shared with the card, as the
+    // system counts it (for sizing the pool).
+    let shared = || crate::host::host().and_then(|h| h.video_memory()).map_or(0, |m| m[3]);
+    let (n, before) = (gone.len(), shared());
+    drop(gone);
+    let after = shared();
+    static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if TOLD.fetch_add(1, Relaxed) < 40 {
+        tracing::info!(
+            lists = n,
+            shared_before_mb = before >> 20,
+            shared_after_mb = after >> 20,
+            per_list_kb = before.saturating_sub(after) / n.max(1) as u64 >> 10,
+            "idle host lists let go: the PC's memory shared with the card before and after"
+        );
+    }
+}
+
+/// The host is short of memory (`crate::host::relieve`): the idle host
+/// lists go, with their command allocators' memory, which the driver keeps
+/// in the PC's memory shared with the card (up to 512 lists of two
+/// allocators each; 1,956 lists were alive when a 16 GB PC ran out of it).
+/// Gives how many went. (PR #92.)
+#[cfg(windows)]
+pub(crate) fn relieve() -> usize {
+    let n = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+    trim_idle(0);
+    n
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -242,49 +410,166 @@ fn pools() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Host lists whose submission has run, with what they held let go
+/// (`HostList::release`) and still closed, and whether to keep each: the
+/// pool's thread reopens them into [`IDLE`], or frees them. Resetting an
+/// allocator and freeing a list are calls into the driver that no title
+/// thread needs to wait for (on the perf line, a sample of the submitting
+/// thread was in DestroyAllocation2 and "lists reset in 54-109 ms" a frame).
+/// Ported from the perf line (`056d98544`).
+#[cfg(windows)]
+static TO_REOPEN: std::sync::Mutex<Vec<(Idle, bool)>> = std::sync::Mutex::new(Vec::new());
+#[cfg(windows)]
+static POOL_WORK: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Whether a list weighing `weight` goes into a pool of `count` lists
+/// weighing `pooled` in all, keeping `bytes` of upload memory (`kept` more
+/// with this one), when it may hold `most` lists ([`idle_most`], asked
+/// before the pool's lock: it may let idle lists go under it).
+#[cfg(windows)]
+fn fits(most: usize, count: usize, bytes: u64, kept: u64, pooled: u64, weight: u64) -> bool {
+    count < most.min(IDLE_MOST.0) && bytes + kept <= IDLE_MOST.1 && pooled.saturating_add(weight) <= idle_weight_most()
+}
+
+/// Takes the lists waiting in [`TO_REOPEN`] (to keep: reopened into
+/// [`IDLE`] while they fit; else freed) and frees the idle ones nobody took
+/// for [`idle_ms`]. Returns how many went into the pool.
+#[cfg(windows)]
+fn settle_pool(now: u64) -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    let waiting = std::mem::take(&mut *TO_REOPEN.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut freed: Vec<Idle> = Vec::new();
+    let mut kept = 0;
+    for (Idle(list, bytes, _), keep) in waiting {
+        let weight = list.recorded_peak();
+        let most = idle_most();
+        let room = {
+            let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            fits(most, idle.0.len(), idle.1, bytes, WEIGHT.load(Relaxed), weight)
+        };
+        if !keep || !room {
+            if keep {
+                FREED[0].fetch_add(1, Relaxed);
+            }
+            freed.push(Idle(list, bytes, now));
+            continue;
+        }
+        list.reopen_quietly();
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        idle.0.push(Idle(list, bytes, now));
+        idle.1 += bytes;
+        WEIGHT.fetch_add(weight, Relaxed);
+        kept += 1;
+    }
+    {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        // Oldest first: the pool hands out the newest.
+        let old = idle.0.iter().take_while(|Idle(_, _, at)| now.saturating_sub(*at) >= idle_ms()).count();
+        let gone: Vec<Idle> = idle.0.drain(..old).collect();
+        idle.1 -= gone.iter().map(|Idle(_, bytes, _)| bytes).sum::<u64>();
+        WEIGHT.fetch_sub(gone.iter().map(|Idle(l, _, _)| l.recorded_peak()).sum::<u64>(), Relaxed);
+        FREED[1].fetch_add(gone.len() as u64, Relaxed);
+        freed.extend(gone);
+    }
+    // Freed outside every lock.
+    drop(freed);
+    kept
+}
+
+/// Starts the pool's thread on first use; false if it could not start
+/// (then the submitting thread does the work itself, as before).
+#[cfg(windows)]
+fn pool_thread() -> bool {
+    static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("victory-list-pool".into())
+            .spawn(|| {
+                loop {
+                    {
+                        let waiting = TO_REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+                        // Woken for work, or once a second to free idle lists.
+                        let _ = POOL_WORK.wait_timeout_while(waiting, std::time::Duration::from_secs(1), |w| w.is_empty());
+                    }
+                    settle_pool(crate::host::now_ms());
+                }
+            })
+            .is_ok()
+    })
+}
+
 /// A host list open for recording: one that has run, as a title's list is
-/// after its reset, or a new one.
+/// after its reset, or a new one. With the pool empty, a list still
+/// waiting to be reopened is taken and reopened here rather than a new one
+/// made.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
+    use std::sync::atomic::Ordering::Relaxed;
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
+        if let Some(Idle(list, bytes, _)) = &taken {
             idle.1 -= bytes;
+            WEIGHT.fetch_sub(list.recorded_peak(), Relaxed);
         }
         taken
     };
-    match idle {
-        Some(Idle(list, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+    if let Some(Idle(list, _, _)) = idle {
+        return Some(list);
     }
+    let waiting = {
+        let mut waiting = TO_REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+        waiting.iter().rposition(|(_, keep)| *keep).map(|at| waiting.swap_remove(at).0)
+    };
+    if let Some(Idle(list, _, _)) = waiting {
+        list.reopen();
+        return Some(list);
+    }
+    crate::host::host().and_then(|h| h.new_list().ok())
 }
 
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
-/// what they held is let go, as before, and the host lists are reset and
-/// kept for [`fresh_list`].
+/// what they held is let go here, as before; the host lists are reset and
+/// kept for [`fresh_list`] (or freed past the pool's bounds) by the pool's
+/// thread.
 #[cfg(windows)]
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    use std::sync::atomic::Ordering::Relaxed;
     if !pools() {
         return;
     }
+    let background = pool_thread();
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        let keep = ran.contains(&i);
+        if !background {
+            let most = idle_most();
+            if !keep || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= most.min(IDLE_MOST.0) {
+                continue;
+            }
+            host.reset();
+            let (bytes, weight) = (host.scratch_kept(), host.recorded_peak());
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if fits(most, idle.0.len(), idle.1, bytes, WEIGHT.load(Relaxed), weight) {
+                idle.0.push(Idle(host, bytes, crate::host::now_ms()));
+                idle.1 += bytes;
+                WEIGHT.fetch_add(weight, Relaxed);
+            }
             continue;
         }
         // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
+        // goes, here, on this thread (title resources among it, whose
+        // release can call the title's allocator), also for a list to be
+        // freed; its allocators stay.
+        host.release();
         let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
-            idle.1 += bytes;
-        }
+        TO_REOPEN.lock().unwrap_or_else(|e| e.into_inner()).push((Idle(host, bytes, 0), keep));
+    }
+    if background {
+        POOL_WORK.notify_one();
     }
 }
 
@@ -600,12 +885,15 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
+        // From the pool when it has one (an idle list is open, as a new
+        // one is), so that lists of ours made again for the thin recorder
+        // ([`park_host`]) cost no new allocator.
+        host: crate::host::host().filter(|_| !thin).and_then(|_| {
+            let list = fresh_list();
+            if list.is_none() {
+                tracing::warn!("no host command list");
             }
+            list
         }),
         #[cfg(windows)]
         state: {
@@ -2472,5 +2760,80 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    /// The pool's bounds: by count, by kept upload bytes, and by the calls
+    /// its lists' allocators were made to hold (default profile).
+    #[cfg(windows)]
+    #[test]
+    fn the_pool_takes_lists_while_they_fit() {
+        let most = IDLE_MOST.0;
+        assert!(fits(most, 0, 0, 0, 0, 1_000));
+        assert!(!fits(most, IDLE_MOST.0, 0, 0, 0, 1));
+        assert!(!fits(96, 96, 0, 0, 0, 1), "past what the PC's shared memory allows");
+        assert!(!fits(0, 0, 0, 0, 0, 1), "none with that memory nearly full");
+        assert!(!fits(most, 1, IDLE_MOST.1, 1, 0, 1));
+        if !crate::memprofile::large() {
+            assert!(fits(most, 10, 0, 0, 1_999_000, 1_000));
+            assert!(!fits(most, 10, 0, 0, 1_999_000, 1_001), "past the weight");
+        }
+    }
+
+    /// On the card: lists given back are reopened into the pool (those to
+    /// keep) or freed; one waiting to be reopened is handed out before a
+    /// new one is made; idle ones go after the idle time; the pool's weight
+    /// follows what it holds. Ported from the perf line (`056d98544`).
+    #[cfg(windows)]
+    #[test]
+    fn pooled_lists_are_reopened_handed_out_and_freed_when_idle() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else { return };
+        let given = |keep: bool| {
+            let list = host.new_list().unwrap();
+            list.close();
+            list.release();
+            let raw = list.list.as_raw() as usize;
+            TO_REOPEN.lock().unwrap().push((Idle(list, 0, 0), keep));
+            raw
+        };
+        let waiting = given(true);
+        let handed = fresh_list().unwrap();
+        assert_eq!(handed.list.as_raw() as usize, waiting);
+        handed.close();
+        drop(handed);
+        let (a, b, _freed) = (given(true), given(true), given(false));
+        let now = crate::host::now_ms();
+        assert!(settle_pool(now) >= 2);
+        let pooled: Vec<usize> = IDLE.lock().unwrap().0.iter().map(|Idle(l, _, _)| l.list.as_raw() as usize).collect();
+        assert!(pooled.contains(&a) && pooled.contains(&b), "kept");
+        assert!(WEIGHT.load(Relaxed) >= 2, "each weighs its reset at least");
+        let taken = fresh_list().unwrap();
+        assert!([a, b].contains(&(taken.list.as_raw() as usize)));
+        taken.close();
+        drop(taken);
+        if !crate::memprofile::large() {
+            settle_pool(now + idle_ms());
+            assert!(!IDLE.lock().unwrap().0.iter().any(|Idle(l, _, _)| [a, b].contains(&(l.list.as_raw() as usize))));
+        }
+    }
+
+    /// A list of ours parked past the thin recorder's bound gives its host
+    /// list to the pool, which reopens it for the next list.
+    #[cfg(windows)]
+    #[test]
+    fn a_list_parked_past_the_bound_gives_its_host_list_to_the_pool() {
+        use windows::core::Interface;
+        if crate::host::host().is_none() {
+            return;
+        }
+        let back: This = Box::into_raw(boxed(0, std::ptr::null(), false)).cast_const().cast();
+        assert_eq!(close(back), S_OK);
+        let raw = host_list(back).unwrap().list.as_raw() as usize;
+        park_host(back);
+        settle_pool(crate::host::now_ms());
+        let pooled = IDLE.lock().unwrap().0.iter().any(|Idle(l, _, _)| l.list.as_raw() as usize == raw);
+        let waiting = TO_REOPEN.lock().unwrap().iter().any(|(Idle(l, _, _), _)| l.list.as_raw() as usize == raw);
+        assert!(pooled || waiting || crate::memprofile::large(), "in the pool");
     }
 }

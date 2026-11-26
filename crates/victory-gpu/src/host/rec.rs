@@ -13,7 +13,7 @@
 //! its upload followed by the next texture's aliasing).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -44,11 +44,38 @@ pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
     any: AtomicBool,
     held: Mutex<Held>,
+    /// Uses of the list since its last reset, and the most of any recording
+    /// since it was made: what its command allocator was made to hold. An
+    /// allocator keeps the memory its largest recording took until it is
+    /// released, not when it is reset, so this is what a pooled list costs
+    /// (`crate::list`'s pool weighs lists by it). Counted without a locked
+    /// add (a list is recorded by one thread at a time; a count lost to a
+    /// race is a call less in an estimate).
+    uses: AtomicU64,
+    peak: AtomicU64,
 }
 
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
-        Self { list, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+        Self {
+            list,
+            any: AtomicBool::new(false),
+            held: Mutex::new(Held(Vec::new())),
+            uses: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
+        }
+    }
+
+    /// The recording ends (the list is reset): its uses count toward the
+    /// largest. Returns the largest.
+    pub(crate) fn recorded(&self) -> u64 {
+        let uses = self.uses.swap(0, Relaxed);
+        self.peak.fetch_max(uses, Relaxed).max(uses)
+    }
+
+    /// The uses of the largest recording so far, this one included.
+    pub(crate) fn peak(&self) -> u64 {
+        self.peak.load(Relaxed).max(self.uses.load(Relaxed))
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -117,6 +144,7 @@ impl std::ops::Deref for Rec {
 
     /// The list, with what is held recorded first.
     fn deref(&self) -> &ID3D12GraphicsCommandList {
+        self.uses.store(self.uses.load(Relaxed) + 1, Relaxed);
         if self.any.load(Relaxed) {
             self.flush();
         }

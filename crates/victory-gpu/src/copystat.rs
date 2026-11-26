@@ -895,6 +895,31 @@ fn log_memory() {
         mb(own[3]),
         own[7],
     );
+    // The three holders the findings name (lists' allocators, windows,
+    // uploads) on one line, with the bounds of `VICTORY_MEMORY_PROFILE`.
+    {
+        let idle = crate::list::idle_lists();
+        let [textures, staging] = crate::pool::memory();
+        tracing::info!(
+            "memory, the three big holders (profile {}): host lists alive {} (of them idle in the pool {}, whose              allocators held recordings of {} calls in all; freed because the pool was full {}, because idle {};              lists of ours parked for the thin recorder {}); windows of title memory alive {} {:.0} MB; uploads:              list scratch chunks {} {:.0} MB of them spare {:.0} MB, lists' other upload buffers {:.0} MB,              staging blocks {} MB, texture blocks (the card's) {} MB, submissions' send memory kept spare {:.0} MB",
+            if crate::memprofile::large() { 64 } else { 32 },
+            alive[0],
+            idle[0],
+            idle[2],
+            idle[3],
+            idle[4],
+            crate::list::thin_parked(),
+            copies[2],
+            mb(copies[3]),
+            alive[1],
+            mb(alive[2]),
+            mb(alive[4]),
+            mb(alive[7]),
+            staging,
+            textures,
+            mb(crate::host::send_spare_bytes()),
+        );
+    }
     // Round 2: what the view table still holds and what goes around it,
     // what host lists cost, the card's share that is the layer's own or
     // the title's no more, and which big blocks are ours.

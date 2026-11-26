@@ -33,8 +33,26 @@ const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
 const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory: run
-/// crash-1 held 5.2 GB of them.
-const STAGING_KEPT: usize = 8;
+/// crash-1 held 5.2 GB of them. 8 (512 MiB) with
+/// `VICTORY_MEMORY_PROFILE=64`; 2 (128 MiB) by default.
+/// `VICTORY_STAGING_BLOCKS` (0 to 64) sets it outright.
+fn staging_kept() -> usize {
+    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| {
+            std::env::var("VICTORY_STAGING_BLOCKS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .map(|n| n.min(64))
+        })
+        .unwrap_or_else(|| crate::memprofile::pick(2, 8))
+}
+
+/// The most empty texture blocks kept: [`SPARE_KEPT`] (the card's memory,
+/// bounded by its room, [`spares`]).
+fn textures_kept() -> usize {
+    SPARE_KEPT
+}
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
@@ -187,11 +205,11 @@ struct Pool<B> {
     resting: VecDeque<(u64, Piece)>,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
-    most: usize,
+    most: fn() -> usize,
 }
 
 impl<B: Clone> Pool<B> {
-    const fn new(most: usize) -> Pool<B> {
+    const fn new(most: fn() -> usize) -> Pool<B> {
         Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most }
     }
 
@@ -291,7 +309,7 @@ impl<B: Clone> Pool<B> {
             }
         }
         // (Without a piece given back too, once there is less room.)
-        let most = SPARES.load(Ordering::Relaxed).min(self.most);
+        let most = SPARES.load(Ordering::Relaxed).min((self.most)());
         if any || most < self.spare {
             self.spare = most;
             let mut spare = 0;
@@ -317,19 +335,8 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: std::sync::LazyLock<Mutex<Pool<Upload>>> =
-    std::sync::LazyLock::new(|| Mutex::new(Pool::new(staging_kept())));
-
-/// Empty blocks of staging buffers kept: [`STAGING_KEPT`] (8: 512 MB of the
-/// PC's memory the card can read, held while idle), or
-/// `VICTORY_STAGING_BLOCKS` (0 to 64).
-fn staging_kept() -> usize {
-    std::env::var("VICTORY_STAGING_BLOCKS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or(STAGING_KEPT, |n| n.min(64))
-}
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(textures_kept));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(staging_kept));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -347,7 +354,7 @@ pub(crate) fn texture_room() -> u64 {
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&*STAGING).blocks() as u64 * (BLOCK >> 20)]
+    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -355,7 +362,7 @@ pub(crate) struct StagingPiece(Piece);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&*STAGING).give(self.0, now());
+        lock(&STAGING).give(self.0, now());
     }
 }
 
@@ -367,7 +374,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&*STAGING).take(bytes, 512, now(), || {
+    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
         let (buffer, data) = host.upload_buffer(BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
@@ -753,7 +760,7 @@ mod tests {
 
     #[test]
     fn pieces_never_overlap_and_rest_before_they_are_used_again() {
-        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let mut pool: Pool<u32> = Pool::new(|| SPARE);
         let made = std::cell::Cell::new(0);
         let make = || {
             made.set(made.get() + 1);
@@ -783,13 +790,13 @@ mod tests {
         assert_eq!(pool.blocks(), blocks.min(SPARE));
         // Too big for a block, and a block that cannot be made.
         assert!(pool.take(BLOCK, 65536, 30, make).is_none());
-        let mut none: Pool<u32> = Pool::new(SPARE);
+        let mut none: Pool<u32> = Pool::new(|| SPARE);
         assert!(none.take(65536, 65536, 0, || None).is_none());
     }
 
     #[test]
     fn pieces_come_from_blocks_older_than_the_lists_that_run() {
-        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT);
+        let mut pool: Pool<u64> = Pool::new(|| SPARE_KEPT);
         let made = std::cell::Cell::new(0);
         let make = || {
             made.set(made.get() + 1);
@@ -891,7 +898,7 @@ mod tests {
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
-            lock(&*STAGING).rested(u64::MAX);
+            lock(&STAGING).rested(u64::MAX);
             let (_piece, _, _, data) = staging(host, 4096).unwrap();
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.
