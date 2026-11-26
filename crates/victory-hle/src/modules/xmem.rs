@@ -2658,6 +2658,16 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     unsafe { VirtualFree(address, size, kind) }
 }
 
+/// The title's own `VirtualProtect`. A copy of the GPU side whose title
+/// memory there is closed (card-only, `victory_gpu::title_memory_protecting`)
+/// gives its bytes back and is opened first: the title's protection is then
+/// the one that stands, over the bytes it expects.
+extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
+    victory_gpu::title_memory_protecting(address as usize, size);
+    // SAFETY: the title's own arguments.
+    unsafe { windows_sys::Win32::System::Memory::VirtualProtect(address, size, protect, old) }
+}
+
 pub(crate) fn module() -> HleModule {
     victory_gpu::set_title_memory_report(report);
     HleModule {
@@ -2665,6 +2675,7 @@ pub(crate) fn module() -> HleModule {
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
         exports: vec![
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
+            crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
             hle_export!(XMemAllocDefault),
