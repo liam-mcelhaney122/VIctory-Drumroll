@@ -4066,6 +4066,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         crate::cardonly::runtime(at, n, "the title frees its memory");
     }
     crate::seal::forget(at, len);
+    crate::shadow::write_combined_freed(at, len);
     let first = at / BLOCK;
     if len != 0 {
         forget_views(first, at.saturating_add(len).div_ceil(BLOCK));
