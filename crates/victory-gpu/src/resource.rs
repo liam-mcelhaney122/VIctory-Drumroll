@@ -3156,6 +3156,34 @@ fn hand_out_resource(
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
+        // The buffer port (`VICTORY_PORT_BUFFERS`): what the place in the
+        // title that made it makes buffers for.
+        const ALLOW_UNORDERED_ACCESS: u32 = 4;
+        let nameable = matches!(resource.backing, Backing::Committed(_)) && desc.flags & ALLOW_UNORDERED_ACCESS != 0;
+        crate::port_buffers::created(at, resource.data() as u64, desc.width, out as usize, nameable);
+        #[cfg(feature = "diagnostics")]
+        crate::bufsites::created(
+            at,
+            crate::bufsites::Asked {
+                start: resource.data() as u64,
+                len: desc.width,
+                alignment: desc.alignment,
+                flags: desc.flags,
+                state,
+                heap_kind: heap.kind,
+                heap_flags,
+                backing: match resource.backing {
+                    Backing::Committed(_) => crate::bufsites::Backing::Committed,
+                    Backing::Placed { .. } => crate::bufsites::Backing::Placed,
+                    Backing::Address(_) => crate::bufsites::Backing::Address,
+                },
+                offset: match resource.backing {
+                    Backing::Placed { offset, .. } => offset,
+                    _ => 0,
+                },
+                object: crate::bufsites::before(out as usize),
+            },
+        );
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -3216,6 +3244,9 @@ impl Drop for Resource {
                 std::ptr::from_ref::<Resource>(self) as usize,
                 self.data() as u64,
             );
+            crate::port_buffers::released(std::ptr::from_ref::<Resource>(self) as usize, self.data() as u64, self.desc.width);
+            #[cfg(feature = "diagnostics")]
+            crate::bufsites::released(std::ptr::from_ref::<Resource>(self) as usize);
         }
     }
 }
@@ -3594,6 +3625,12 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::bufsites::mapped(this as usize);
+    // The buffer port: a buffer its table calls shaders-only that the title
+    // asks a CPU pointer to is not.
+    #[cfg(windows)]
+    crate::port_buffers::mapped(this as usize);
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };

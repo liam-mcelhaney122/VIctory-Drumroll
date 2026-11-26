@@ -36,6 +36,10 @@ pub mod console;
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod bufsites;
+#[cfg(windows)]
+pub mod callers;
 #[cfg(windows)]
 mod cardonly;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -59,6 +63,8 @@ mod indirect;
 mod inplace;
 #[cfg(windows)]
 mod port;
+#[cfg(windows)]
+pub mod port_buffers;
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
