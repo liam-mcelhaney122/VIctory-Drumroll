@@ -98,6 +98,64 @@ pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i3
     if pass { host::set_process_priority_boost(process, disable) } else { 1 }
 }
 
+/// Whether the title's `Sleep(0)` returns at once after work of the thread's
+/// own (`VICTORY_TITLE_YIELD=quick`; otherwise every call is the host's).
+///
+/// `Sleep(0)` gives the rest of the time slice to another thread that is ready
+/// for the same processor. On the console the title's busy threads have a core
+/// each and the call returns at once; on a PC of six cores with the title's
+/// threads and ours all wanting them there nearly always is such a thread.
+/// The title's streaming thread, which its main thread waits for every frame,
+/// calls it between pieces of work some fifty times a frame: in the frame
+/// timeline of 2026-11-26 (opening cutscene, steady stretch, 61.6 ms a frame)
+/// those calls took 0.17 to 0.50 ms each and 7.7 ms a frame of the chain a
+/// present came out of.
+fn quick_yield() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TITLE_YIELD").is_some_and(|v| v == "quick"))
+}
+
+/// `Sleep(0)` calls closer together than this have no work of the thread's own
+/// between them: a spin on something another thread must do.
+const SPIN_GAP: std::time::Duration = std::time::Duration::from_micros(20);
+
+/// So many calls of a spin return at once; from then on each is the host's
+/// yield, as before, so that a thread that waits does not hold a processor.
+const SPIN_PATIENCE: u32 = 32;
+
+/// The run of close calls after one more, `gap` after the one before it.
+fn spin_run(run: u32, gap: Option<std::time::Duration>) -> u32 {
+    match gap {
+        Some(gap) if gap < SPIN_GAP => run.saturating_add(1),
+        _ => 0,
+    }
+}
+
+/// Whether the calling thread is spinning on `Sleep(0)` ([`SPIN_PATIENCE`]).
+fn spinning() -> bool {
+    use std::cell::Cell;
+    use std::time::Instant;
+    thread_local! {
+        static LAST: Cell<(Option<Instant>, u32)> = const { Cell::new((None, 0)) };
+    }
+    let now = Instant::now();
+    LAST.with(|last| {
+        let (at, run) = last.get();
+        let run = spin_run(run, at.map(|at| now.duration_since(at)));
+        last.set((Some(now), run));
+        run >= SPIN_PATIENCE
+    })
+}
+
+/// The title's `Sleep` ([`quick_yield`]); any other length is the host's.
+pub extern "system" fn Sleep(milliseconds: u32) {
+    if milliseconds == 0 && quick_yield() && !spinning() {
+        std::hint::spin_loop();
+        return;
+    }
+    host::sleep(milliseconds)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "threads",
@@ -106,10 +164,12 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-processtopology-*",
+            "api-ms-win-core-synch-*",
         ],
         exports: vec![
             hle_export!(SetThreadGroupAffinity),
             hle_export!(SetProcessPriorityBoost),
+            hle_export!(Sleep),
         ],
     }
 }
@@ -130,6 +190,13 @@ mod host {
         fn get_thread_id(thread: *mut c_void) -> u32;
         #[link_name = "GetActiveProcessorCount"]
         fn active_processors(group: u16) -> u32;
+        #[link_name = "Sleep"]
+        fn host_sleep(milliseconds: u32);
+    }
+
+    pub(super) fn sleep(milliseconds: u32) {
+        // SAFETY: a plain call.
+        unsafe { host_sleep(milliseconds) }
     }
 
     // SAFETY (every function): the title's own arguments, passed to the
@@ -191,6 +258,37 @@ mod tests {
         }
         // Their neighbours still go to the host.
         assert!(crate::registry::lookup("api-ms-win-core-processtopology-l1-1-0.dll", "GetThreadGroupAffinity").is_none());
+        for dll in ["api-ms-win-core-synch-l1-2-0.dll", "api-ms-win-core-synch-l1-1-0.dll", "kernel32.dll"] {
+            assert!(crate::registry::lookup(dll, "Sleep").is_some(), "{dll}!Sleep");
+        }
+        assert!(crate::registry::lookup("api-ms-win-core-synch-l1-2-0.dll", "WaitForSingleObject").is_none());
+    }
+
+    /// Work between two `Sleep(0)` calls starts the count again; calls with
+    /// nothing between them add up to a spin.
+    #[test]
+    fn a_spin_is_calls_with_nothing_between_them() {
+        let us = std::time::Duration::from_micros;
+        assert_eq!(spin_run(0, None), 0);
+        assert_eq!(spin_run(7, Some(us(150))), 0);
+        assert_eq!(spin_run(7, Some(SPIN_GAP)), 0);
+        assert_eq!(spin_run(7, Some(us(3))), 8);
+        assert_eq!(spin_run(u32::MAX, Some(us(0))), u32::MAX);
+        // A thread that only calls: the first calls are quick, then it spins.
+        std::thread::spawn(move || {
+            let quick = (0..10_000).take_while(|_| !spinning()).count();
+            assert!(quick >= SPIN_PATIENCE as usize && quick < 10_000, "{quick}");
+            // Work of its own between calls, and it is no spin any more.
+            std::thread::sleep(us(500));
+            assert!(!spinning());
+            // Any length is slept, and none is not an error.
+            Sleep(0);
+            let began = std::time::Instant::now();
+            Sleep(3);
+            assert!(began.elapsed() >= us(2_000));
+        })
+        .join()
+        .unwrap();
     }
 
     /// Passed on, a request is made and the previous processors come back.
