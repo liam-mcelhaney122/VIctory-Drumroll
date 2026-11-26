@@ -429,7 +429,16 @@ fn title_priority(asked: i32) -> i32 {
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
+    let given = if as_set { priority } else { title_priority(priority) };
+    // What the title asks for, the first 64 times (as `threads` logs its
+    // processors): a run shows which of its threads it puts where.
+    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+        // SAFETY: the title passes a thread handle (0 for one that is not).
+        let id = unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) };
+        tracing::info!(thread = id, asked = priority, given, "title thread priority");
+    }
+    let priority = given;
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
