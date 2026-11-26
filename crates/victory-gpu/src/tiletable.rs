@@ -102,6 +102,17 @@ pub fn on() -> bool {
 /// Whether the title's scattered mappings of single pages
 /// (`XMemMapPhysicalPagesScatter`) are noted here too, and mapped when first
 /// touched (`VICTORY_TILES_TABLE_SCATTER=1`, with [`on`]).
+///
+/// NOT FOR USE as it stands. In the one run with it (`tiles-ab-s`,
+/// 2026-11-26) the title died in loading, six seconds after it came on: the
+/// layer's own decompression into an address destination of a streaming
+/// request (`dstorage::into_destination`) wrote to a page of the
+/// processor-side range that showed nothing; eight earlier touches by the
+/// same code had been mapped. Not understood. And it has little to gain: the
+/// title reads files and decompresses into those pages itself (in those six
+/// seconds 2,793 of 5,992 noted pages were mapped again, by what is mapped
+/// ahead of the kernel and by write faults of a decoder of the title's at
+/// `+0x2157654`), so nearly every page noted is mapped soon after.
 pub fn scatter() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(scatter) = crate::ab::pick("VICTORY_TILES_TABLE_SCATTER") {
@@ -592,6 +603,7 @@ fn touch(at: usize) -> Touch {
         MAPPED.fetch_add(1, Relaxed);
         (was | REAL, Touch::Mapped)
     } else {
+        REFUSED.fetch_add(1, Relaxed);
         (was, Touch::Failed)
     };
     entry.store(now, Release);
@@ -706,6 +718,9 @@ pub fn called(scatter: bool, pages: usize, ns: u64) {
 /// Pages that are the table's now, and of them those with a view (touched).
 static NOTED: AtomicU64 = AtomicU64::new(0);
 static MAPPED: AtomicU64 = AtomicU64::new(0);
+/// Touches of a page of the table's that the host would not map, since the
+/// start (the access then goes on as it would without the table: it fails).
+static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 /// Pages that are the table's now, and of them those mapped after a touch.
 pub fn pages() -> (u64, u64) {
@@ -814,6 +829,8 @@ pub(crate) fn line(frames: f64) {
     } else {
         String::new()
     };
+    let refused = REFUSED.load(Relaxed);
+    let checked = if refused != 0 { format!("{checked}; {refused} TOUCHES THE HOST WOULD NOT MAP") } else { checked };
     let per = |i: usize| s[i] as f64 / frames;
     let ms = |i: usize| s[i] as f64 / 1e6 / frames;
     let sites: Vec<String> = sites_since().iter().take(16).map(|&(at, since, all)| format!("{} {since} ({all} in all)", name_of(at))).collect();
