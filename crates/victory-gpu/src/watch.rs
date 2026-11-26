@@ -4152,7 +4152,8 @@ pub(crate) fn install() {
         let r = unsafe { &*(*info).ExceptionRecord };
         // The read diagnostic's guard pages, first (`crate::readsites`).
         #[cfg(feature = "diagnostics")]
-        if crate::readsites::fault(r.ExceptionCode, r.NumberParameters, &r.ExceptionInformation, r.ExceptionAddress as usize) {
+        // SAFETY: as above; the context of the faulting thread.
+        if crate::readsites::fault(r.ExceptionCode, r.NumberParameters, &r.ExceptionInformation, r.ExceptionAddress as usize, unsafe { (*info).ContextRecord }) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         // The tripwire of card-only copies (`crate::cardonly`): the card's
