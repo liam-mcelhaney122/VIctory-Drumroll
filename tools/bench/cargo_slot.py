@@ -46,10 +46,28 @@ def try_lock(index):
         return None
 
 
+def gate_free() -> bool:
+    """Whether no `--all` command holds the gate (none runs, none is taking its slots)."""
+    handle = try_lock("all")
+    if handle is None:
+        return False
+    handle.close()
+    return True
+
+
 def take(count: int):
     held = []
     waited = False
     while len(held) < count:
+        # A benchmark that waits for every slot goes first: with five checkouts building, a slot
+        # that came free was taken by the next build before the benchmark's next look, for as long
+        # as builds kept coming.
+        if not held and not gate_free():
+            if not waited:
+                print("[cargo_slot] a benchmark run is waiting or running: builds wait for it...", file=sys.stderr, flush=True)
+                waited = True
+            time.sleep(2.0)
+            continue
         for index in range(SLOTS):
             if len(held) == count:
                 break
