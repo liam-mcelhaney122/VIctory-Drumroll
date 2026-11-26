@@ -136,13 +136,20 @@ fn ask(what: &str, from: u32) {
     if stage() < from {
         return;
     }
-    static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
-    let (fast, of) = FAST.get_or_init(|| {
+    static FAST: std::sync::OnceLock<(Vec<u32>, usize, bool)> = std::sync::OnceLock::new();
+    let (fast, of, lane) = FAST.get_or_init(|| {
         let sets = cpu_sets();
-        (fast_of(&sets), sets.len())
+        (fast_of(&sets), sets.len(), one_core(&sets).is_some())
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
+    // All alike (or nothing known): nothing to ask for, unless a core can be
+    // set aside for the submitting thread ([`lane_core`]). A processor of six
+    // or more cores all alike (a Ryzen 5 5600X) has no fast class to prefer,
+    // but the thread a frame waits for still shares its core's two threads
+    // with whatever runs beside it; with nothing registered here
+    // `VICTORY_LANE_CORE=1` only took a core away from the process and gave
+    // it to no one. With the switch off the selections below are empty ones,
+    // which leave a thread as it was.
+    if fast.is_empty() && !lane {
         return;
     }
     // SAFETY: our own thread; the handle stays open.
@@ -168,6 +175,11 @@ mod tests {
         let eight: Vec<(u32, u8, u8)> = (0..16).map(|n| (n, 1, n as u8 / 2 * 2)).chain((16..24).map(|n| (n, 0, n as u8))).collect();
         let (own, others) = one_core(&eight).unwrap();
         assert_eq!((own, others.len()), (vec![14, 15], 22));
+        // Six cores all alike: no fast class, and still a core to set aside.
+        let six: Vec<(u32, u8, u8)> = (0..12).map(|n| (256 + n, 0, n as u8 / 2 * 2)).collect();
+        assert!(fast_of(&six).is_empty());
+        let (own, others) = one_core(&six).unwrap();
+        assert_eq!((own, others.len()), (vec![266, 267], 10));
         assert!(fast_of(&[]).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
