@@ -6862,8 +6862,9 @@ void main() {
         // Title memory with a buffer in it, and the records of raw views of it
         // 16 bytes apart: one host copy behind them all, as the views of the
         // title's graphics heap have.
-        let memory = vec![0u64; 1 << 15];
-        let start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        // Memory of the test's own, kept (`crate::shadow::own_window_cells`): what is
+        // made over it is not found over another test's.
+        let start = crate::shadow::own_window_cells(1 << 18) as u64;
         let len = 128u64 << 10;
         crate::shadow::register(start as usize, start, len);
         let view = |i: u32| {

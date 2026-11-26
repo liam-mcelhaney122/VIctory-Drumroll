@@ -97,6 +97,7 @@ fn give(sums: &[[u64; 2]; PARTS]) {
 }
 
 /// This thread's sums added to the totals now (a thread that ends, a test).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn flush() {
     OWN.with(|own| {
         give(&own.get().0);
