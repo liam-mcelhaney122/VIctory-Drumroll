@@ -1539,14 +1539,32 @@ fn side_by_side() -> usize {
     }
     match asked_threads() {
         Some(n) => n,
-        None if BUSY.2.load(Ordering::Relaxed) => WIDE,
+        None if BUSY.2.load(Ordering::Relaxed) => wide(),
         None => 1,
     }
 }
 
 /// Threads while the title streams fast: they stand in the host's queue side
 /// by side, each for a millisecond or two a page in the world's first seconds.
-const WIDE: usize = 16;
+/// Two thirds of the logical processors, 4 to 16: the 16 this was tuned
+/// with on 24, 8 on a 6-core PC with 12.
+fn wide() -> usize {
+    wide_of(std::thread::available_parallelism().map_or(16, |n| n.get()))
+}
+
+fn wide_of(processors: usize) -> usize {
+    (processors * 2 / 3).clamp(4, 16)
+}
+
+#[cfg(test)]
+mod wide_tests {
+    #[test]
+    fn side_by_side_mappers_follow_the_machine() {
+        assert_eq!(super::wide_of(24), 16, "as tuned");
+        assert_eq!(super::wide_of(12), 8);
+        assert_eq!(super::wide_of(4), 4);
+    }
+}
 
 /// `VICTORY_MAP_THREADS` as a number; `None`: by how much there is to map.
 fn asked_threads() -> Option<usize> {
@@ -1749,7 +1767,7 @@ mod pool {
         static STARTED: std::sync::Once = std::sync::Once::new();
         let pool = POOL.get_or_init(|| Pool { batches: Mutex::default(), more: Condvar::new() });
         STARTED.call_once(|| {
-            let started = (1..super::asked_threads().unwrap_or(super::WIDE).max(side_by_side()))
+            let started = (1..super::asked_threads().unwrap_or_else(super::wide).max(side_by_side()))
                 .filter(|i| std::thread::Builder::new().name(format!("mapping {i}")).spawn(|| serve(pool)).is_ok())
                 .count();
             tracing::info!(started, "threads that map pages side by side (VICTORY_MAP_THREADS=1: none)");

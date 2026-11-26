@@ -620,7 +620,10 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = worker_count(
+            std::env::var("VICTORY_DSTORAGE_WORKERS").ok().as_deref(),
+            std::thread::available_parallelism().map_or(4, |n| n.get()),
+        );
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -632,6 +635,33 @@ fn scheduler() -> Option<&'static Scheduler> {
         tracing::info!(workers = started, "dstorage: workers");
     });
     Some(scheduler)
+}
+
+/// Request workers (ported from perf/main c0f26704b):
+/// `VICTORY_DSTORAGE_WORKERS=<n>` (1 to 64), else one per logical processor (`processors`, 12 on a 6-core PC with SMT). The
+/// title's own threads, the recording and copy work and the driver's
+/// shader compiler threads share those processors; the switch lets a run
+/// try fewer workers without a rebuild.
+fn worker_count(asked: Option<&str>, processors: usize) -> usize {
+    asked
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(processors)
+        .clamp(1, 64)
+}
+
+#[cfg(test)]
+mod worker_tests {
+    #[test]
+    fn workers_follow_the_switch_or_the_processors() {
+        use super::worker_count;
+        assert_eq!(worker_count(None, 12), 12);
+        assert_eq!(worker_count(Some("6"), 12), 6);
+        assert_eq!(worker_count(Some(" 4 "), 12), 4);
+        assert_eq!(worker_count(Some("0"), 12), 12);
+        assert_eq!(worker_count(Some("many"), 12), 12);
+        assert_eq!(worker_count(Some("1000"), 12), 64);
+    }
 }
 
 impl Scheduler {

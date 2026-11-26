@@ -93,6 +93,31 @@ PATTERNS = {
         r"that thread waited (?P<relay_wait_card_ms>[\d.]+) ms for the card with nothing to land and "
         r"(?P<relay_fetch_ms>[\d.]+) ms for fetches"
     ),
+    # The fast line's lines (avatarmanz/VIctory-7900XTX): the relay's whole landing time, the landing's
+    # parts, the thread that prepares submissions, the card's own stamps and the list translators.
+    "relay_landing": re.compile(r"and was (?P<relay_landing_ms>[\d.]+) ms landing in all"),
+    "landing": re.compile(
+        r"^landing per frame \(VICTORY_LAND=\d+, (?P<land_threads>\d+) threads\): which pieces to fetch "
+        r"(?P<land_find_ms>[\d.]+) ms.*?merging what was fetched (?P<land_merge_fetched_ms>[\d.]+) ms.*?"
+        r"merging the others (?P<land_merge_others_ms>[\d.]+) ms"
+    ),
+    "landed": re.compile(
+        r"^landed per frame: (?P<land_pieces>\d+) pieces, (?P<land_pieces_new>\d+) with a new byte; of their "
+        r"\d+ pages of 4 KiB \d+ with a new byte \((?P<land_new_mb>[\d.]+) MB\)"
+    ),
+    "prepare_thread": re.compile(
+        r"^submissions prepared by a thread of ours, per frame \(VICTORY_ASYNC_SUBMIT\): (?P<prep_submissions>[\d.]+) "
+        r"in [\d.]+ presents.*?that thread worked (?P<prep_thread_ms>[\d.]+) ms; threads of the title waited "
+        r"(?P<prep_wait_room_ms>[\d.]+) ms for room in the line, (?P<prep_wait_present_ms>[\d.]+) ms at presents"
+    ),
+    "card_stamps": re.compile(
+        r"^the card's own stamps per frame: (?P<card_submissions>[\d.]+) submissions, working "
+        r"(?P<card_working_ms>[\d.]+) ms, idle between them (?P<card_idle_between_ms>[\d.]+) ms"
+    ),
+    "thin": re.compile(
+        r"^list calls translated by threads of ours per frame \(VICTORY_THIN\): (?P<thin_calls>\d+) in "
+        r"(?P<thin_ms>[\d.]+) ms"
+    ),
     "title_pages": re.compile(
         r"^title physical pages: (?P<title_pages_mb>\d+) MB allocated, (?P<title_pages_committed_mb>\d+) MB of "
         r"them committed .*?, (?P<title_pages_freed_mb>\d+) MB of those freed by the title and still held; "
@@ -121,7 +146,7 @@ PATTERNS = {
 # Which message prefix (after the module path) each pattern is searched in.
 ANYWHERE = ("frame_tail", "frame_textures", "memory_host_textures", "video", "account",
             "recording_guards", "own_alloc", "relay", "card_clock", "map_title_heaps", "map_title_views",
-            "map_title_pool", "lists_never_reset", "snapshots", "driver_background", "console_traps")
+            "map_title_pool", "lists_never_reset", "snapshots", "driver_background", "console_traps", "relay_landing")
 
 
 def clean(line: str) -> str:
@@ -236,6 +261,14 @@ HEADLINE = [
     ("cpu_kernel_ms", "CPU kernel ms per frame, all threads"),
     ("driver_bg_ms", "driver background threads CPU ms per frame"),
     ("list_calls_ms", "list calls ms per frame, all threads"),
+    ("thin_ms", "list calls translated by our threads, ms per frame"),
+    ("prep_thread_ms", "preparing thread's work, ms per frame"),
+    ("prep_wait_room_ms", "  title waited for room in its line, ms"),
+    ("prep_wait_present_ms", "  title waited at presents, ms"),
+    ("card_working_ms", "card working (its own stamps), ms per frame"),
+    ("card_idle_between_ms", "card idle between submissions, ms per frame"),
+    ("relay_landing_ms", "landing in all (relay thread), ms per frame"),
+    ("land_new_mb", "  landed pages with a new byte, MB per frame"),
     ("list_call_us", "microseconds per list call"),
     ("console_traps", "console instruction traps per frame"),
     ("watches_ms", "write-watch ms per frame"),

@@ -481,6 +481,16 @@ fn drained() {
         );
     }
     super::library::save(false);
+    // A title run (it started pipelines early): the driver re-optimises
+    // what was just made or loaded on its background threads; ask it to
+    // commit that now and log when it is over (once per run; perf/main
+    // cf83fc5a5).
+    #[cfg(windows)]
+    if EARLY.load(Ordering::Relaxed) > 0
+        && let Some(host) = crate::host::host()
+    {
+        crate::background::commit_in_title(host.device.clone());
+    }
 }
 
 #[cfg(test)]

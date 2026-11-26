@@ -29,6 +29,8 @@ pub mod net;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
+#[cfg(windows)]
+pub mod threads;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;
@@ -72,5 +74,7 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    #[cfg(windows)]
+    all.push(threads::module());
     all
 }

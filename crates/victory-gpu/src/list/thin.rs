@@ -320,8 +320,36 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+/// Threads that translate lists (`VICTORY_THIN_THREADS`, 1 to 32): by
+/// default a third of the logical processors, 2 to 8. That is the eight
+/// this was tuned with on 24 (an i9-12900K); a 6-core PC with 12 gets 4,
+/// beside the title's five recording threads and its submitting thread.
+fn thin_threads(asked: Option<&str>, processors: usize) -> usize {
+    match asked.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(n) => n.clamp(1, 32),
+        None => (processors / 3).clamp(2, 8),
+    }
+}
+
+#[cfg(test)]
+mod thread_count_tests {
+    #[test]
+    fn translators_follow_the_machine_or_the_switch() {
+        use super::thin_threads;
+        assert_eq!(thin_threads(None, 24), 8, "as tuned");
+        assert_eq!(thin_threads(None, 32), 8);
+        assert_eq!(thin_threads(None, 12), 4);
+        assert_eq!(thin_threads(None, 4), 2);
+        assert_eq!(thin_threads(Some("6"), 12), 6);
+        assert_eq!(thin_threads(Some("99"), 12), 32);
+    }
+}
+
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let threads = thin_threads(
+        std::env::var("VICTORY_THIN_THREADS").ok().as_deref(),
+        std::thread::available_parallelism().map_or(8, |n| n.get()),
+    );
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");

@@ -113,6 +113,68 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// `VICTORY_ENTER_ON_FILE`: whether Enter (or a pad's A) is to be held
+    /// now ([`EnterOnFile`]). In every build: the harness presses through
+    /// the start screen with it.
+    fn auto_enter(&mut self) -> bool {
+        false
+    }
+}
+
+/// The automated start's key press (`VICTORY_ENTER_ON_FILE=<path>`): while
+/// the file exists, Enter (or A on a connected pad) is held for 200 ms
+/// once; the file taken away and put back asks for another press (a start
+/// screen that was not listening yet missed the first). The file is looked
+/// at every 100 ms at most. Ported from our earlier line (perf/main
+/// 1a0c0e905, 07479b1e3).
+#[derive(Default)]
+struct EnterOnFile {
+    check: Option<Instant>,
+    started: Option<Instant>,
+}
+
+impl EnterOnFile {
+    const HELD: Duration = Duration::from_millis(200);
+    const LOOK: Duration = Duration::from_millis(100);
+
+    /// Whether the key is down at `now`; `there` says whether the file is.
+    fn step(&mut self, now: Instant, there: impl FnOnce() -> bool) -> bool {
+        if let Some(started) = self.started {
+            if now.duration_since(started) < Self::HELD {
+                return true;
+            }
+            if self.check.is_none_or(|next| now >= next) {
+                self.check = Some(now + Self::LOOK);
+                if !there() {
+                    self.started = None;
+                }
+            }
+            return false;
+        }
+        if self.check.is_some_and(|next| now < next) {
+            return false;
+        }
+        self.check = Some(now + Self::LOOK);
+        if !there() {
+            return false;
+        }
+        self.started = Some(now);
+        true
+    }
+}
+
+/// The press of [`EnterOnFile`] put into what the host reads: A on the
+/// first connected pad, else the Enter key.
+fn press_enter(pads: &mut [Option<PadState>], keys: &mut Vec<KeyState>) {
+    if let Some(pad) = pads.iter_mut().flatten().next() {
+        pad.buttons |= A;
+    } else if !keys.iter().any(|k| k.virtual_key == 0x0D) {
+        keys.push(KeyState {
+            virtual_key: 0x0D,
+            scan_code: 0x1C,
+            ..Default::default()
+        });
+    }
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
@@ -432,8 +494,12 @@ impl Hub {
     fn poll(&self) {
         let (pads, keys) = {
             let mut source = lock(&self.source);
-            let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let mut keys = source.keys();
+            if source.auto_enter() {
+                press_enter(&mut pads, &mut keys);
+            }
+            (pads, keys)
         };
         let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
         self.deliver(events);
@@ -1177,6 +1243,7 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        enter: super::EnterOnFile,
     }
 
     impl Source for Host {
@@ -1233,6 +1300,20 @@ mod host {
                     ..Default::default()
                 })
                 .collect()
+        }
+
+        fn auto_enter(&mut self) -> bool {
+            static SIGNAL: LazyLock<Option<std::path::PathBuf>> =
+                LazyLock::new(|| std::env::var_os("VICTORY_ENTER_ON_FILE").map(Into::into));
+            let Some(path) = SIGNAL.as_ref() else {
+                return false;
+            };
+            let was = self.enter.started;
+            let down = self.enter.step(Instant::now(), || path.is_file());
+            if down && was.is_none() {
+                tracing::info!(path = %path.display(), "pressing Enter/A for automated startup");
+            }
+            down
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -1317,6 +1398,44 @@ mod host {
             ),
             (1.0, -1.0, 1.0, 0.0)
         );
+    }
+}
+
+#[cfg(test)]
+mod enter_tests {
+    use super::*;
+
+    /// Held 200 ms once while the file is there; again only after it went
+    /// away and came back; the file looked at every 100 ms at most.
+    #[test]
+    fn the_file_presses_once_and_again_after_it_comes_back() {
+        let t = Instant::now();
+        let ms = |n: u64| t + Duration::from_millis(n);
+        let mut e = EnterOnFile::default();
+        assert!(!e.step(ms(0), || false));
+        // Looked at again only after 100 ms.
+        assert!(!e.step(ms(50), || panic!("looked at too soon")));
+        assert!(e.step(ms(100), || true));
+        assert!(e.step(ms(250), || panic!("held without looking")));
+        assert!(!e.step(ms(300), || true), "released after 200 ms");
+        assert!(!e.step(ms(450), || true), "not again while the file stays");
+        assert!(!e.step(ms(600), || false), "the file went away");
+        assert!(e.step(ms(700), || true), "pressed again once it is back");
+    }
+
+    #[test]
+    fn the_press_is_a_on_a_pad_or_else_enter() {
+        let mut pads: [Option<PadState>; PADS] = [None; PADS];
+        pads[1] = Some(PadState::default());
+        let mut keys = Vec::new();
+        press_enter(&mut pads, &mut keys);
+        assert_eq!(pads[1].unwrap().buttons, A);
+        assert!(keys.is_empty());
+        let mut pads: [Option<PadState>; PADS] = [None; PADS];
+        press_enter(&mut pads, &mut keys);
+        press_enter(&mut pads, &mut keys);
+        assert_eq!(keys.len(), 1, "Enter once");
+        assert_eq!((keys[0].virtual_key, keys[0].scan_code), (0x0D, 0x1C));
     }
 }
 
