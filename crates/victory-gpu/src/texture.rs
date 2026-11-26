@@ -1221,6 +1221,23 @@ fn trim(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    // Pages the table shows without a view of them (`crate::tiletable`) were
+    // read where the table reads them: those addresses leave the working set.
+    if crate::tiletable::touches(at, len) {
+        // (Only named to the host, never read: nothing need hold them, and
+        // the reader that calls this may hold them already.)
+        let mut pieces: Vec<(usize, usize)> = Vec::new();
+        crate::tiletable::for_pieces(at, len, |offset, n, bytes| pieces.push((bytes.map_or(at + offset, |b| b as usize), n)));
+        for (from, n) in pieces {
+            trim_range(from, n);
+        }
+        return;
+    }
+    trim_range(at, len);
+}
+
+/// [`trim`] of one range of addresses.
+fn trim_range(at: usize, len: usize) {
     if trim_later() {
         let mut waiting = TRIMS.lock().unwrap_or_else(|e| e.into_inner());
         if waiting.len() < TRIMS_MOST {
@@ -1591,6 +1608,31 @@ impl Staging {
                 size
             });
         }
+        // Pages the table shows without a view of them (`crate::tiletable`):
+        // read where the table reads them, in place if they follow each
+        // other there, else through this thread's buffer.
+        if crate::tiletable::touches(start, size) {
+            let mut taken = |tiled: &[u8]| {
+                let hash = digest(tiled);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+                if last.hash == Some(hash) {
+                    return;
+                }
+                last.hash = Some(hash);
+                found_blind(last);
+                self.detile(tiled);
+                self.keep_whole(tiled);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+            };
+            match crate::tiletable::straight(start, size) {
+                // SAFETY: `size` bytes of a view that stays while `_held` does.
+                Some((_held, from)) => taken(unsafe { std::slice::from_raw_parts(from, size) }),
+                None => with_title(self.memory, size, taken),
+            }
+            return size;
+        }
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
@@ -1906,6 +1948,22 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
+    // Pages the table shows without a view of them (`crate::tiletable`) are
+    // there: the host would say they are not.
+    if crate::tiletable::touches(at as usize, len) {
+        let mut all = true;
+        crate::tiletable::for_pieces(at as usize, len, |offset, n, bytes| {
+            if all && bytes.is_none() {
+                all = committed_views(at.wrapping_add(offset), n);
+            }
+        });
+        return all;
+    }
+    committed_views(at, len)
+}
+
+/// [`committed`], by what the host says.
+fn committed_views(at: *const u8, len: usize) -> bool {
     if by_query() {
         return committed_by_query(at, len);
     }
