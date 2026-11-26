@@ -81,6 +81,7 @@ impl Pending {
 
     fn make(&self) {
         self.make_with(|| {
+            let _building = crate::timeline::span("pipeline: build a host pipeline");
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
@@ -278,6 +279,7 @@ fn wait_with(
     if left.is_zero() {
         return None;
     }
+    let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -291,6 +293,7 @@ fn wait_with(
     drop(held);
     let elapsed = started.elapsed();
     let waited = elapsed.min(left);
+    waiting.end();
     let charge = if p.made.get().is_none() && elapsed >= left {
         left
     } else {
