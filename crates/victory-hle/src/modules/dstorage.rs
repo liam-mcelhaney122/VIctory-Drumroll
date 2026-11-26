@@ -1703,6 +1703,9 @@ fn into_destination(
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        // After the GPU's page mappings put aside over the destination
+        // (`victory_gpu::maps`; pool pages are written by page, below).
+        victory_gpu::maps::clear(request.destination as usize, len);
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
