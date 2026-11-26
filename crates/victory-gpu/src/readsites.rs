@@ -371,9 +371,16 @@ fn begin(named: &Named) -> &'static Sites {
         );
     }
     let asked = ranges.len();
+    // What the Map calls and the views are told of: what was named, and of
+    // the copies shaders wrote those of 64 KiB and more (the ones that could
+    // be kept on the card alone).
+    let mut told: Vec<(usize, usize)> = ranges.clone();
     if named.written {
         let written = crate::shadow::written_spans();
         with_pages_of(&mut ranges, &written);
+        told.extend(written.iter().filter(|w| w.1 >= 64 << 10).map(|&(a, n)| (a as usize, (a + n) as usize)));
+        told.sort_unstable();
+        told.dedup();
         let said: Vec<String> = written.iter().map(|&(a, n)| format!("{a:#x}+{n:#x}")).collect();
         tracing::info!(
             copies = written.len(),
@@ -383,7 +390,7 @@ fn begin(named: &Named) -> &'static Sites {
             said.join(" ")
         );
     }
-    for &(a, b) in ranges.iter().take(asked) {
+    for &(a, b) in &told {
         tracing::info!("read sites (VICTORY_READ_SITES), the title's Map calls since the start for {a:#x}+{:#x}: {}", b - a, maps_said(a, b));
         // How far the guards reach: a page shown at more addresses than
         // `shown_elsewhere` tells is guarded at the named one only.
@@ -1135,7 +1142,9 @@ fn end(sites: &Sites) {
     );
     // What each instruction touched, and its first faults in full.
     let all_where = std::mem::take(&mut *WHERE.lock().unwrap_or_else(|e| e.into_inner()));
-    for ((at, kind), _) in all.iter().take(48) {
+    // (All of them, and every run of pages: what is read out of the log
+    // to tell which copy each touch was in.)
+    for ((at, kind), _) in all.iter().take(2048) {
         let Some((came, threads, pages)) = all_where.get(&(*at, *kind)) else {
             continue;
         };
@@ -1146,7 +1155,7 @@ fn end(sites: &Sites) {
             ["read", "wrote", "executed"][*kind as usize],
             pages.len(),
             threads.join(", "),
-            runs_said(sites, pages, 24)
+            runs_said(sites, pages, usize::MAX)
         );
     }
     for detail in details_said(sites) {
