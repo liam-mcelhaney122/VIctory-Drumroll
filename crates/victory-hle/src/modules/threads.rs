@@ -110,6 +110,12 @@ pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i3
 /// timeline of 2026-11-26 (opening cutscene, steady stretch, 61.6 ms a frame)
 /// those calls took 0.17 to 0.50 ms each and 7.7 ms a frame of the chain a
 /// present came out of.
+///
+/// Measured the same day and left off: no gain. The thread's calls
+/// (title+0x4fb0c27) are a spin on the title's own job workers, not yields
+/// between work: with the switch it asked about three times as often (244
+/// host yields a frame against 92) and stood 31.8 ms a frame in them against
+/// 12.8, and frame times were the same within run-to-run noise.
 fn quick_yield() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TITLE_YIELD").is_some_and(|v| v == "quick"))
