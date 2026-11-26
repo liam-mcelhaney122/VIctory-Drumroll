@@ -492,6 +492,12 @@ pub(crate) struct State {
     /// The tables of the title's own slots this list has read
     /// ([`own_tables_once`]).
     own_tables: OwnTables,
+    /// The dynamic slots of tables made in one go
+    /// (`crate::descriptor::host::table_batch`): title heap, first, count;
+    /// made to read nothing when they are given back.
+    batched: Vec<(usize, u32, u32)>,
+    /// What the views in those slots show, held for the list until then.
+    held: Vec<ID3D12Resource>,
 }
 
 impl Drop for State {
@@ -520,6 +526,14 @@ impl State {
         for (heap, first, count) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, count);
         }
+        // Tables made in one go: their slots read nothing from here on, and
+        // only then is what they showed let go.
+        for (heap, first, count) in self.batched.drain(..) {
+            crate::descriptor::release_dynamic_nulled(heap, first, count);
+        }
+        for held in self.held.drain(..) {
+            crate::host::retire_resource(held);
+        }
         // The title's own slots it had for itself: another list's to take.
         if !self.in_place.is_empty() {
             let list = claimer(self.recording);
@@ -540,7 +554,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
-        if self.tables_gone && self.dynamic.is_empty() && self.in_place.is_empty() {
+        if self.tables_gone && self.dynamic.is_empty() && self.in_place.is_empty() && self.batched.is_empty() {
             return;
         }
         if self.tables_gone {
@@ -3680,6 +3694,8 @@ impl State {
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        use crate::tablecosts::Part;
+        let mut clock = crate::tablecosts::Clock::start();
         let census = crate::tablecensus::on().then(std::time::Instant::now);
         let (mut census_making, mut census_plain) = (0u64, 0u64);
         let mut fresh = [0u64; 4];
@@ -3759,6 +3775,7 @@ impl State {
         for &(_, key, depth) in noted.iter() {
             self.own_tables.note(key, list.epoch(), reader, depth);
         }
+        clock.lap(Part::Own);
         let mut made = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
@@ -3814,6 +3831,7 @@ impl State {
             };
             table_count(TableCount::Asked, 1);
             let mut known = self.fresh_tables.get(&key).map(|known| known.first);
+            clock.lap(Part::Key);
             if known.is_some() {
                 table_count(TableCount::Again, 1);
                 if census.is_some() {
@@ -3838,6 +3856,7 @@ impl State {
                     }
                     Err(why) => table_count(why, 1),
                 }
+                clock.lap(Part::InPlace);
             }
             if let Some(first) = known {
                 // This reader had it brought up to date, and nothing in the
@@ -3852,6 +3871,7 @@ impl State {
                         TESTED_DEPTH.set((reader.3, true));
                     }
                     made.push((slot, first * 32));
+                    clock.lap(Part::Again);
                     continue;
                 }
                 let depth_before = TESTED_DEPTH.get();
@@ -3902,9 +3922,26 @@ impl State {
                     }
                 }
                 made.push((slot, first * 32));
+                clock.lap(Part::Again);
                 continue;
             }
-            let Some(first) = self.reserve_dynamic(heap, host, n) else {
+            // In one go (`table_batch`): its slots are held by the list
+            // and given back another way.
+            let list_views = crate::descriptor::host::list_views();
+            let batch = list_views
+                && n as usize <= crate::descriptor::host::BATCH_SLOTS
+                && crate::descriptor::host::table_batch()
+                && host.batches();
+            let taken = if batch {
+                let first = host.dynamic(n);
+                if let Some(first) = first {
+                    self.batched.push((std::ptr::from_ref(heap) as usize, first, n));
+                }
+                first
+            } else {
+                self.reserve_dynamic(heap, host, n)
+            };
+            let Some(first) = taken else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
@@ -3923,22 +3960,64 @@ impl State {
                     host.slot_tabled(title + k);
                 }
             }
-            let list_views = crate::descriptor::host::list_views();
             if self.recording == 0 {
                 self.recording = next_recording();
             }
             let recording = self.recording;
             let (mut constants, mut listed_slots) = (false, 0u64);
+            clock.lap(Part::Reserve);
+            use crate::descriptor::host::Filled;
+            let mut batched_room;
+            let batched: &[Option<Filled>] = if batch {
+                batched_room = [None; crate::descriptor::host::BATCH_SLOTS];
+                let mut records = [[0u32; 3]; crate::descriptor::host::BATCH_SLOTS];
+                for (k, record) in records.iter_mut().enumerate().take(n as usize) {
+                    // SAFETY: a descriptor slot in title memory.
+                    *record = unsafe { ((table + k as u64 * 32) as *const [u32; 3]).read_unaligned() };
+                }
+                // A constant buffer's copy, as below: upload memory of the
+                // list's, filled when it is submitted. (Constant buffers given
+                // to the card another way are made slot by slot.)
+                let heap_at = std::ptr::from_ref(heap) as usize;
+                let mut copy = |k: u32, address: u64, size: u32| {
+                    let (buffer, gpu, to) = list.scratch_held(u64::from(size))?;
+                    list.defer_constants(to, address as *const u8, size as usize, (heap_at, first + k));
+                    Some((buffer, gpu))
+                };
+                let plain = !crate::port_cbv::on() && !card_constants();
+                let copies: Option<&mut dyn FnMut(u32, u64, u32) -> Option<(ID3D12Resource, u64)>> = if plain { Some(&mut copy) } else { None };
+                host.make_listed_all(recording, first, &records[..n as usize], &mut batched_room[..n as usize], &mut self.held, copies);
+                table_count(TableCount::Batched, 1);
+                clock.skip();
+                &batched_room
+            } else {
+                &[]
+            };
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
-                if list_views
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
-                {
+                let words = if list_views { crate::descriptor::record_at(table + u64::from(k) * 32) } else { None };
+                // (In one go: made already, or left for the code below.)
+                let listed = match batched.get(k as usize) {
+                    Some(Some(Filled::Listed(listed))) => Some(*listed),
+                    Some(Some(Filled::Constant)) => {
+                        constants = true;
+                        continue;
+                    }
+                    Some(Some(Filled::Null)) => {
+                        if group.entry(k).is_some() {
+                            once!(slot, "a table entry without a view");
+                        }
+                        continue;
+                    }
+                    Some(None) => None,
+                    None => words.and_then(|words| host.make_listed(recording, words, index)),
+                };
+                if let (Some(words), Some(mut listed)) = (words, listed) {
+                    clock.skip();
                     listed_slots += 1;
                     let kind = group
                         .entry(k)
@@ -3961,6 +4040,7 @@ impl State {
                             }
                         }
                     }
+                    clock.lap(Part::Readable);
                     if let Some(title) = title_first
                         && listed.texture
                         && listed.tabled != Some((title + k, kind.is_some()))
@@ -3974,8 +4054,10 @@ impl State {
                     if was != (listed.ready, listed.tabled) {
                         crate::descriptor::host::note_listed(recording, words, listed);
                     }
+                    clock.lap(Part::Title);
                     continue;
                 }
+                clock.skip();
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
@@ -4012,6 +4094,8 @@ impl State {
                             list.defer_constants(to, address as *const u8, size as usize, slot);
                             host.constant_at(index, &buffer, gpu, size);
                         }
+                        clock.lap(Part::Constant);
+                        continue;
                     }
                     Some(view) => {
                         host.make_at(index, &view);
@@ -4038,7 +4122,9 @@ impl State {
                     None => {
                         // (Read as raw bytes by a shader of renderer port 5
                         // without twins: a null raw view.)
-                        if used.is_some_and(|u| u.kind == ResourceType::Cbv) {
+                        if batch && !crate::port_cbv::in_slot() {
+                            host.null_copied(index);
+                        } else if used.is_some_and(|u| u.kind == ResourceType::Cbv) {
                             host.null_constant(index);
                         } else {
                             host.make_null(index);
@@ -4048,6 +4134,12 @@ impl State {
                         }
                     }
                 }
+                clock.lap(Part::Other);
+            }
+            if crate::tablecosts::places()
+                && let Some(index) = heap.index(table)
+            {
+                crate::tablecosts::table_at(index, heap.slots(), host.count());
             }
             table_count(TableCount::Made, 1);
             table_count(TableCount::Constants, u64::from(constants));
@@ -4837,9 +4929,11 @@ enum TableCount {
     /// and those of them left as they were.
     OwnAsked,
     OwnAgain,
+    /// Tables made in one go (`crate::descriptor::host::table_batch`).
+    Batched,
 }
 
-const TABLE_COUNTS: usize = 15;
+const TABLE_COUNTS: usize = 16;
 
 /// [`TableCount`] since the last frame line, added from each thread's own
 /// every 4,096 tables (as `shadow::quick_count`).
@@ -4897,18 +4991,23 @@ pub(crate) fn table_line(frames: f64) {
         );
     }
     {
-        use crate::descriptor::host::{FRAME_VIEWS, KEPT_SAME, frame_views, keep_same};
+        use crate::descriptor::host::{FRAME_VIEWS, KEPT_SAME, frame_views, keep_same, table_batch};
         let [made, kept] = FRAME_VIEWS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
         let same = KEPT_SAME.swap(0, Ordering::Relaxed) as f64 / frames;
-        if frame_views() || keep_same() || kept + same > 0.0 {
+        let batched = at(TableCount::Batched);
+        if frame_views() || keep_same() || table_batch() || kept + same + batched > 0.0 {
             tracing::info!(
                 "views of lists' tables per frame: {made:.0} made, {kept:.0} kept from an earlier list of the frame (VICTORY_FRAME_VIEWS=1: now {}); \
-                 {same:.0} slots already held their view's resource (VICTORY_KEEP_SAME=1: now {})",
+                 {same:.0} slots already held their view's resource (VICTORY_KEEP_SAME=1: now {}); {batched:.0} tables made in one go \
+                 (VICTORY_TABLE_BATCH=1: now {})",
                 if frame_views() { "on" } else { "off" },
                 if keep_same() { "on" } else { "off" },
+                if table_batch() { "on" } else { "off" },
             );
         }
     }
+    crate::tablecosts::line(frames);
+    crate::tablecosts::places_line(frames);
     if at(TableCount::OwnAsked) > 0.0 {
         tracing::info!(
             "tables of the title's own slots per frame (VICTORY_OWN_TABLES_ONCE=1): {:.0} read by draws, {:.0} of them left as they \
@@ -5566,6 +5665,139 @@ mod in_place_tests {
             assert_eq!(state.own_table(group, table), Some((written, true)));
             // A table that reaches past the heap has no key.
             assert_eq!(state.own_table(group, heap.start + 3 * 32), None);
+        });
+    }
+
+    /// A table made in one go (`VICTORY_TABLE_BATCH`) is, descriptor for
+    /// descriptor, the table made slot by slot: views a draw reads and views
+    /// it does not, the same view twice, a slot with nothing, constant
+    /// buffers. What that table's slots each hold, this one's list holds
+    /// once; and its slots read nothing when the list has given them back.
+    #[test]
+    fn a_table_made_in_one_go_is_the_table_made_slot_by_slot() {
+        use crate::descriptor::host::BATCH_HERE;
+        use victory_shader::resource::RootIndexedView;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        crate::descriptor::with_test_view_heap_of(64, |heap| {
+            let Some(views) = heap.host() else {
+                return;
+            };
+            if !views.batches() {
+                return; // a heap with raw twins is made slot by slot
+            }
+            let memory = vec![0u64; 1 << 15];
+            let start = (memory.as_ptr() as u64).next_multiple_of(4096);
+            let len = 128u64 << 10;
+            crate::shadow::register(start as usize, start, len);
+            struct Tidy(u64);
+            impl Drop for Tidy {
+                fn drop(&mut self) {
+                    crate::shadow::unregister(self.0 as usize, self.0);
+                    BATCH_HERE.set(None);
+                }
+            }
+            let _tidy = Tidy(start);
+            // The title's table, at its slot 8: a constant buffer, two views,
+            // nothing, a view and a constant buffer the shader does not name,
+            // and the first view again.
+            let table = heap.start + 8 * 32;
+            let buffer = |k: u64, first: u32| {
+                let resource: [u32; 14] = [1, 0, 0, 0, len as u32, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+                let mut desc = [0u32; 16];
+                desc[..10].copy_from_slice(&[39, 1, 5768, 0, first, 0, 64, 0, 1, 0]);
+                (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
+                crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, table + k * 32);
+            };
+            let constant = |k: u64, at: u64| {
+                let address = start + at;
+                crate::descriptor::create_cbv(std::ptr::null(), &[address as u32, (address >> 32) as u32, 480, 0], table + k * 32);
+            };
+            constant(0, 0x4010);
+            buffer(1, 4);
+            buffer(2, 8);
+            buffer(4, 12);
+            constant(5, 0x5000);
+            buffer(6, 4);
+            const SLOTS: u32 = 7;
+            let entry = |kind: ResourceType, dwords: u32| UsedResource {
+                kind,
+                root: RootType::Table,
+                table_offset_dwords: dwords,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot: 2,
+            };
+            let named = [entry(ResourceType::Cbv, 0), entry(ResourceType::Srv, 8), entry(ResourceType::Srv, 16), entry(ResourceType::Srv, 48)];
+            let plan = TablePlan::new(&named, &[] as &[RootIndexedView]);
+            // The table made by a list of its own: where its upload memory
+            // begins (a constant buffer's view names its place there), the
+            // state that holds the slots, their first, their descriptors and
+            // what each holds of its own.
+            let make = |in_one_go: bool| {
+                BATCH_HERE.set(Some(in_one_go));
+                let list = host.new_list().ok()?;
+                let (_, upload, _) = list.scratch_held(256)?;
+                let mut state = State::default();
+                state.set_heaps(&[std::ptr::from_ref(heap).cast()]);
+                state.set_table(false, 2, table);
+                let made = state.tables(&list, &plan, false);
+                assert_eq!(made.len(), 1);
+                let first = made[0].1 / 32;
+                assert!(first >= views.count(), "in dynamic slots");
+                let bytes: Vec<_> = (0..SLOTS).map(|k| views.slot_bytes(first + k)).collect();
+                let holds: Vec<_> = (0..SLOTS).map(|k| views.slot_holds(first + k)).collect();
+                Some((list, state, first, upload, bytes, holds))
+            };
+            let Some((list, state, _, upload, slot_by_slot, holds)) = make(false) else {
+                return;
+            };
+            assert!(state.held.is_empty() && state.batched.is_empty());
+            // (Its upload memory goes back, for the next list to take.)
+            drop(state);
+            drop(list);
+            let Some((_list, state, first, upload_again, in_one_go, own)) = make(true) else {
+                return;
+            };
+            let Some(null) = slot_by_slot[3] else {
+                return; // descriptors cannot be read here
+            };
+            assert_eq!(state.batched.len(), 1);
+            for k in [1, 2, 3, 4, 6] {
+                assert_eq!(in_one_go[k], slot_by_slot[k], "slot {k}");
+            }
+            // The views are views, the same view is the same descriptor, and
+            // the slot with nothing reads nothing either way.
+            assert_eq!(in_one_go[1], in_one_go[6]);
+            assert!(in_one_go[1] != Some(null) && in_one_go[1] != in_one_go[2] && in_one_go[4] != Some(null));
+            // The constant buffers: made as before, slot by slot. Their
+            // descriptors name the list's upload memory, so they are the same
+            // bytes where the second list was given the first one's.
+            assert!(in_one_go[0] != Some(null) && in_one_go[5] != Some(null) && in_one_go[0] != in_one_go[5]);
+            if upload == upload_again {
+                assert_eq!((in_one_go[0], in_one_go[5]), (slot_by_slot[0], slot_by_slot[5]));
+            } else {
+                eprintln!("the second list has other upload memory: the constant buffers' descriptors are not compared");
+            }
+            // What each view's slot held of its own, the list holds once.
+            let held: Vec<usize> = state.held.iter().map(|r| r.as_raw() as usize).collect();
+            assert_eq!(held.len(), 4, "one hold a view, one for the upload memory");
+            for k in [1, 2, 4, 6] {
+                assert!(holds[k].is_some_and(|h| held.contains(&h)), "slot {k}");
+            }
+            assert!(holds[0].is_some() && holds[5].is_some() && holds[3].is_none());
+            assert_eq!(held.iter().filter(|h| Some(**h) == holds[1]).count(), 3);
+            for (k, own) in own.iter().enumerate() {
+                assert_eq!(*own, None, "slot {k}");
+            }
+            // Given back: every slot of the table reads nothing.
+            drop(state);
+            for k in 0..SLOTS {
+                assert_eq!(views.slot_bytes(first + k), Some(null), "slot {k}");
+            }
         });
     }
 

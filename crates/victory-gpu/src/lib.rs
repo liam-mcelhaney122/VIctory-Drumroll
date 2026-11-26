@@ -103,6 +103,8 @@ mod stamps;
 #[cfg(windows)]
 mod tablecensus;
 #[cfg(windows)]
+mod tablecosts;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 mod switch;

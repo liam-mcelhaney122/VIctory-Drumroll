@@ -103,6 +103,12 @@ impl Heap {
             .as_ref()
     }
 
+    /// The slots the title asked for.
+    #[cfg(windows)]
+    pub(crate) fn slots(&self) -> u32 {
+        self.desc.count
+    }
+
     /// The handle of descriptor `index` of this heap.
     #[cfg(windows)]
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
@@ -865,6 +871,19 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(first, n);
+    }
+}
+
+/// As [`release_dynamic`], of slots a table was made in in one go
+/// ([`host::HostHeap::make_listed_all`]): they read nothing from here on.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_nulled(heap: usize, first: u32, n: u32) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if heaps.iter().any(|&(_, _, h)| h == heap)
+        // SAFETY: registered heaps are live (removed when dropped).
+        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+    {
+        host.release_nulled(first, n);
     }
 }
 
@@ -1828,7 +1847,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(all(windows, test))]
-pub(crate) use tests::with_test_view_heap;
+pub(crate) use tests::{with_test_view_heap, with_test_view_heap_of};
 
 #[cfg(test)]
 mod tests {
@@ -1847,8 +1866,14 @@ mod tests {
 
     #[cfg(windows)]
     pub(crate) fn with_test_view_heap(run: impl FnOnce(&Heap)) {
+        with_test_view_heap_of(4, run);
+    }
+
+    /// A shader-visible view heap of the title's with `count` slots.
+    #[cfg(windows)]
+    pub(crate) fn with_test_view_heap_of(count: u32, run: impl FnOnce(&Heap)) {
         let mut this = std::ptr::null();
-        let desc = HeapDesc { kind: VIEWS_KIND, count: 4, flags: SHADER_VISIBLE, nodes: 0 };
+        let desc = HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 0 };
         let placement = Placement { address: 0, size: 0 };
         assert_eq!(create(desc, placement, &mut this), S_OK);
         struct TestHeap(This);
