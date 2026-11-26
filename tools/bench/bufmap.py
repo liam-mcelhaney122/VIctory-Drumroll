@@ -24,7 +24,7 @@ import sys
 BLOCK = 64 << 10
 
 
-def blocks(path: str, only: int | None, frames: int) -> int:
+def block_runs(path: str, only: int | None, frames: int) -> int:
     """The window's sums per block (`<file>.<n>.blocks.tsv`): runs of neighbouring blocks alike."""
     with open(path, encoding="utf-8") as fh:
         head = fh.readline().rstrip("\n").split("\t")
@@ -86,7 +86,7 @@ def main() -> int:
     ap.add_argument("--block", type=lambda v: int(v, 16), action="append", default=[], help="offset of a block to list frame by frame")
     a = ap.parse_args()
     if a.blocks:
-        return blocks(a.rows, a.buffer, a.frames)
+        return block_runs(a.rows, a.buffer, a.frames)
 
     with open(a.rows, encoding="utf-8") as fh:
         head = fh.readline().rstrip("\n").split("\t")
