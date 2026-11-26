@@ -482,6 +482,13 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
+    /// The title's own slots this list has for itself until it has run
+    /// ([`State::table_in_place`]): (title heap, slot) → the constant buffer
+    /// record the slot shows a copy of.
+    in_place: std::collections::HashMap<(usize, u32), u64, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// The views this list made readable for tables it reads in place
+    /// ([`readable_once`]).
+    ready_views: ReadyViews,
 }
 
 impl Drop for State {
@@ -510,6 +517,16 @@ impl State {
         for (heap, first, count) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, count);
         }
+        // The title's own slots it had for itself: another list's to take.
+        if !self.in_place.is_empty() {
+            let list = claimer(self.recording);
+            let mut slots: Vec<(usize, u32)> = self.in_place.drain().map(|(slot, _)| slot).collect();
+            slots.sort_unstable();
+            for of_heap in slots.chunk_by(|a, b| a.0 == b.0) {
+                let indices: Vec<u32> = of_heap.iter().map(|s| s.1).collect();
+                crate::descriptor::release_claims(of_heap[0].0, list, &indices);
+            }
+        }
     }
 
     /// The list's submission has run (submissions are waited for): the
@@ -520,7 +537,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
-        if self.tables_gone && self.dynamic.is_empty() {
+        if self.tables_gone && self.dynamic.is_empty() && self.in_place.is_empty() {
             return;
         }
         if self.tables_gone {
@@ -529,6 +546,7 @@ impl State {
         }
         self.release_dynamic_slots();
         self.fresh_tables.clear();
+        self.ready_views.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -3458,6 +3476,155 @@ impl State {
         }
     }
 
+    /// Readies the table of `n` slots at `table` (title slot `title` on) where
+    /// the title has it ([`tables_in_place`]): how many constant buffer views
+    /// were made for it, or why it must be made afresh after all (nothing the
+    /// draw depends on is changed then).
+    ///
+    /// - Every view the shader names (and those it picks by a constant) must
+    ///   be shown by the title's own slot: made now if it is not, as a table
+    ///   made afresh makes that slot too; a slot held back (a texture made a
+    ///   moment ago is shown when the lists sent before it have run) is not
+    ///   waited for. The slots the shader does not name are left as they
+    ///   are, as for a table without a constant buffer (`table_entry`).
+    /// - Every constant buffer the shader names gets its view in the title's
+    ///   own slot, of a copy of its bytes in the list's upload memory, filled
+    ///   when the list is submitted. The slot is this list's alone until it
+    ///   has run: another list that reads the same table meanwhile makes its
+    ///   own afresh, in dynamic slots.
+    #[allow(clippy::too_many_arguments)]
+    fn table_in_place(
+        &mut self,
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        group: &TableGroup,
+        selected: &[u32],
+        table: u64,
+        title: u32,
+        n: u32,
+    ) -> Result<u64, TableCount> {
+        // (Constant buffers given to the card another way go as before.)
+        if n > IN_PLACE_SLOTS || crate::port_cbv::on() || card_constants() {
+            return Err(TableCount::NotInPlace);
+        }
+        let heap_at = std::ptr::from_ref(heap) as usize;
+        let mut constants = [(0u32, 0u64, 0u64, 0u32); IN_PLACE_CONSTANTS];
+        let mut count = 0;
+        let named = group.by_descriptor.iter().map(|&(k, e)| (k, Some(group.entries[e].kind)));
+        let picked = selected.iter().filter(|&&k| group.entry(k).is_none()).map(|&k| (k, None));
+        for (k, kind) in named.chain(picked) {
+            if k >= n {
+                return Err(TableCount::NotInPlace);
+            }
+            let (handle, index) = (table + u64::from(k) * 32, title + k);
+            let Some(words) = crate::descriptor::record_at(handle) else {
+                // Nothing there: the title's slot reads nothing either.
+                if !host.shows_none(index) {
+                    host.mirror(index, handle, true);
+                }
+                continue;
+            };
+            let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+            if let Some((address, size)) = crate::descriptor::constant_record(words) {
+                if count == IN_PLACE_CONSTANTS {
+                    return Err(TableCount::NotInPlace);
+                }
+                constants[count] = (k, key, address, size);
+                count += 1;
+                continue;
+            }
+            if kind == Some(ResourceType::Cbv) {
+                // A view read as a constant buffer: as before.
+                return Err(TableCount::NotInPlace);
+            }
+            if host.shows_record(index, key) {
+                continue;
+            }
+            match crate::descriptor::view(handle) {
+                // (A constant buffer view kept as an entry of the views.)
+                Some(View::Constant(..)) => return Err(TableCount::NotInPlace),
+                Some(view) => {
+                    // Read by this draw: not the texture pass's to make.
+                    if crate::descriptor::host::is_texture_view(&view) {
+                        host.texture_slot_tabled(index, true);
+                    }
+                    host.mirror_after(list, index, handle);
+                    if !host.shows_record(index, key) {
+                        return Err(TableCount::Unshown);
+                    }
+                }
+                // A view of something the title let go of: null.
+                None => {
+                    host.mirror(index, handle, true);
+                    if !host.shows_none(index) {
+                        return Err(TableCount::Unshown);
+                    }
+                }
+            }
+        }
+        let constants = &constants[..count];
+        // The constant buffers' slots: all of them this list's, or none.
+        if self.recording == 0 {
+            self.recording = next_recording();
+        }
+        let me = claimer(self.recording);
+        let mut taken = [0u32; IN_PLACE_CONSTANTS];
+        let mut takes = 0;
+        let mut refused = None;
+        for &(k, key, ..) in constants {
+            let index = title + k;
+            match self.in_place.get(&(heap_at, index)) {
+                Some(&shown) if shown == key => {}
+                // The list read another record there: only a table of its
+                // own can show this one beside it.
+                Some(_) => refused = Some(TableCount::Claimed),
+                None if host.claim(index, me) => {
+                    taken[takes] = index;
+                    takes += 1;
+                }
+                None => refused = Some(TableCount::Claimed),
+            }
+            if refused.is_some() {
+                break;
+            }
+        }
+        // (And upload memory for each, before anything is made.)
+        let mut copies: [Option<(ID3D12Resource, u64, *mut u8)>; IN_PLACE_CONSTANTS] = [const { None }; IN_PLACE_CONSTANTS];
+        if refused.is_none() {
+            for (copy, &(k, _, _, size)) in copies.iter_mut().zip(constants) {
+                if taken[..takes].contains(&(title + k)) {
+                    *copy = list.scratch_held(u64::from(size));
+                    if copy.is_none() {
+                        refused = Some(TableCount::NotInPlace);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(why) = refused {
+            for &index in &taken[..takes] {
+                host.unclaim(index, me);
+            }
+            return Err(why);
+        }
+        let mut made = 0;
+        for (copy, &(k, key, address, size)) in copies.into_iter().zip(constants) {
+            let index = title + k;
+            // (One this list made before stays: its bytes are copied once.)
+            let Some((buffer, gpu, to)) = copy else { continue };
+            list.defer_constants(to, address as *const u8, size as usize, (heap_at, index));
+            host.constant_in_place(index, key, &View::Constant(address, size), &buffer, gpu, size);
+            self.in_place.insert((heap_at, index), key);
+            made += 1;
+        }
+        // They are a table's, whatever they hold (as of a table made afresh).
+        for k in 0..n {
+            host.slot_tabled(title + k);
+        }
+        Ok(made)
+    }
+
     /// The descriptors a shader reads through tables. Tables holding a
     /// constant buffer are made afresh for the draw in dynamic slots, with
     /// the constant data copied to upload memory when the list is
@@ -3557,16 +3724,38 @@ impl State {
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             table_count(TableCount::Asked, 1);
-            if let Some(known) = self.fresh_tables.get_mut(&key) {
+            let mut known = self.fresh_tables.get(&key).map(|known| known.first);
+            if known.is_some() {
                 table_count(TableCount::Again, 1);
                 if census.is_some() {
                     crate::tablecensus::again();
                 }
-                let first = known.first;
+            }
+            // Not the list's yet: where the title has it, if its own slots
+            // show its views and its constant buffers' slots are free
+            // ([`tables_in_place`]); the title's slots the draw reads through
+            // it are then marked as a table's below, as its views are read.
+            let mut placed = None;
+            if known.is_none()
+                && tables_in_place()
+                && let Some(title) = heap.index(table).filter(|first| first + n <= host.count())
+            {
+                match self.table_in_place(list, heap, host, group, &selected, table, title, n) {
+                    Ok(constants) => {
+                        self.fresh_tables.insert(key, FreshTable { first: title, epoch: 0, ready: Vec::new() });
+                        table_count(TableCount::InPlace, 1);
+                        table_count(TableCount::InPlaceConstants, constants);
+                        (known, placed) = (Some(title), Some(title));
+                    }
+                    Err(why) => table_count(why, 1),
+                }
+            }
+            if let Some(first) = known {
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
                 if once
+                    && let Some(known) = self.fresh_tables.get(&key)
                     && known.epoch == list.epoch()
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
                 {
@@ -3580,7 +3769,16 @@ impl State {
                 TESTED_DEPTH.set((depth_before.0, false));
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
-                    if let Some(view) = crate::descriptor::view(handle) {
+                    // A table taken in place just now: a view this list made
+                    // readable before is not gone through again (a table
+                    // made afresh has that of `make_listed`), and the title's
+                    // slot of a texture the draw reads leaves the queue of
+                    // textures picked by index, as `table_entry` has it.
+                    if let Some(title) = placed {
+                        if readable_once(&mut self.ready_views, list, u.kind, handle) == Some(true) {
+                            host.texture_slot_tabled(title + u.table_offset_dwords / 8, true);
+                        }
+                    } else if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view);
                     }
                 }
@@ -3593,6 +3791,11 @@ impl State {
                         && let Some(kind) = view_kind(&view)
                     {
                         readable(list, kind, &view);
+                        if let Some(title) = placed
+                            && crate::descriptor::host::is_texture_view(&view)
+                        {
+                            host.texture_slot_tabled(title + k, true);
+                        }
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
@@ -3633,8 +3836,7 @@ impl State {
             }
             let list_views = crate::descriptor::host::list_views();
             if self.recording == 0 {
-                static NEXT: AtomicU64 = AtomicU64::new(1);
-                self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
+                self.recording = next_recording();
             }
             let recording = self.recording;
             let (mut constants, mut listed_slots) = (false, 0u64);
@@ -4531,9 +4733,20 @@ enum TableCount {
     /// Root SRVs and UAVs bound as one-view tables, and those made.
     RootAsked,
     RootMade,
+    /// Tables read where the title has them ([`tables_in_place`]) instead of
+    /// made, and the constant buffer views made in the title's slots for them.
+    InPlace,
+    InPlaceConstants,
+    /// Tables not taken in place and made afresh after all: a view the
+    /// title's own slot does not show (held back, or it cannot); a constant
+    /// buffer's slot another list has; anything else (too many slots or
+    /// constant buffers, a constant buffer kept another way).
+    Unshown,
+    Claimed,
+    NotInPlace,
 }
 
-const TABLE_COUNTS: usize = 8;
+const TABLE_COUNTS: usize = 13;
 
 /// [`TableCount`] since the last frame line, added from each thread's own
 /// every 4,096 tables (as `shadow::quick_count`).
@@ -4576,6 +4789,20 @@ pub(crate) fn table_line(frames: f64) {
         at(TableCount::RootAsked),
         at(TableCount::RootMade),
     );
+    if at(TableCount::InPlace) + at(TableCount::Unshown) + at(TableCount::Claimed) + at(TableCount::NotInPlace) > 0.0 {
+        tracing::info!(
+            "descriptor tables read where the title has them per frame (VICTORY_TABLES_IN_PLACE=1): {:.0} found in the title's own slots \
+             instead of made, {:.0} constant buffer views made in those slots; made afresh after all: {:.0} with a view its own slot does \
+             not show, {:.0} with a constant buffer slot another list has, {:.0} others; {:.1} slots a list had for itself were \
+             found written again before it let go",
+            at(TableCount::InPlace),
+            at(TableCount::InPlaceConstants),
+            at(TableCount::Unshown),
+            at(TableCount::Claimed),
+            at(TableCount::NotInPlace),
+            crate::descriptor::host::CLAIMED_WRITTEN.swap(0, Ordering::Relaxed) as f64 / frames,
+        );
+    }
     crate::tablecensus::line();
 }
 
@@ -4588,6 +4815,87 @@ struct FreshTable {
     /// tested depth target.
     epoch: u64,
     ready: Vec<((usize, usize, bool, usize), bool)>,
+}
+
+/// Whether a table that holds a constant buffer is read where the title has
+/// it, in the title's own slots of the host heap, instead of being made
+/// afresh in dynamic slots for the draw (`VICTORY_TABLES_IN_PLACE=1`; off by
+/// default; with `VICTORY_AB` on and off while the title runs).
+///
+/// Translated shaders read a table at its offset in the heap, and each of its
+/// descriptors at a fixed place from there: a table's constant buffer cannot
+/// be bound apart from its views without another translation. But the views
+/// do not change with the draw; what changes is the constant buffer, and the
+/// table was made afresh only because that one's bytes are copied for the
+/// list (the host wants them on 256 bytes). So here the title's slots are the
+/// table: its views as the title's slots show them, each made once when the
+/// title writes it or a draw first reads it, and the constant buffer view
+/// made in the title's own slot, of the list's copy as before. That slot is
+/// then this list's until it has run ([`State::table_in_place`]).
+///
+/// What it leans on: the title leaves a table as it is until the list that
+/// reads it has run, which the console asks of it too (its card reads the
+/// table when the list runs), and which lists written down and translated
+/// later already lean on (`crate::list::thin`).
+fn tables_in_place() -> bool {
+    crate::opted!("VICTORY_TABLES_IN_PLACE")
+}
+
+/// The most slots of a table read in place, and the most constant buffers in
+/// it: larger ones are made afresh as before.
+const IN_PLACE_SLOTS: u32 = 64;
+const IN_PLACE_CONSTANTS: usize = 4;
+
+/// What a list remembers of a record its draws read as a shader resource
+/// through a table in place: the list's epoch ([`HostList::epoch`]) at which
+/// what the record shows was made readable, the depth target tested then,
+/// whether the view is that target's, and whether it is a texture's.
+type ReadyViews = std::collections::HashMap<[u32; 3], (u64, usize, bool, bool), std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
+/// [`readable`] of the view recorded at `handle`, read as `kind`: whether it
+/// is a texture's view; `None` without a view. A shader resource the list
+/// made readable before, with nothing changed in the list since and the same
+/// depth target tested, is not gone through again: what
+/// `HostHeap::make_listed` remembers of the views of a table made afresh
+/// (`Listed::ready`), here for a table read in place.
+fn readable_once(ready: &mut ReadyViews, list: &HostList, kind: ResourceType, handle: u64) -> Option<bool> {
+    let words = crate::descriptor::record_at(handle)?;
+    let tested = TESTED_DEPTH.get();
+    let resource = kind == ResourceType::Srv;
+    if resource
+        && let Some(&(epoch, target, depth, texture)) = ready.get(&words)
+        && epoch == list.epoch()
+        && target == tested.0
+    {
+        if depth {
+            TESTED_DEPTH.set((tested.0, true));
+        }
+        return Some(texture);
+    }
+    let view = crate::descriptor::view(handle)?;
+    let texture = crate::descriptor::host::is_texture_view(&view);
+    TESTED_DEPTH.set((tested.0, false));
+    readable(list, kind, &view);
+    let depth = TESTED_DEPTH.get().1;
+    TESTED_DEPTH.set((tested.0, tested.1 || depth));
+    if resource {
+        // (The epoch as it is now: what this changed itself it need not do
+        // again.)
+        ready.insert(words, (list.epoch(), tested.0, depth, texture));
+    }
+    Some(texture)
+}
+
+/// A number for a recording that makes tables ([`State::recording`]).
+fn next_recording() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The name a list takes the title's slots by ([`State::in_place`]): its
+/// recording's number, never 0.
+fn claimer(recording: u64) -> u32 {
+    (recording as u32).max(1)
 }
 
 /// Whether a table a list reads again, with nothing changed in the list
@@ -4964,6 +5272,86 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+}
+
+#[cfg(test)]
+mod in_place_tests {
+    use super::*;
+
+    /// The title's slots a list took for itself are another list's when its
+    /// tables are given back (it has run), or when it is dropped without
+    /// having run; not before.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn a_list_has_the_titles_slots_it_took_until_its_tables_are_given_back() {
+        crate::descriptor::with_test_view_heap(|heap| {
+            let Some(host) = heap.host() else {
+                return; // no host GPU
+            };
+            let at = std::ptr::from_ref(heap) as usize;
+            let mut state = State::default();
+            state.recording = next_recording();
+            let (me, other) = (claimer(state.recording), claimer(next_recording()));
+            assert_ne!(me, other);
+            assert!(host.claim(2, me));
+            state.in_place.insert((at, 2), 7);
+            assert!(!host.claim(2, other));
+            state.tables_done();
+            assert!(state.in_place.is_empty());
+            // (Again: nothing left to give back.)
+            state.tables_done();
+            assert!(host.claim(2, other));
+            host.unclaim(2, other);
+            let mut dropped = State::default();
+            dropped.recording = next_recording();
+            assert!(host.claim(3, claimer(dropped.recording)));
+            dropped.in_place.insert((at, 3), 9);
+            drop(dropped);
+            assert_eq!(host.claimed_by(3), 0);
+        });
+    }
+
+    /// A view a list made readable is gone through again only when something
+    /// changed in the list, or another depth target is tested.
+    #[test]
+    fn a_view_made_readable_is_remembered_until_the_list_changes() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        // A record of a view that needs nothing done (a constant buffer's,
+        // read as a shader resource).
+        let mut record = [0u32; 8];
+        let (handle, size) = (std::ptr::from_mut(&mut record) as u64, 256);
+        crate::descriptor::create_cbv(std::ptr::null(), &[0x3500_0000, 0, size, 0], handle);
+        let words = crate::descriptor::record_at(handle).unwrap();
+        let mut ready = ReadyViews::default();
+        TESTED_DEPTH.set((0, false));
+        assert_eq!(readable_once(&mut ready, &list, ResourceType::Srv, handle), Some(false));
+        let first = ready[&words];
+        assert_eq!(first, (list.epoch(), 0, false, false));
+        // Something changed in the list: gone through again, at the new epoch.
+        list.changed_something();
+        assert_ne!(list.epoch(), first.0);
+        assert_eq!(readable_once(&mut ready, &list, ResourceType::Srv, handle), Some(false));
+        assert_eq!(ready[&words].0, list.epoch());
+        // Another depth target tested: again.
+        TESTED_DEPTH.set((0x40, false));
+        assert_eq!(readable_once(&mut ready, &list, ResourceType::Srv, handle), Some(false));
+        assert_eq!(ready[&words].1, 0x40);
+        TESTED_DEPTH.set((0, false));
+        // What is written through is never remembered, and no record is no view.
+        ready.clear();
+        STORES.set(false);
+        assert_eq!(readable_once(&mut ready, &list, ResourceType::Uav, handle), Some(false));
+        STORES.set(true);
+        assert!(ready.is_empty());
+        record = [0; 8];
+        assert_eq!(readable_once(&mut ready, &list, ResourceType::Srv, std::ptr::from_ref(&record) as u64), None);
+        list.close();
     }
 }
 

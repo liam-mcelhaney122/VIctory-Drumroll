@@ -127,7 +127,47 @@ impl Made {
     }
 }
 
+/// Title slots that one list has for itself until it has run: the list (not
+/// 0) by slot. Made on first use (four bytes a title slot).
+///
+/// A constant buffer view made in the title's own slot shows a copy that is
+/// the list's ([`HostHeap::constant_in_place`]): no other list may read that
+/// slot, or make it show its own copy, before the first has run.
+#[derive(Default)]
+struct Claims(std::sync::OnceLock<Box<[std::sync::atomic::AtomicU32]>>);
+
+impl Claims {
+    /// Takes slot `index` of `count` for `list`: whether it is `list`'s now
+    /// (it was nobody's, or `list`'s already).
+    fn take(&self, count: u32, index: u32, list: u32) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let slots = self.0.get_or_init(|| (0..count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect());
+        list != 0
+            && slots
+                .get(index as usize)
+                .is_some_and(|s| s.compare_exchange(0, list, AcqRel, Acquire).map_or_else(|held| held == list, |_| true))
+    }
+
+    /// `list` lets go of slot `index`, if it has it.
+    fn give(&self, index: u32, list: u32) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        if let Some(slot) = self.0.get().and_then(|s| s.get(index as usize)) {
+            let _ = slot.compare_exchange(list, 0, AcqRel, Acquire);
+        }
+    }
+
+    /// The list that has slot `index` (0: none).
+    fn holder(&self, index: u32) -> u32 {
+        self.0
+            .get()
+            .and_then(|s| s.get(index as usize))
+            .map_or(0, |s| s.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
 pub(crate) struct HostHeap {
+    /// See [`Claims`].
+    claims: Claims,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
@@ -220,6 +260,10 @@ pub(crate) struct HostHeap {
     /// any other view needs nothing of `placed` ([`spans_quick`]).
     spanned: Slots,
 }
+
+/// Since the last frame line: title slots a list had for itself
+/// ([`Claims`]) found written with another record before the list let go.
+pub(crate) static CLAIMED_WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether a slot's write of no placed texture view leaves `placed` alone
 /// when the slot is not in it ([`HostHeap::spanned`]; `VICTORY_SPANS_QUICK=0`:
@@ -1780,6 +1824,7 @@ impl HostHeap {
             .flatten();
         let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
         let h = HostHeap {
+            claims: Claims::default(),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
@@ -3135,6 +3180,46 @@ impl HostHeap {
         self.keep(index, holds.then(|| buffer.clone()));
     }
 
+    /// Takes title slot `index` for the list `list` (not 0) alone, until
+    /// [`HostHeap::unclaim`]: whether it is `list`'s now. See [`Claims`].
+    pub(crate) fn claim(&self, index: u32, list: u32) -> bool {
+        self.claims.take(self.count, index, list)
+    }
+
+    /// The list `list` lets go of title slot `index`, if it has it.
+    pub(crate) fn unclaim(&self, index: u32, list: u32) {
+        self.claims.give(index, list);
+    }
+
+    /// The list that has title slot `index` for itself (0: none).
+    #[cfg(test)]
+    pub(crate) fn claimed_by(&self, index: u32) -> u32 {
+        self.claims.holder(index)
+    }
+
+    /// Makes title slot `index`, which holds the constant buffer record `key`
+    /// (`view`), a constant buffer view of the copy of its bytes a list keeps:
+    /// `size` bytes at `gpu` of `buffer` ([`HostHeap::constant_at`]). The slot
+    /// counts as made from that record, so nothing that looks at the title's
+    /// records makes it again or null while the record stays
+    /// ([`HostHeap::mirror`]). The caller has the slot for itself
+    /// ([`HostHeap::claim`]): the copy is one list's.
+    pub(crate) fn constant_in_place(&self, index: u32, key: u64, view: &View, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+        if index >= self.count {
+            return;
+        }
+        let held = self.made.lock(index);
+        // What a write of the slot notes (as `mirror` does): no buffer view
+        // and no placed texture there any more.
+        let stale = if self.made.get(index) == Some(key) { Vec::new() } else { self.note_buffer(index, Some(view), true) };
+        self.quick_is(index, 0);
+        self.made.set(index, key);
+        self.constant_at(index, buffer, gpu, size);
+        self.quick_is(index, key);
+        drop(held);
+        self.unmake_stale(index, stale);
+    }
+
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
     /// one) show the constant buffer of `size` bytes at `gpu` of `buffer`
     /// (title memory in place) with nothing copied: its raw twin a raw view
@@ -3355,7 +3440,13 @@ impl HostHeap {
             if shown != 0 {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
-                self.make_null(index);
+                // (A list has the slot for itself and has not run: its
+                // constant buffer stays, see below.)
+                if self.claims.holder(index) != 0 {
+                    CLAIMED_WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.make_null(index);
+                }
                 let _ = self.note_buffer(index, None, false);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
@@ -3453,6 +3544,22 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             if !self.sampler && is_texture_view(&view) {
                 note_before(index, shown, if later { "null, waits" } else { "at once" });
+            }
+            // A slot a list has for itself (its constant buffer, made in
+            // place: `constant_in_place`) while that list has not run, or we
+            // have not heard yet that it has: written with a view that waits
+            // for a draw, it would be made null here under that list. It
+            // stays; it counts as not made, so the draw that reads the new
+            // record makes it (in dynamic slots while the list has the slot).
+            if self.claims.holder(index) != 0 {
+                CLAIMED_WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if later {
+                    self.quick_is(index, 0);
+                    self.made.set(index, 0);
+                    drop(held);
+                    self.unmake_stale(index, stale);
+                    return Some(view);
+                }
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
@@ -6411,6 +6518,90 @@ void main() {
             dynamic_slots_within(1_245_184, UNCAPPED_VIEWS - 1, DYNAMIC << 2, TITLE_REACH),
             (UNCAPPED_VIEWS - 1) - 1_245_184
         );
+    }
+
+    #[test]
+    fn a_claimed_slot_is_one_lists_until_it_lets_go() {
+        let claims = Claims::default();
+        assert_eq!(claims.holder(3), 0);
+        // (Nothing is made for a list that only lets go.)
+        claims.give(3, 7);
+        assert!(claims.0.get().is_none());
+        assert!(claims.take(8, 3, 7));
+        // Its own again; another list's not; no list is nobody.
+        assert!(claims.take(8, 3, 7));
+        assert!(!claims.take(8, 3, 9));
+        assert!(!claims.take(8, 4, 0));
+        assert_eq!((claims.holder(3), claims.holder(4)), (7, 0));
+        // Only the holder lets go.
+        claims.give(3, 9);
+        assert_eq!(claims.holder(3), 7);
+        claims.give(3, 7);
+        assert!(claims.take(8, 3, 9));
+        // Past the title's slots there is nothing to take.
+        assert!(!claims.take(8, 8, 7));
+    }
+
+    /// A constant buffer made in the title's own slot stays while the title's
+    /// record does: a look at the record (a write seen again, the pass over
+    /// records copied as bytes) neither makes it null nor makes it anew.
+    #[test]
+    fn a_constant_buffer_in_the_titles_slot_stays_while_its_record_does() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let Some((buffer, _)) = host().and_then(|h| h.upload_buffer(1 << 16)) else {
+            return;
+        };
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        // The title's record of a constant buffer on 16 bytes, at slot 5.
+        let (address, size) = (0x3500_0010u64, 480u32);
+        let mut records = [[0u32; 8]; 8];
+        let [i, generation] = crate::descriptor::constant_words(address, size).unwrap();
+        records[5][..3].copy_from_slice(&[VIEW_TAG, i, generation]);
+        let handle = std::ptr::from_ref(&records[5]) as u64;
+        let key = u64::from(generation) << 32 | u64::from(i);
+        let view = View::Constant(address, size);
+        assert!(heap.shows_none(5));
+        assert!(heap.claim(5, 11) && !heap.claim(5, 12));
+        heap.constant_in_place(5, key, &view, &buffer, gpu + 512, size);
+        let shows = |heap: &HostHeap| {
+            use windows::core::Interface;
+            heap.kept_in(5).map(|kept| kept.as_raw() == buffer.as_raw())
+        };
+        assert!(heap.shows_record(5, key));
+        assert_eq!(shows(&heap), Some(true));
+        // A look at the record, by a pass or by a draw: as it is.
+        assert_eq!(heap.mirror(5, handle, false), Some(view.clone()));
+        assert_eq!(heap.mirror(5, handle, true), Some(view.clone()));
+        assert!(heap.shows_record(5, key));
+        assert_eq!(shows(&heap), Some(true));
+        // Another record there while the list has not run (the title wrote
+        // the slot again early, or we are late to let go): the pass that sees
+        // it leaves the list its copy and counts it, and the slot counts as
+        // not made, so the next list to read it makes it.
+        let written = CLAIMED_WRITTEN.load(std::sync::atomic::Ordering::Relaxed);
+        let [i, generation] = crate::descriptor::constant_words(address + 0x200, size).unwrap();
+        records[5][..3].copy_from_slice(&[VIEW_TAG, i, generation]);
+        let other = u64::from(generation) << 32 | u64::from(i);
+        heap.mirror(5, handle, false);
+        assert!(heap.shows_none(5));
+        assert_eq!(shows(&heap), Some(true));
+        assert!(CLAIMED_WRITTEN.load(std::sync::atomic::Ordering::Relaxed) > written);
+        // When it has run, the slot is another list's to take and make.
+        heap.unclaim(5, 11);
+        assert_eq!(heap.claimed_by(5), 0);
+        assert!(heap.claim(5, 12));
+        heap.constant_in_place(5, other, &View::Constant(address + 0x200, size), &buffer, gpu + 1024, size);
+        assert!(heap.shows_record(5, other));
+        // And a record that goes while nobody has the slot makes it null, as
+        // ever.
+        heap.unclaim(5, 12);
+        records[5][..3].copy_from_slice(&[0, 0, 0]);
+        heap.mirror(5, handle, false);
+        assert!(heap.shows_none(5));
+        assert_eq!(shows(&heap), None);
     }
 
     #[test]
