@@ -47,10 +47,24 @@
 //! faults ([`PER_SITE`]) the address touched, the sixteen registers and the
 //! return addresses above it (unwound from the fault's context).
 //!
+//! `written` in the list names every title buffer's copy that shaders were
+//! ever declared to write (`crate::shadow::written_spans`), as it is when a
+//! window begins: the readers of the many small copies the traffic line does
+//! not name. It guards far more pages, and frames are slow while it does.
+//!
+//! Each window also says, for every named range, the title's `Map` calls
+//! that handed out memory of it since the start ([`mapped`]): memory the
+//! runtime made for a resource (committed, or placed in a heap of ours) is
+//! known to the title's CPU through `Map` alone, so one that was never mapped
+//! cannot be read by it at any address.
+//!
 //! Safety: guard flags are set and taken off under the guards' lock of
 //! `crate::watch`, so no protection of the watch's is put back stale; the
 //! watch reads a protection without the guard flag in the named ranges
-//! ([`plain`]). When the frames are over every guard flag in the ranges is
+//! ([`plain`]), and where a protection it sets takes the flag off (a block
+//! made read-only, or opened to a write through another view of its pages)
+//! the flag is put back at once, so the page stays watched for the rest of
+//! the frame. When the frames are over every guard flag in the ranges is
 //! taken off. A guard fault in the ranges outside the frames (a race with the
 //! end) is taken and let go. What it cannot help: I/O of the kernel into a
 //! guarded page (a file read straight into a named range would fail), and a
@@ -70,8 +84,8 @@ const KERNEL_PAGE: usize = 4096;
 const GUARD_FAULT: i32 = 0x8000_0001_u32 as i32;
 /// Notes kept per frame; more are counted as lost.
 const MOST: usize = 1 << 16;
-/// Ranges watched in a window (a note names its range in eight bits).
-const MOST_RANGES: usize = 255;
+/// Ranges watched in a window (a note names its range in twelve bits).
+const MOST_RANGES: usize = 4095;
 
 /// A named range of title memory.
 pub(crate) struct Range {
@@ -99,7 +113,7 @@ pub(crate) struct Sites {
     ranges: Vec<Range>,
     /// Two banks of notes (the frame's, and the one being logged): each two
     /// words, the instruction's address and
-    /// `kind | range << 2 | page << 10 | thread << 32` (plus one, so that zero
+    /// `kind | range << 2 | page << 14 | thread << 36` (plus one, so that zero
     /// is no note yet). Every window's are the same two ([`banks`]).
     notes: &'static [Box<[AtomicU64]>; 2],
     next: [AtomicUsize; 2],
@@ -151,11 +165,17 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 struct Named {
     fixed: Vec<(usize, usize)>,
     lengths: Vec<u64>,
+    /// `written`: every host copy shaders were ever declared to write
+    /// (`crate::shadow::written_spans`), as it is when a window begins.
+    written: bool,
 }
 
-/// `<address>+<length>` and `*+<length>` items, with commas between.
+/// `<address>+<length>`, `*+<length>` and `written` items, with commas
+/// between.
 fn named(text: &str) -> Named {
-    let (by_length, by_address): (Vec<&str>, Vec<&str>) = text.split(',').map(str::trim).filter(|t| !t.is_empty()).partition(|t| t.starts_with('*'));
+    let items: Vec<&str> = text.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
+    let written = items.iter().any(|t| t.eq_ignore_ascii_case("written"));
+    let (by_length, by_address): (Vec<&str>, Vec<&str>) = items.into_iter().filter(|t| !t.eq_ignore_ascii_case("written")).partition(|t| t.starts_with('*'));
     let mut lengths = Vec::new();
     for item in by_length {
         match item.strip_prefix("*+").and_then(crate::cardonly::number).filter(|&n| n > 0) {
@@ -164,7 +184,29 @@ fn named(text: &str) -> Named {
             None => tracing::warn!(item, "read sites (VICTORY_READ_SITES): a length not understood (*+<length>, hex with 0x or decimal): left out"),
         }
     }
-    Named { fixed: crate::cardonly::parse(&by_address.join(",")), lengths }
+    Named { fixed: crate::cardonly::parse(&by_address.join(",")), lengths, written }
+}
+
+/// `ranges` with the whole pages of `more` (start, bytes) that none of them
+/// holds, in address order, what touches or overlaps as one.
+fn with_pages_of(ranges: &mut Vec<(usize, usize)>, more: &[(u64, u64)]) {
+    let page = |at: usize| at / KERNEL_PAGE * KERNEL_PAGE;
+    let mut pages: Vec<(usize, usize)> = more.iter().map(|&(a, n)| (page(a as usize), ((a + n) as usize).div_ceil(KERNEL_PAGE) * KERNEL_PAGE)).collect();
+    pages.sort_unstable();
+    let mut joined: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in pages {
+        match joined.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => joined.push((a, b)),
+        }
+    }
+    for (a, b) in joined {
+        // What a range named before holds of it is left to that range.
+        let mut held: Vec<(usize, usize)> =
+            ranges.iter().map(|r| (page(r.0), r.1.div_ceil(KERNEL_PAGE) * KERNEL_PAGE)).filter(|r| r.0 < b && a < r.1).collect();
+        held.sort_unstable();
+        ranges.extend(crate::cardonly::outside_of(&held, a, b));
+    }
 }
 
 /// The ranges `named` stands for when the host copies there are lie at
@@ -243,6 +285,78 @@ fn watch(sites: Sites) -> &'static Sites {
     sites
 }
 
+/// What the title's `Map` handed out, since the start, by address: the bytes,
+/// whose memory it is, how often, and the return addresses above the first
+/// call. Memory the runtime made for a resource is known to the title's CPU
+/// through `Map` alone (its other name for it is the GPU address).
+struct Mapped {
+    bytes: u64,
+    backing: &'static str,
+    calls: u64,
+    above: [usize; 6],
+}
+static MAPS: std::sync::Mutex<Option<std::collections::HashMap<usize, Mapped>>> = std::sync::Mutex::new(None);
+/// Different addresses kept in [`MAPS`].
+const MOST_MAPS: usize = 1 << 16;
+
+/// The title's `Map` of a resource handed out `data` (`bytes` of it, memory
+/// that is `backing`). Kept only with the switch set.
+pub(crate) fn mapped(data: usize, bytes: u64, backing: &'static str) {
+    if settings().is_none() {
+        return;
+    }
+    let mut maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let maps = maps.get_or_insert_with(Default::default);
+    if let Some(known) = maps.get_mut(&data) {
+        known.calls += 1;
+        known.bytes = known.bytes.max(bytes);
+        return;
+    }
+    if maps.len() >= MOST_MAPS {
+        return;
+    }
+    let mut frames = [std::ptr::null_mut(); 6];
+    // SAFETY: fills at most `frames.len()` return addresses; skips this
+    // function and the method.
+    unsafe { windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(2, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    maps.insert(data, Mapped { bytes, backing, calls: 1, above: frames.map(|f| f as usize) });
+}
+
+/// For the log: the `Map` calls that handed out memory meeting `[from, to)`.
+fn maps_said(from: usize, to: usize) -> String {
+    let maps = MAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut met: Vec<(&usize, &Mapped)> =
+        maps.iter().flatten().filter(|(at, m)| **at < to && from < at.saturating_add(m.bytes.max(1) as usize)).collect();
+    met.sort_by_key(|(at, _)| **at);
+    if met.is_empty() {
+        return "never mapped by the title".into();
+    }
+    let said: Vec<String> = met
+        .iter()
+        .take(6)
+        .map(|(at, m)| {
+            let above: Vec<String> = m.above.iter().take_while(|&&a| a != 0).map(|&a| name_of(a)).collect();
+            format!("{:#x}+{:#x} ({}) mapped {} times, first from {}", **at, m.bytes, m.backing, m.calls, above.join(" < "))
+        })
+        .collect();
+    format!("{}{}", said.join("; "), if met.len() > 6 { format!("; and {} more", met.len() - 6) } else { String::new() })
+}
+
+/// Of pages, each shown at so many addresses: how many are shown at none (no
+/// view), one, two to `crate::watch::MANY_VIEWS`, more.
+fn views_counted(shown: impl Iterator<Item = usize>) -> [usize; 4] {
+    let mut out = [0; 4];
+    for n in shown {
+        out[match n {
+            0 => 0,
+            1 => 1,
+            n if n <= crate::watch::MANY_VIEWS => 2,
+            _ => 3,
+        }] += 1;
+    }
+    out
+}
+
 /// A window begins: what the switch names is looked up among the host copies
 /// there are now, and said.
 fn begin(named: &Named) -> &'static Sites {
@@ -254,6 +368,35 @@ fn begin(named: &Named) -> &'static Sites {
         tracing::info!(
             copies = ?by_length,
             "read sites (VICTORY_READ_SITES): the host copies of the named lengths now (none: no copy of that length exists)"
+        );
+    }
+    let asked = ranges.len();
+    if named.written {
+        let written = crate::shadow::written_spans();
+        with_pages_of(&mut ranges, &written);
+        let said: Vec<String> = written.iter().map(|&(a, n)| format!("{a:#x}+{n:#x}")).collect();
+        tracing::info!(
+            copies = written.len(),
+            mb = format_args!("{:.1}", written.iter().map(|w| w.1).sum::<u64>() as f64 / 1e6),
+            ranges = ranges.len() - asked,
+            "read sites (VICTORY_READ_SITES): every title buffer's copy shaders were ever declared to write, now (`written`): {}",
+            said.join(" ")
+        );
+    }
+    for &(a, b) in ranges.iter().take(asked) {
+        tracing::info!("read sites (VICTORY_READ_SITES), the title's Map calls since the start for {a:#x}+{:#x}: {}", b - a, maps_said(a, b));
+        // How far the guards reach: a page shown at more addresses than
+        // `shown_elsewhere` tells is guarded at the named one only.
+        const VIEW_PAGE: usize = 64 << 10;
+        let shown = views_counted((a / VIEW_PAGE * VIEW_PAGE..b).step_by(VIEW_PAGE).map(|page| crate::inplace::pages_of(page).len()));
+        tracing::info!(
+            "read sites (VICTORY_READ_SITES), the 64 KiB pages of {a:#x}+{:#x}: {} no view of a section (memory of its own), {} shown at this address only, {} shown at 2 to {} addresses (guarded at each), {} shown at more (guarded at this one only)",
+            b - a,
+            shown[0],
+            shown[1],
+            shown[2],
+            crate::watch::MANY_VIEWS,
+            shown[3]
         );
     }
     // The title may show the same pages at other addresses too (a second
@@ -344,14 +487,14 @@ pub(crate) fn fault(code: i32, parameters: u32, information: &[usize], instructi
 }
 
 /// A note's second word (before the one added): the kind in two bits, the
-/// range in eight, the page in twenty-two, the thread in thirty-one.
+/// range in twelve, the page in twenty-two, the thread in twenty-seven.
 fn note_of(kind: u64, range: usize, page: usize, thread: u32) -> u64 {
-    kind | (range as u64 & 255) << 2 | (page as u64 & 0x3f_ffff) << 10 | u64::from(thread & 0x7fff_ffff) << 32
+    kind | (range as u64 & 0xfff) << 2 | (page as u64 & 0x3f_ffff) << 14 | u64::from(thread & 0x7ff_ffff) << 36
 }
 
 /// The kind, range, page and thread of [`note_of`].
 fn of_note(note: u64) -> (u8, usize, u32, u32) {
-    ((note & 3) as u8, ((note >> 2) & 255) as usize, ((note >> 10) & 0x3f_ffff) as u32, (note >> 32) as u32)
+    ((note & 3) as u8, ((note >> 2) & 0xfff) as usize, ((note >> 14) & 0x3f_ffff) as u32, (note >> 36) as u32)
 }
 
 /// Faults told in full, a window: the first of each instruction, [`PER_SITE`]
@@ -543,12 +686,34 @@ unsafe fn unwind(context: &CONTEXT, out: &mut [u64]) {
 
 /// The protection `old` as `crate::watch` is to read it at `[at, at + len)`:
 /// without the guard flag of this diagnostic in the named ranges.
+///
+/// The watch asks this right after it has set a protection of its own on
+/// `[at, at + len)` (whole blocks, under the guards' lock: `old` is what was
+/// there before), or of one byte it only looked at. Its own protection has no
+/// guard flag, so it took ours off those pages: while a window is on it is
+/// put back at once (the next access faults once more for us, then meets the
+/// watch's protection as it would have), and counted ([`PUT_BACK`]).
 pub(crate) fn plain(old: u32, at: usize, len: usize) -> u32 {
-    match sites() {
-        Some(sites) if sites.ranges.iter().any(|r| r.start < at.saturating_add(len.max(1)) && at < r.end) => old & !PAGE_GUARD,
-        _ => old,
+    let Some(sites) = sites() else {
+        return old;
+    };
+    let end = at.saturating_add(len.max(1));
+    let mut met = sites.ranges.iter().filter(|r| r.start < end && at < r.end).peekable();
+    if met.peek().is_none() {
+        return old;
     }
+    if old & PAGE_GUARD != 0 && len >= KERNEL_PAGE && ACTIVE.load(Acquire) {
+        for r in met {
+            let (set, _) = arm(at.max(r.start) / KERNEL_PAGE * KERNEL_PAGE, end.min(r.end));
+            PUT_BACK.fetch_add(set, Relaxed);
+        }
+    }
+    old & !PAGE_GUARD
 }
+
+/// Since the window began: pages whose guard flag a protection of the
+/// watch's took off and [`plain`] put back.
+static PUT_BACK: AtomicU64 = AtomicU64::new(0);
 
 /// Sets the guard flag on the committed read-only or read-write pages of
 /// `[from, to)` (page-aligned) that do not have it; the caller holds the
@@ -659,14 +824,14 @@ fn arm_again(sites: &Sites) -> u64 {
 pub(crate) struct Seen {
     /// Per instruction and kind (0 read, 1 write, 2 execute): pages, and of
     /// which range each (indexes).
-    pub(crate) sites: std::collections::BTreeMap<(usize, u8), (u64, Vec<u8>)>,
+    pub(crate) sites: std::collections::BTreeMap<(usize, u8), (u64, Vec<u16>)>,
     /// Per range: pages read first, written first by the title.
     pub(crate) per_range: Vec<[u64; 2]>,
     /// Faults of the layer's copies, notes lost, faults while not armed.
     pub(crate) counts: [u64; 3],
     /// Per instruction and kind: the threads it ran on, and the pages it
     /// touched first (range, page of the range).
-    pub(crate) touched: std::collections::BTreeMap<(usize, u8), (Vec<u32>, Vec<(u8, u32)>)>,
+    pub(crate) touched: std::collections::BTreeMap<(usize, u8), (Vec<u32>, Vec<(u16, u32)>)>,
 }
 
 /// Takes the notes of the frame (the bank flips first: a fault meanwhile goes
@@ -685,14 +850,14 @@ fn take(sites: &Sites) -> Seen {
         let (kind, index, page, thread) = of_note(meta - 1);
         let entry = seen.sites.entry((instruction, kind)).or_default();
         entry.0 += 1;
-        if !entry.1.contains(&(index as u8)) {
-            entry.1.push(index as u8);
+        if !entry.1.contains(&(index as u16)) {
+            entry.1.push(index as u16);
         }
         let touched = seen.touched.entry((instruction, kind)).or_default();
         if !touched.0.contains(&thread) {
             touched.0.push(thread);
         }
-        touched.1.push((index as u8, page));
+        touched.1.push((index as u16, page));
         if let Some(per) = seen.per_range.get_mut(index)
             && kind < 2
         {
@@ -730,13 +895,19 @@ fn name_of(at: usize) -> String {
 /// For the log: a frame's notes.
 fn say(sites: &Sites, frame: u64, seen: &Seen, again: u64) {
     const KINDS: [&str; 3] = ["read", "wrote", "executed"];
-    let ranges: Vec<String> = sites
+    // (Hundreds of ranges with `written`: those with nothing are counted.)
+    let quiet = seen.per_range.iter().filter(|per| per[0] + per[1] == 0).count();
+    let mut ranges: Vec<String> = sites
         .ranges
         .iter()
         .zip(&seen.per_range)
+        .filter(|(_, per)| per[0] + per[1] != 0 || sites.ranges.len() <= 16)
         .map(|(r, per)| format!("{:#x}+{:#x}: {} pages read first by the title, {} written first", r.start, r.end - r.start, per[0], per[1]))
         .collect();
-    let mut sites_said: Vec<(&(usize, u8), &(u64, Vec<u8>))> = seen.sites.iter().collect();
+    if sites.ranges.len() > 16 {
+        ranges.push(format!("{quiet} of the {} ranges: nothing of the title's", sites.ranges.len()));
+    }
+    let mut sites_said: Vec<(&(usize, u8), &(u64, Vec<u16>))> = seen.sites.iter().collect();
     sites_said.sort_by_key(|(_, v)| std::cmp::Reverse(v.0));
     let instructions: Vec<String> = sites_said
         .iter()
@@ -764,7 +935,7 @@ static WINDOW: std::sync::Mutex<(u64, u64, std::collections::BTreeMap<(usize, u8
 
 /// Over a window, per instruction and kind: the frames it came in, its
 /// threads, the pages it touched first (range, page; [`MOST_PAGES`] at most).
-type Where = std::collections::BTreeMap<(usize, u8), (u64, Vec<u32>, std::collections::BTreeSet<(u8, u32)>)>;
+type Where = std::collections::BTreeMap<(usize, u8), (u64, Vec<u32>, std::collections::BTreeSet<(u16, u32)>)>;
 static WHERE: std::sync::Mutex<Where> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 const MOST_PAGES: usize = 1 << 14;
 
@@ -788,8 +959,8 @@ fn add_where(all: &mut Where, seen: &Seen) {
 
 /// Pages (range, page) as runs of byte offsets in their ranges, the first
 /// `most` of them: `<range start>+<from>..<to>`.
-fn runs_said(sites: &Sites, pages: &std::collections::BTreeSet<(u8, u32)>, most: usize) -> String {
-    let mut runs: Vec<(u8, u32, u32)> = Vec::new();
+fn runs_said(sites: &Sites, pages: &std::collections::BTreeSet<(u16, u32)>, most: usize) -> String {
+    let mut runs: Vec<(u16, u32, u32)> = Vec::new();
     for &(range, page) in pages {
         match runs.last_mut() {
             Some(last) if last.0 == range && last.2 == page => last.2 = page + 1,
@@ -916,6 +1087,7 @@ pub(crate) fn frame() {
         WINDOW_FRAME.store(0, Relaxed);
         LEFT.store(*frames, Relaxed);
         ARMED.iter().for_each(|a| a.store(0, Relaxed));
+        PUT_BACK.store(0, Relaxed);
         ACTIVE.store(true, Release);
         arm_all(sites);
         tracing::info!(
@@ -956,6 +1128,7 @@ fn end(sites: &Sites) {
         frames,
         guarded_per_frame = ARMED[0].load(Relaxed) / frames.max(1),
         not_guarded_per_frame = ARMED[1].load(Relaxed) / frames.max(1),
+        put_back_after_the_watch_per_frame = PUT_BACK.swap(0, Relaxed) / frames.max(1),
         "read sites (VICTORY_READ_SITES) over the window: {reads} pages read first by code that is not the layer's copies; guards taken off; instructions \
          (pages first touched, summed): {}",
         if said.is_empty() { "none".to_owned() } else { said.join("; ") }
@@ -1077,7 +1250,7 @@ mod tests {
         // Where: this thread, and the pages by kind.
         // SAFETY: a plain call.
         let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-        let mut pages: Vec<(u8, Vec<(u8, u32)>)> = seen.touched.iter().map(|((_, kind), (threads, pages))| {
+        let mut pages: Vec<(u8, Vec<(u16, u32)>)> = seen.touched.iter().map(|((_, kind), (threads, pages))| {
             assert_eq!(threads, &[me]);
             (*kind, pages.clone())
         }).collect();
@@ -1086,7 +1259,7 @@ mod tests {
         assert_eq!(pages.iter().filter(|p| p.0 == 1).flat_map(|p| p.1.clone()).collect::<Vec<_>>(), [(0, 2)]);
         let mut all = Where::new();
         add_where(&mut all, &seen);
-        let read: std::collections::BTreeSet<(u8, u32)> = all.iter().filter(|(k, _)| k.1 == 0).flat_map(|(_, v)| v.2.iter().copied()).collect();
+        let read: std::collections::BTreeSet<(u16, u32)> = all.iter().filter(|(k, _)| k.1 == 0).flat_map(|(_, v)| v.2.iter().copied()).collect();
         assert_eq!(runs_said(sites, &read, 8), format!("{from:#x}+0x0..0x1000 {from:#x}+0x5000..0x6000"));
         assert_eq!(runs_said(sites, &read, 1), format!("{from:#x}+0x0..0x1000 and 1 more runs"));
         // The first faults in full: the address, this thread, and return
@@ -1111,6 +1284,22 @@ mod tests {
         // A new frame: guarded afresh, the bits of the last one gone.
         arm_all(sites);
         assert!(guarded(from) && guarded(from + 2 * P));
+        // The watch sets a protection of its own on two pages (which takes
+        // the flag off) and asks what was there: the flag is back, and it
+        // is told the protection without it. A look at one byte changes
+        // nothing.
+        let mut was = 0;
+        // SAFETY: the test's pages.
+        unsafe { VirtualProtect((from + 3 * P) as *const _, 2 * P, PAGE_READONLY, &mut was) };
+        assert!(!guarded(from + 3 * P) && !guarded(from + 4 * P));
+        assert_eq!(crate::watch::with_guards_held(|| plain(was, from + 3 * P, 2 * P)), PAGE_READWRITE);
+        assert!(guarded(from + 3 * P) && guarded(from + 4 * P));
+        assert_eq!(PUT_BACK.swap(0, Relaxed), 2);
+        assert_eq!(plain(PAGE_READWRITE | PAGE_GUARD, from + 3 * P, 1), PAGE_READWRITE);
+        assert_eq!(PUT_BACK.load(Relaxed), 0);
+        // SAFETY: the test's pages, as they were (guarded again below).
+        unsafe { VirtualProtect((from + 3 * P) as *const _, 2 * P, PAGE_READWRITE, &mut was) };
+        arm_all(sites);
         assert_eq!(read_at(from + 2 * P + 1), 7);
         assert_eq!(take(sites).per_range, [[1, 0]]);
 
@@ -1138,7 +1327,12 @@ mod tests {
     #[test]
     fn ranges_named_by_length_are_the_copies_of_that_length() {
         let n = named("0x1000+0x2000, *+0x1412200,*+4096,*+0x1412200,*nonsense,*+0");
-        assert_eq!(n, Named { fixed: vec![(0x1000, 0x3000)], lengths: vec![0x141_2200, 4096] });
+        assert_eq!(n, Named { fixed: vec![(0x1000, 0x3000)], lengths: vec![0x141_2200, 4096], written: false });
+        assert_eq!(named("Written, 0x1000+0x2000"), Named { fixed: vec![(0x1000, 0x3000)], lengths: Vec::new(), written: true });
+        // The pages of what shaders wrote, without what is named already.
+        let mut ranges = vec![(0x1000, 0x3000), (0x9000, 0xa800)];
+        with_pages_of(&mut ranges, &[(0x2800, 0x1900), (0x4100, 0x10), (0x4ff0, 0x20), (0x8000, 0x4000), (0x2_0000, 1)]);
+        assert_eq!(ranges, [(0x1000, 0x3000), (0x9000, 0xa800), (0x3000, 0x6000), (0x8000, 0x9000), (0xb000, 0xc000), (0x2_0000, 0x2_1000)]);
         assert_eq!(named(""), Named::default());
         let spans = [(0x2_34b3_9600_00, 0x141_2200), (0x9_0000_0000, 0x141_2201), (0x2000, 4096), (0x7000, 4096), (0x7000, 4096), (0x9000, 8192)];
         assert_eq!(resolved(&n, &spans), [(0x1000, 0x3000), (0x7000, 0x8000), (0x2_34b3_9600_00, 0x2_34b3_9600_00 + 0x141_2200)]);
@@ -1158,8 +1352,25 @@ mod tests {
     }
 
     #[test]
+    fn pages_are_counted_by_how_many_addresses_show_them() {
+        assert_eq!(views_counted([0, 1, 1, 2, 64, 65, 900, 0].into_iter()), [2, 2, 2, 2]);
+    }
+
+    /// What `Map` handed out is told for the ranges it meets, with how often.
+    #[test]
+    fn map_calls_are_told_for_the_ranges_they_meet() {
+        let mut maps = std::collections::HashMap::new();
+        maps.insert(0x5000usize, Mapped { bytes: 0x2000, backing: "committed", calls: 3, above: [0; 6] });
+        *MAPS.lock().unwrap() = Some(maps);
+        assert_eq!(maps_said(0x6000, 0x8000), "0x5000+0x2000 (committed) mapped 3 times, first from ");
+        assert_eq!(maps_said(0x7000, 0x8000), "never mapped by the title");
+        assert_eq!(maps_said(0x1000, 0x5000), "never mapped by the title");
+        *MAPS.lock().unwrap() = None;
+    }
+
+    #[test]
     fn a_note_holds_kind_range_page_and_thread() {
-        for (kind, range, page, thread) in [(0u64, 0usize, 0usize, 4u32), (1, 254, 0x3f_ffff, 0x7fff_fffc), (2, 10, 12_800, 23_456)] {
+        for (kind, range, page, thread) in [(0u64, 0usize, 0usize, 4u32), (1, 4094, 0x3f_ffff, 0x7ff_fffc), (2, 10, 12_800, 23_456)] {
             let note = note_of(kind, range, page, thread);
             assert!(note.checked_add(1).is_some());
             assert_eq!(of_note(note), (kind as u8, range, page as u32, thread));

@@ -5843,6 +5843,22 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     spans
 }
 
+/// For the read diagnostic (`crate::readsites`): every title buffer's copy
+/// that shaders were ever declared to write, as (start, bytes) of title
+/// memory. Not what is in place (`crate::inplace`: nothing is fetched for
+/// it), and not the windows outside buffers: those lie over memory of any
+/// kind, the title's heaps among it, where a guard page would be met by the
+/// kernel's own writes (a file read into a heap block fails on one).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn written_spans() -> Vec<(u64, u64)> {
+    let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
+    all.extend(carded_copies());
+    let mut spans: Vec<(u64, u64)> = all.iter().filter(|s| s.written() && s.place.is_none() && !s.window).map(|s| s.span()).collect();
+    spans.sort_unstable();
+    spans.dedup();
+    spans
+}
+
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).

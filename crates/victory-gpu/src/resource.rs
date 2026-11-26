@@ -3597,6 +3597,17 @@ extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *m
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };
+        // (Diagnostics: which memory the title has a CPU pointer to.)
+        #[cfg(all(windows, feature = "diagnostics"))]
+        {
+            let r = resource(this);
+            let backing = match r.backing {
+                Backing::Committed(_) => "committed",
+                Backing::Placed { .. } => "placed in a heap of ours",
+                Backing::Address(_) => "at a title address",
+            };
+            crate::readsites::mapped(r.data() as usize, footprint(&r.desc).map_or(r.desc.width, |info| info.size), backing);
+        }
     }
     S_OK
 }
