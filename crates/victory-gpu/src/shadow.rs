@@ -5924,6 +5924,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     if entry.shadow.is_none() {
         buffer_changed(key.0);
         let len = entry.end - key.0;
+        #[cfg(feature = "diagnostics")]
+        crate::bufsites::copied(key.0, len);
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
         let size = len.next_multiple_of(1 << 16);

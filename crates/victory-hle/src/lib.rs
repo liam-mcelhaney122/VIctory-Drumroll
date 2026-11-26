@@ -34,6 +34,10 @@ pub use victory_gpu::pipeline::known as known_pipelines;
 /// Renderer port #2's switch and marks, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_descriptors;
+/// Where the title's image is, for what the layer records or decides by the
+/// place in the title that called it.
+#[cfg(windows)]
+pub use victory_gpu::callers::title_image;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

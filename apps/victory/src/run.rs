@@ -168,6 +168,11 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
+    // The layer names the title's callers by their offset in its image.
+    #[cfg(windows)]
+    if execute {
+        victory_hle::title_image(image.base(), image.info().size_of_image as usize);
+    }
     // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1): the title's stores of
     // descriptor records tell the layer their slots.
     #[cfg(windows)]

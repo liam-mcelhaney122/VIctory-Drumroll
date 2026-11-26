@@ -3156,6 +3156,28 @@ fn hand_out_resource(
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
+        #[cfg(feature = "diagnostics")]
+        crate::bufsites::created(
+            at,
+            crate::bufsites::Asked {
+                start: resource.data() as u64,
+                len: desc.width,
+                alignment: desc.alignment,
+                flags: desc.flags,
+                state,
+                heap_kind: heap.kind,
+                heap_flags,
+                backing: match resource.backing {
+                    Backing::Committed(_) => crate::bufsites::Backing::Committed,
+                    Backing::Placed { .. } => crate::bufsites::Backing::Placed,
+                    Backing::Address(_) => crate::bufsites::Backing::Address,
+                },
+                offset: match resource.backing {
+                    Backing::Placed { offset, .. } => offset,
+                    _ => 0,
+                },
+            },
+        );
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -3216,6 +3238,8 @@ impl Drop for Resource {
                 std::ptr::from_ref::<Resource>(self) as usize,
                 self.data() as u64,
             );
+            #[cfg(feature = "diagnostics")]
+            crate::bufsites::released(std::ptr::from_ref::<Resource>(self) as usize);
         }
     }
 }

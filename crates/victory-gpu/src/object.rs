@@ -232,6 +232,8 @@ pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT 
         String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(name, len) })
     };
     tracing::debug!(object = ?this, %name, "named");
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::bufsites::named(this as usize, &name);
     S_OK
 }
 
