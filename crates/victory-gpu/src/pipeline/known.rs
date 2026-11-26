@@ -230,6 +230,30 @@ fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
     at as u64
 }
 
+/// The containers of the shaders known in `dir` whose names (the 16 hex digits a run's log
+/// names a shader by: the start of the container's BLAKE3) `wanted` holds, each once.
+/// A replay's `--retranslate` takes from here what the title's files do not hold as plain
+/// containers (17 of the 1,467 shaders of a cutscene frame were only here).
+pub fn containers(dir: &Path, wanted: &HashSet<String>) -> Vec<(String, Vec<u8>)> {
+    let mut places = Vec::new();
+    let mut seen = HashSet::new();
+    walk_shaders(dir, |_, hash, at, size| {
+        let name: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
+        if wanted.contains(&name) && seen.insert(name.clone()) {
+            places.push((name, at, size));
+        }
+    });
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
+    let mut out = Vec::new();
+    for (name, at, size) in places {
+        let mut bytes = vec![0; size as usize];
+        if file.seek(SeekFrom::Start(at)).is_ok() && file.read_exact(&mut bytes).is_ok() {
+            out.push((name, bytes));
+        }
+    }
+    out
+}
+
 /// How many pipelines are known in `dir`.
 pub fn count(dir: &Path) -> usize {
     let mut n = 0;
@@ -467,6 +491,26 @@ impl GraphicsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The file's records: stage, 32 bytes of hash, length, container.
+    #[test]
+    fn containers_are_found_by_the_names_a_log_gives_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut file = Vec::new();
+        for (first, container) in [(0x11u8, &b"one"[..]), (0x22, b"second"), (0x11, b"one again")] {
+            file.push(5);
+            file.extend([first; 32]);
+            file.extend((container.len() as u32).to_le_bytes());
+            file.extend(container);
+        }
+        // (a torn last record is not read)
+        file.extend([5, 0x33]);
+        std::fs::write(tmp.path().join(SHADERS), &file).unwrap();
+        let wanted: HashSet<String> = ["1111111111111111", "3333333333333333"].map(str::to_owned).into();
+        let found = containers(tmp.path(), &wanted);
+        assert_eq!(found, vec![("1111111111111111".to_owned(), b"one".to_vec())]);
+        assert!(containers(&tmp.path().join("nowhere"), &wanted).is_empty());
+    }
 
     #[test]
     fn failed_open_retries_before_later_records() {

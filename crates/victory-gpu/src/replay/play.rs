@@ -31,6 +31,7 @@ use super::wire::{
 
 pub mod diverge;
 pub mod look;
+mod loss;
 mod merge;
 pub mod pixel;
 mod upcopies;
@@ -372,6 +373,12 @@ pub fn title_shaders(folder: &Path) -> Result<std::collections::BTreeSet<(String
     Ok(all)
 }
 
+/// The loop limit of its own a run gives the shader in `container`, if it names it
+/// (`VICTORY_SHADER_LOOP_LIMITS`): a translation made for a replay has it too.
+pub fn own_loop_limit(container: &[u8]) -> Option<u32> {
+    crate::shader_cache::own_loop_limit(container)
+}
+
 /// The hash by which the runtime names the title's shader that code blob
 /// `blob` of pipeline `p` is the translation of.
 fn title_hash(p: &wire::Pipeline, blob: u32) -> Option<&str> {
@@ -558,6 +565,12 @@ pub struct Player {
     merging: bool,
     /// Resources the card may write in the frame.
     card_writes: HashSet<u32>,
+    /// Textures whose views ask for a format the texture could not be made to show
+    /// ([`casts`]): those views are null in the replay.
+    uncastable: HashSet<u32>,
+    /// What each call of the last lists of the replay's own is (the copies that put the
+    /// capture's contents into the card's memory), for a report of a lost device.
+    own_calls: std::cell::RefCell<std::collections::VecDeque<Vec<String>>>,
     /// The results of clamp passes ([`RESULTS`]).
     results: Option<ID3D12Resource>,
     /// Other buffers of ours that commands name.
@@ -585,6 +598,65 @@ struct Built {
     first: u32,
     last: u32,
     stamps: Vec<Stamp>,
+    /// What it is, for a report of a lost device ([`Player::loss`]): its place among the
+    /// frame's lists as `--listing` numbers them.
+    label: String,
+    /// Its commands that run a pipeline, in order: the command's number in the list, and the
+    /// pipeline bound there.
+    runs: Vec<(usize, u32)>,
+}
+
+/// Heap flags a replay has no use for: sharing, display, not zeroed, and not resident. The
+/// host makes memory not resident and waits for it to be mapped (`host.rs` `not_resident`,
+/// `VICTORY_WAIT_RESIDENT`); made that way again and never made resident, a texture has no
+/// memory, and the first copy into it is a page fault that takes the device (a 3840x2160
+/// target of a cutscene frame's capture, on an RTX 3080 Ti).
+const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x800 | 0x1000;
+
+/// The format a described shader or unordered-access view asks for: the first field of both
+/// descriptions.
+fn view_format(s: &Slot) -> Option<i32> {
+    (matches!(s.kind, slot::SRV | slot::UAV) && s.described != 0)
+        .then(|| i32::from_le_bytes([s.desc[0], s.desc[1], s.desc[2], s.desc[3]]))
+}
+
+/// Whether a view of format `view` of a texture of format `texture` is one only a texture made
+/// with that format in its list of castable formats can have (`CreateCommittedResource3`): the
+/// texture is fully typed and the view names another format. The host makes such textures for
+/// what the title writes as R32_UINT and reads as R9G9B9E5 (`resource.rs` `castable_texture`);
+/// made plainly, the view takes the device away.
+fn needs_cast(texture: i32, view: i32) -> bool {
+    // (the typeless formats: a view of any format of the family is theirs by right)
+    const TYPELESS: [i32; 22] = [1, 5, 9, 15, 19, 23, 27, 33, 39, 44, 48, 53, 60, 70, 73, 76, 79, 82, 90, 92, 94, 97];
+    view != 0 && view != texture && texture != 0 && !TYPELESS.contains(&texture)
+}
+
+/// For each texture of the frame: the formats its views ask for that it must be made castable
+/// to ([`needs_cast`]).
+fn casts(frame: &Frame) -> HashMap<u32, Vec<i32>> {
+    let format: HashMap<u32, i32> = frame
+        .resources
+        .iter()
+        .filter(|r| r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0)
+        .map(|r| (r.id, r.desc.format))
+        .collect();
+    let mut all: HashMap<u32, Vec<i32>> = HashMap::new();
+    let slots = frame
+        .descriptor_heaps
+        .iter()
+        .flat_map(|h| h.runs.iter().map(|r| &r.2))
+        .chain(frame.submits.iter().flat_map(|s| s.views.iter().map(|v| &v.2)));
+    for s in slots {
+        if let (Some(view), Some(&texture)) = (view_format(s), format.get(&s.res))
+            && needs_cast(texture, view)
+        {
+            let list = all.entry(s.res).or_default();
+            if !list.contains(&view) {
+                list.push(view);
+            }
+        }
+    }
+    all
 }
 
 impl Player {
@@ -632,6 +704,8 @@ impl Player {
             merger: None,
             merging: false,
             card_writes: HashSet::new(),
+            uncastable: HashSet::new(),
+            own_calls: Default::default(),
             results: None,
             extra: HashMap::new(),
             commands,
@@ -651,15 +725,27 @@ impl Player {
             *at = Instant::now();
         };
         let mut at = Instant::now();
-        player.make_resources(options.buffers, &options.only_buffers)?;
+        // (a step that fails says which it was, and why the device is gone if it is)
+        let lost = |player: &Player, what: &str| format!("loading the capture: {what}{}", player.loss(None));
+        if let Err(e) = player.make_resources(options.buffers, &options.only_buffers) {
+            return Err(e).with_context(|| lost(&player, "its resources could not be made"));
+        }
         step("resources", &mut at);
-        player.make_pipelines(options.shaders.as_deref())?;
+        if let Err(e) = player.make_pipelines(options.shaders.as_deref()) {
+            return Err(e).with_context(|| lost(&player, "its pipelines could not be made"));
+        }
         step("pipelines", &mut at);
-        player.make_descriptors()?;
+        if let Err(e) = player.make_descriptors() {
+            return Err(e).with_context(|| lost(&player, "its descriptors could not be made"));
+        }
         step("descriptors", &mut at);
-        player.load_contents()?;
+        if let Err(e) = player.load_contents() {
+            return Err(e).with_context(|| lost(&player, "the contents of the card's memory could not be put there"));
+        }
         step("contents", &mut at);
-        player.make_masters(options.buffers, options.restore)?;
+        if let Err(e) = player.make_masters(options.buffers, options.restore) {
+            return Err(e).with_context(|| lost(&player, "the copies to restore from could not be made"));
+        }
         step("copies to restore from", &mut at);
         let steps: Vec<String> = steps
             .iter()
@@ -767,8 +853,6 @@ impl Player {
                 _ => gpu::to_props(p),
             }
         };
-        // Flags a replay has no use for: sharing, display, not zeroed.
-        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x1000;
         let used_by_buffers_only: HashSet<u32> = {
             let mut textures = HashSet::new();
             for r in &self.frame.resources {
@@ -800,6 +884,9 @@ impl Player {
         }
         let mut failed = 0;
         let mut moves: BTreeMap<String, (u32, u64)> = BTreeMap::new();
+        let casts = casts(&self.frame);
+        let newer = self.device.cast::<ID3D12Device10>().ok();
+        let mut uncastable = HashSet::new();
         for (index, r) in self.frame.resources.iter().enumerate() {
             let is_buffer = r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
             let moved = is_buffer && chosen(r, only);
@@ -821,8 +908,54 @@ impl Player {
                 unsafe { std::mem::transmute::<[u32; 5], D3D12_CLEAR_VALUE>(c) }
             });
             let clear = clear.as_ref().map(|c| c as *const _);
+            // A texture whose views ask for another format: made as the host makes it, with
+            // those formats castable (the capture has no word of how it was made).
+            if let Some(formats) = casts.get(&r.id) {
+                let committed = !matches!(r.place, Place::Placed { .. });
+                let one = D3D12_RESOURCE_DESC1 {
+                    Dimension: desc.Dimension,
+                    Alignment: desc.Alignment,
+                    Width: desc.Width,
+                    Height: desc.Height,
+                    DepthOrArraySize: desc.DepthOrArraySize,
+                    MipLevels: desc.MipLevels,
+                    Format: desc.Format,
+                    SampleDesc: desc.SampleDesc,
+                    Layout: desc.Layout,
+                    Flags: desc.Flags,
+                    SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+                };
+                let formats: Vec<DXGI_FORMAT> = formats.iter().map(|&f| DXGI_FORMAT(f)).collect();
+                let heap = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                };
+                // SAFETY: plain creation; the clear value is null or one the host took.
+                let ok = committed
+                    && newer.as_ref().is_some_and(|device| unsafe {
+                        device
+                            .CreateCommittedResource3(
+                                &heap,
+                                D3D12_HEAP_FLAG_NONE,
+                                &one,
+                                D3D12_BARRIER_LAYOUT_COMMON,
+                                clear,
+                                None::<&ID3D12ProtectedResourceSession>,
+                                Some(&formats),
+                                &mut made,
+                            )
+                            .is_ok()
+                    });
+                if !ok {
+                    made = None;
+                    uncastable.insert(r.id);
+                }
+            }
             // SAFETY: plain creation from a description the host took.
-            let result = unsafe {
+            let result = if made.is_some() {
+                Ok(())
+            } else {
+                unsafe {
                 match &r.place {
                     Place::Placed { heap, offset } => match self._heaps.get(heap) {
                         Some(h) => self.device.CreatePlacedResource(
@@ -866,6 +999,7 @@ impl Player {
                         )
                     }
                 }
+                }
             };
             match (result, made) {
                 (Ok(()), Some(res)) => {
@@ -899,6 +1033,19 @@ impl Player {
         if failed > 0 {
             self.note(format!("{failed} resources could not be made again"));
         }
+        if !casts.is_empty() {
+            self.notes.push(format!(
+                "{} textures made castable to the formats their views ask for",
+                casts.len() - uncastable.len()
+            ));
+        }
+        if !uncastable.is_empty() {
+            self.note(format!(
+                "{} textures could not be made castable to the formats their views ask for: those views are null",
+                uncastable.len()
+            ));
+        }
+        self.uncastable = uncastable;
         if buffers != Buffers::AsRecorded {
             self.notes.push(format!(
                 "--buffers is of, by how the CPU saw them (buffers, bytes): {moves:?}"
@@ -1058,8 +1205,13 @@ impl Player {
     /// # Safety
     /// `at` is a slot of a heap of the view's type.
     unsafe fn view(&self, s: &Slot, at: D3D12_CPU_DESCRIPTOR_HANDLE, sampler: bool) {
-        let gone = s.res != NONE && !self.objects.contains_key(&s.res);
-        let res = self.objects.get(&s.res).map(|o| &o.res);
+        // (a view the texture cannot have would take the device away: null instead)
+        let refused = self.uncastable.contains(&s.res)
+            && self.objects.get(&s.res).is_some_and(|o| {
+                view_format(s).is_some_and(|v| needs_cast(self.frame.resources[o.index].desc.format, v))
+            });
+        let gone = s.res != NONE && (refused || !self.objects.contains_key(&s.res));
+        let res = self.objects.get(&s.res).filter(|_| !refused).map(|o| &o.res);
         let counter = self.objects.get(&s.counter).map(|o| &o.res);
         // The descriptions lie in the slot unaligned.
         // SAFETY: the slot's description is of its kind; the resources live.
@@ -1146,6 +1298,33 @@ impl Player {
         }
     }
 
+    /// After a view was made: an error naming it if the system took the device away for it
+    /// (it does so for a description the resource cannot have, with no word of which; the
+    /// debug layer that would say is not on every PC).
+    fn view_taken(&self, s: &Slot, heap: u32, index: u32) -> Result<()> {
+        // SAFETY: a query of our device.
+        if unsafe { self.device.GetDeviceRemovedReason() }.is_ok() {
+            return Ok(());
+        }
+        let of = match self.objects.get(&s.res) {
+            Some(o) => {
+                let r = &self.frame.resources[o.index];
+                let d = &r.desc;
+                format!(
+                    "resource {} \"{}\" (dimension {}, {}x{}x{}, mips {}, format {}, flags {:#x})",
+                    r.id, r.name, d.dimension, d.width, d.height, d.depth, d.mips, d.format, d.flags
+                )
+            }
+            None => format!("resource {} (not in the replay)", s.res),
+        };
+        bail!(
+            "the view at slot {index} of descriptor heap {heap} was refused: kind {}, described {}, of {of}, description {:02x?}",
+            s.kind,
+            s.described,
+            s.desc
+        )
+    }
+
     fn make_descriptors(&mut self) -> Result<()> {
         // A submission whose views replace ones that were in use gets a
         // version of the heaps of its own: lists are sent without waiting,
@@ -1228,6 +1407,7 @@ impl Player {
                 }
                 for (first, n, s) in &h.runs {
                     self.view(s, at(*first), sampler);
+                    self.view_taken(s, h.id, *first)?;
                     for i in 1..*n {
                         self.device
                             .CopyDescriptorsSimple(1, at(first + i), at(*first), kind);
@@ -1240,6 +1420,7 @@ impl Player {
                     for (_, i, s) in &mine {
                         if *i < h.count {
                             self.view(s, at(*i), sampler);
+                            self.view_taken(s, h.id, *i)?;
                         }
                     }
                     if mine.is_empty()
@@ -1507,15 +1688,25 @@ impl Player {
         })?;
         let file = File::open(self.folder.join("contents.bin"))?;
         self.upload(&textures, &file, |player, list, parts, staging| {
+            // (two such lists are in the air at the most)
+            let mut calls = Vec::new();
             for (c, len, at) in parts {
                 let Some(o) = player.objects.get(&c.res) else {
                     continue;
                 };
                 let r = &player.frame.resources[o.index];
+                let what = |sub: u64| {
+                    let d = &r.desc;
+                    format!(
+                        "the contents of resource {} \"{}\" part {sub} ({}x{}x{}, mips {}, format {}, flags {:#x}, {:?}), {len} bytes",
+                        r.id, r.name, d.width, d.height, d.depth, d.mips, d.format, d.flags, r.place
+                    )
+                };
                 // SAFETY: an open list; live resources.
                 unsafe {
                     if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
                         list.CopyBufferRegion(&o.res, c.first, staging, *at, *len);
+                        calls.push(what(c.first));
                         continue;
                     }
                     let (all, _) = gpu::footprints(
@@ -1535,10 +1726,17 @@ impl Player {
                             &gpu::placed_location(staging, f),
                             None,
                         );
+                        calls.push(what(c.first + i as u64));
                     }
                 }
             }
+            let mut kept = player.own_calls.borrow_mut();
+            kept.push_back(calls);
+            if kept.len() > 2 {
+                kept.pop_front();
+            }
         })?;
+        self.own_calls.borrow_mut().clear();
         // To the states of the frame's start.
         let mut back = Vec::new();
         for r in &self.frame.resources {
@@ -2273,6 +2471,7 @@ impl Player {
         )?;
         let mut next = 0u32;
         let mut steps = Vec::new();
+        let mut place = 0;
         for (i, lists) in submits.iter().enumerate() {
             let parts = self.delta_parts.get(i).filter(|p| !p.is_empty());
             let delta = match (parts, &self.deltas) {
@@ -2305,7 +2504,8 @@ impl Player {
                             self.wait_for_all(&open.1);
                         }
                     }
-                    Some(self.close(open, &heap, &mut next, Vec::new())?)
+                    let label = format!("the copies of what the CPU wrote before submission {i}");
+                    Some(self.close(open, &heap, &mut next, Vec::new(), label, Vec::new())?)
                 }
                 _ => None,
             };
@@ -2319,7 +2519,18 @@ impl Player {
                     o.detailed.then_some((&heap, &mut next)),
                     o.wait_all,
                 );
-                built.push(self.close(open, &heap, &mut next, stamps)?);
+                let label = format!("list {place} of submission {i}");
+                place += 1;
+                let mut bound = NONE;
+                let mut runs = Vec::new();
+                for (n, c) in cmds.iter().enumerate() {
+                    match c {
+                        Cmd::Pipeline { pso } => bound = *pso,
+                        c if c.runs_shaders() => runs.push((n, bound)),
+                        _ => {}
+                    }
+                }
+                built.push(self.close(open, &heap, &mut next, stamps, label, runs)?);
             }
             steps.push((delta, built));
         }
@@ -2434,12 +2645,16 @@ impl Player {
         heap: &ID3D12QueryHeap,
         next: &mut u32,
         stamps: Vec<Stamp>,
+        label: String,
+        runs: Vec<(usize, u32)>,
     ) -> Result<Built> {
         // SAFETY: as above.
         unsafe {
             list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, *next);
             list.Close()
                 .context("a list of the frame could not be recorded again")?;
+            // (the system's breadcrumbs name a list that did not finish by it)
+            let _ = list.SetName(&windows::core::HSTRING::from(label.as_str()));
         }
         *next += 1;
         Ok(Built {
@@ -2448,6 +2663,8 @@ impl Player {
             first,
             last: *next - 1,
             stamps,
+            label,
+            runs,
         })
     }
 
@@ -3089,16 +3306,18 @@ impl Player {
                 }
                 for l in all {
                     self.worker.queue.ExecuteCommandLists(std::slice::from_ref(l));
-                    self.worker.idle()?;
+                    if let Err(e) = self.worker.idle() {
+                        return Err(e).with_context(|| format!("the card was lost running a list of the frame{}", self.loss(Some(s))));
+                    }
                 }
             }
             self.worker
                 .queue
                 .ExecuteCommandLists(&[cast(&s.resolve.1)?]);
         }
-        self.worker
-            .idle()
-            .context("the card was lost running the frame")?;
+        if let Err(e) = self.worker.idle() {
+            return Err(e).with_context(|| format!("the card was lost running the frame{}", self.loss(Some(s))));
+        }
         // SAFETY: the mapping of `count` resolved timestamps.
         Ok(unsafe { std::slice::from_raw_parts(s.data as *const u64, s.count as usize) }.to_vec())
     }
@@ -3132,7 +3351,9 @@ impl Player {
 
     /// One run of the frame, noted in the report; its timestamps.
     fn once(&mut self, o: &Options, (built, report): &mut (Sends, Report)) -> Result<Vec<u64>> {
-        self.restore(o.restore)?;
+        if let Err(e) = self.restore(o.restore) {
+            return Err(e).with_context(|| format!("putting back what the run before changed{}", self.loss(None)));
+        }
         self.fresh = false;
         let stamps = self.send(built, o)?;
         if let Some((db, _, hash, _)) = self.picture_now()? {
@@ -3547,6 +3768,33 @@ fn debug_messages(q: &ID3D12InfoQueue) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The view the first replay of a cutscene frame lost the device at: R9G9B9E5 (67) of a
+    /// texture the title writes as R32_UINT (42).
+    #[test]
+    fn a_view_of_another_format_of_a_typed_texture_needs_the_cast() {
+        assert!(needs_cast(42, 67));
+        // the texture's own format, or none given: as it is
+        assert!(!needs_cast(42, 42));
+        assert!(!needs_cast(42, 0));
+        // a typeless texture shows any format of its family by right
+        assert!(!needs_cast(27, 28));
+        assert!(!needs_cast(39, 41));
+        let mut srv = Slot { kind: slot::SRV, described: 1, res: 5, ..Slot::EMPTY };
+        srv.desc[0] = 67;
+        assert_eq!(view_format(&srv), Some(67));
+        // not described, or not a view of a resource's format
+        assert_eq!(view_format(&Slot { described: 0, ..srv }), None);
+        assert_eq!(view_format(&Slot { kind: slot::SAMPLER, ..srv }), None);
+    }
+
+    #[test]
+    fn memory_of_a_replay_is_made_resident() {
+        assert_eq!(DROP & D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT.0, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT.0);
+        assert_eq!(DROP & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0);
+        // (what a heap may hold stays as recorded)
+        assert_eq!(DROP & (D3D12_HEAP_FLAG_DENY_BUFFERS.0 | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES.0 | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES.0), 0);
+    }
 
     #[test]
     fn captures_are_found() {
