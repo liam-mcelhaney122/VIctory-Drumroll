@@ -95,7 +95,7 @@ def main() -> int:
             current["lost"] += int(m[5])
             current["late"] += int(m[6])
             if q := QUIET.search(m[2]):
-                current["quiet"] = (int(q[1]) if current["quiet"] is None else min(current["quiet"], int(q[1])), int(q[2]))
+                current["quiet"] = (int(q[1]) if current["quiet"] is None else min(current["quiet"][0], int(q[1])), int(q[2]))
             for r in RANGE.finditer(m[2]):
                 entry = current["ranges"].setdefault(f"{r[1]}+{r[2]}", [0, 0, 0, 0])
                 read, wrote = int(r[3]), int(r[4])
