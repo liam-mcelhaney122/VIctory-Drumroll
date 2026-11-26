@@ -1,6 +1,23 @@
 //! Renderer port for the title's own writes (`VICTORY_PORT_WRITES=1`, read in `victory-gpu`'s
-//! `port_writes`): the flags the title raises in its objects at every use are raised only when
-//! they are not set.
+//! `port_writes`): the title's code writes only what changes, where it wrote what was there
+//! already. Two things, each with a cell of its own in `victory-gpu`:
+//!
+//! 1. The copy of a table into its locked buffer ([`COPY`]; with the switch). The function at
+//!    image +0xb5c7b0 (238 bytes) enters a lock, locks a buffer object (`+0x4db7900`: the object
+//!    from `[image+0x983c140]`, a lock record on its stack that comes back with the buffer's
+//!    address at its start), copies `[image+0x983c150]` records of 64 bytes from the array at
+//!    `[image+0x983c148]` with one `memcpy`, unlocks (`+0x4e8abd0`) and leaves the lock. That is
+//!    a renderer's "lock, write, unlock" as a PC title has it, and it writes all of the table
+//!    every time: two buffers of 0x177000 bytes in turn, 750 KB a frame each second frame, of
+//!    which next to nothing differs from what the buffer holds (0.0 KB a frame in 40 frames, a
+//!    few bytes in 3 or 4 of the 20 frames each was written in; run writes-ab-1). To the layer
+//!    every page of it is written: 366 of the ~5,000 pages a frame the write watch finds, 1.5 MB
+//!    a frame taken again and sent to the card. The call of `memcpy` is turned to code of ours
+//!    that asks `victory-gpu` to do the copy; with the cell on it copies only the 4 KiB pages
+//!    whose bytes differ, so the others are never written, and with it off the title's own
+//!    `memcpy` is called as before.
+//! 2. The flags the title raises in its objects at every use ([`SITES`]; only with
+//!    `VICTORY_PORT_WRITES_FLAGS=1`: measured at nothing, see below).
 //!
 //! What the title does (game_scarlett_master.exe 1.0.2.1): the function at image +0x4e9d290
 //! takes an object as its fourth argument and begins with `or byte ptr [r9+9Eh], 1`; the code it
@@ -11,6 +28,9 @@
 //! block's bytes taken and sent up again, and a guard again: 49 of a frame's 157 write faults
 //! were at these five instructions (fault book of run faultbook-s-1, three windows of 40
 //! frames). A renderer written for a PC would not dirty a buffer to store what it holds.
+//! Measured (run writes-ab-1, the patch on and off in turn): 176 write faults a frame without it,
+//! 165 with it, inside what the scene changes them by: the bits are mostly not set when these
+//! stores fault. Kept behind a switch of its own, off.
 //!
 //! Each store becomes a jump to code of ours. With the switch's cell at 0 that code does the
 //! store as it was. With it at 1 it reads the byte first and does the store only if a bit would
@@ -39,6 +59,98 @@ pub const SITES: [Site; 5] = [
     // the fourth list: or byte ptr [r8+31h], 80h
     Site { offset: 0x4e9d8aa, bytes: &[0x41, 0x80, 0x48, 0x31, 0x80] },
 ];
+
+/// The call of `memcpy` in the function at image +0xb5c7b0 (game_scarlett_master.exe 1.0.2.1):
+/// the bytes from `mov r8d, [count]` to the end of the call, where the call's opcode lies in
+/// them, and the image offset it calls (the import thunk of `memcpy`).
+pub struct TableCopy {
+    pub window: usize,
+    pub call: usize,
+    pub target: usize,
+    pub bytes: &'static [u8],
+}
+
+/// `mov r8d, [rip+..]` ; `mov rdx, [rip+..]` ; `shl r8, 6` ; `call +0x5f40560`.
+pub const COPY: TableCopy = TableCopy {
+    window: 0xb5c83d,
+    call: 18,
+    target: 0x5f40560,
+    bytes: &[0x44, 0x8b, 0x05, 0x0c, 0xf9, 0xcd, 0x08, 0x48, 0x8b, 0x15, 0xfd, 0xf8, 0xcd, 0x08, 0x49, 0xc1, 0xe0, 0x06, 0xe8, 0x0c, 0x3d, 0x3e, 0x05],
+};
+
+/// The code at `to` that stands for a call of `memcpy` (the one at `target`): `copier` is asked
+/// first, with the call's three arguments (`extern "system" fn(*mut u8, *const u8, usize) ->
+/// u8`); if it answers 0 the call goes on to `target` with them, else the destination is
+/// returned as `memcpy` returns it.
+fn copy_stub(to: usize, copier: usize, target: usize) -> Option<Vec<u8>> {
+    let mut out = vec![0x51, 0x52, 0x41, 0x50]; // push rcx ; push rdx ; push r8
+    out.extend([0x48, 0x83, 0xec, 0x20]); // sub rsp, 20h (the callee's room; the stack is aligned by the three pushes)
+    out.extend([0x48, 0xb8]); // mov rax, copier
+    out.extend((copier as u64).to_le_bytes());
+    out.extend([0xff, 0xd0]); // call rax
+    out.extend([0x48, 0x83, 0xc4, 0x20]); // add rsp, 20h
+    out.extend([0x41, 0x58, 0x5a, 0x59]); // pop r8 ; pop rdx ; pop rcx
+    out.extend([0x84, 0xc0]); // test al, al
+    out.extend([0x75, 0x05]); // jnz done
+    out.extend(crate::console_insn::jump(to + out.len(), target)?); // jmp memcpy: it returns to the title
+    out.extend([0x48, 0x89, 0xc8]); // done: mov rax, rcx
+    out.push(0xc3); // ret
+    Some(out)
+}
+
+/// Turns the call of `copy` in the image of `size` bytes at `base` to code that asks `copier`
+/// first ([`copy_stub`]). What became of it, said in the log too.
+///
+/// # Safety
+/// The image stays mapped and no thread runs its code yet; `copier` is such a function and
+/// stays for as long as the image runs.
+pub unsafe fn apply_copy(base: usize, size: usize, copier: usize, copy: &TableCopy) -> Hooked {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let done = (|| {
+        if copy.window.checked_add(copy.bytes.len()).is_none_or(|end| end > size) || copy.call + 5 > copy.bytes.len() || copy.target >= size {
+            return Hooked::Failed("outside the image");
+        }
+        let window = base + copy.window;
+        // SAFETY: inside the mapped image (checked above).
+        let there = unsafe { std::slice::from_raw_parts(window as *const u8, copy.bytes.len()) };
+        let at = window + copy.call;
+        // The bytes, and that the call in them is one of the thunk.
+        let rel = i32::from_le_bytes([copy.bytes[copy.call + 1], copy.bytes[copy.call + 2], copy.bytes[copy.call + 3], copy.bytes[copy.call + 4]]);
+        if there != copy.bytes || copy.bytes[copy.call] != 0xe8 || (copy.window + copy.call + 5).wrapping_add_signed(rel as isize) != copy.target {
+            return Hooked::Differs;
+        }
+        let Some(to) = crate::console_insn::near(at) else {
+            return Hooked::Failed("no room for code near the title's");
+        };
+        let (Some(body), Some(jump)) = (copy_stub(to, copier, base + copy.target), crate::console_insn::jump(at, to)) else {
+            return Hooked::Failed("out of reach");
+        };
+        let mut old = 0;
+        // SAFETY: our own code memory, which nothing runs yet; then the call's four bytes of
+        // distance, whose page is made writable for them and put back, and which nothing runs
+        // either.
+        unsafe {
+            std::ptr::copy_nonoverlapping(body.as_ptr(), to as *mut u8, body.len());
+            if VirtualProtect(at as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                return Hooked::Failed("Windows would not make it writable");
+            }
+            // (A call still: only where it goes changes.)
+            std::ptr::copy_nonoverlapping(jump[1..].as_ptr(), (at + 1) as *mut u8, 4);
+            VirtualProtect(at as *const _, 5, old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), at as *const _, 5);
+        }
+        Hooked::Done
+    })();
+    let offset = format_args!("{:#x}", copy.window + copy.call);
+    match done {
+        Hooked::Done => tracing::info!(site = %offset, "renderer port for writes: the title's copy of its table at title+site copies only the pages that differ while the switch is on (VICTORY_PORT_WRITES)"),
+        Hooked::Differs => tracing::warn!(site = %offset, "renderer port for writes: not patched, the title's bytes there are not the ones expected (another build?)"),
+        Hooked::Failed(why) => tracing::warn!(site = %offset, why, "renderer port for writes: not patched"),
+    }
+    done
+}
 
 /// The code at `to` for the store `store` at `at`: the store as it was while the byte at
 /// `enabled` is 0, else the store only if it would change its byte; then back behind it.
@@ -212,6 +324,89 @@ mod tests {
                 VirtualProtect(data.cast(), 0x1000, PAGE_READWRITE, &mut old);
             }
         }
+    }
+
+    /// What a test's copier was asked, and what it is to answer.
+    static ASKED: std::sync::Mutex<Vec<(usize, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+    static ANSWER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+    extern "system" fn copier(to: *mut u8, from: *const u8, n: usize) -> u8 {
+        ASKED.lock().unwrap().push((to as usize, from as usize, n));
+        ANSWER.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The window's bytes in code of a test's, with its two loads pointed at the test's own
+    /// count and source and its call at a routine of the test's that stands for `memcpy`
+    /// (it copies, and counts its calls): changed, the copier is asked with the call's
+    /// arguments; answered 0, the routine is called with them as before; answered 1 it is not,
+    /// and the destination comes back as `memcpy` returns it.
+    #[test]
+    fn the_copy_asks_first_and_goes_on_to_memcpy_or_not() {
+        use std::sync::atomic::Ordering::Relaxed;
+        // SAFETY: fresh memory for code and data of the test's own.
+        unsafe {
+            let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(place, 0);
+            // The stand-in for memcpy at +0x800: count its call at [+0x900], then
+            // push rsi ; push rdi ; mov rax, rcx ; mov rdi, rcx ; mov rsi, rdx ; mov rcx, r8 ; rep movsb ; pop rdi ; pop rsi ; ret
+            let thunk = [0xff, 0x05, 0xfa, 0x00, 0x00, 0x00, 0x56, 0x57, 0x48, 0x89, 0xc8, 0x48, 0x89, 0xcf, 0x48, 0x89, 0xd6, 0x4c, 0x89, 0xc1, 0xf3, 0xa4, 0x5f, 0x5e, 0xc3];
+            std::ptr::copy_nonoverlapping(thunk.as_ptr(), (place + 0x800) as *mut u8, thunk.len());
+            let calls = (place + 0x900) as *mut u32;
+            // fn(dst: rcx) -> rax, at +0x100: sub rsp, 28h ; the window ; add rsp, 28h ; ret
+            let mut code: Vec<u8> = vec![0x48, 0x83, 0xec, 0x28];
+            let at = 0x100 + code.len();
+            let mut window = COPY.bytes.to_vec();
+            // mov r8d, [rip+..]: the count at +0xa00; mov rdx, [rip+..]: the source's address at +0xa08.
+            window[3..7].copy_from_slice(&((0xa00 - (at + 7)) as i32).to_le_bytes());
+            window[10..14].copy_from_slice(&((0xa08 - (at + 14)) as i32).to_le_bytes());
+            window[19..23].copy_from_slice(&((0x800 - (at + 23)) as i32).to_le_bytes());
+            code.extend(&window);
+            code.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]);
+            std::ptr::copy_nonoverlapping(code.as_ptr(), (place + 0x100) as *mut u8, code.len());
+            let source: Vec<u8> = (0..192u32).map(|i| i as u8 ^ 0x5a).collect();
+            ((place + 0xa00) as *mut u32).write(3);
+            ((place + 0xa08) as *mut usize).write(source.as_ptr() as usize);
+            let bytes: &'static [u8] = Box::leak(window.into_boxed_slice());
+            let mine = TableCopy { window: at, call: COPY.call, target: 0x800, bytes };
+            let f: unsafe extern "system" fn(*mut u8) -> *mut u8 = std::mem::transmute::<usize, _>(place + 0x100);
+            // As it is: the stand-in copies 3 * 64 bytes.
+            let mut plain = [0u8; 200];
+            assert_eq!(f(plain.as_mut_ptr()), plain.as_mut_ptr());
+            assert_eq!((&plain[..192], &plain[192..], calls.read()), (&source[..], &[0u8; 8][..], 1));
+            // Changed, the copier answering 0: asked, and copied by the stand-in as before.
+            assert_eq!(apply_copy(place, 0x10000, copier as *const () as usize, &mine), Hooked::Done);
+            assert_eq!(std::ptr::read((place + at + mine.call) as *const u8), 0xe8, "a call still");
+            let mut dst = [0u8; 200];
+            assert_eq!(f(dst.as_mut_ptr()), dst.as_mut_ptr());
+            assert_eq!((&dst[..192], calls.read()), (&source[..], 2));
+            assert_eq!(ASKED.lock().unwrap().pop(), Some((dst.as_ptr() as usize, source.as_ptr() as usize, 192)));
+            // Answering 1: asked, the stand-in not called, the destination returned.
+            ANSWER.store(1, Relaxed);
+            let mut left = [7u8; 200];
+            assert_eq!(f(left.as_mut_ptr()), left.as_mut_ptr());
+            assert_eq!((left, calls.read()), ([7u8; 200], 2));
+            assert_eq!(ASKED.lock().unwrap().pop(), Some((left.as_ptr() as usize, source.as_ptr() as usize, 192)));
+            ANSWER.store(0, Relaxed);
+            // Other bytes: left alone.
+            let mut other = mine.bytes.to_vec();
+            other[17] = 5; // shl r8, 5
+            let other = TableCopy { window: mine.window, call: mine.call, target: mine.target, bytes: Box::leak(other.into_boxed_slice()) };
+            assert_eq!(apply_copy(place, 0x10000, copier as *const () as usize, &other), Hooked::Differs);
+            // A call of something else than the thunk named: left alone.
+            let before = std::slice::from_raw_parts((place + at) as *const u8, 23).to_vec();
+            let again = TableCopy { window: mine.window, call: mine.call, target: 0x810, bytes: Box::leak(before.clone().into_boxed_slice()) };
+            assert_eq!(apply_copy(place, 0x10000, copier as *const () as usize, &again), Hooked::Differs);
+            assert_eq!(std::slice::from_raw_parts((place + at) as *const u8, 23), &before[..]);
+        }
+    }
+
+    #[test]
+    fn the_copy_site_is_a_call_of_the_memcpy_thunk() {
+        assert_eq!(COPY.bytes[COPY.call], 0xe8);
+        let rel = i32::from_le_bytes(COPY.bytes[COPY.call + 1..COPY.call + 5].try_into().unwrap());
+        assert_eq!((COPY.window + COPY.call + 5).wrapping_add_signed(rel as isize), COPY.target);
+        // shl r8, 6 ahead of it: records of 64 bytes.
+        assert_eq!(&COPY.bytes[14..18], &[0x49, 0xc1, 0xe0, 0x06]);
     }
 
     #[test]

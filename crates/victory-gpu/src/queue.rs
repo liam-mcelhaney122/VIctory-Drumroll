@@ -1081,6 +1081,9 @@ fn frame_ends() {
             behind::leave();
         }
         if switch == "VICTORY_PORT_WRITES" {
+            crate::port_writes::copy_switched(will);
+        }
+        if switch == "VICTORY_PORT_WRITES_FLAGS" {
             crate::port_writes::switched(will);
         }
     });
