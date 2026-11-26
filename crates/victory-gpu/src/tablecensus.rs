@@ -112,6 +112,22 @@ impl Census {
     }
 }
 
+/// Of tables read in place (`VICTORY_TABLES_IN_PLACE`): slots found showing
+/// their record already; of those, buffer views and texture views that show
+/// another host copy than a making now would find.
+static SHOWN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A slot of a table read in place was found showing its record;
+/// `elsewhere`: it shows another host copy than a making now would find, of a
+/// buffer (true) or a texture.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn found_shown(elsewhere: Option<bool>) {
+    SHOWN[0].fetch_add(1, Relaxed);
+    if let Some(buffer) = elsewhere {
+        SHOWN[if buffer { 1 } else { 2 }].fetch_add(1, Relaxed);
+    }
+}
+
 /// What a table made afresh holds, for [`made`].
 pub(crate) struct Table {
     pub(crate) list: u64,
@@ -231,8 +247,18 @@ pub(crate) fn line() {
         (std::mem::take(&mut c.sums), std::mem::replace(&mut c.frames, 0), c.live.len())
     };
     let [all, making, plain] = NS.each_ref().map(|n| n.swap(0, Relaxed));
+    let shown = SHOWN.each_ref().map(|n| n.swap(0, Relaxed));
     if frames == 0 {
         return;
+    }
+    if shown[0] > 0 {
+        tracing::info!(
+            "table census per frame, tables read in place: {:.0} slots found showing their record already; of them {:.1} buffer views \
+             and {:.1} texture views show another host copy than a making now would find",
+            shown[0] as f64 / frames as f64,
+            shown[1] as f64 / frames as f64,
+            shown[2] as f64 / frames as f64,
+        );
     }
     let f = frames as f64;
     let per = |n: u64| n as f64 / f;
