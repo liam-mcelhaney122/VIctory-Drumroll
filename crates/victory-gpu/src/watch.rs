@@ -416,6 +416,60 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
+
+/// Gaps between two page ranges, `(first page after the one, first page of
+/// the other)`, in order, in which a reservation ends or memory that is not
+/// write-watched lies: an asking of both together was refused and one of
+/// each alone was answered ([`ask_run`]). A submission's asking does not
+/// join ranges across them ([`cut_asks`]).
+static CUTS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// At most this many [`CUTS`] are kept; past it they are forgotten and
+/// found again. (One that is wrong by now, the reservations having changed,
+/// costs an asking more where one would do: 4 us.)
+const CUTS_MOST: usize = 4096;
+
+/// Whether a submission's asking leaves apart the ranges between which an
+/// asking was refused before ([`CUTS`]; `VICTORY_ASK_CUTS=0`: joined, and
+/// asked again by halves when refused, as before).
+///
+/// A run of ranges that crosses a reservation's end is refused, and asked
+/// again by halves until the pieces are answered: two refusals or more,
+/// 4-10 us each on this PC, at every submission that refreshes those
+/// copies, 56-60 a frame. What is answered is the same: the same pages, by
+/// fewer askings.
+fn cut_asks() -> bool {
+    #[cfg(test)]
+    if CUTS_OFF.get() {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_CUTS").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`cut_asks`] off on this thread.
+    static CUTS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether one of `cuts` lies between page `end` and page `next`.
+fn cut_between(cuts: &[(usize, usize)], end: usize, next: usize) -> bool {
+    cuts[cuts.partition_point(|c| c.0 < end)..].iter().take_while(|c| c.0 <= next).any(|c| c.1 <= next)
+}
+
+/// Notes a gap in [`CUTS`].
+fn note_cut(end: usize, next: usize) {
+    let mut cuts = CUTS.lock().unwrap_or_else(|e| e.into_inner());
+    if cut_between(&cuts, end, next) {
+        return;
+    }
+    if cuts.len() >= CUTS_MOST {
+        cuts.clear();
+    }
+    let at = cuts.partition_point(|c| *c < (end, next));
+    cuts.insert(at, (end, next));
+}
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -447,6 +501,8 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     let _all = (!held).then(Asking::hold_all);
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let mut runs = Vec::new();
+    let cuts = cut_asks().then(|| CUTS.lock().unwrap_or_else(|e| e.into_inner()));
+    let cut = |end: usize, next: usize| cuts.as_ref().is_some_and(|cuts| cut_between(cuts, end, next));
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
@@ -455,6 +511,7 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         while k < pieces.len()
             && pieces[k].0 <= last + AHEAD_GAP
             && last.max(pieces[k].1) - first <= AHEAD_MAX
+            && !(pieces[k].0 >= last && cut(last, pieces[k].0))
         {
             last = last.max(pieces[k].1);
             k += 1;
@@ -462,6 +519,7 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         runs.push(i..k);
         i = k;
     }
+    drop(cuts);
     for (a, w) in spread_each(runs.len(), |r| {
         let (mut a, mut w) = (Vec::new(), Vec::new());
         ask_run(&pieces[runs[r].clone()], &mut a, &mut w);
@@ -812,20 +870,27 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`]. Adds what was
 /// asked to `asked` and the pages found written to `written`.
-fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
+///
+/// Whether `pieces` were asked about in one asking. Where they were not and
+/// each half was, the gap between the halves is noted ([`CUTS`]).
+fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) -> bool {
     if pieces.len() < 2 {
-        return;
+        return false;
     }
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
     if let Some(pages) = kernel_written(first, last) {
         written.extend(pages);
         asked.push((first, last));
-        return;
+        return true;
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
-    ask_run(a, asked, written);
-    ask_run(b, asked, written);
+    let whole = (ask_run(a, asked, written), ask_run(b, asked, written));
+    let end = a.iter().map(|p| p.1).max().unwrap_or(0);
+    if whole == (true, true) && end <= b[0].0 && cut_asks() {
+        note_cut(end, b[0].0);
+    }
+    false
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
@@ -3173,6 +3238,79 @@ mod tests {
         // of the first, before the view is known.
         assert!(refused_before >= 3, "{refused_before}");
         assert!((1..=2).contains(&refused_now), "{refused_now}");
+    }
+
+    /// Ranges in two reservations side by side, asked about together by
+    /// three submissions: as before the joined asking is refused and asked
+    /// again by halves every time; with [`cut_asks`] only the first time.
+    /// The same pages are answered.
+    #[test]
+    fn askings_are_cut_where_one_was_refused() {
+        // Two write-watched reservations of four blocks, one right behind
+        // the other (made where a reservation of eight was).
+        let pair = || -> Option<(usize, usize)> {
+            for _ in 0..16 {
+                // SAFETY: a reservation freed at once, and two made in its
+                // place; either may fail if another thread took the address.
+                unsafe {
+                    let at = VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE, PAGE_READWRITE) as usize;
+                    VirtualFree(at as *mut _, 0, MEM_RELEASE);
+                    let one = VirtualAlloc(at as *const _, 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize;
+                    let two = VirtualAlloc((at + 4 * PAGE) as *const _, 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+                        as usize;
+                    if one == at && two == at + 4 * PAGE {
+                        return Some((one, two));
+                    }
+                    for p in [one, two] {
+                        if p != 0 {
+                            VirtualFree(p as *mut _, 0, MEM_RELEASE);
+                        }
+                    }
+                }
+            }
+            None
+        };
+        let run = |off: bool| -> Option<(Vec<Vec<usize>>, u64)> {
+            let (one, two) = pair()?;
+            CUTS_OFF.set(off);
+            let refused = REFUSED_HERE.get();
+            let ranges = [(one, one + PAGE), (one + 2 * PAGE, one + 3 * PAGE), (two, two + PAGE), (two + 2 * PAGE, two + 3 * PAGE)];
+            let mut answers = Vec::new();
+            for round in 0..3 {
+                let since = next_asking();
+                // SAFETY: committed memory of ours.
+                unsafe {
+                    ((one + 2 * PAGE + 64 * round) as *mut u8).write_volatile(1);
+                    ((two + 64 * round) as *mut u8).write_volatile(1);
+                }
+                ask_ahead(&ranges);
+                for &(start, end) in &ranges {
+                    let got = writes(start, end, false);
+                    answers.push(got.map_or(vec![usize::MAX], |(_, w)| {
+                        w.into_iter().filter(|p| p.1 > since).map(|p| p.0 - one / PAGE).collect()
+                    }));
+                }
+                ask_ahead_done();
+            }
+            CUTS_OFF.set(false);
+            let refused = REFUSED_HERE.get() - refused;
+            // SAFETY: ours.
+            unsafe {
+                VirtualFree(one as *mut _, 0, MEM_RELEASE);
+                VirtualFree(two as *mut _, 0, MEM_RELEASE);
+            }
+            Some((answers, refused))
+        };
+        let (Some((before, refused_before)), Some((now, refused_now))) = (run(true), run(false)) else {
+            // (No two reservations side by side could be had: nothing to hold.)
+            return;
+        };
+        println!("kernel askings refused over three submissions: {refused_before} as before, {refused_now} with the cuts noted");
+        assert_eq!(before, now);
+        assert_eq!(before[..4], [vec![], vec![2], vec![4], vec![]]);
+        // (Another test's submission asking may stand meanwhile, and the
+        // ranges then be asked one by one: no refusal either way.)
+        assert!(refused_before <= 3 && refused_now <= 1 && refused_now <= refused_before, "{refused_before} {refused_now}");
     }
 
     /// A placeholder of `blocks` blocks, each its own.
