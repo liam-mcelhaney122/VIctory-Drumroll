@@ -4896,6 +4896,19 @@ pub(crate) fn table_line(frames: f64) {
             crate::descriptor::host::CLAIMED_WRITTEN.swap(0, Ordering::Relaxed) as f64 / frames,
         );
     }
+    {
+        use crate::descriptor::host::{FRAME_VIEWS, KEPT_SAME, frame_views, keep_same};
+        let [made, kept] = FRAME_VIEWS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+        let same = KEPT_SAME.swap(0, Ordering::Relaxed) as f64 / frames;
+        if frame_views() || keep_same() || kept + same > 0.0 {
+            tracing::info!(
+                "views of lists' tables per frame: {made:.0} made, {kept:.0} kept from an earlier list of the frame (VICTORY_FRAME_VIEWS=1: now {}); \
+                 {same:.0} slots already held their view's resource (VICTORY_KEEP_SAME=1: now {})",
+                if frame_views() { "on" } else { "off" },
+                if keep_same() { "on" } else { "off" },
+            );
+        }
+    }
     if at(TableCount::OwnAsked) > 0.0 {
         tracing::info!(
             "tables of the title's own slots per frame (VICTORY_OWN_TABLES_ONCE=1): {:.0} read by draws, {:.0} of them left as they \
