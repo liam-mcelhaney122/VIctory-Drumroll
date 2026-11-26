@@ -722,9 +722,27 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// Host copies of title memory and textures let go since the start
+/// ([`retire`]), and placed textures whose shown levels changed
+/// (`crate::descriptor::host::levels_changed`): a descriptor made before the
+/// count moved may show a copy that is not the title's any more.
+static COPIES_GONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`COPIES_GONE`].
+pub(crate) fn copies_gone() -> u64 {
+    COPIES_GONE.load(Ordering::Acquire)
+}
+
+/// A host copy went, or shows other levels: see [`COPIES_GONE`].
+pub(crate) fn copy_gone() {
+    COPIES_GONE.fetch_add(1, Ordering::AcqRel);
+}
+
 /// Drops `object` once every submission running now has finished: at once
-/// if none is.
+/// if none is. (What is let go this way is host copies: a buffer's, a
+/// texture's and its twin.)
 pub(crate) fn retire<T: 'static>(object: T) {
+    copy_gone();
     // (Those the title made and the host has not begun get the next numbers.)
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;

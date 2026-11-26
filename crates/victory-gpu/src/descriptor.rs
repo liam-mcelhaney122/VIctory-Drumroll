@@ -103,6 +103,12 @@ impl Heap {
             .as_ref()
     }
 
+    /// The slots the title asked for.
+    #[cfg(windows)]
+    pub(crate) fn slots(&self) -> u32 {
+        self.desc.count
+    }
+
     /// The handle of descriptor `index` of this heap.
     #[cfg(windows)]
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
@@ -868,6 +874,35 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// As [`release_dynamic`], of slots a table was made in in one go
+/// ([`host::HostHeap::make_listed_all`]): they read nothing from here on.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_nulled(heap: usize, first: u32, n: u32) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if heaps.iter().any(|&(_, _, h)| h == heap)
+        // SAFETY: registered heaps are live (removed when dropped).
+        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+    {
+        host.release_nulled(first, n);
+    }
+}
+
+/// Lets go of the title slots `slots` of the title heap at `heap` that the
+/// list `list` took for itself ([`host::HostHeap::claim`]), if that heap still
+/// exists.
+#[cfg(windows)]
+pub(crate) fn release_claims(heap: usize, list: u32, slots: &[u32]) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if heaps.iter().any(|&(_, _, h)| h == heap)
+        // SAFETY: registered heaps are live (removed when dropped).
+        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+    {
+        for &slot in slots {
+            host.unclaim(slot, list);
+        }
+    }
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]
@@ -1182,6 +1217,21 @@ fn constant_of(i: u32, generation: u32) -> View {
     let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
     let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
+}
+
+/// The constant buffer view the record `words` names whole: its address and
+/// size. `None` for any other record, and for a constant buffer view that is a
+/// table entry (one that did not fit a record, or all of them with
+/// `VICTORY_VIEW_INLINE=0`).
+#[cfg(windows)]
+pub(crate) fn constant_record(words: [u32; 3]) -> Option<(u64, u32)> {
+    if words[0] != VIEW_TAG || words[2] >> KIND_SHIFT != CONSTANT {
+        return None;
+    }
+    match constant_of(words[1], words[2]) {
+        View::Constant(address, size) => Some((address, size)),
+        _ => None,
+    }
 }
 
 /// A placed view's shape and its address.
@@ -1797,7 +1847,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(all(windows, test))]
-pub(crate) use tests::with_test_view_heap;
+pub(crate) use tests::{with_test_view_heap, with_test_view_heap_of};
 
 #[cfg(test)]
 mod tests {
@@ -1816,8 +1866,14 @@ mod tests {
 
     #[cfg(windows)]
     pub(crate) fn with_test_view_heap(run: impl FnOnce(&Heap)) {
+        with_test_view_heap_of(4, run);
+    }
+
+    /// A shader-visible view heap of the title's with `count` slots.
+    #[cfg(windows)]
+    pub(crate) fn with_test_view_heap_of(count: u32, run: impl FnOnce(&Heap)) {
         let mut this = std::ptr::null();
-        let desc = HeapDesc { kind: VIEWS_KIND, count: 4, flags: SHADER_VISIBLE, nodes: 0 };
+        let desc = HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 0 };
         let placement = Placement { address: 0, size: 0 };
         assert_eq!(create(desc, placement, &mut this), S_OK);
         struct TestHeap(This);
