@@ -1,6 +1,8 @@
 //! Diagnostics: what happens to named title buffers, per 64 KiB block and per
 //! frame (`VICTORY_BUFFER_MAP=<address>+<length>[,...]`, as the traffic line
-//! prints them; builds with diagnostics; off unless set).
+//! prints them; builds with diagnostics; off unless set). A buffer whose
+//! address is another in every run is named by its length, `*+<length>`: the
+//! copies in the card's memory of exactly that length when a window begins.
 //!
 //! The question it answers: a title buffer whose copy in the card's memory
 //! (`crate::shadow::cards`) has traffic both ways may be a pool (some pieces
@@ -8,6 +10,15 @@
 //! exchange (the same bytes written by both), or an artefact of the layer
 //! (bytes it landed and sent up again; pieces sent or fetched though their
 //! bytes did not change). Each has another remedy.
+//!
+//! One physical memory, several addresses. The title shows the same physical
+//! pages at more than one address, and the layer makes a host copy per title
+//! buffer, that is per address. So when a window begins, every copy in the
+//! card's memory that shows pages of a named range at its own address is
+//! mapped too (at most 256 MB more), and a page's bytes "as they last crossed
+//! the bus", and its changed dwords, are kept by the page's lowest mapped
+//! address: bytes fetched through one copy and sent up through another are an
+//! echo, "through another copy". The pairs go to `<file>.<n>.aliases.tsv`.
 //!
 //! For `VICTORY_BUFFER_MAP_FRAMES` frames (60 unless given, at most 600) from
 //! each of the times `VICTORY_BUFFER_MAP_AT` gives (seconds after the first
@@ -28,14 +39,23 @@
 //!   bytes put into title memory;
 //! - bytes the layer copied there on the CPU for the title (its buffer
 //!   copies), and from where;
+//! - bytes written there through the kernel for the title (its file reads
+//!   and DirectStorage's writes into physical pages: no instruction of the
+//!   title's faults for those), and bytes whose view was mapped anew (other
+//!   physical pages shown at the address: the bytes change with no write);
+//! - how draws read the block ([`Read`]: which kind of binding asked for its
+//!   copy to be brought up to date, or copied constants out of it on the CPU);
 //! - pages first read or first written by code that is not the layer's
 //!   copies, if `VICTORY_READ_SITES` guards the same ranges in the same frames
 //!   (`crate::readsites` calls [`touched`]), and write faults on guarded views
 //!   (`crate::watch` calls [`faulted`]), each with its instruction.
 //!
 //! With `VICTORY_BUFFER_MAP_OUT=<file>` the rows go to `<file>.<n>.tsv`, one
-//! line per block and frame in which anything happened, and the summary to
-//! `<file>.<n>.txt`; the summary is logged either way: per buffer the blocks
+//! line per block and frame in which anything happened, the window's sums per
+//! block (with who wrote its pages in how many frames, and how it was read)
+//! to `<file>.<n>.blocks.tsv`, and the summary to `<file>.<n>.txt`
+//! (`tools/bench/bufmap.py` reads the first two); the summary is logged
+//! either way: per buffer the blocks
 //! and pages only the processor wrote, only shaders wrote, both wrote, and
 //! megabytes a frame in each class.
 //!
@@ -44,11 +64,13 @@
 //! it) and which shaders changed (the card held another value than the CPU's
 //! side when it was fetched): a page both wrote holds dwords both wrote (the
 //! same bytes: an exchange) or it does not (neighbours: a pool cut finer than
-//! a page).
+//! a page). Kept only for pages both sides changed, from the change on that
+//! made the page one of those (what the first side changed before that is not
+//! in it; what it changes again is).
 //!
 //! What it holds while a window is on: 184 bytes a block twice and 32 bytes a
 //! page (1.9 MB for 140 MB of named buffers), 256 bytes for each of at most
-//! 8,192 pages with changed dwords, let go when the window is over, and from
+//! 8,192 pages both sides changed, let go when the window is over, and from
 //! the first window on a megabyte of notes for the fault handler. What it costs: a hash
 //! of every 4 KiB page sent up or fetched in the named ranges, and a compare
 //! of each fetched page with the CPU's side.
@@ -99,7 +121,46 @@ const WHYS: usize = 9;
 const WHY_NAMES: [&str; WHYS] =
     ["other", "first take", "write watch", "guards", "unwatched", "landing and title", "layer copy", "under shader writes", "resend"];
 
+/// How draws read a range of a copy: which kind of binding asked for it to be
+/// brought up to date.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum Read {
+    /// None of the others said.
+    #[allow(dead_code)]
+    Other = 0,
+    Vertex = 1,
+    Index = 2,
+    /// A constant buffer view bound in the copy itself.
+    Constants = 3,
+    /// A buffer view in a descriptor table.
+    View = 4,
+    /// A root view: from its address to the copy's end.
+    Root = 5,
+    /// A buffer view of a directly indexed heap.
+    Heap = 6,
+    /// Arguments of indirect draws and dispatches.
+    Indirect = 7,
+    /// Constants copied out of title memory on the CPU into upload memory.
+    Fill = 8,
+}
+
+const READS: usize = 9;
+const READ_NAMES: [&str; READS] = [
+    "other",
+    "vertex",
+    "index",
+    "constants in the copy",
+    "buffer view in a table",
+    "root view",
+    "heap view",
+    "indirect arguments",
+    "constants copied out on the CPU",
+];
+
 thread_local! {
+    /// The kind of the read the next refresh this thread asks for is for.
+    static AS: Cell<u8> = const { Cell::new(0) };
     static WHY: Cell<u8> = const { Cell::new(0) };
     /// The name of the pipeline being bound (`crate::draw`'s `bind`), while it is.
     static BY: Cell<(*const u8, usize)> = const { Cell::new((std::ptr::null(), 0)) };
@@ -144,9 +205,17 @@ pub(crate) fn by(name: &str) -> Bound {
     Bound(BY.replace((name.as_ptr(), name.len())))
 }
 
+/// The next refresh this thread asks for (`Shadow::refresh`) is for a read
+/// of this kind.
+pub(crate) fn reading(kind: Read) {
+    AS.set(kind as u8);
+}
+
 /// What the switches say.
 struct Settings {
     ranges: Vec<(usize, usize)>,
+    /// Buffers named by length.
+    lengths: Vec<usize>,
     times: Vec<u64>,
     frames: u64,
     out: Option<String>,
@@ -156,15 +225,17 @@ fn settings() -> Option<&'static Settings> {
     static SETTINGS: OnceLock<Option<Settings>> = OnceLock::new();
     SETTINGS
         .get_or_init(|| {
-            let ranges = aligned(&crate::cardonly::parse(&std::env::var("VICTORY_BUFFER_MAP").ok()?));
-            if ranges.is_empty() {
+            let text = std::env::var("VICTORY_BUFFER_MAP").ok()?;
+            let (ranges, lengths) = named_in(&text);
+            if ranges.is_empty() && lengths.is_empty() {
                 return None;
             }
             let times = std::env::var("VICTORY_BUFFER_MAP_AT").unwrap_or_else(|_| "160,190".into());
             let times: Vec<u64> = times.split(',').filter_map(|t| t.trim().parse().ok()).collect();
             let frames = std::env::var("VICTORY_BUFFER_MAP_FRAMES").ok().and_then(|f| f.trim().parse().ok()).unwrap_or(60u64).clamp(1, 600);
             let out = std::env::var("VICTORY_BUFFER_MAP_OUT").ok().filter(|o| !o.is_empty());
-            let named: Vec<String> = ranges.iter().map(|&(a, b)| format!("{a:#x}+{:#x}", b - a)).collect();
+            let mut named: Vec<String> = ranges.iter().map(|&(a, b)| format!("{a:#x}+{:#x}", b - a)).collect();
+            named.extend(lengths.iter().map(|n| format!("*+{n:#x}")));
             tracing::warn!(
                 ranges = ?named,
                 at = ?times,
@@ -172,13 +243,25 @@ fn settings() -> Option<&'static Settings> {
                 out = out.as_deref().unwrap_or("the log only"),
                 "buffer map (VICTORY_BUFFER_MAP): these ranges of title memory are mapped by 64 KiB block for the frames asked for"
             );
-            let _ = NAMED.set(ranges.clone());
-            Some(Settings { ranges, times, frames, out })
+            Some(Settings { ranges, lengths, times, frames, out })
         })
         .as_ref()
 }
 
-/// Ranges widened to whole 64 KiB blocks, joined again.
+/// `<address>+<length>[,...]` as ranges widened to whole blocks, and the
+/// lengths of what is named `*+<length>`.
+fn named_in(text: &str) -> (Vec<(usize, usize)>, Vec<usize>) {
+    let (by_length, by_address): (Vec<&str>, Vec<&str>) = text.split(',').map(str::trim).filter(|t| !t.is_empty()).partition(|t| t.starts_with('*'));
+    let lengths = by_length
+        .iter()
+        .filter_map(|t| crate::cardonly::number(t.trim_start_matches('*').trim_start_matches('+')))
+        .filter(|&n| n > 0)
+        .map(|n| n as usize)
+        .collect();
+    (aligned(&crate::cardonly::parse(&by_address.join(","))), lengths)
+}
+
+/// Ranges (in order) widened to whole 64 KiB blocks, joined again.
 fn aligned(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut out: Vec<(usize, usize)> = Vec::new();
     for &(a, b) in ranges {
@@ -191,14 +274,21 @@ fn aligned(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
     out
 }
 
-/// The named ranges, once a window was armed: what the hooks look at first.
-static NAMED: OnceLock<Vec<(usize, usize)>> = OnceLock::new();
+/// The ranges of the window that is on, or was last: what the hooks look at
+/// first. (Leaked when a window begins: a fault handler may be reading the
+/// one before.)
+static NAMED: std::sync::atomic::AtomicPtr<Vec<(usize, usize)>> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 /// Whether a window is on.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
+fn named() -> &'static [(usize, usize)] {
+    // SAFETY: a vector leaked when its window began, never changed after.
+    unsafe { NAMED.load(Acquire).as_ref() }.map_or(&[], Vec::as_slice)
+}
+
 /// Whether a window is on and `[from, to)` of title memory meets a named range.
 pub(crate) fn watched(from: usize, to: usize) -> bool {
-    ACTIVE.load(Relaxed) && NAMED.get().is_some_and(|named| named.iter().any(|r| r.0 < to && from < r.1))
+    ACTIVE.load(Relaxed) && named().iter().any(|r| r.0 < to && from < r.1)
 }
 
 /// The 64 KiB pages of the named ranges that the title shows at other
@@ -214,7 +304,7 @@ fn named_of(at: usize) -> Option<usize> {
     if !ACTIVE.load(Relaxed) {
         return None;
     }
-    if NAMED.get()?.iter().any(|r| r.0 <= at && at < r.1) {
+    if named().iter().any(|r| r.0 <= at && at < r.1) {
         return Some(at);
     }
     let aliases = ALIASES.load(Acquire);
@@ -229,31 +319,83 @@ fn alias_in(aliases: &[(usize, usize)], at: usize) -> Option<usize> {
     (at - other < BLOCK).then(|| named + (at - other))
 }
 
-/// For a window that begins: where else the title shows the named ranges'
-/// pages (`shown`: per 64 KiB page of `[start, end)` its other addresses, as
-/// `crate::inplace::shown_elsewhere` gives them). The pairs for [`ALIASES`],
-/// and a line per range for the log.
+/// What a window that begins knows of the pages its ranges share.
+#[derive(Default, Debug, PartialEq)]
+struct Sharing {
+    /// The ranges mapped: those named, and the copies in the card's memory
+    /// that show their pages at other addresses.
+    ranges: Vec<(usize, usize)>,
+    /// Of the copies added: start and end.
+    added: Vec<(usize, usize)>,
+    /// 64 KiB pages of the ranges that are shown at a lower address of the
+    /// ranges too: that address.
+    canon: HashMap<usize, usize>,
+    /// Other addresses of the ranges' pages, outside the ranges, with the
+    /// page's (lowest) address in them: for [`ALIASES`], by the first.
+    aliases: Vec<(usize, usize)>,
+    /// A line per range for the log.
+    lines: Vec<String>,
+    /// Per page shown elsewhere: its address, its lowest mapped address, the
+    /// other addresses (the file of pairs).
+    pairs: String,
+}
+
+/// The most bytes of copies added to the named ranges, and the most copies.
+const ADDED_MOST: usize = 256 << 20;
+
+/// For a window that begins on `named` (in order, whole blocks): `shown`
+/// gives per 64 KiB page of `[start, end)` its other addresses, as
+/// `crate::inplace::shown_elsewhere` does; `copies` are the copies in the
+/// card's memory (start, end).
 #[allow(clippy::type_complexity)]
-fn aliases_of(ranges: &[(usize, usize)], shown: &dyn Fn(usize, usize) -> Vec<(usize, Vec<usize>)>) -> (Vec<(usize, usize)>, Vec<String>) {
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
-    let mut lines = Vec::new();
-    for &(start, end) in ranges {
+fn sharing(named: &[(usize, usize)], shown: &dyn Fn(usize, usize) -> Vec<(usize, Vec<usize>)>, copies: &[(usize, usize)]) -> Sharing {
+    let inside = |ranges: &[(usize, usize)], at: usize| ranges.iter().any(|r| r.0 <= at && at < r.1);
+    // The copies that show a page of a named range at their own address.
+    let mut others: Vec<usize> = named.iter().flat_map(|&(a, b)| shown(a, b)).flat_map(|(_, others)| others).collect();
+    others.sort_unstable();
+    others.dedup();
+    let mut added: Vec<(usize, usize)> = Vec::new();
+    let mut bytes = 0;
+    for &(start, end) in copies {
+        let (a, b) = (start / BLOCK * BLOCK, end.div_ceil(BLOCK) * BLOCK);
+        let first = others.partition_point(|&o| o < a);
+        if others.get(first).is_some_and(|&o| o < b) && !(inside(named, a) && inside(named, b - 1)) && bytes + (b - a) <= ADDED_MOST {
+            bytes += b - a;
+            added.push((start, end));
+        }
+    }
+    let mut ranges: Vec<(usize, usize)> = named.iter().copied().chain(added.iter().map(|&(a, b)| (a / BLOCK * BLOCK, b.div_ceil(BLOCK) * BLOCK))).collect();
+    ranges.sort_unstable();
+    let ranges = aligned(&ranges);
+    let mut out = Sharing { added, ..Sharing::default() };
+    for &(start, end) in &ranges {
         let shown = shown(start, end);
-        let mut others: Vec<usize> = shown.iter().flat_map(|(_, others)| others.iter().copied()).collect();
-        pairs.extend(shown.iter().flat_map(|(page, others)| others.iter().map(|&other| (other, *page))));
-        others.sort_unstable();
-        others.dedup();
+        let mut elsewhere: Vec<usize> = Vec::new();
+        let mut shared = 0;
+        for (page, others) in &shown {
+            let lowest = others.iter().copied().filter(|&o| inside(&ranges, o)).chain([*page]).min().unwrap_or(*page);
+            if lowest != *page {
+                out.canon.insert(*page, lowest);
+            }
+            shared += usize::from(others.iter().any(|&o| inside(&ranges, o)));
+            out.aliases.extend(others.iter().filter(|&&o| !inside(&ranges, o)).map(|&o| (o, lowest)));
+            elsewhere.extend(others.iter().copied());
+            let others: Vec<String> = others.iter().map(|o| format!("{o:#x}")).collect();
+            out.pairs += &format!("{page:#x}\t{lowest:#x}\t{}\n", others.join(" "));
+        }
+        elsewhere.sort_unstable();
+        elsewhere.dedup();
         let mut runs: Vec<(usize, usize)> = Vec::new();
-        for other in others {
+        for other in elsewhere {
             match runs.last_mut() {
                 Some(last) if last.1 == other => last.1 = other + BLOCK,
                 _ => runs.push((other, other + BLOCK)),
             }
         }
         let said: Vec<String> = runs.iter().take(24).map(|r| format!("{:#x}+{:#x}", r.0, r.1 - r.0)).collect();
-        lines.push(format!(
-            "buffer map (VICTORY_BUFFER_MAP) {start:#x}+{:#x}: {} of its {} blocks of 64 KiB are shown at other addresses too, in {} runs there \
-             (name them in VICTORY_READ_SITES to see who touches them): {}",
+        out.lines.push(format!(
+            "buffer map (VICTORY_BUFFER_MAP) {start:#x}+{:#x}: {} of its {} blocks of 64 KiB are shown at other addresses too ({shared} of them at another \
+             mapped range), in {} runs there: {}",
             end - start,
             shown.len(),
             (end - start) / BLOCK,
@@ -261,9 +403,10 @@ fn aliases_of(ranges: &[(usize, usize)], shown: &dyn Fn(usize, usize) -> Vec<(us
             if said.is_empty() { "none".to_owned() } else { said.join(",") },
         ));
     }
-    pairs.sort_unstable();
-    pairs.dedup_by_key(|p| p.0);
-    (pairs, lines)
+    out.aliases.sort_unstable();
+    out.aliases.dedup_by_key(|p| p.0);
+    out.ranges = ranges;
+    out
 }
 
 /// What happened to a block, in bytes (pages and faults where it says so).
@@ -290,13 +433,17 @@ struct Row {
     touched: [u64; 4],
     /// Write faults on guarded views.
     faults: u64,
+    /// Written through the kernel for the title (file reads, DirectStorage).
+    kernel: u64,
+    /// Views mapped anew there.
+    mapped: u64,
 }
 
 /// Classes of bytes that went up.
 const SENT: [&str; 4] = ["real", "same as last sent", "echo of a fetch", "not known"];
 
 impl Row {
-    const WORDS: usize = WHYS + 4 + 1 + 2 + 2 + 1 + 1 + 4 + 1;
+    const WORDS: usize = WHYS + 4 + 1 + 2 + 2 + 1 + 1 + 4 + 1 + 2;
 
     fn words(&self) -> [u64; Self::WORDS] {
         let mut w = [0; Self::WORDS];
@@ -308,7 +455,7 @@ impl Row {
             .chain(&self.fetched)
             .chain([&self.landed, &self.copied])
             .chain(&self.touched)
-            .chain([&self.faults]);
+            .chain([&self.faults, &self.kernel, &self.mapped]);
         for (to, from) in w.iter_mut().zip(all) {
             *to = *from;
         }
@@ -331,6 +478,8 @@ impl Row {
         self.landed += other.landed;
         self.copied += other.copied;
         self.faults += other.faults;
+        self.kernel += other.kernel;
+        self.mapped += other.mapped;
     }
 }
 
@@ -344,7 +493,8 @@ fn header() -> String {
         h += &format!("\tsent: {class}");
     }
     h += "\techo through another copy\tdeclared\tcompared\tfetched: new pages\tfetched: same pages\tlanded\tlayer copied";
-    h += "\ttitle read pages\ttitle wrote pages\tother read pages\tother wrote pages\twrite faults\n";
+    h += "\ttitle read pages\ttitle wrote pages\tother read pages\tother wrote pages\twrite faults";
+    h += "\twritten through the kernel\tviews mapped\n";
     h
 }
 
@@ -379,6 +529,9 @@ struct Page {
     copy: u8,
     /// This frame's [`flag`]s.
     now: u8,
+    /// Who changed dwords of it in the window: a bit for [`PROCESSOR`], one
+    /// for the shaders.
+    sides: u8,
     /// Frames each flag was set in.
     frames: [u16; flag::COUNT],
 }
@@ -399,6 +552,10 @@ struct Buffer {
     /// Bytes fetched of blocks in frames in which no page of the block held
     /// anything new: flagged by the compare on the card, for nothing.
     idle: u64,
+    /// How draws read each block in this frame ([`Read`], a bit each), and the
+    /// frames each kind did.
+    reading: Vec<u16>,
+    read_frames: Vec<[u16; READS]>,
 }
 
 /// The most declared ranges and sources kept per buffer, sites in all.
@@ -426,6 +583,8 @@ impl Buffer {
             declared: HashMap::new(),
             sources: HashMap::new(),
             idle: 0,
+            reading: vec![0; blocks],
+            read_frames: vec![[0; READS]; blocks],
         }
     }
 
@@ -474,7 +633,16 @@ struct State {
     cells: HashMap<usize, Box<Cells>>,
     /// Pages whose dwords were not kept (more than [`CELLS_MOST`]).
     cells_lost: u64,
+    /// The reads noted in this frame (from, to, kind): draws ask for the same
+    /// ranges thousands of times.
+    reads: std::collections::HashSet<(usize, usize, u8)>,
+    /// 64 KiB pages shown at a lower mapped address too: that address
+    /// ([`Sharing::canon`]). What is known of a page's bytes is kept there.
+    canon: HashMap<usize, usize>,
 }
+
+/// The most different reads remembered in a frame.
+const READS_MOST: usize = 1 << 16;
 
 /// A hash of a page's bytes; never 0.
 fn hash(bytes: &[u8]) -> u64 {
@@ -511,6 +679,32 @@ impl State {
             lost: 0,
             cells: HashMap::new(),
             cells_lost: 0,
+            reads: Default::default(),
+            canon: HashMap::new(),
+        }
+    }
+
+    /// The lowest mapped address that shows the byte at `at`.
+    fn lowest(&self, at: usize) -> usize {
+        let block = at / BLOCK * BLOCK;
+        self.canon.get(&block).map_or(at, |lowest| lowest + (at - block))
+    }
+
+    /// The page that holds `at` (a mapped address).
+    fn page(&mut self, at: usize) -> Option<&mut Page> {
+        let b = self.buffers.iter_mut().find(|b| b.start <= at && at < b.end)?;
+        b.pages.get_mut((at - b.start) / PAGE)
+    }
+
+    /// Draws read title memory `[from, to)` through a binding of `kind`.
+    fn read(&mut self, kind: u8, from: usize, to: usize) {
+        let kind = usize::from(kind).min(READS - 1);
+        if self.reads.len() < READS_MOST && !self.reads.insert((from, to, kind as u8)) {
+            return;
+        }
+        for (_, b) in meeting(&mut self.buffers, from, to) {
+            let (first, last) = ((from.max(b.start) - b.start) / BLOCK, (to.min(b.end) - 1 - b.start) / BLOCK);
+            b.reading[first..=last].iter_mut().for_each(|r| *r |= 1 << kind);
         }
     }
 
@@ -525,13 +719,22 @@ impl State {
             let next = ((at / PAGE + 1) * PAGE).min(title + len);
             // SAFETY: the caller's.
             let (x, y) = unsafe { (std::slice::from_raw_parts(a.add(at - title), next - at), std::slice::from_raw_parts(b.add(at - title), next - at)) };
-            if x != y && self.buffers.iter().any(|b| b.start <= at && at < b.end) {
-                let page = at / PAGE * PAGE;
+            // (Kept for the pages both sides change: the buffer may be all
+            // changed pages. By the page's lowest address: the two sides may
+            // come through two copies.)
+            let lowest = self.lowest(at);
+            let both = x != y
+                && self.page(lowest).is_some_and(|p| {
+                    p.sides |= 1 << who;
+                    p.sides == 3
+                });
+            if both {
+                let page = lowest / PAGE * PAGE;
                 if self.cells.len() >= CELLS_MOST && !self.cells.contains_key(&page) {
                     self.cells_lost += 1;
                 } else {
                     let cells = self.cells.entry(page).or_insert_with(|| Box::new([[0; PAGE / 4 / 64]; 2]));
-                    let first = (at - page) / 4;
+                    let first = (lowest - page) / 4;
                     // (A dword cut by the range's end counts if its bytes here differ.)
                     for (k, (p, q)) in x.chunks(4).zip(y.chunks(4)).enumerate() {
                         if p != q {
@@ -568,52 +771,50 @@ impl State {
     /// `data` is readable for `len` bytes.
     unsafe fn sent(&mut self, id: u64, start: usize, len: usize, data: *const u8, ranges: &[(usize, usize)]) {
         let copy = self.copy_index(id);
-        for (_, b) in meeting(&mut self.buffers, start, start + len) {
-            // The bytes of each page, the page's runs summed.
-            let mut page: Option<(usize, u64)> = None;
-            let classify = |b: &mut Buffer, at: usize, bytes: u64| {
-                let p = &mut b.pages[(at - b.start) / PAGE];
-                let whole = at >= start && at + PAGE <= start + len;
-                let mut held = [0u8; PAGE];
-                if whole {
-                    // SAFETY: the caller's; the page lies in the copy.
-                    unsafe { std::ptr::copy_nonoverlapping(data.add(at - start), held.as_mut_ptr(), PAGE) };
-                }
-                let now = whole.then(|| hash(&held));
-                let class = match (now, p.way) {
-                    (Some(now), 1) if now == p.known => 1,
-                    (Some(now), 2) if now == p.known => 2,
-                    (Some(_), 1 | 2) => 0,
-                    _ => 3,
-                };
-                let row = &mut b.frame[(at - b.start) / BLOCK];
-                row.sent[class] += bytes;
-                if class == 2 && p.copy != copy {
-                    row.echo_other += bytes;
-                }
-                p.now |= 1 << [flag::REAL, flag::SAME, flag::ECHO, flag::UNKNOWN][class];
-                (p.known, p.way, p.copy) = (now.unwrap_or(0), u8::from(now.is_some()), copy);
-            };
+        // The bytes of each page (its address), the page's runs summed.
+        let mut pages: Vec<(usize, u64)> = Vec::new();
+        for b in self.buffers.iter().filter(|b| b.start < start + len && start < b.end) {
             for &(from, to) in ranges {
                 let (from, to) = ((start + from).max(b.start), (start + to).min(b.end));
                 let mut at = from;
                 while at < to {
                     let next = ((at / PAGE + 1) * PAGE).min(to);
                     let base = at / PAGE * PAGE;
-                    match &mut page {
+                    match pages.last_mut() {
                         Some((last, bytes)) if *last == base => *bytes += (next - at) as u64,
-                        _ => {
-                            if let Some((last, bytes)) = page.replace((base, (next - at) as u64)) {
-                                classify(b, last, bytes);
-                            }
-                        }
+                        _ => pages.push((base, (next - at) as u64)),
                     }
                     at = next;
                 }
             }
-            if let Some((last, bytes)) = page {
-                classify(b, last, bytes);
+        }
+        for (at, bytes) in pages {
+            let whole = at >= start && at + PAGE <= start + len;
+            let mut held = [0u8; PAGE];
+            if whole {
+                // SAFETY: the caller's; the page lies in the copy.
+                unsafe { std::ptr::copy_nonoverlapping(data.add(at - start), held.as_mut_ptr(), PAGE) };
             }
+            let now = whole.then(|| hash(&held));
+            let lowest = self.lowest(at);
+            let Some(known) = self.page(lowest) else {
+                continue;
+            };
+            let class = match (now, known.way) {
+                (Some(now), 1) if now == known.known => 1,
+                (Some(now), 2) if now == known.known => 2,
+                (Some(_), 1 | 2) => 0,
+                _ => 3,
+            };
+            let other = class == 2 && known.copy != copy;
+            (known.known, known.way, known.copy) = (now.unwrap_or(0), u8::from(now.is_some()), copy);
+            let Some(b) = self.buffers.iter_mut().find(|b| b.start <= at && at < b.end) else {
+                continue;
+            };
+            let row = &mut b.frame[(at - b.start) / BLOCK];
+            row.sent[class] += bytes;
+            row.echo_other += if other { bytes } else { 0 };
+            b.pages[(at - b.start) / PAGE].now |= 1 << [flag::REAL, flag::SAME, flag::ECHO, flag::UNKNOWN][class];
         }
     }
 
@@ -657,6 +858,7 @@ impl State {
         let copy = self.copy_index(id);
         // SAFETY: the caller's.
         unsafe { self.differing(SHADERS, title, now, held, len) };
+        let mut known: Vec<(usize, u64, u8)> = Vec::new();
         for (_, b) in meeting(&mut self.buffers, title, title + len) {
             let (from, to) = (title.max(b.start), (title + len).min(b.end));
             let mut at = from;
@@ -668,11 +870,17 @@ impl State {
                 };
                 let new = card != cpu;
                 b.frame[(at - b.start) / BLOCK].fetched[usize::from(!new)] += (next - at) as u64;
-                let p = &mut b.pages[(at - b.start) / PAGE];
-                p.now |= 1 << if new { flag::NEW } else { flag::FETCHED_SAME };
+                b.pages[(at - b.start) / PAGE].now |= 1 << if new { flag::NEW } else { flag::FETCHED_SAME };
                 let whole = next - at == PAGE;
-                (p.known, p.way, p.copy) = (if whole { hash(card) } else { 0 }, if whole { 2 } else { 0 }, copy);
+                known.push((at, if whole { hash(card) } else { 0 }, if whole { 2 } else { 0 }));
                 at = next;
+            }
+        }
+        // (What the card holds of a page is one thing, whichever copy showed it.)
+        for (at, hash, way) in known {
+            let lowest = self.lowest(at);
+            if let Some(p) = self.page(lowest) {
+                (p.known, p.way, p.copy) = (hash, way, copy);
             }
         }
     }
@@ -694,6 +902,14 @@ impl State {
             if b.sources.len() < MOST || b.sources.contains_key(&source) {
                 *b.sources.entry(source).or_default() += (to - from) as u64;
             }
+        }
+    }
+
+    /// Title memory `[from, to)` was written through the kernel for the title
+    /// (`mapped` false), or its view was mapped anew.
+    fn changed(&mut self, mapped: bool, from: usize, to: usize) {
+        for (_, b) in meeting(&mut self.buffers, from, to) {
+            b.spread(from, to, |row, bytes| *(if mapped { &mut row.mapped } else { &mut row.kernel }) += bytes);
         }
     }
 
@@ -750,8 +966,60 @@ impl State {
                 }
                 p.now = 0;
             }
+            for (now, frames) in b.reading.iter_mut().zip(&mut b.read_frames).filter(|(now, _)| **now != 0) {
+                for (kind, n) in frames.iter_mut().enumerate() {
+                    *n += *now >> kind & 1;
+                }
+                *now = 0;
+            }
         }
+        self.reads.clear();
         self.done += 1;
+        text
+    }
+
+    /// The window's sums per block, a line each: who wrote its pages and in
+    /// how many frames, what moved, and how draws read it.
+    fn blocks(&self) -> String {
+        let mut text = String::from(
+            "buffer\tblock\tframes busy\tpages processor only\tpages shaders only\tpages both\tframes processor\tframes shaders\tpages with dwords both changed",
+        );
+        text += header().split_once("block").map_or("", |h| h.1).trim_end();
+        for kind in READ_NAMES {
+            text += &format!("\tframes read: {kind}");
+        }
+        text.push('\n');
+        for b in &self.buffers {
+            for (i, total) in b.total.iter().enumerate() {
+                if !total.any() && b.read_frames[i] == [0; READS] {
+                    continue;
+                }
+                let of = &b.pages[i * (BLOCK / PAGE)..(i + 1) * (BLOCK / PAGE)];
+                let (cpu, shader) = (|p: &Page| p.frames[flag::REAL] > 0, |p: &Page| p.frames[flag::NEW] > 0);
+                let count = |f: &dyn Fn(&Page) -> bool| of.iter().filter(|p| f(p)).count();
+                let shared = (0..BLOCK / PAGE)
+                    .filter(|k| self.cells.get(&(b.start + i * BLOCK + k * PAGE)).is_some_and(|c| c[PROCESSOR].iter().zip(&c[SHADERS]).any(|(p, s)| p & s != 0)))
+                    .count();
+                text += &format!(
+                    "{:#x}\t{:#x}\t{}\t{}\t{}\t{}\t{}\t{}\t{shared}",
+                    b.start,
+                    i * BLOCK,
+                    b.busy[i],
+                    count(&|p| cpu(p) && !shader(p)),
+                    count(&|p| shader(p) && !cpu(p)),
+                    count(&|p| cpu(p) && shader(p)),
+                    of.iter().map(|p| p.frames[flag::REAL]).max().unwrap_or(0),
+                    of.iter().map(|p| p.frames[flag::NEW]).max().unwrap_or(0),
+                );
+                for w in total.words() {
+                    text += &format!("\t{w}");
+                }
+                for n in b.read_frames[i] {
+                    text += &format!("\t{n}");
+                }
+                text.push('\n');
+            }
+        }
         text
     }
 
@@ -777,6 +1045,10 @@ impl State {
             // Per class of block: sent (by [`SENT`]), fetched (new, same), marked.
             let mut moved = [[0u64; 6]; 4];
             let mut runs: [Vec<(usize, usize)>; 4] = Default::default();
+            // Blocks both wrote that hold a page both wrote; per class, the
+            // blocks draws read by each kind in any frame.
+            let mut shared_blocks = 0u64;
+            let mut read_by = [[0u64; READS]; 4];
             // Pages only shaders wrote that no code touched: what a part kept
             // on the card would hold, and what is fetched of them.
             let (mut keep_pages, mut keep_bytes, mut keep_every) = (0u64, 0u64, 0u64);
@@ -805,16 +1077,32 @@ impl State {
                     }
                 }
                 let c = class(of.iter().any(cpu), of.iter().any(shader));
+                for (kind, n) in read_by[c].iter_mut().enumerate() {
+                    *n += u64::from(b.read_frames[i][kind] > 0);
+                }
                 if c == 3 && !total.any() {
                     continue;
                 }
                 blocks[c] += 1;
+                shared_blocks += u64::from(of.iter().any(|p| cpu(p) && shader(p)));
                 for (to, from) in moved[c].iter_mut().zip(total.sent.iter().chain(&total.fetched)) {
                     *to += from;
                 }
                 match runs[c].last_mut() {
                     Some(last) if last.1 == i * BLOCK => last.1 = (i + 1) * BLOCK,
                     _ => runs[c].push((i * BLOCK, (i + 1) * BLOCK)),
+                }
+            }
+            // The blocks another mapped range shows too, and where.
+            let mut same: Vec<(usize, usize, usize)> = Vec::new();
+            for i in 0..b.total.len() {
+                let at = b.start + i * BLOCK;
+                let partner = self.canon.get(&at).copied().or_else(|| self.canon.iter().filter(|(_, low)| **low == at).map(|(high, _)| *high).min());
+                if let Some(partner) = partner {
+                    match same.last_mut() {
+                        Some(last) if last.1 == i * BLOCK && last.2 + (last.1 - last.0) == partner => last.1 = (i + 1) * BLOCK,
+                        _ => same.push((i * BLOCK, (i + 1) * BLOCK, partner)),
+                    }
                 }
             }
             let mut all = Row::default();
@@ -848,6 +1136,21 @@ impl State {
                 mb(all.landed),
                 mb(all.copied),
             ));
+            out.push(format!(
+                "  {name} per frame, with no instruction of the title's: {:.2} MB written there through the kernel for the title (file reads, \
+                 DirectStorage), {:.2} MB of views mapped anew",
+                mb(all.kernel),
+                mb(all.mapped),
+            ));
+            if !same.is_empty() {
+                let said: Vec<String> = same.iter().take(32).map(|(lo, hi, partner)| format!("+{lo:#x}..{hi:#x} is {partner:#x}+{:#x}", hi - lo)).collect();
+                out.push(format!(
+                    "  {name} the same physical pages as another mapped range, {} blocks in {} runs: {}",
+                    same.iter().map(|r| (r.1 - r.0) / BLOCK).sum::<usize>(),
+                    same.len(),
+                    said.join(", ")
+                ));
+            }
             for c in 0..4 {
                 if blocks[c] == 0 {
                     continue;
@@ -873,11 +1176,22 @@ impl State {
             }
             out.push(format!(
                 "  {name} pages only shaders wrote that no code touched and nothing went up to: {keep_pages} ({:.2} MB), {keep_every} of them written in \
-                 every frame; {:.2} MB a frame fetched of them; pages both wrote: {}",
+                 every frame; {:.2} MB a frame fetched of them; of the {} blocks both wrote {shared_blocks} hold a page both wrote; pages both wrote: {}",
                 keep_pages as f64 * PAGE as f64 / 1e6,
                 mb(keep_bytes),
+                blocks[2],
                 if both_pages.is_empty() { "none".to_owned() } else { both_pages.join(", ") },
             ));
+            let read: Vec<String> = (0..4)
+                .filter(|&c| read_by[c].iter().any(|&n| n > 0))
+                .map(|c| {
+                    let kinds: Vec<String> = (0..READS).filter(|&k| read_by[c][k] > 0).map(|k| format!("{} {}", READ_NAMES[k], read_by[c][k])).collect();
+                    format!("blocks {}: {}", CLASSES[c], kinds.join(", "))
+                })
+                .collect();
+            if !read.is_empty() {
+                out.push(format!("  {name} how draws read it (blocks read so in any frame; a block nothing happened to counts with those neither wrote): {}", read.join("; ")));
+            }
             out.push(format!(
                 "  {name} code that is not the layer's copies, per frame: {:.1} pages read first and {:.1} written first by the title's image, {:.1} and \
                  {:.1} by other code; {:.1} write faults on guarded views",
@@ -890,7 +1204,7 @@ impl State {
             // Dword by dword: pages both changed, and the dwords both changed.
             let count = |words: &[u64]| words.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
             let mut dwords = [0u64; 3];
-            let mut pages_with = [0u64; 4];
+            let mut pages_with = [0u64; 2];
             let mut shared: Vec<(usize, u64, u64, u64)> = Vec::new();
             for (&page, cells) in self.cells.iter().filter(|(page, _)| b.start <= **page && **page < b.end) {
                 let both: Vec<u64> = cells[PROCESSOR].iter().zip(&cells[SHADERS]).map(|(p, s)| p & s).collect();
@@ -898,25 +1212,20 @@ impl State {
                 dwords[0] += p;
                 dwords[1] += s;
                 dwords[2] += both;
-                pages_with[0] += u64::from(p > 0 && s == 0);
-                pages_with[1] += u64::from(s > 0 && p == 0);
-                pages_with[2] += u64::from(p > 0 && s > 0 && both == 0);
-                pages_with[3] += u64::from(both > 0);
-                if p > 0 && s > 0 {
-                    shared.push((page - b.start, p, s, both));
-                }
+                pages_with[0] += u64::from(both == 0);
+                pages_with[1] += u64::from(both > 0);
+                shared.push((page - b.start, p, s, both));
             }
             shared.sort_by_key(|&(at, _, _, both)| (std::cmp::Reverse(both), at));
             out.push(format!(
-                "  {name} dword by dword: {} dwords the processor's side changed, {} shaders changed, {} both changed; pages with dwords of the \
-                 processor's only {}, of shaders only {}, of both but never the same dword {}, with dwords both changed {}{}",
+                "  {name} dword by dword, in the {} pages both sides changed: {} dwords the processor's side changed, {} shaders changed, {} both \
+                 changed; pages where they never changed the same dword {}, pages with dwords both changed {}{}",
+                shared.len(),
                 dwords[0],
                 dwords[1],
                 dwords[2],
                 pages_with[0],
                 pages_with[1],
-                pages_with[2],
-                pages_with[3],
                 if shared.is_empty() {
                     String::new()
                 } else {
@@ -1058,6 +1367,40 @@ pub(crate) unsafe fn taking(title: usize, now: *const u8, held: *const u8, len: 
     }
 }
 
+/// Draws being recorded read title memory `[address, address + len)` from a
+/// copy (`Shadow::refresh`), through the kind of binding [`reading`] last
+/// said on this thread.
+pub(crate) fn read(address: usize, len: usize) {
+    let kind = AS.replace(0);
+    if watched(address, address + len) {
+        with(|state| state.read(kind, address, address + len));
+    }
+}
+
+/// Constants `[src, src + len)` are copied out of title memory on the CPU
+/// (`HostList::run_deferred`, a fill).
+pub(crate) fn filled(src: usize, len: usize) {
+    if watched(src, src + len) {
+        with(|state| state.read(Read::Fill as u8, src, src + len));
+    }
+}
+
+/// Title memory `[at, at + len)` is written through the kernel for the title
+/// (a file read, DirectStorage into physical pages shown there): told by
+/// the runtime to `crate::watch`.
+pub(crate) fn kernel_wrote(at: usize, len: usize) {
+    if watched(at, at.saturating_add(len)) {
+        with(|state| state.changed(false, at, at.saturating_add(len)));
+    }
+}
+
+/// The view at `[at, at + len)` was mapped anew (`crate::watch::title_memory_remapped`).
+pub(crate) fn remapped(at: usize, len: usize) {
+    if watched(at, at.saturating_add(len)) {
+        with(|state| state.changed(true, at, at.saturating_add(len)));
+    }
+}
+
 /// `put` bytes of a fetched piece went into title memory at `title`.
 pub(crate) fn landed(title: usize, put: u64) {
     if put > 0 && watched(title, title + 1) {
@@ -1180,16 +1523,45 @@ pub(crate) fn frame() {
         }
         tracing::info!(window, frames = s.done, rows = ROWS.swap(0, Relaxed), "buffer map (VICTORY_BUFFER_MAP): the window is over");
         if let Some(out) = &settings.out {
-            let file = format!("{out}.{window}.txt");
-            if let Err(e) = std::fs::write(&file, summary.join("\n") + "\n") {
-                tracing::warn!(file, %e, "buffer map: the summary was not written");
+            for (file, text) in [(format!("{out}.{window}.txt"), summary.join("\n") + "\n"), (format!("{out}.{window}.blocks.tsv"), s.blocks())] {
+                if let Err(e) = std::fs::write(&file, text) {
+                    tracing::warn!(file, %e, "buffer map: not written");
+                }
             }
         }
         return;
     }
     if settings.times.get(MADE.load(Relaxed)).is_some_and(|&t| began.elapsed().as_secs() >= t) {
         let window = MADE.fetch_add(1, Relaxed);
-        let mut s = Box::new(State::new(&settings.ranges, settings.frames, module_of));
+        // What is named by length: the copies in the card's memory that long now.
+        let mut ranges = settings.ranges.clone();
+        for &len in &settings.lengths {
+            let found: Vec<(usize, usize)> = crate::shadow::carded_copies()
+                .iter()
+                .map(|copy| copy.span())
+                .filter(|span| span.1 as usize == len)
+                .map(|span| (span.0 as usize, (span.0 + span.1) as usize))
+                .collect();
+            if found.is_empty() {
+                tracing::warn!(window, "buffer map (VICTORY_BUFFER_MAP): no copy in the card's memory is {len:#x} bytes long now: not mapped in this window");
+            }
+            ranges.extend(found);
+        }
+        ranges.sort_unstable();
+        let named = aligned(&ranges);
+        if named.is_empty() {
+            return;
+        }
+        // And the copies that show the same physical pages at other addresses.
+        let copies: Vec<(usize, usize)> =
+            crate::shadow::carded_copies().iter().map(|copy| copy.span()).map(|span| (span.0 as usize, (span.0 + span.1) as usize)).collect();
+        let shared = sharing(&named, &|start, end| crate::inplace::shown_elsewhere(start, end), &copies);
+        let ranges = shared.ranges.clone();
+        let said: Vec<String> = ranges.iter().map(|&(a, b)| format!("{a:#x}+{:#x}", b - a)).collect();
+        let added: Vec<String> = shared.added.iter().map(|&(a, b)| format!("{a:#x}+{:#x}", b - a)).collect();
+        NAMED.store(Box::leak(Box::new(ranges.clone())), Release);
+        let mut s = Box::new(State::new(&ranges, settings.frames, module_of));
+        s.canon = shared.canon;
         if let Some(out) = &settings.out {
             let file = format!("{out}.{window}.tsv");
             match std::fs::File::create(&file) {
@@ -1200,17 +1572,27 @@ pub(crate) fn frame() {
                 }
                 Err(e) => tracing::warn!(file, %e, "buffer map: the rows are not written"),
             }
+            let file = format!("{out}.{window}.aliases.tsv");
+            if let Err(e) = std::fs::write(&file, format!("page\tlowest mapped address\tother addresses\n{}", shared.pairs)) {
+                tracing::warn!(file, %e, "buffer map: the pairs are not written");
+            }
         }
         NOTES.get_or_init(|| (0..2 * NOTES_MOST).map(|_| AtomicU64::new(0)).collect());
         NEXT.store(0, Release);
-        let (aliases, lines) = aliases_of(&settings.ranges, &|start, end| crate::inplace::shown_elsewhere(start, end));
-        lines.iter().for_each(|line| tracing::info!("{line}"));
+        shared.lines.iter().for_each(|line| tracing::info!("{line}"));
+        let aliases = shared.aliases;
         // (Leaked: a fault handler may be reading the one before. A few
         // kilobytes a window.)
         ALIASES.store(Box::leak(Box::new(aliases)), Release);
         *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
         ACTIVE.store(true, Release);
-        tracing::info!(window, frames = settings.frames, "buffer map (VICTORY_BUFFER_MAP): a window begins");
+        tracing::info!(
+            window,
+            frames = settings.frames,
+            ranges = ?said,
+            added = ?added,
+            "buffer map (VICTORY_BUFFER_MAP): a window begins (added: copies in the card's memory that show pages of the named ranges at their own addresses)"
+        );
     }
 }
 
@@ -1357,42 +1739,168 @@ mod tests {
     }
 
     /// A page both wrote: the dwords each changed are kept apart, and a
-    /// dword both changed is told from neighbours.
+    /// dword both changed is told from neighbours. Nothing is kept of a page
+    /// only one side changes.
     #[test]
     fn dwords_both_changed_are_told_from_neighbours() {
         let mut s = state();
-        let mut held = vec![0u8; 3 * PAGE];
-        let mut title = held.clone();
-        let mut card = held.clone();
-        // Page 0: the processor changes dwords 1 and 2, shaders dword 2 and 9
-        // (dword 2 by both). Page 1: the processor dword 0, shaders the last
-        // (neighbours only). Page 2: shaders only.
-        title[4] = 1;
-        title[11] = 1;
-        title[PAGE] = 1;
-        card[8] = 5;
-        card[36] = 5;
-        card[2 * PAGE - 1] = 5;
-        card[2 * PAGE + 100] = 5;
-        // SAFETY: the test's vectors. A range that begins inside page 0 and
-        // one outside every named range.
-        unsafe {
-            s.differing(PROCESSOR, B + 4, title.as_ptr().add(4), held.as_ptr().add(4), 3 * PAGE - 4);
-            s.differing(PROCESSOR, B + 200 * BLOCK, card.as_ptr(), held.as_ptr(), PAGE);
-            s.fetch(3, B, card.as_ptr(), held.as_ptr(), 3 * PAGE);
+        let mut held = vec![0u8; 4 * PAGE];
+        // Two frames alike. Page 0: the processor changes dwords 1 and 2,
+        // shaders dwords 2 and 9 (dword 2 by both). Page 1: the processor
+        // dword 0, shaders the last (neighbours only). Page 2: shaders only.
+        // Page 3: the processor only.
+        for frame in 1..=2u8 {
+            let mut title = held.clone();
+            title[4] = frame;
+            title[11] = frame;
+            title[PAGE] = frame;
+            title[3 * PAGE + 8] = frame;
+            // SAFETY: the test's vectors. A range that begins inside page 0
+            // and one outside every named range.
+            unsafe {
+                s.differing(PROCESSOR, B + 4, title.as_ptr().add(4), held.as_ptr().add(4), 4 * PAGE - 4);
+                s.differing(PROCESSOR, B + 200 * BLOCK, title.as_ptr(), held.as_ptr(), PAGE);
+            }
+            held.copy_from_slice(&title);
+            let mut card = held.clone();
+            card[8] = 0x80 + frame;
+            card[36] = 0x80 + frame;
+            card[2 * PAGE - 1] = 0x80 + frame;
+            card[2 * PAGE + 100] = 0x80 + frame;
+            // SAFETY: the test's vectors.
+            unsafe { s.fetch(3, B, card.as_ptr(), held.as_ptr(), 4 * PAGE) };
+            held.copy_from_slice(&card);
+            s.end_frame(u64::from(frame));
         }
-        held.copy_from_slice(&card);
-        assert_eq!(s.cells.len(), 3);
+        assert_eq!(s.cells.len(), 2, "pages 0 and 1: both sides changed them");
         assert_eq!(s.cells[&B][PROCESSOR][0], 0b110);
         assert_eq!(s.cells[&B][SHADERS][0], 1 << 2 | 1 << 9);
         assert_eq!(s.cells[&(B + PAGE)][PROCESSOR][0], 1);
         assert_eq!(s.cells[&(B + PAGE)][SHADERS][15], 1 << 63);
-        assert_eq!(s.cells[&(B + 2 * PAGE)][PROCESSOR], [0; 16]);
+        assert_eq!(s.buffers[0].pages.iter().map(|p| p.sides).take(5).collect::<Vec<_>>(), [3, 3, 2, 1, 0]);
+        let summary = s.summary().join("\n");
+        assert!(summary.contains("in the 2 pages both sides changed: 3 dwords the processor's side changed, 3 shaders changed, 1 both changed"), "{summary}");
+        assert!(summary.contains("pages where they never changed the same dword 1, pages with dwords both changed 1"), "{summary}");
+        assert!(summary.contains("+0x0 (2, 2, 1) +0x1000 (1, 1, 0)"), "{summary}");
+        let blocks = s.blocks();
+        let line: Vec<&str> = blocks.lines().nth(1).unwrap().split('\t').collect();
+        assert_eq!(blocks.lines().count(), 2, "{blocks}");
+        assert_eq!(line.len(), blocks.lines().next().unwrap().split('\t').count());
+        assert_eq!(line[..9], [format!("{B:#x}").as_str(), "0x0", "2", "0", "3", "0", "0", "2", "1"], "no page was sent: none is the processor's by the sends");
+    }
+
+    /// How draws read a block is kept by kind, a frame each however often a
+    /// range is asked for; a buffer named by length is told from one named
+    /// by address.
+    #[test]
+    fn reads_are_kept_by_kind_and_names_by_length_are_told() {
+        assert_eq!(named_in("0x40000100+0x10, *+0xae00000 ,*0x20,*+0,nonsense"), (vec![(B, B + BLOCK)], vec![0xae0_0000, 0x20]));
+        assert_eq!(named_in(""), (vec![], vec![]));
+        let mut s = state();
+        for _ in 0..3 {
+            s.read(Read::Vertex as u8, B + 10, B + BLOCK + 10);
+            s.read(Read::Fill as u8, B + 2 * BLOCK, B + 2 * BLOCK + 256);
+        }
+        s.read(Read::Root as u8, B - 5 * BLOCK, B + 40 * BLOCK);
+        s.read(99, B + 3 * BLOCK, B + 3 * BLOCK + 1);
+        assert_eq!(s.reads.len(), 4);
+        let b = &s.buffers[0];
+        let bit = |kind: Read| 1u16 << kind as u8;
+        assert_eq!(b.reading, [bit(Read::Vertex) | bit(Read::Root), bit(Read::Vertex) | bit(Read::Root), bit(Read::Fill) | bit(Read::Root), bit(Read::Fill) | bit(Read::Root)]);
+        assert_eq!(s.buffers[1].reading, [bit(Read::Root)]);
+        s.end_frame(0);
+        s.read(Read::Vertex as u8, B + 10, B + 20);
+        s.end_frame(1);
+        let b = &s.buffers[0];
+        assert_eq!(b.read_frames[0][Read::Vertex as usize], 2);
+        assert_eq!(b.read_frames[1][Read::Vertex as usize], 1);
+        assert_eq!(b.read_frames[3][Read::Fill as usize], 1, "a kind nobody knows is the last");
+        assert!(s.reads.is_empty());
+        let summary = s.summary().join("\n");
+        assert!(summary.contains("blocks neither wrote: vertex 2, root view 4, constants copied out on the CPU 2"), "{summary}");
+        assert_eq!(s.blocks().lines().count(), 6, "every block that was read has its line");
+        // The kind is said for one refresh only.
+        reading(Read::Index);
+        assert_eq!(AS.get(), Read::Index as u8);
+        read(B, 16);
+        assert_eq!(AS.get(), 0);
+    }
+
+    /// One physical memory under two copies: the copy that shows a named
+    /// range's pages at its own address is mapped too, and what is fetched
+    /// through one and sent up through the other is an echo through another
+    /// copy; the dwords each side changed meet at the page's lowest address.
+    #[test]
+    fn pages_two_copies_show_are_one() {
+        const SMALL: usize = B + 64 * BLOCK;
+        // The named range's blocks 2 and 3 are the small copy's 1 and 2 (it
+        // has four, and starts 256 bytes into its first); block 0 is shown at
+        // an address no copy is at.
+        let pairs = [(B + 2 * BLOCK, SMALL + BLOCK), (B + 3 * BLOCK, SMALL + 2 * BLOCK), (B, 0x7000_0000)];
+        let shown = move |start: usize, end: usize| -> Vec<(usize, Vec<usize>)> {
+            let mut out: Vec<(usize, Vec<usize>)> = pairs
+                .iter()
+                .flat_map(|&(a, b)| [(a, b), (b, a)])
+                .filter(|(page, _)| start <= *page && *page < end)
+                .map(|(page, other)| (page, vec![other]))
+                .collect();
+            out.sort();
+            out
+        };
+        let copies = [(B, B + 4 * BLOCK), (SMALL + 256, SMALL + 4 * BLOCK - 100), (B + 500 * BLOCK, B + 501 * BLOCK)];
+        let shared = sharing(&[(B, B + 4 * BLOCK)], &shown, &copies);
+        assert_eq!(shared.ranges, [(B, B + 4 * BLOCK), (SMALL, SMALL + 4 * BLOCK)]);
+        assert_eq!(shared.added, [(SMALL + 256, SMALL + 4 * BLOCK - 100)]);
+        assert_eq!(shared.canon, HashMap::from([(SMALL + BLOCK, B + 2 * BLOCK), (SMALL + 2 * BLOCK, B + 3 * BLOCK)]));
+        assert_eq!(shared.aliases, [(0x7000_0000, B)]);
+        assert!(shared.lines[0].contains("3 of its 4 blocks of 64 KiB are shown at other addresses too (2 of them at another mapped range)"), "{:?}", shared.lines);
+        assert_eq!(shared.pairs.lines().count(), 5);
+
+        let mut s = State::new(&shared.ranges, 4, namer);
+        s.canon = shared.canon;
+        assert_eq!(s.lowest(SMALL + BLOCK + 5), B + 2 * BLOCK + 5);
+        assert_eq!(s.lowest(SMALL + 5), SMALL + 5);
+        // The big copy's card side, and the small one's: one memory, two buffers.
+        let mut big = vec![0u8; 4 * BLOCK];
+        let mut small = vec![0u8; 4 * BLOCK];
+        // A shader writes page 0 of the small copy's block 1 (its dword 3);
+        // it is fetched through the small copy and landed in both CPU sides.
+        let mut card = small.clone();
+        card[BLOCK + 12] = 7;
+        // SAFETY: (all of the test) the test's vectors.
+        unsafe { s.fetch(2, SMALL + BLOCK, card.as_ptr().add(BLOCK), small.as_ptr().add(BLOCK), PAGE) };
+        small[BLOCK + 12] = 7;
+        // The big copy's refresh finds title memory changed there and sends
+        // the page up: the same bytes, through another copy.
+        let title = small[BLOCK..BLOCK + PAGE].to_vec();
+        unsafe { s.differing(PROCESSOR, B + 2 * BLOCK, title.as_ptr(), big.as_ptr().add(2 * BLOCK), PAGE) };
+        big[2 * BLOCK..2 * BLOCK + PAGE].copy_from_slice(&title);
+        unsafe { s.sent(1, B, 4 * BLOCK, big.as_ptr(), &[(2 * BLOCK, 2 * BLOCK + PAGE)]) };
+        let row = s.buffers[0].frame[2];
+        assert_eq!((row.sent, row.echo_other), ([0, 0, PAGE as u64, 0], PAGE as u64));
+        // The other way: a shader writes through the big copy, the small one sends it up.
+        let mut card = big.clone();
+        card[2 * BLOCK + 12] = 9;
+        unsafe { s.fetch(1, B + 2 * BLOCK, card.as_ptr().add(2 * BLOCK), big.as_ptr().add(2 * BLOCK), PAGE) };
+        big[2 * BLOCK + 12] = 9;
+        let title = big[2 * BLOCK..2 * BLOCK + PAGE].to_vec();
+        unsafe { s.differing(PROCESSOR, SMALL + BLOCK, title.as_ptr(), small.as_ptr().add(BLOCK), PAGE) };
+        small[BLOCK..BLOCK + PAGE].copy_from_slice(&title);
+        unsafe { s.sent(2, SMALL + 256, 4 * BLOCK - 356, small.as_ptr().add(256), &[(BLOCK - 256, BLOCK - 256 + PAGE)]) };
+        let row = s.buffers[1].frame[1];
+        assert_eq!((row.sent, row.echo_other), ([0, 0, PAGE as u64, 0], PAGE as u64));
+        // The dwords of both sides, through both copies, are the page's.
+        assert_eq!(s.cells.len(), 1);
+        assert_eq!(s.cells[&(B + 2 * BLOCK)], Box::new({
+            let mut cells = [[0u64; 16]; 2];
+            cells[PROCESSOR][0] = 1 << 3;
+            cells[SHADERS][0] = 1 << 3;
+            cells
+        }));
         s.end_frame(0);
         let summary = s.summary().join("\n");
-        assert!(summary.contains("3 dwords the processor's side changed, 4 shaders changed, 1 both changed"), "{summary}");
-        assert!(summary.contains("of the processor's only 0, of shaders only 1, of both but never the same dword 1, with dwords both changed 1"), "{summary}");
-        assert!(summary.contains("+0x0 (2, 2, 1) +0x1000 (1, 1, 0)"), "{summary}");
+        assert!(summary.contains(&format!("the same physical pages as another mapped range, 2 blocks in 1 runs: +0x20000..0x40000 is {:#x}+0x20000", SMALL + BLOCK)), "{summary}");
+        assert!(summary.contains(&format!("2 blocks in 1 runs: +0x10000..0x30000 is {:#x}+0x20000", B + 2 * BLOCK)), "{summary}");
     }
 
     /// Declared ranges are kept as recorded with who declared them; a
@@ -1408,6 +1916,8 @@ mod tests {
         s.plan(B + BLOCK, B + 2 * BLOCK + 8, true);
         s.plan(B + BLOCK, B + 2 * BLOCK, false);
         s.copy(B + 16 * BLOCK + 8, 0x7000_0010, 64);
+        s.changed(false, B + 3 * BLOCK - 4, B + 3 * BLOCK + 4);
+        s.changed(true, B + 3 * BLOCK, B + 9 * BLOCK);
         s.touch(0x500, B + 5 * PAGE, 0);
         s.touch(0x500, B + BLOCK + PAGE, 0);
         s.touch(0x9000, B + 6 * PAGE, 1);
@@ -1422,11 +1932,13 @@ mod tests {
         assert_eq!(b.frame[0].faults, 1);
         assert_eq!(b.frame[1].touched, [1, 0, 0, 0]);
         assert_eq!(s.buffers[1].frame[0].copied, 64);
+        assert_eq!((s.buffers[0].frame[2].kernel, s.buffers[0].frame[3].kernel), (4, 4));
+        assert_eq!((s.buffers[0].frame[3].mapped, s.buffers[1].frame[0].mapped), (BLOCK as u64, 0));
         assert_eq!(s.buffers[1].sources[&0x7000_0000], 64);
         assert_eq!(s.sites[&(0x500, 0, 0)].pages, 2);
         assert_eq!(s.sites[&(0x500, 0, 0)].blocks, (0, 1));
         let rows = s.end_frame(41);
-        assert_eq!(rows.lines().count(), 4, "{rows}");
+        assert_eq!(rows.lines().count(), 5, "{rows}");
         assert!(rows.lines().all(|l| l.split('\t').count() == header().split('\t').count()), "{rows}");
         assert!(rows.starts_with(&format!("41\t{B:#x}\t0x0\t")));
         assert!(s.end_frame(42).is_empty());
@@ -1444,7 +1956,7 @@ mod tests {
         // (The only test that touches the statics.)
         const OTHER: usize = 0x7000_0000;
         let ranges = [(B, B + 4 * BLOCK)];
-        let _ = NAMED.set(ranges.to_vec());
+        NAMED.store(Box::leak(Box::new(ranges.to_vec())), Release);
         NOTES.get_or_init(|| (0..2 * NOTES_MOST).map(|_| AtomicU64::new(0)).collect());
         // Blocks 2 and 3 are shown at OTHER too, block 3 first there; block 1
         // at two other addresses.
@@ -1452,13 +1964,16 @@ mod tests {
             assert_eq!((start, end), (B, B + 4 * BLOCK));
             vec![(B + BLOCK, vec![OTHER + 8 * BLOCK, OTHER + 9 * BLOCK]), (B + 2 * BLOCK, vec![OTHER + BLOCK]), (B + 3 * BLOCK, vec![OTHER])]
         };
-        let (aliases, lines) = aliases_of(&ranges, &shown);
+        let shared = sharing(&ranges, &shown, &[]);
+        let (aliases, lines) = (shared.aliases, shared.lines);
         assert_eq!(aliases, [
             (OTHER, B + 3 * BLOCK),
             (OTHER + BLOCK, B + 2 * BLOCK),
             (OTHER + 8 * BLOCK, B + BLOCK),
             (OTHER + 9 * BLOCK, B + BLOCK)
         ]);
+        assert!(shared.canon.is_empty() && shared.added.is_empty());
+        assert_eq!(shared.ranges, ranges);
         assert!(lines[0].contains("3 of its 4 blocks"), "{lines:?}");
         assert!(lines[0].ends_with(&format!("{:#x}+0x20000,{:#x}+0x20000", OTHER, OTHER + 8 * BLOCK)), "{lines:?}");
         assert_eq!(alias_in(&aliases, OTHER + BLOCK + 5), Some(B + 2 * BLOCK + 5));

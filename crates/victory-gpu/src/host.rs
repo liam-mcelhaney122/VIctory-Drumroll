@@ -8060,6 +8060,8 @@ impl HostList {
                         copies += 1;
                     }
                     crate::port::filled(src, len);
+                    #[cfg(feature = "diagnostics")]
+                    crate::bufmap::filled(src, len);
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
