@@ -26,7 +26,9 @@
 //! counted as the layer's, not noted, and their pages are guarded again within
 //! about a millisecond by a thread of this module, unless the title touched
 //! the page since; a title access in that millisecond is missed (the line
-//! says how many pages the layer touched first). Other code of the runtime
+//! says how many pages the layer touched first). The pages a landing wrote
+//! are guarded again before the title is told that the card is done
+//! ([`landed`]). Other code of the runtime
 //! (the system calls it implements for the title, say) is noted like the
 //! title's, under its own module's name. Reads through the kernel
 //! (`ReadProcessMemory`) do not fault but fail on a guarded page, so the
@@ -38,6 +40,12 @@
 //! bytes, wherever it lies when a window begins: for a buffer the title
 //! allocates at another address every run. What it stood for is logged at
 //! each window.
+//!
+//! For working out what a reader reads, the window's end also says, per
+//! instruction: in how many of the frames it came, on which threads, which
+//! pages of each range it touched first (as offsets), and for its first
+//! faults ([`PER_SITE`]) the address touched, the sixteen registers and the
+//! return addresses above it (unwound from the fault's context).
 //!
 //! Safety: guard flags are set and taken off under the guards' lock of
 //! `crate::watch`, so no protection of the watch's is put back stale; the
@@ -52,6 +60,7 @@
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::OnceLock;
 
+use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
 };
@@ -61,6 +70,8 @@ const KERNEL_PAGE: usize = 4096;
 const GUARD_FAULT: i32 = 0x8000_0001_u32 as i32;
 /// Notes kept per frame; more are counted as lost.
 const MOST: usize = 1 << 16;
+/// Ranges watched in a window (a note names its range in eight bits).
+const MOST_RANGES: usize = 255;
 
 /// A named range of title memory.
 pub(crate) struct Range {
@@ -87,9 +98,9 @@ impl Range {
 pub(crate) struct Sites {
     ranges: Vec<Range>,
     /// Two banks of notes (the frame's, and the one being logged): each two
-    /// words, the instruction's address and `kind | range << 2 | page << 8`
-    /// (plus one, so that zero is no note yet). Every window's are the same
-    /// two ([`banks`]).
+    /// words, the instruction's address and
+    /// `kind | range << 2 | page << 10 | thread << 32` (plus one, so that zero
+    /// is no note yet). Every window's are the same two ([`banks`]).
     notes: &'static [Box<[AtomicU64]>; 2],
     next: [AtomicUsize; 2],
     bank: AtomicUsize,
@@ -113,7 +124,7 @@ fn banks() -> &'static [Box<[AtomicU64]>; 2] {
 impl Sites {
     pub(crate) fn new(ranges: &[(usize, usize)], ever: Vec<(usize, usize)>) -> Sites {
         Sites {
-            ranges: ranges.iter().take(64).map(|&(a, b)| Range::new(a, b)).collect(),
+            ranges: ranges.iter().take(MOST_RANGES).map(|&(a, b)| Range::new(a, b)).collect(),
             notes: banks(),
             next: [AtomicUsize::new(0), AtomicUsize::new(0)],
             bank: AtomicUsize::new(0),
@@ -173,6 +184,26 @@ fn resolved(named: &Named, spans: &[(u64, u64)]) -> Vec<(usize, usize)> {
     out
 }
 
+/// Of 64 KiB pages shown at a second address (`shown`: that address, and the
+/// page's address in a named range), the runs that lie in none of `ranges`:
+/// where each starts, its bytes, and the named address its first page shows.
+fn other_views(ranges: &[(usize, usize)], mut shown: Vec<(usize, usize)>) -> Vec<(usize, usize, usize)> {
+    const VIEW_PAGE: usize = 64 << 10;
+    shown.sort_unstable();
+    shown.dedup_by_key(|s| s.0);
+    let mut out: Vec<(usize, usize, usize)> = Vec::new();
+    for (other, page) in shown {
+        if ranges.iter().any(|r| r.0 <= other && other < r.1) {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if last.0 + last.1 == other && last.2 + last.1 == page => last.1 += VIEW_PAGE,
+            _ => out.push((other, VIEW_PAGE, page)),
+        }
+    }
+    out
+}
+
 /// The settings: the times, the frames, what is named.
 fn settings() -> Option<&'static (Vec<u64>, u64, Named)> {
     static SETTINGS: OnceLock<Option<(Vec<u64>, u64, Named)>> = OnceLock::new();
@@ -217,13 +248,33 @@ fn watch(sites: Sites) -> &'static Sites {
 fn begin(named: &Named) -> &'static Sites {
     let mut spans: Vec<(u64, u64)> = crate::shadow::spans().into_iter().map(|(start, bytes, _)| (start, bytes)).collect();
     spans.extend(crate::shadow::carded_copies().iter().map(|copy| copy.span()));
-    let ranges = resolved(named, &spans);
+    let mut ranges = resolved(named, &spans);
     let by_length: Vec<String> = ranges[named.fixed.len().min(ranges.len())..].iter().map(|&(a, b)| format!("{a:#x}+{:#x}", b - a)).collect();
     if !named.lengths.is_empty() {
         tracing::info!(
             copies = ?by_length,
             "read sites (VICTORY_READ_SITES): the host copies of the named lengths now (none: no copy of that length exists)"
         );
+    }
+    // The title may show the same pages at other addresses too (a second
+    // view of the section): what it reads or writes there touches no page
+    // of the named address, so those are watched as ranges of their own.
+    let shown: Vec<(usize, usize)> = ranges
+        .iter()
+        .flat_map(|&(a, b)| crate::inplace::shown_elsewhere(a, b))
+        .flat_map(|(page, others)| others.into_iter().map(move |other| (other, page)))
+        .collect();
+    let others = other_views(&ranges, shown);
+    if !others.is_empty() {
+        let said: Vec<String> = others.iter().map(|&(at, len, named)| format!("{at:#x}+{len:#x} shows {named:#x}")).collect();
+        tracing::info!(
+            views = ?said,
+            "read sites (VICTORY_READ_SITES): pages of the named ranges are shown at other addresses too; those are guarded as ranges of their own"
+        );
+        ranges.extend(others.iter().map(|&(at, len, _)| (at, at + len)));
+    }
+    if ranges.len() > MOST_RANGES {
+        tracing::warn!(ranges = ranges.len(), "read sites (VICTORY_READ_SITES): more ranges than a window watches ({MOST_RANGES}); the last are left out");
     }
     let mut ever = Vec::new();
     if let Some(before) = sites() {
@@ -237,7 +288,7 @@ fn begin(named: &Named) -> &'static Sites {
 /// From the exception handler of `crate::watch`, first: whether the exception
 /// is a guard fault in a named range, taken here (the caller goes on with
 /// the instruction). Takes no lock and allocates nothing.
-pub(crate) fn fault(code: i32, parameters: u32, information: &[usize], instruction: usize) -> bool {
+pub(crate) fn fault(code: i32, parameters: u32, information: &[usize], instruction: usize, context: *const CONTEXT) -> bool {
     if code != GUARD_FAULT || parameters < 2 {
         return false;
     }
@@ -260,7 +311,9 @@ pub(crate) fn fault(code: i32, parameters: u32, information: &[usize], instructi
     let page = (at - range.start) / KERNEL_PAGE;
     let (word, bit) = (page / 64, 1u64 << (page % 64));
     if crate::safecopy::failing_exit(instruction).is_some() {
-        sites.counts[0].fetch_add(1, Relaxed);
+        if sites.counts[0].fetch_add(1, Relaxed) % ASKED_EVERY == 0 {
+            asked_by(index, information[0], context);
+        }
         if range.title[word].load(Relaxed) & bit == 0 {
             range.again[word].fetch_or(bit, Release);
         }
@@ -275,6 +328,9 @@ pub(crate) fn fault(code: i32, parameters: u32, information: &[usize], instructi
         1 => 1,
         _ => 2,
     };
+    // SAFETY: a plain call.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    tell(instruction, at, kind, thread, context);
     let bank = sites.bank.load(Acquire) & 1;
     let i = sites.next[bank].fetch_add(1, Relaxed);
     if i >= MOST {
@@ -283,8 +339,206 @@ pub(crate) fn fault(code: i32, parameters: u32, information: &[usize], instructi
     }
     let notes = &sites.notes[bank];
     notes[2 * i].store(instruction as u64, Relaxed);
-    notes[2 * i + 1].store((kind | (index as u64) << 2 | (page as u64) << 8) + 1, Release);
+    notes[2 * i + 1].store(note_of(kind, index, page, thread) + 1, Release);
     true
+}
+
+/// A note's second word (before the one added): the kind in two bits, the
+/// range in eight, the page in twenty-two, the thread in thirty-one.
+fn note_of(kind: u64, range: usize, page: usize, thread: u32) -> u64 {
+    kind | (range as u64 & 255) << 2 | (page as u64 & 0x3f_ffff) << 10 | u64::from(thread & 0x7fff_ffff) << 32
+}
+
+/// The kind, range, page and thread of [`note_of`].
+fn of_note(note: u64) -> (u8, usize, u32, u32) {
+    ((note & 3) as u8, ((note >> 2) & 255) as usize, ((note >> 10) & 0x3f_ffff) as u32, (note >> 32) as u32)
+}
+
+/// Faults told in full, a window: the first of each instruction, [`PER_SITE`]
+/// in all and not more than [`PER_SITE_FRAME`] of one frame.
+const DETAILS: usize = 160;
+const PER_SITE: usize = 4;
+const PER_SITE_FRAME: usize = 2;
+/// Return addresses kept above a fault.
+const ABOVE: usize = 8;
+/// A detail's words: the instruction (written last: zero is none yet), the
+/// address touched, `kind | thread << 8 | frame of the window << 40`, the
+/// sixteen registers as the context holds them (rax, rcx, rdx, rbx, rsp, rbp,
+/// rsi, rdi, r8 to r15), the return addresses.
+const DETAIL_WORDS: usize = 3 + 16 + ABOVE;
+static DETAIL: [[AtomicU64; DETAIL_WORDS]; DETAILS] = [const { [const { AtomicU64::new(0) }; DETAIL_WORDS] }; DETAILS];
+static DETAIL_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// The frame of the window (from 0).
+static WINDOW_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// Keeps a fault in full, if its instruction has not had its share. From the
+/// exception handler: no lock, nothing allocated.
+fn tell(instruction: usize, at: usize, kind: u64, thread: u32, context: *const CONTEXT) {
+    let have = DETAIL_NEXT.load(Relaxed).min(DETAILS);
+    if have == DETAILS || context.is_null() {
+        return;
+    }
+    let frame = WINDOW_FRAME.load(Relaxed) & 0xff_ffff;
+    let (mut all, mut now) = (0, 0);
+    for detail in &DETAIL[..have] {
+        if detail[0].load(Relaxed) == instruction as u64 {
+            all += 1;
+            now += usize::from(detail[2].load(Relaxed) >> 40 == frame);
+        }
+    }
+    if all >= PER_SITE || now >= PER_SITE_FRAME {
+        return;
+    }
+    let i = DETAIL_NEXT.fetch_add(1, Relaxed);
+    if i >= DETAILS {
+        return;
+    }
+    let detail = &DETAIL[i];
+    // SAFETY: the context the system passes to the handler.
+    let context = unsafe { &*context };
+    let registers = [
+        context.Rax,
+        context.Rcx,
+        context.Rdx,
+        context.Rbx,
+        context.Rsp,
+        context.Rbp,
+        context.Rsi,
+        context.Rdi,
+        context.R8,
+        context.R9,
+        context.R10,
+        context.R11,
+        context.R12,
+        context.R13,
+        context.R14,
+        context.R15,
+    ];
+    detail[1].store(at as u64, Relaxed);
+    detail[2].store(kind | u64::from(thread) << 8 | frame << 40, Relaxed);
+    for (word, value) in detail[3..].iter().zip(registers) {
+        word.store(value, Relaxed);
+    }
+    let mut above = [0u64; ABOVE];
+    // SAFETY: the context of a thread stopped at a fault, and its own stack.
+    unsafe { unwind(context, &mut above) };
+    for (word, value) in detail[19..].iter().zip(above) {
+        word.store(value, Relaxed);
+    }
+    detail[0].store(instruction as u64, Release);
+}
+
+/// Of the layer's own copies that met a guard, one in this many is looked at
+/// for who asked for it ([`asked_by`]).
+const ASKED_EVERY: u64 = 4;
+/// Who asked for the layer's own copies that met a guard, a window: slots of
+/// a key (0: free), `range << 2 | kind`, the three return addresses above the
+/// copy, and how many.
+const ASKERS: usize = 256;
+static ASKER: [[AtomicU64; 6]; ASKERS] = [const { [const { AtomicU64::new(0) }; 6] }; ASKERS];
+
+/// Counts a copy of the layer's that met a guard of range `index` by the code
+/// that asked for it. From the exception handler: no lock, nothing allocated.
+fn asked_by(index: usize, access: usize, context: *const CONTEXT) {
+    if context.is_null() {
+        return;
+    }
+    let mut above = [0u64; 3];
+    // SAFETY: the context the system passes to the handler, of this thread;
+    // the copy is a leaf that leaves the stack alone (`crate::safecopy`).
+    unsafe { unwind(&*context, &mut above) };
+    let what = (index as u64) << 2 | u64::from(access == 1);
+    let key = (what ^ above[0].rotate_left(17) ^ above[1].rotate_left(34) ^ above[2].rotate_left(51)).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    for probe in 0..16 {
+        let slot = &ASKER[(key as usize).wrapping_add(probe) % ASKERS];
+        match slot[0].compare_exchange(0, key, AcqRel, Acquire) {
+            Ok(_) => {
+                slot[1].store(what, Relaxed);
+                for (word, value) in slot[2..5].iter().zip(above) {
+                    word.store(value, Relaxed);
+                }
+            }
+            Err(held) if held != key => continue,
+            Err(_) => {}
+        }
+        slot[5].fetch_add(1, Relaxed);
+        return;
+    }
+}
+
+/// Takes [`ASKER`], for the log: most first.
+fn askers_said(sites: &Sites) -> Vec<String> {
+    let mut all: Vec<[u64; 5]> = Vec::new();
+    for slot in &ASKER {
+        if slot[0].swap(0, AcqRel) != 0 {
+            all.push([slot[5].swap(0, Relaxed), slot[1].load(Relaxed), slot[2].load(Relaxed), slot[3].load(Relaxed), slot[4].load(Relaxed)]);
+        }
+    }
+    all.sort_by_key(|a| std::cmp::Reverse(a[0]));
+    all.iter()
+        .take(40)
+        .map(|&[count, what, a, b, c]| {
+            let range = sites.ranges.get((what >> 2) as usize).map_or(0, |r| r.start);
+            let above: Vec<String> = [a, b, c].iter().take_while(|&&at| at != 0).map(|&at| name_of(at as usize)).collect();
+            format!("{} pages of {range:#x} {}: {}", count * ASKED_EVERY, if what & 1 == 1 { "written" } else { "read" }, above.join(" < "))
+        })
+        .collect()
+}
+
+/// The return addresses above the instruction `context` stopped at, as far as
+/// they can be unwound safely (zeros after them): each step reads only the
+/// thread's own stack. It stops at a frame whose stack pointer or frame
+/// register leaves the stack, and at code without unwind data that is not the
+/// first frame (a leaf's return address is at the top of the stack; anything
+/// else without data is not to be guessed at).
+///
+/// # Safety
+/// `context` is that of the calling thread, stopped (in its exception handler).
+unsafe fn unwind(context: &CONTEXT, out: &mut [u64]) {
+    use windows_sys::Win32::System::Diagnostics::Debug::{RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER};
+    let (mut low, mut high) = (0usize, 0usize);
+    // SAFETY: valid out pointers.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high) };
+    let on_stack = |at: u64| low as u64 <= at && at.saturating_add(8) <= high as u64 && at % 8 == 0;
+    let mut c = *context;
+    for (n, out) in out.iter_mut().enumerate() {
+        if !on_stack(c.Rsp) {
+            return;
+        }
+        let mut base = 0u64;
+        // SAFETY: a lookup in the loaded modules' function tables.
+        let entry = unsafe { RtlLookupFunctionEntry(c.Rip, &mut base, std::ptr::null_mut()) };
+        if entry.is_null() {
+            if n != 0 {
+                return;
+            }
+            // SAFETY: on the thread's stack (checked above).
+            c.Rip = unsafe { *(c.Rsp as *const u64) };
+            c.Rsp += 8;
+        } else {
+            // The unwind data's fourth byte names a frame register (low four
+            // bits; 0: none) that the unwind reads the stack through.
+            // SAFETY: the entry and its unwind data lie in a loaded module.
+            let frame_register = unsafe { *((base + u64::from((*entry).Anonymous.UnwindData) + 3) as *const u8) } & 15;
+            if frame_register != 0 {
+                // SAFETY: the sixteen registers lie in the context in the
+                // processor's order, from `Rax`.
+                let value = unsafe { *(&raw const c.Rax).add(frame_register as usize) };
+                if !on_stack(value & !7) {
+                    return;
+                }
+            }
+            let (mut data, mut frame) = (std::ptr::null_mut(), 0u64);
+            // SAFETY: a copy of the context, the entry found for its
+            // instruction; the stack it reads through was checked.
+            unsafe { RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, entry, &mut c, &mut data, &mut frame, std::ptr::null_mut()) };
+        }
+        if c.Rip == 0 {
+            return;
+        }
+        *out = c.Rip;
+    }
 }
 
 /// The protection `old` as `crate::watch` is to read it at `[at, at + len)`:
@@ -410,6 +664,9 @@ pub(crate) struct Seen {
     pub(crate) per_range: Vec<[u64; 2]>,
     /// Faults of the layer's copies, notes lost, faults while not armed.
     pub(crate) counts: [u64; 3],
+    /// Per instruction and kind: the threads it ran on, and the pages it
+    /// touched first (range, page of the range).
+    pub(crate) touched: std::collections::BTreeMap<(usize, u8), (Vec<u32>, Vec<(u8, u32)>)>,
 }
 
 /// Takes the notes of the frame (the bank flips first: a fault meanwhile goes
@@ -424,14 +681,18 @@ fn take(sites: &Sites) -> Seen {
         if meta == 0 {
             continue;
         }
-        let meta = meta - 1;
         let instruction = notes[2 * i].load(Relaxed) as usize;
-        let (kind, index) = ((meta & 3) as u8, ((meta >> 2) & 63) as usize);
+        let (kind, index, page, thread) = of_note(meta - 1);
         let entry = seen.sites.entry((instruction, kind)).or_default();
         entry.0 += 1;
         if !entry.1.contains(&(index as u8)) {
             entry.1.push(index as u8);
         }
+        let touched = seen.touched.entry((instruction, kind)).or_default();
+        if !touched.0.contains(&thread) {
+            touched.0.push(thread);
+        }
+        touched.1.push((index as u8, page));
         if let Some(per) = seen.per_range.get_mut(index)
             && kind < 2
         {
@@ -501,6 +762,113 @@ fn say(sites: &Sites, frame: u64, seen: &Seen, again: u64) {
 /// Over a window: pages read first, instructions that read.
 static WINDOW: std::sync::Mutex<(u64, u64, std::collections::BTreeMap<(usize, u8), u64>)> = std::sync::Mutex::new((0, 0, std::collections::BTreeMap::new()));
 
+/// Over a window, per instruction and kind: the frames it came in, its
+/// threads, the pages it touched first (range, page; [`MOST_PAGES`] at most).
+type Where = std::collections::BTreeMap<(usize, u8), (u64, Vec<u32>, std::collections::BTreeSet<(u8, u32)>)>;
+static WHERE: std::sync::Mutex<Where> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+const MOST_PAGES: usize = 1 << 14;
+
+/// Adds a frame's notes to [`WHERE`].
+fn add_where(all: &mut Where, seen: &Seen) {
+    for (key, (threads, pages)) in &seen.touched {
+        let entry = all.entry(*key).or_default();
+        entry.0 += 1;
+        for thread in threads {
+            if !entry.1.contains(thread) {
+                entry.1.push(*thread);
+            }
+        }
+        for page in pages {
+            if entry.2.len() < MOST_PAGES {
+                entry.2.insert(*page);
+            }
+        }
+    }
+}
+
+/// Pages (range, page) as runs of byte offsets in their ranges, the first
+/// `most` of them: `<range start>+<from>..<to>`.
+fn runs_said(sites: &Sites, pages: &std::collections::BTreeSet<(u8, u32)>, most: usize) -> String {
+    let mut runs: Vec<(u8, u32, u32)> = Vec::new();
+    for &(range, page) in pages {
+        match runs.last_mut() {
+            Some(last) if last.0 == range && last.2 == page => last.2 = page + 1,
+            _ => runs.push((range, page, page + 1)),
+        }
+    }
+    let mut said: Vec<String> = runs
+        .iter()
+        .take(most)
+        .map(|&(range, from, to)| {
+            let start = sites.ranges.get(range as usize).map_or(0, |r| r.start);
+            format!("{start:#x}+{:#x}..{:#x}", from as usize * KERNEL_PAGE, to as usize * KERNEL_PAGE)
+        })
+        .collect();
+    if runs.len() > most {
+        said.push(format!("and {} more runs", runs.len() - most));
+    }
+    said.join(" ")
+}
+
+/// A thread's description (`?` if it has none or is gone).
+fn thread_name(id: u32) -> String {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a thread of this process, closed below.
+    let thread = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, id) };
+    if thread.is_null() {
+        return "?".into();
+    }
+    let mut text: *mut u16 = std::ptr::null_mut();
+    let mut name = String::from("?");
+    // SAFETY: on success `text` is a NUL-terminated string we free.
+    if unsafe { GetThreadDescription(thread, &mut text) } >= 0 && !text.is_null() {
+        // SAFETY: NUL terminated, as the call returns it; allocated for us.
+        unsafe {
+            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+            if len != 0 {
+                name = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            }
+            LocalFree(text.cast());
+        }
+    }
+    // SAFETY: opened above.
+    unsafe { CloseHandle(thread) };
+    name
+}
+
+/// Takes the window's faults told in full ([`tell`]), for the log.
+fn details_said(sites: &Sites) -> Vec<String> {
+    const REGISTERS: [&str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+    const KINDS: [&str; 3] = ["read", "wrote", "executed"];
+    let n = DETAIL_NEXT.swap(0, AcqRel).min(DETAILS);
+    let mut said = Vec::new();
+    for detail in &DETAIL[..n] {
+        let instruction = detail[0].swap(0, Acquire) as usize;
+        if instruction == 0 {
+            continue;
+        }
+        let word = |i: usize| detail[i].load(Relaxed);
+        let (at, meta) = (word(1) as usize, word(2));
+        let (kind, thread, frame) = ((meta & 3) as usize, (meta >> 8) as u32, meta >> 40);
+        let place = match sites.range_of(at) {
+            Some((_, r)) => format!("{at:#x} = {:#x}+{:#x}", r.start, at - r.start),
+            None => format!("{at:#x}"),
+        };
+        let registers: Vec<String> = REGISTERS.iter().enumerate().map(|(i, name)| format!("{name}={:#x}", word(3 + i))).collect();
+        let above: Vec<String> = (0..ABOVE).map(|i| word(19 + i) as usize).take_while(|&a| a != 0).map(name_of).collect();
+        said.push(format!(
+            "{} {} {place} in frame {frame} of the window, thread {thread} ({}); {}; above it: {}",
+            name_of(instruction),
+            KINDS[kind.min(2)],
+            thread_name(thread),
+            registers.join(" "),
+            if above.is_empty() { "not unwound".to_owned() } else { above.join(" < ") }
+        ));
+    }
+    said
+}
+
 /// Guards set again after the layer's copies, since the last frame.
 static AGAIN: AtomicU64 = AtomicU64::new(0);
 
@@ -527,6 +895,8 @@ pub(crate) fn frame() {
                 *w.2.entry(*key).or_default() += pages;
             }
         }
+        add_where(&mut WHERE.lock().unwrap_or_else(|e| e.into_inner()), &seen);
+        WINDOW_FRAME.fetch_add(1, Relaxed);
         if LEFT.fetch_sub(1, Relaxed) > 1 {
             arm_all(sites);
             return;
@@ -543,6 +913,7 @@ pub(crate) fn frame() {
         crate::watch::install();
         rearming();
         let sites = begin(named);
+        WINDOW_FRAME.store(0, Relaxed);
         LEFT.store(*frames, Relaxed);
         ARMED.iter().for_each(|a| a.store(0, Relaxed));
         ACTIVE.store(true, Release);
@@ -553,6 +924,19 @@ pub(crate) fn frame() {
             not_armed = ARMED[1].load(Relaxed),
             "read sites (VICTORY_READ_SITES): the named ranges are guarded (pages not committed, or not read-only or read-write, are not)"
         );
+    }
+}
+
+/// The relay has put what shaders wrote into title memory and is about to
+/// tell the title (`Host::relay_land`): the pages its landings took the guard
+/// of are guarded again first, so that a reader that waits for the card and
+/// then reads is not missed.
+pub(crate) fn landed() {
+    if !ACTIVE.load(Acquire) {
+        return;
+    }
+    if let Some(sites) = sites() {
+        AGAIN.fetch_add(arm_again(sites), Relaxed);
     }
 }
 
@@ -576,6 +960,28 @@ fn end(sites: &Sites) {
          (pages first touched, summed): {}",
         if said.is_empty() { "none".to_owned() } else { said.join("; ") }
     );
+    // What each instruction touched, and its first faults in full.
+    let all_where = std::mem::take(&mut *WHERE.lock().unwrap_or_else(|e| e.into_inner()));
+    for ((at, kind), _) in all.iter().take(48) {
+        let Some((came, threads, pages)) = all_where.get(&(*at, *kind)) else {
+            continue;
+        };
+        let threads: Vec<String> = threads.iter().map(|&id| format!("{id} ({})", thread_name(id))).collect();
+        tracing::info!(
+            "read sites (VICTORY_READ_SITES), where: {} {} in {came} of {frames} frames, {} different pages, on threads {}: {}",
+            name_of(*at),
+            ["read", "wrote", "executed"][*kind as usize],
+            pages.len(),
+            threads.join(", "),
+            runs_said(sites, pages, 24)
+        );
+    }
+    for detail in details_said(sites) {
+        tracing::info!("read sites (VICTORY_READ_SITES), a fault in full: {detail}");
+    }
+    for asker in askers_said(sites) {
+        tracing::info!("read sites (VICTORY_READ_SITES), the layer's own copies that touched a page first, by who asked (one in {ASKED_EVERY} looked at): {asker}");
+    }
 }
 
 /// The thread that guards again what the layer's copies took, every
@@ -661,9 +1067,38 @@ mod tests {
         assert!(!guarded(from + 4 * P));
         assert_eq!(arm_again(sites), 1);
         assert!(guarded(from + 4 * P));
+        // (The first of the layer's copies is looked at for who asked.)
+        let askers = askers_said(sites);
+        assert_eq!(askers.len(), 1, "{askers:?}");
+        assert!(askers[0].starts_with(&format!("{ASKED_EVERY} pages of {from:#x} read: ")) && askers[0].contains('+'), "{}", askers[0]);
 
         let seen = take(sites);
         assert_eq!(seen.per_range, [[2, 1]], "pages 0 and 5 read first, page 2 written first");
+        // Where: this thread, and the pages by kind.
+        // SAFETY: a plain call.
+        let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        let mut pages: Vec<(u8, Vec<(u8, u32)>)> = seen.touched.iter().map(|((_, kind), (threads, pages))| {
+            assert_eq!(threads, &[me]);
+            (*kind, pages.clone())
+        }).collect();
+        pages.sort();
+        assert_eq!(pages.iter().filter(|p| p.0 == 0).flat_map(|p| p.1.clone()).collect::<std::collections::BTreeSet<_>>(), [(0, 0), (0, 5)].into());
+        assert_eq!(pages.iter().filter(|p| p.0 == 1).flat_map(|p| p.1.clone()).collect::<Vec<_>>(), [(0, 2)]);
+        let mut all = Where::new();
+        add_where(&mut all, &seen);
+        let read: std::collections::BTreeSet<(u8, u32)> = all.iter().filter(|(k, _)| k.1 == 0).flat_map(|(_, v)| v.2.iter().copied()).collect();
+        assert_eq!(runs_said(sites, &read, 8), format!("{from:#x}+0x0..0x1000 {from:#x}+0x5000..0x6000"));
+        assert_eq!(runs_said(sites, &read, 1), format!("{from:#x}+0x0..0x1000 and 1 more runs"));
+        // The first faults in full: the address, this thread, and return
+        // addresses above the reading instruction, in this test's module.
+        let told = details_said(sites);
+        assert_eq!(told.len(), 3, "{told:?}");
+        assert!(told[0].contains(&format!("read {:#x} = {from:#x}+0xa in frame 0", from + 10)), "{}", told[0]);
+        assert!(told.iter().all(|t| t.contains(&format!("thread {me} ("))));
+        assert!(told.iter().any(|t| t.contains(" wrote ")));
+        let above = told[0].split("above it: ").nth(1).unwrap();
+        assert!(above.contains('+') && !above.contains("not unwound"), "{above}");
+        assert!(details_said(sites).is_empty(), "taken");
         assert_eq!(seen.counts[0], 1, "one fault of the layer's copies");
         let kinds: Vec<(u8, u64)> = seen.sites.iter().map(|((_, kind), (pages, _))| (*kind, *pages)).collect();
         assert_eq!(kinds.iter().filter(|k| k.0 == 0).map(|k| k.1).sum::<u64>(), 2);
@@ -685,8 +1120,8 @@ mod tests {
         // is still taken.
         let later = watch(Sites::new(&[(base, base + P)], vec![(from, to)]));
         let information = [0usize, from + 3 * P];
-        assert!(fault(GUARD_FAULT, 2, &information, read_at as *const () as usize));
-        assert!(!fault(GUARD_FAULT, 2, &[0, base + 7 * P], read_at as *const () as usize));
+        assert!(fault(GUARD_FAULT, 2, &information, read_at as *const () as usize, std::ptr::null()));
+        assert!(!fault(GUARD_FAULT, 2, &[0, base + 7 * P], read_at as *const () as usize, std::ptr::null()));
         assert_eq!(later.counts[2].swap(0, Relaxed), 1);
         let sites = watch(Sites::new(&[(from, to)], Vec::new()));
         assert_eq!(read_at(from + 3 * P), 0);
@@ -708,5 +1143,26 @@ mod tests {
         let spans = [(0x2_34b3_9600_00, 0x141_2200), (0x9_0000_0000, 0x141_2201), (0x2000, 4096), (0x7000, 4096), (0x7000, 4096), (0x9000, 8192)];
         assert_eq!(resolved(&n, &spans), [(0x1000, 0x3000), (0x7000, 0x8000), (0x2_34b3_9600_00, 0x2_34b3_9600_00 + 0x141_2200)]);
         assert!(resolved(&named("*+5"), &spans).is_empty());
+    }
+
+    /// Pages shown at a second address become ranges of their own, joined
+    /// while both addresses run on together; none for an address that is
+    /// named itself.
+    #[test]
+    fn second_views_of_named_pages_are_ranges_of_their_own() {
+        const K: usize = 64 << 10;
+        let ranges = [(0x10_0000, 0x14_0000)];
+        let shown = vec![(0x90_0000 + K, 0x10_0000 + K), (0x90_0000, 0x10_0000), (0x90_0000 + 2 * K, 0x10_0000 + 3 * K), (0x10_0000 + K, 0x10_0000), (0x90_0000, 0x10_0000)];
+        assert_eq!(other_views(&ranges, shown), [(0x90_0000, 2 * K, 0x10_0000), (0x90_0000 + 2 * K, K, 0x10_0000 + 3 * K)]);
+        assert!(other_views(&ranges, Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn a_note_holds_kind_range_page_and_thread() {
+        for (kind, range, page, thread) in [(0u64, 0usize, 0usize, 4u32), (1, 254, 0x3f_ffff, 0x7fff_fffc), (2, 10, 12_800, 23_456)] {
+            let note = note_of(kind, range, page, thread);
+            assert!(note.checked_add(1).is_some());
+            assert_eq!(of_note(note), (kind as u8, range, page as u32, thread));
+        }
     }
 }

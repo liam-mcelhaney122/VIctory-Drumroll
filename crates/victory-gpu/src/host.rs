@@ -5471,6 +5471,8 @@ impl Host {
             }
         }
         // In the order given: what tells the title the card is done.
+        #[cfg(feature = "diagnostics")]
+        crate::readsites::landed();
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
         let mut landed = Vec::new();
