@@ -154,10 +154,12 @@ pub(super) fn run(warm: bool) -> anyhow::Result<()> {
         });
         return preload(child, &game, &path, &mut log, jobs.unwrap_or(WARM_JOBS));
     }
+    let console = console(std::env::var("VICTORY_CONSOLE").ok().as_deref(), &file);
+    writeln!(log, "Console {console}")?;
     let status = child
         .arg("run")
         .arg(&game)
-        .args(["--execute", "--console", "series-x", "--unimplemented", "trap"])
+        .args(["--execute", "--console", console, "--unimplemented", "trap"])
         .stdout(log.try_clone()?)
         .status()
         .with_context(|| format!("Could not start {}", runtime.display()))?;
@@ -166,6 +168,23 @@ pub(super) fn run(warm: bool) -> anyhow::Result<()> {
         bail!("VIctory exited with {status}.\n\nLog file\n{}", path.display());
     }
     Ok(())
+}
+
+/// The console model the title is told it runs on: `VICTORY_CONSOLE=series-s`
+/// in the environment or in `launch-settings.txt`, else the larger one. On the
+/// PC this was measured on (32 GB, an RTX 3080 Ti of 12 GB; runs of
+/// 2026-11-26) the smaller model's title held 22.1 GB of private memory
+/// against 26.3 and 6.2 GB of the card against 7.9, and a frame of the
+/// opening cutscene's steady stretch took 71-80 ms against 85-87; the title
+/// then draws what it draws on that console.
+fn console(env: Option<&str>, file: &str) -> &'static str {
+    let asked = env.map(str::to_owned).or_else(|| {
+        parse_settings(file).into_iter().find(|(n, _)| *n == "VICTORY_CONSOLE").map(|(_, v)| v.to_owned())
+    });
+    match asked.as_deref().map(str::trim) {
+        Some("series-s") => "series-s",
+        _ => "series-x",
+    }
 }
 
 /// The file of this PC's settings in the install folder.
@@ -298,6 +317,17 @@ mod tests {
                     VICTORY_DATA_DIR=C:\\elsewhere\nVICTORY_FILL_WORKERS=3\nVICTORY_TEXTURE_MAX=1024\nnot a setting\n";
         assert_eq!(parse_settings(text), [("VICTORY_FILL_WORKERS", "3"), ("VICTORY_TEXTURE_MAX", "1024")]);
         assert!(parse_settings("").is_empty());
+    }
+
+    #[test]
+    fn the_console_is_the_larger_one_unless_the_smaller_is_asked_for() {
+        assert_eq!(console(None, ""), "series-x");
+        assert_eq!(console(None, "VICTORY_CONSOLE=series-s\n"), "series-s");
+        assert_eq!(console(None, "VICTORY_CONSOLE = series-x\n"), "series-x");
+        assert_eq!(console(None, "VICTORY_CONSOLE=xbox one\n"), "series-x");
+        // The environment the launcher was started from wins over the file.
+        assert_eq!(console(Some("series-x"), "VICTORY_CONSOLE=series-s\n"), "series-x");
+        assert_eq!(console(Some(" series-s "), ""), "series-s");
     }
 
     #[test]
