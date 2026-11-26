@@ -1197,13 +1197,14 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
 /// streaming log, counted only while that log is on: calls, pages,
 /// milliseconds in all, the longest one's and waiting for the lock; the same
 /// of the GPU's page-mapping copies ([`map_alias`]; calls and milliseconds);
-/// and by system call (unmap, split, map, commit) how many and their
-/// milliseconds.
-static MAPPING: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
+/// and by system call (unmap, split, map, commit, then join) how many and
+/// their milliseconds; last, the pages left as they were because they showed
+/// what was asked already ([`map_runs`]).
+static MAPPING: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
 
 pub(crate) fn map_costs() -> Option<String> {
-    let n: [u64; 15] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
-    let time = |i: usize| matches!(i, 2 | 3 | 4 | 6 | 8 | 10 | 12 | 14);
+    let n: [u64; 18] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
+    let time = |i: usize| matches!(i, 2 | 3 | 4 | 6 | 8 | 10 | 12 | 14 | 16);
     (n[0] + n[5] > 0).then(|| {
         let all: Vec<String> = n
             .iter()
@@ -1222,10 +1223,24 @@ enum Call {
     Split = 9,
     Map = 11,
     Commit = 13,
+    Join = 15,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The system calls of this thread by [`Call`] (unmap, split, map,
+    /// commit, join), for the tests that count them.
+    static CALLS: std::cell::Cell<[u64; 5]> = const { std::cell::Cell::new([0; 5]) };
 }
 
 /// Runs `f`, a system call, and counts it while the streaming log is on.
 fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
+    #[cfg(test)]
+    CALLS.with(|c| {
+        let mut n = c.get();
+        n[(call as usize - 7) / 2] += 1;
+        c.set(n);
+    });
     if !super::dstorage::stream_log::on() {
         return f();
     }
@@ -1385,6 +1400,19 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
             return scatter(&wanted).into();
         }
     }
+    if map_runs() != Runs::Off && n > 0 {
+        let wanted: Vec<(usize, usize)> = (0..n)
+            // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+            .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
+            .collect();
+        return scatter_runs(&wanted, map_runs()).into();
+    }
+    scatter_paged(addresses, n, pages)
+}
+
+/// [`XMemMapPhysicalPagesScatter`] one page after the other (as with
+/// `VICTORY_MAP_RUNS=0`).
+fn scatter_paged(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL {
     for i in 0..n {
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
         let (address, page) = unsafe {
@@ -1410,13 +1438,36 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// the title maps pages into a pool view, then has the GPU map them into its tiled
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
-    let (to, from, len) = (to as usize, from as usize, len as usize);
+    alias_with(to as usize, from as usize, len as usize, map_runs())
+}
+
+/// [`map_alias`], in runs ([`map_runs`]) or page by page.
+fn alias_with(to: usize, from: usize, len: usize, runs: Runs) -> bool {
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
+    let whole = |a: usize| a.is_multiple_of(PAGE);
+    let overlap = from != 0 && from < to.saturating_add(len) && to < from.saturating_add(len);
+    if runs != Runs::Off && whole(to) && whole(from) && whole(len) && !overlap {
+        // What the source shows, looked at before anything changes (it does
+        // not overlap the destination, so the old order sees the same); a
+        // page of it not mapped: page by page, which fails as before.
+        let wanted: Option<Vec<Option<Slice>>> = (0..len / PAGE)
+            .map(|k| if from == 0 { Some(None) } else { physical.slice_at(from + k * PAGE).map(Some) })
+            .collect();
+        if let Some(wanted) = wanted {
+            return apply(&mut physical, to, &wanted, runs == Runs::Join);
+        }
+    }
+    alias_paged(&mut physical, to, from, len)
+}
+
+/// [`map_alias`] page by page (`VICTORY_MAP_RUNS=0`): the range is unmapped,
+/// then each page mapped on its own.
+fn alias_paged(physical: &mut Physical, to: usize, from: usize, len: usize) -> bool {
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, to, len);
+    unmap(physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
             break;
@@ -1425,7 +1476,201 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         let Some(slice) = physical.slice_at(at) else {
             return false;
         };
-        if !map(&mut physical, to + k, PAGE, slice) {
+        if !map(physical, to + k, PAGE, slice) {
+            return false;
+        }
+    }
+    true
+}
+
+/// How the GPU's page-mapping copies and the title's scattered pages are
+/// changed on the calling thread (`VICTORY_MAP_RUNS`):
+/// - `1` (default): only the pages that show something else than asked are
+///   unmapped (by runs) and mapped (a view per page, as before); a page that
+///   shows the asked page already is left alone, its guards with it
+///   (nothing it shows changed);
+/// - `join`: as `1`, and a run of consecutive pages of one section becomes
+///   one view, the placeholders it covers joined first: 2 calls for a run
+///   instead of one per page, but a later change of part of the view costs
+///   up to 5 (it is unmapped whole and the rest mapped again);
+/// - `0`: page by page, as before.
+///
+/// What the address space shows afterwards is the same in all three
+/// (`runs_leave_what_pages_leave`, which also counts the calls of each).
+/// The title's streaming maps and unmaps a view per page, each a call into
+/// the kernel under the address-space lock that every page fault of the
+/// process takes too (7,000-13,000 a frame on the fast line): 16 of 172
+/// running samples of the title's threads were in those calls, under
+/// `CopyPageMappings` (speed round two's stacks, `VICTORY_MAP_THREADS=1`).
+fn map_runs() -> Runs {
+    static RUNS: LazyLock<Runs> = LazyLock::new(|| match std::env::var("VICTORY_MAP_RUNS").as_deref().map(str::trim) {
+        Ok("0") => Runs::Off,
+        Ok("join") => Runs::Join,
+        _ => Runs::Pages,
+    });
+    *RUNS
+}
+
+/// See [`map_runs`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Runs {
+    Off,
+    Pages,
+    Join,
+}
+
+/// Whether two slices are the same page.
+fn same_page(a: Option<&Slice>, b: Option<&Slice>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(&a.section, &b.section) && a.index == b.index,
+        _ => false,
+    }
+}
+
+/// Makes the pages from `to` on show `wanted` (`None`: nothing): the pages
+/// that show something else now are unmapped by runs and mapped again, with
+/// `join` each run of consecutive slices of one section as one view. With
+/// [`PHYSICAL`] held; false if the host refuses a mapping.
+fn apply(physical: &mut Physical, to: usize, wanted: &[Option<Slice>], join: bool) -> bool {
+    let changed: Vec<bool> = wanted
+        .iter()
+        .enumerate()
+        .map(|(k, w)| !same_page(w.as_ref(), physical.slice_at(to + k * PAGE).as_ref()))
+        .collect();
+    let kept = changed.iter().filter(|&&c| !c).count();
+    if kept > 0 && super::dstorage::stream_log::on() {
+        MAPPING[17].fetch_add(kept as u64, Ordering::Relaxed);
+    }
+    if kept == wanted.len() {
+        return true;
+    }
+    let _changing = victory_gpu::title_memory_remapping();
+    let mut k = 0;
+    while k < wanted.len() {
+        if !changed[k] {
+            k += 1;
+            continue;
+        }
+        let start = k;
+        while k < wanted.len() && changed[k] {
+            k += 1;
+        }
+        unmap(physical, to + start * PAGE, (k - start) * PAGE);
+        let mut i = start;
+        while i < k {
+            let Some(first) = wanted[i].clone() else {
+                i += 1;
+                continue;
+            };
+            let run = if !join {
+                1
+            } else {
+                1 + wanted[i + 1..k]
+                    .iter()
+                    .zip(1..)
+                    .take_while(|&(w, n)| {
+                        w.as_ref().is_some_and(|w| Arc::ptr_eq(&w.section, &first.section) && w.index == first.index + n)
+                    })
+                    .count()
+            };
+            if !map_run(physical, to + i * PAGE, run, first) {
+                return false;
+            }
+            i += run;
+        }
+    }
+    true
+}
+
+/// Maps `n` slices from `first` on at `base`, all placeholders now: as one
+/// view, the placeholders the views unmapped there left joined first (one
+/// call for any number); page by page if the host will not.
+fn map_run(physical: &mut Physical, base: usize, n: usize, first: Slice) -> bool {
+    let len = n * PAGE;
+    if n == 1 {
+        return map(physical, base, len, first);
+    }
+    join(physical, base, len);
+    if map(physical, base, len, first.clone()) {
+        return true;
+    }
+    (0..n).all(|k| {
+        let slice = Slice { index: first.index + k, section: first.section.clone() };
+        map(physical, base + k * PAGE, PAGE, slice)
+    })
+}
+
+/// Joins the placeholders views left in `[base, base + len)` into one when
+/// they cover it exactly (one call), noted as the next view's own. Else
+/// nothing: [`map`] cuts the range out of a larger placeholder.
+fn join(physical: &mut Physical, base: usize, len: usize) {
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    let mut at = base;
+    let mut tiles = Vec::new();
+    while at < base + len {
+        match physical.holes.get(&at) {
+            Some(&n) if at + n <= base + len => {
+                tiles.push(at);
+                at += n;
+            }
+            _ => return,
+        }
+    }
+    if tiles.len() < 2 {
+        return;
+    }
+    // SAFETY: placeholders of views of ours, nothing mapped in them.
+    let joined = counted(Call::Join, || unsafe {
+        VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
+    });
+    if joined != 0 {
+        for at in tiles {
+            physical.holes.remove(&at);
+        }
+        physical.holes.insert(base, len);
+    }
+}
+
+/// Maps or unmaps (page number 0) one page at each address, with the result
+/// of [`scatter_paged`], by runs of consecutive addresses ([`apply`]). A run
+/// with a page the title does not own, or not on a page boundary: page by
+/// page, which fails where the old order did.
+fn scatter_runs(wanted: &[(usize, usize)], runs: Runs) -> bool {
+    let mut at = 0;
+    while at < wanted.len() {
+        // Consecutive pages, each address once.
+        let mut end = at + 1;
+        while end < wanted.len() && wanted[end].0 == wanted[end - 1].0.wrapping_add(PAGE) {
+            end += 1;
+        }
+        let part = &wanted[at..end];
+        at = end;
+        let base = part[0].0;
+        let slices: Option<Vec<Option<Slice>>> = {
+            let table = page_table();
+            part.iter()
+                .map(|&(_, page)| if page == 0 { Some(None) } else { table.pages.get(&page).cloned().map(Some) })
+                .collect()
+        };
+        let done = match slices {
+            Some(slices) if base.is_multiple_of(PAGE) => {
+                let mut costed = Costed::begin(Some(part.len()));
+                let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
+                let _busy = Busy::begin();
+                let mut physical = physical();
+                if let Some(costed) = &mut costed {
+                    costed.waited = costed.started.elapsed().as_nanos() as u64;
+                }
+                apply(&mut physical, base, &slices, runs == Runs::Join)
+            }
+            _ => {
+                let (addresses, pages): (Vec<*mut c_void>, Vec<usize>) =
+                    part.iter().map(|&(a, p)| (a as *mut c_void, p)).unzip();
+                scatter_paged(addresses.as_ptr(), part.len(), pages.as_ptr()) != 0
+            }
+        };
+        if !done {
             return false;
         }
     }
@@ -1437,7 +1682,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
     if side_by_side() <= 1 {
-        return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
+        return aliases_serial(ranges, map_runs());
     }
     // By the page: the address, and the one whose page it is to show.
     let pages: Vec<(usize, Option<usize>)> = ranges
@@ -1465,13 +1710,73 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             let slice = from.map(|from| physical.slice_at(from));
             ok &= !matches!(slice, Some(None));
             touched.insert(to);
-            ops.push(Op::new(to, slice.flatten()));
             at += 1;
+            // Showing it already ([`map_runs`]).
+            if map_runs() != Runs::Off && same_page(slice.clone().flatten().as_ref(), physical.slice_at(to).as_ref()) {
+                continue;
+            }
+            ops.push(Op::new(to, slice.flatten()));
         }
         let _changing = victory_gpu::title_memory_remapping();
         ok &= change(&mut physical, ops);
     }
     ok
+}
+
+/// [`map_aliases`] on the calling thread. With [`map_runs`], ranges whose
+/// destinations follow each other (`CopyPageMappings` gathers a range of one
+/// constant page as a range per page) are one [`apply`], unless a source
+/// overlaps the destinations (then a later range could read what an earlier
+/// one mapped) or a source page is not mapped (then each range on its own,
+/// which fails where the old order did).
+fn aliases_serial(ranges: &[(u64, u64, u64)], runs: Runs) -> bool {
+    let one = |&(to, from, len): &(u64, u64, u64)| alias_with(to as usize, from as usize, len as usize, runs);
+    if runs == Runs::Off {
+        return ranges.iter().all(one);
+    }
+    let whole = |a: u64| a.is_multiple_of(PAGE as u64);
+    let mut i = 0;
+    while i < ranges.len() {
+        let first = i;
+        let (to, _, mut len) = ranges[i];
+        i += 1;
+        while let Some(&(next, _, n)) = ranges.get(i) {
+            if next != to + len {
+                break;
+            }
+            len += n;
+            i += 1;
+        }
+        let group = &ranges[first..i];
+        let fits = group.iter().all(|&(t, f, n)| {
+            whole(t) && whole(f) && whole(n) && (f == 0 || f >= to + len || f + n <= to)
+        });
+        if group.len() == 1 || !fits {
+            if !group.iter().all(one) {
+                return false;
+            }
+            continue;
+        }
+        let _costed = Costed::begin(None);
+        let _busy = Busy::begin();
+        let mut physical = physical();
+        let wanted: Option<Vec<Option<Slice>>> = group
+            .iter()
+            .flat_map(|&(_, from, n)| (0..n as usize / PAGE).map(move |k| (from as usize, k)))
+            .map(|(from, k)| if from == 0 { Some(None) } else { physical.slice_at(from + k * PAGE).map(Some) })
+            .collect();
+        let done = match wanted {
+            Some(wanted) => apply(&mut physical, to as usize, &wanted, runs == Runs::Join),
+            None => {
+                drop(physical);
+                group.iter().all(one)
+            }
+        };
+        if !done {
+            return false;
+        }
+    }
+    true
 }
 
 /// Maps (page number not 0) or unmaps each address; false if a page is not
@@ -1499,8 +1804,12 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
                     tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
                     ok = false;
                 }
-                ops.push(Op::new(to, slice));
                 at += 1;
+                // Showing it already ([`map_runs`]).
+                if map_runs() != Runs::Off && same_page(slice.as_ref(), physical.slice_at(to).as_ref()) {
+                    continue;
+                }
+                ops.push(Op::new(to, slice));
             }
         }
         if let Some(costed) = &mut costed {
@@ -2892,5 +3201,211 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+
+    /// Mapping in runs ([`map_runs`]) leaves the address space byte for byte
+    /// as page by page did, for random scatters, page-mapping copies and
+    /// batches of them, over real sections: three reservations, changed the
+    /// old way, `1` and `join`, compared page by page after every step (what
+    /// each page shows, its state and protection, all its bytes), and the
+    /// system calls of each way counted. Two loads: changes of random pieces,
+    /// and changes of whole ranges as textures' tiles are (each of six
+    /// 8-page ranges mapped from the pool, to one constant page, or unmapped).
+    /// `cargo test -p victory-hle --lib runs_leave -- --nocapture` prints the
+    /// counts.
+    #[test]
+    fn runs_leave_what_pages_leave() {
+        for whole in [false, true] {
+            compare_ways(whole);
+        }
+    }
+
+    fn compare_ways(whole: bool) {
+        const N: usize = 48;
+        const POOL: usize = 64;
+        const WAYS: [Runs; 3] = [Runs::Off, Runs::Pages, Runs::Join];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64 ^ whole as u64;
+        let mut rand = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let pool_pages = allocate(POOL);
+        let other = allocate(16);
+        let reserve = |n: usize| {
+            let at = XMemVirtualAlloc(std::ptr::null_mut(), n * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+            assert!(!at.is_null());
+            at as usize
+        };
+        let pool = reserve(POOL);
+        assert_eq!(XMemMapPhysicalPages(pool as *mut c_void, POOL, pool_pages.as_ptr()) as usize, pool);
+        // Every page holds its own number in each word.
+        for &p in pool_pages.iter().chain(&other) {
+            let bytes: Vec<u8> = (0..PAGE / 8).flat_map(|i| (p as u64 ^ i as u64).to_le_bytes()).collect();
+            assert!(write_physical(&[p], 0, &bytes));
+        }
+        let bases = [reserve(N), reserve(N), reserve(N)];
+        let calls = || CALLS.with(|c| c.get());
+        let mut counted = [[0u64; 5]; 3];
+        let mut timed = [std::time::Duration::ZERO; 3];
+        let mut run = |way: usize, f: &mut dyn FnMut() -> bool| {
+            let (before, began) = (calls(), std::time::Instant::now());
+            let ok = f();
+            timed[way] += began.elapsed();
+            let after = calls();
+            (0..5).for_each(|i| counted[way][i] += after[i] - before[i]);
+            ok
+        };
+        // What one step does, from a reservation's base on.
+        enum Step {
+            Scatter(Vec<(usize, usize)>),
+            Alias(usize, Option<usize>, usize),
+            Batch(Vec<(usize, Option<usize>, usize)>),
+        }
+        for step in 0..500 {
+            let todo = if whole {
+                let t = rand(N / 8) * 8;
+                let s = rand(POOL - 8);
+                match rand(6) {
+                    0 => Step::Batch(vec![(t, Some(s), 8)]),
+                    1 => Step::Batch((0..8).map(|k| (t + k, Some(s), 1)).collect()),
+                    2 => Step::Batch(vec![(t, None, 8)]),
+                    3 => Step::Scatter((0..8).map(|k| (t + k, pool_pages[s + k])).collect()),
+                    4 => Step::Scatter((0..8).map(|k| (t + k, if k < 4 { pool_pages[s] } else { 0 })).collect()),
+                    _ => Step::Batch(vec![(t, Some(s), 4), (t + 4, Some(s + 4), 4)]),
+                }
+            } else {
+                match rand(4) {
+                    // Mostly consecutive addresses and pages, some repeated
+                    // or unmapped, now and then a page not the title's.
+                    0 | 1 => {
+                        let (mut t, mut p, r) = (rand(N), rand(POOL), rand(10));
+                        let mut wanted = Vec::new();
+                        for _ in 0..1 + rand(16) {
+                            let page = match r {
+                                _ if step % 97 == 13 && wanted.len() == 2 => 1,
+                                0 => 0,
+                                1 => other[p % 16],
+                                _ => pool_pages[p % POOL],
+                            };
+                            wanted.push((t, page));
+                            t = if rand(5) == 0 { rand(N) } else { (t + 1) % N };
+                            p = if rand(3) == 0 { rand(POOL) } else { p + 1 };
+                        }
+                        Step::Scatter(wanted)
+                    }
+                    // From the pool, from the same reservation elsewhere
+                    // (`usize::MAX - s`), or unmapping.
+                    2 => {
+                        let len = 1 + rand(8);
+                        let t = rand(N - len + 1);
+                        let from = match rand(10) {
+                            0 | 1 => None,
+                            2 | 3 => Some(usize::MAX - rand(N - len + 1)),
+                            _ => Some(rand(POOL - len + 1)),
+                        };
+                        Step::Alias(t, from, len)
+                    }
+                    // As `CopyPageMappings` gathers them: ranges that go on
+                    // from each other, one constant page repeated, unmappings.
+                    _ => {
+                        let mut ranges = Vec::new();
+                        let (mut t, mut s) = (rand(N), rand(POOL));
+                        for _ in 0..1 + rand(8) {
+                            let len = (1 + rand(4)).min(N - t).min(POOL - s);
+                            match rand(4) {
+                                1 => ranges.extend((0..len).map(|k| (t + k, Some(s), 1))),
+                                2 => ranges.push((t, None, len)),
+                                _ => ranges.push((t, Some(s), len)),
+                            }
+                            t = if rand(3) == 0 { rand(N) } else { (t + len) % N };
+                            s = if rand(3) == 0 { rand(POOL) } else { (s + len) % POOL };
+                        }
+                        Step::Batch(ranges)
+                    }
+                }
+            };
+            let mut results = [false; 3];
+            for (way, &base) in bases.iter().enumerate() {
+                let runs = WAYS[way];
+                let at = |t: usize| base + t * PAGE;
+                let source = |s: Option<usize>, n: usize| match s {
+                    None => 0,
+                    Some(s) if s > usize::MAX / 2 => at(usize::MAX - s),
+                    Some(s) => pool + s.min(POOL - n) * PAGE,
+                };
+                results[way] = match &todo {
+                    Step::Scatter(wanted) => {
+                        let wanted: Vec<(usize, usize)> = wanted.iter().map(|&(t, p)| (at(t), p)).collect();
+                        run(way, &mut || {
+                            if runs == Runs::Off {
+                                let (addresses, pages): (Vec<*mut c_void>, Vec<usize>) =
+                                    wanted.iter().map(|&(t, p)| (t as *mut c_void, p)).unzip();
+                                scatter_paged(addresses.as_ptr(), addresses.len(), pages.as_ptr()) != 0
+                            } else {
+                                scatter_runs(&wanted, runs)
+                            }
+                        })
+                    }
+                    &Step::Alias(t, from, len) => {
+                        let from = source(from, len);
+                        run(way, &mut || alias_with(at(t), from, len * PAGE, runs))
+                    }
+                    Step::Batch(ranges) => {
+                        let ranges: Vec<(u64, u64, u64)> = ranges
+                            .iter()
+                            .filter(|&&(t, _, n)| t + n <= N)
+                            .map(|&(t, s, n)| (at(t) as u64, source(s, n) as u64, (n * PAGE) as u64))
+                            .collect();
+                        run(way, &mut || aliases_serial(&ranges, runs))
+                    }
+                };
+            }
+            assert_eq!(results[0], results[1], "step {step}: the ways succeed alike");
+            assert_eq!(results[0], results[2], "step {step}: the ways succeed alike");
+            for k in 0..N {
+                let page = |way: usize| bases[way] + k * PAGE;
+                for way in 1..3 {
+                    {
+                        let physical = physical();
+                        assert!(
+                            same_page(physical.slice_at(page(0)).as_ref(), physical.slice_at(page(way)).as_ref()),
+                            "step {step}, page {k}, {:?}: what it shows",
+                            WAYS[way]
+                        );
+                    }
+                    let (old, new) = (query(page(0) as *const c_void).host, query(page(way) as *const c_void).host);
+                    assert_eq!((old.State, old.Protect), (new.State, new.Protect), "step {step}, page {k}");
+                    if old.State == MEM_COMMIT {
+                        // SAFETY: both committed read-write views.
+                        let (old, new) = unsafe {
+                            (
+                                std::slice::from_raw_parts(page(0) as *const u8, PAGE),
+                                std::slice::from_raw_parts(page(way) as *const u8, PAGE),
+                            )
+                        };
+                        assert!(old == new, "step {step}, page {k}: bytes");
+                    }
+                }
+            }
+        }
+        let names = ["unmap", "split", "map", "commit", "join"];
+        let load = if whole { "whole ranges" } else { "random pieces" };
+        for way in 0..3 {
+            let all: u64 = counted[way].iter().sum();
+            let each: Vec<String> = names.iter().zip(counted[way]).map(|(n, c)| format!("{n} {c}")).collect();
+            println!("{load}, {:?}: {all} system calls ({}), {:.1} ms", WAYS[way], each.join(", "), timed[way].as_secs_f64() * 1e3);
+        }
+        // Commits are once per page whichever way maps it first.
+        let changes = |way: usize| counted[way][0] + counted[way][1] + counted[way][2] + counted[way][4];
+        assert!(changes(1) < changes(0), "{load}: fewer calls in runs");
+        for base in bases {
+            assert!(map_aliases(&[(base as u64, 0, (N * PAGE) as u64)]));
+        }
+        assert_eq!(XMemMapPhysicalPages(pool as *mut c_void, POOL, std::ptr::null()) as usize, pool);
+        assert_eq!(XMemFreePhysicalPages(POOL, pool_pages.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(16, other.as_ptr()), 1);
     }
 }

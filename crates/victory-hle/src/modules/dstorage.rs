@@ -21,7 +21,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -1428,21 +1427,25 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
-    // The console's order: zlib first, then BCPack.
-    let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        Cow::Owned(packed)
-    } else {
-        source
-    };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    let from_file = if options & MEMORY_SOURCE == 0 { request.source_size as usize } else { 0 };
+    let both = bc != 0 && options & ZLIB != 0;
+    with_scratch(Scratch::Source, from_file, |file| {
+        let source = read_source(request, file).map_err(|hr| fail(hr, "reading the source"))?;
+        // The console's order: zlib first, then BCPack.
+        with_scratch(Scratch::Packed, if both { request.intermediate_size as usize } else { 0 }, |packed| {
+            let source = if both {
+                let n = inflate(source, packed).map_err(|hr| fail(hr, "zlib"))?;
+                &packed[..n]
+            } else {
+                source
+            };
+            into_destination(request, size, |out| match tables {
+                Some(tables) => bcpack::decode(bc, source, out, tables)
+                    .map(|()| out.len())
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+                None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+            })
+        })
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1457,6 +1460,52 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    inflate_with(inflater(), source, out)
+}
+
+/// Which inflater [`inflate`] uses (`VICTORY_INFLATE`): `libdeflate`
+/// (default) or `zlib-rs` (as before). Both give the same bytes and the same
+/// failures (`inflaters_agree`). The console inflates in hardware; here the
+/// six DirectStorage workers did it with zlib-rs, 16 of 37 running samples
+/// of theirs in `inflate_fast_help` (speed round two). libdeflate inflates a
+/// whole buffer of known size in one call, without zlib's window and
+/// stream state: `inflate_bench` on this PC measured it faster at every
+/// size the title's requests come in.
+fn inflater() -> Inflater {
+    static WHICH: OnceLock<Inflater> = OnceLock::new();
+    *WHICH.get_or_init(|| match std::env::var("VICTORY_INFLATE").as_deref().map(str::trim) {
+        Ok("zlib-rs") => Inflater::ZlibRs,
+        _ => Inflater::Libdeflate,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Inflater {
+    ZlibRs,
+    Libdeflate,
+}
+
+fn inflate_with(which: Inflater, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    match which {
+        Inflater::ZlibRs => inflate_zlib_rs(source, out),
+        Inflater::Libdeflate => inflate_libdeflate(source, out),
+    }
+}
+
+/// [`inflate`] by libdeflate: one call over the whole stream; a stream that
+/// ends short of `out` passes, as with zlib-rs.
+fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    thread_local! {
+        static DECOMPRESSOR: std::cell::RefCell<libdeflater::Decompressor> =
+            std::cell::RefCell::new(libdeflater::Decompressor::new());
+    }
+    DECOMPRESSOR.with_borrow_mut(|d| d.zlib_decompress(source, out)).map_err(|error| {
+        tracing::debug!(?error, "dstorage: zlib stream");
+        INVALID_DATA
+    })
+}
+
+fn inflate_zlib_rs(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1542,17 +1591,52 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// The request's source: the title's memory, or read from its file into
+/// `file` (the source size).
+fn read_source<'a>(request: &Request, file: &'a mut [u8]) -> Result<&'a [u8], HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(unsafe { std::slice::from_raw_parts(request.source.cast(), size) });
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    read_into(request, file)?;
+    Ok(file)
 }
+
+/// The buffers a worker fills on the way to a request's destination.
+#[derive(Clone, Copy)]
+enum Scratch {
+    /// The source, read from its file.
+    Source,
+    /// zlib's output on its way to BCPack.
+    Packed,
+    /// The decoded bytes, for destination pages not all in one view.
+    Out,
+}
+
+/// Runs `f` on `len` bytes of one of the worker's buffers, kept from request
+/// to request up to [`SCRATCH_KEPT`] each: a new one each time was zeroed
+/// and faulted in page by page (`alloc_zeroed` in the workers' stacks), and
+/// freed after. What it held before is not cleared: each use writes what it
+/// reads back.
+fn with_scratch<R>(which: Scratch, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    thread_local! {
+        static SCRATCH: [std::cell::RefCell<Vec<u8>>; 3] = Default::default();
+    }
+    let mut buffer = SCRATCH.with(|s| s[which as usize].take());
+    if buffer.len() < len {
+        buffer = vec![0; len];
+    }
+    let done = f(&mut buffer[..len]);
+    if buffer.len() <= SCRATCH_KEPT {
+        SCRATCH.with(|s| *s[which as usize].borrow_mut() = buffer);
+    }
+    done
+}
+
+/// Bytes of each [`Scratch`] a worker keeps: 6 workers, three each, 18 MiB
+/// at most; larger requests take a buffer of their own, as before.
+const SCRATCH_KEPT: usize = 1 << 20;
 
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
@@ -1677,8 +1761,16 @@ fn into_pages(
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
-    let mut data = vec![0; len];
-    let n = fill(&mut data)?;
+    with_scratch(Scratch::Out, len, |data| {
+        let n = fill(data)?;
+        write_scattered(pages, offset, len, &data[..n])
+    })
+}
+
+/// Writes `data` (decoded for bytes `[offset, offset + len)` of `pages`) to
+/// pages not all in one view, tried again while the host refuses.
+fn write_scattered(pages: &[usize], offset: usize, len: usize, data: &[u8]) -> Result<(), HRESULT> {
+    let n = data.len();
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little
     // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
@@ -1687,12 +1779,12 @@ fn into_pages(
     let retries = *RETRIES.get_or_init(|| {
         std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
     });
-    let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
+    let mut written = super::xmem::write_physical(pages, offset, data);
     let mut tries = 0;
     while !written && tries < retries {
         std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
         tries += 1;
-        written = super::xmem::write_physical(pages, offset, &data[..n]);
+        written = super::xmem::write_physical(pages, offset, data);
     }
     if written {
         super::xmem::pages_written(pages, offset, n);
@@ -2519,6 +2611,13 @@ mod tests {
 
     #[test]
     fn zlib_inflate_handles_short_exact_empty_and_bad_streams() {
+        for which in [Inflater::ZlibRs, Inflater::Libdeflate] {
+            inflate_cases(which);
+        }
+    }
+
+    fn inflate_cases(which: Inflater) {
+        let inflate = |source: &[u8], out: &mut [u8]| inflate_with(which, source, out);
         let plain = pattern(65_537);
         let packed = compress_zlib(&plain);
 
@@ -2572,5 +2671,149 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    /// Bytes shaped like streamed data: literals (`literal` per thousand)
+    /// between copies of 4 to 35 bytes from up to 4 KiB back. Packed at
+    /// level 6: 300 per thousand to 0.14 of its size, 900 to 0.42, 990 to
+    /// about 0.8 (`inflate_bench` prints them).
+    fn synthetic(len: usize, literal: u64, mut seed: u64) -> Vec<u8> {
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let r = rand();
+            if out.len() < 64 || r % 1000 < literal {
+                out.push((r >> 32) as u8);
+            } else {
+                let back = 1 + (r >> 16) as usize % out.len().min(4096);
+                let n = 4 + (r >> 40) as usize % 32;
+                for _ in 0..n.min(len - out.len()) {
+                    out.push(out[out.len() - back]);
+                }
+            }
+        }
+        out
+    }
+
+    /// libdeflate and zlib-rs give the same bytes and the same failures over
+    /// streams of the sizes the title's requests come in, whole, short of
+    /// the buffer, past it, cut short, with bytes after the stream, and
+    /// with a byte changed anywhere.
+    #[test]
+    fn inflaters_agree() {
+        let mut seed = 7u64;
+        let mut rand = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (mut checked, mut short, mut over) = (0, 0, [0usize; 2]);
+        for (i, &len) in [0, 1, 100, 4096, 65_536, 65_537, 300_000, 1 << 20].iter().enumerate() {
+            for literal in [300, 900, 990] {
+                let plain = synthetic(len, literal, i as u64 * 31 + literal);
+                let packed = compress_zlib(&plain);
+                let mut cases: Vec<(Vec<u8>, usize)> = vec![
+                    (packed.clone(), len),
+                    (packed.clone(), len + 37),
+                    (packed.clone(), len.saturating_sub(1)),
+                    (packed[..packed.len() - 1].to_vec(), len),
+                    (packed[..packed.len() / 2].to_vec(), len),
+                    ([&packed[..], &[1, 2, 3, 4][..]].concat(), len),
+                ];
+                for _ in 0..40 {
+                    let mut bad = packed.clone();
+                    let at = rand(bad.len());
+                    bad[at] ^= 1 + rand(255) as u8;
+                    cases.push((bad, len));
+                }
+                for (source, room) in cases {
+                    let mut old = vec![0x5a; room];
+                    let mut new = vec![0x5a; room];
+                    let (a, b) = (
+                        inflate_with(Inflater::ZlibRs, &source, &mut old),
+                        inflate_with(Inflater::Libdeflate, &source, &mut new),
+                    );
+                    assert_eq!(a, b, "size {len}, literal {literal}, room {room}");
+                    if let Ok(n) = a {
+                        // What the stream holds is the same. Past a stream
+                        // that ends short of its room zlib-rs writes over a
+                        // few bytes (its copies run ahead in words),
+                        // libdeflate none.
+                        assert!(old[..n] == new[..n], "size {len}: bytes");
+                        assert!(new[n..].iter().all(|&b| b == 0x5a), "libdeflate leaves what follows");
+                        let past = |b: &[u8]| b[n..].iter().rposition(|&b| b != 0x5a).map_or(0, |i| i + 1);
+                        if n < room {
+                            short += 1;
+                            over[0] = over[0].max(past(&old));
+                            over[1] = over[1].max(past(&new));
+                        }
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        println!("{checked} streams, {short} short of their room: written past their end up to {} bytes by zlib-rs, {} by libdeflate", over[0], over[1]);
+        assert!(checked > 700 && short > 0);
+    }
+
+    /// zlib-rs against libdeflate on this PC, one thread, at the sizes the
+    /// title's requests come in.
+    /// `cargo test --profile diag -p victory-hle --lib inflate_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a benchmark"]
+    fn inflate_bench() {
+        for literal in [300, 900, 990] {
+            for len in [16 << 10, 64 << 10, 256 << 10, 1 << 20, 4 << 20] {
+                let plain = synthetic(len, literal, len as u64 + literal);
+                let packed = compress_zlib(&plain);
+                let mut out = vec![0u8; len];
+                let mut line = format!("{:>5} KiB, packed to {:.2}:", len >> 10, packed.len() as f64 / len as f64);
+                for which in [Inflater::ZlibRs, Inflater::Libdeflate] {
+                    let rounds = (256 << 20) / len;
+                    assert_eq!(inflate_with(which, &packed, &mut out), Ok(len));
+                    let began = std::time::Instant::now();
+                    for _ in 0..rounds {
+                        assert_eq!(inflate_with(which, std::hint::black_box(&packed), &mut out), Ok(len));
+                    }
+                    let mb_s = (rounds * len) as f64 / began.elapsed().as_secs_f64() / 1e6;
+                    line += &format!(" {which:?} {mb_s:.0} MB/s");
+                }
+                assert!(out == plain);
+                println!("{line}");
+            }
+        }
+    }
+
+    /// A new zeroed buffer per request against the worker's kept one, with
+    /// the buffer filled once as a request's decode does.
+    /// `cargo test --profile diag -p victory-hle --lib scratch_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a benchmark"]
+    fn scratch_bench() {
+        for len in [64 << 10, 256 << 10, 1 << 20] {
+            let rounds = (4 << 30) / len;
+            let began = std::time::Instant::now();
+            for _ in 0..rounds {
+                let mut fresh = vec![0u8; len];
+                fresh.fill(1);
+                std::hint::black_box(&fresh);
+            }
+            let fresh = began.elapsed().as_secs_f64() / rounds as f64 * 1e6;
+            let began = std::time::Instant::now();
+            for _ in 0..rounds {
+                with_scratch(Scratch::Out, len, |b| {
+                    b.fill(1);
+                    std::hint::black_box(&b);
+                });
+            }
+            let kept = began.elapsed().as_secs_f64() / rounds as f64 * 1e6;
+            println!("{:>5} KiB: new buffer {fresh:.1} us, kept buffer {kept:.1} us a request", len >> 10);
+        }
     }
 }
