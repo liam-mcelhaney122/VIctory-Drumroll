@@ -6009,8 +6009,11 @@ mod tests {
         // Made first: an allocation that fails on a removed device must not
         // end the test early.
         let (buffer, _) = host.upload_buffer(1 << 20).expect("an upload buffer");
-        let memory = vec![0u8; 2 << 20];
-        let at = (memory.as_ptr() as u64).next_multiple_of(64 << 10);
+        // Cells of the window grid of the test's own, kept: the window made
+        // over them (`crate::shadow::find`) stays after the test, and over
+        // memory freed and taken again by another test it would be found
+        // there (`crate::shadow::own_window_cells`).
+        let at = crate::shadow::own_window_cells(2 << 20) as u64;
         for size in [969_472u32, 896_256] {
             assert!(make(&View::Constant(at, size), heap.cpu(0)).is_some());
             assert!(alive(), "a view of {size} bytes");
@@ -6140,8 +6143,11 @@ mod tests {
 
         // A title slot (0) of a constant buffer on 16 bytes, and the raw view
         // of the same bytes made by hand beside it (1).
-        let memory = vec![0u8; 2 << 20];
-        let title = (memory.as_ptr() as u64).next_multiple_of(64 << 10) + 0x1230;
+        // Cells of the window grid of the test's own, kept: the window made
+        // over them (`crate::shadow::find`) stays after the test, and over
+        // memory freed and taken again by another test it would be found
+        // there (`crate::shadow::own_window_cells`).
+        let title = crate::shadow::own_window_cells(2 << 20) as u64 + 0x1230;
         let shadow = crate::shadow::find(title, 64).expect("a host copy");
         let made = make(&View::Constant(title, 64), heap.cpu(0));
         // SAFETY: a live buffer.
@@ -6227,7 +6233,6 @@ void main() {
         let got: Vec<u32> = (0..4).map(|i| unsafe { out_data.cast::<u32>().add(i).read_volatile() }).collect();
         let at = |byte: u32| 0xC000_0000 | byte;
         assert_eq!(got, [at(0x1230 + 16), at(0x2000 + 16), 0, 0], "{got:x?}");
-        drop(memory);
     }
 
     /// A raw view moved on by some dwords says so in its descriptor, on a
@@ -6308,8 +6313,11 @@ void main() {
         let Some(host) = host() else {
             return; // no host GPU here
         };
-        let memory = vec![0u64; 1 << 13];
-        let start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        // Cells of the window grid of the test's own, kept: the window made
+        // over them (`crate::shadow::find`) stays after the test, and over
+        // memory freed and taken again by another test it would be found
+        // there (`crate::shadow::own_window_cells`).
+        let start = crate::shadow::own_window_cells(1 << 16) as u64;
         // SAFETY: a plain CPU-side heap of one view.
         let cpu: ID3D12DescriptorHeap = unsafe {
             host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {

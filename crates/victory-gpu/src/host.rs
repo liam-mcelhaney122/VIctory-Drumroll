@@ -3741,6 +3741,99 @@ pub(crate) fn settle_now(why: usize) {
     host.settle(&mut submitted, why);
 }
 
+/// `f` under the submission lock with nothing in the air (no submission is
+/// prepared and nothing is landed meanwhile); `f` alone without a host.
+/// For `crate::cardonly`, which closes copies' title memory there.
+pub(crate) fn quiet<R>(f: impl FnOnce() -> R) -> R {
+    let Some(host) = host() else {
+        return f();
+    };
+    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    host.settle(&mut submitted, WHY_SYNC);
+    f()
+}
+
+/// The bytes `[at, at + n)` of `buffer`, read back from the card: a copy on
+/// `queue` behind everything sent to it before, into memory the CPU reads,
+/// waited for (five seconds at most: then `None`, and what was made for it
+/// is not let go, as the card may still be on it). `None` if anything fails.
+/// `buffer` is in the state a copy can read (the copies of the card's
+/// compare read it so, `Host::card_back`).
+pub(crate) fn fetch_buffer(device: &ID3D12Device, queue: &ID3D12CommandQueue, buffer: &ID3D12Resource, at: u64, n: u64) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    // SAFETY: plain object creation; the copy reads a live buffer inside
+    // its bytes (the caller's) and writes one of ours; the mapping is read
+    // after the card is done with it.
+    unsafe {
+        let mut back: Option<ID3D12Resource> = None;
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: n,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut back,
+            )
+            .ok()?;
+        let back = back?;
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).ok()?;
+        list.CopyBufferRegion(&back, 0, buffer, at, n);
+        list.Close().ok()?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        let event = CreateEventW(None, false, false, None).ok()?;
+        queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
+        let waited = queue.Signal(&fence, 1).is_ok()
+            && fence.SetEventOnCompletion(1, event).is_ok()
+            && WaitForSingleObject(event, 5000) == WAIT_OBJECT_0;
+        let _ = CloseHandle(event);
+        if !waited || fence.GetCompletedValue() < 1 {
+            std::mem::forget((back, list, allocator, fence));
+            return None;
+        }
+        let mut data = std::ptr::null_mut();
+        back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: n as usize }), Some(&mut data)).ok()?;
+        let bytes = std::slice::from_raw_parts(data as *const u8, n as usize).to_vec();
+        back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        Some(bytes)
+    }
+}
+
+impl Host {
+    /// [`fetch_buffer`] on the host queue (`crate::cardonly`'s demotions),
+    /// under the submission lock if it can be had within 50 ms: then no
+    /// submission is half sent while the copy goes behind what is on the
+    /// queue. Without it (the lock is held by the thread that touched the
+    /// memory, it may be) the copy goes behind what is on the queue now.
+    pub(crate) fn card_only_fetch(&self, buffer: &ID3D12Resource, at: u64, n: u64) -> Option<Vec<u8>> {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        let _held = loop {
+            match self.submitted.try_lock() {
+                Ok(held) => break Some(held),
+                Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => break None,
+            }
+        };
+        fetch_buffer(&self.device, &self.queue, buffer, at, n)
+    }
+}
+
 /// [`settle_now`] at a present, and for a fence the title blocks on.
 pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
@@ -4998,8 +5091,9 @@ impl Host {
                 }
             }
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
-            // (`VICTORY_CARD_ONLY`: what shaders write there stays on the card.)
-            for (from, to) in spans.into_iter().flat_map(|(from, to)| crate::cardonly::to_fetch(from, to)) {
+            // (A card-only interior: what shaders write there stays on the card,
+            // `crate::cardonly`.)
+            for (from, to) in spans.into_iter().flat_map(|(from, to)| crate::cardonly::to_fetch(shadow, from, to)) {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
@@ -9359,6 +9453,8 @@ fn stream_refresh() -> bool {
 }
 
 fn copy_mapped_as(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, stream: bool) {
+    // A card-only copy there gives its bytes back first (`crate::cardonly`).
+    crate::cardonly::touch2(dst as usize, src as usize, len);
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
@@ -9546,6 +9642,8 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // A card-only copy there gives its bytes back first (`crate::cardonly`).
+    crate::cardonly::touch2(src as usize, dst as usize, len);
     if crate::safecopy::on() {
         // SAFETY: the destination is mapped writable memory of `len` bytes;
         // a source page that is not there fails the copy.
@@ -9587,6 +9685,8 @@ fn direct_writes() -> bool {
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // A card-only copy there gives its bytes back first (`crate::cardonly`).
+    crate::cardonly::touch(dst as usize, len, "a landing of the layer's");
     let direct = direct_writes();
     let since = crate::watch::changes();
     let write = |at: usize, n: usize| {

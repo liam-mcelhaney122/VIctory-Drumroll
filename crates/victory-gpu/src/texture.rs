@@ -1791,6 +1791,18 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
     Some((at as u64, len as u64))
 }
 
+/// Whether a staged title texture's memory meets title memory `[from, to)`
+/// (`crate::cardonly`: such memory is read by the texture's refreshes).
+pub(crate) fn reads_title(from: usize, to: usize) -> bool {
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref().is_some_and(|map| {
+        map.values().any(|s| {
+            let (at, len) = s.memory();
+            at < to && from < at.saturating_add(len)
+        })
+    })
+}
+
 /// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
 /// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
 /// (a texture streams in whole mips; the small ones lie first). Read

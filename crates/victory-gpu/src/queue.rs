@@ -1019,6 +1019,7 @@ extern "system" fn present(
             Shown { frame, resource },
         );
         called.end();
+        crate::cardonly::frame();
         #[cfg(feature = "diagnostics")]
         frame_ends();
         return S_OK;
@@ -1063,6 +1064,8 @@ extern "system" fn present(
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
     called.end();
+    #[cfg(windows)]
+    crate::cardonly::frame();
     #[cfg(all(windows, feature = "diagnostics"))]
     frame_ends();
     S_OK
