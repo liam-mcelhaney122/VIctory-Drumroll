@@ -114,12 +114,16 @@ fn stage() -> u32 {
 /// processors is a preference the scheduler keeps unless nothing of it is
 /// free.) The title's threads are not asked for.
 pub(crate) fn keep_on_fast_cores(what: &str) {
+    // Every thread a frame waits for starts here, so this is also where it
+    // takes its priority (`VICTORY_HELPER_PRIORITY=2`: above normal).
+    crate::priority::enter(crate::priority::Role::Frame);
     ask(what, 1);
 }
 
 /// [`keep_on_fast_cores`] for one of the threads a submission's preparing or
 /// a landing shares its work with.
 pub(crate) fn keep_helper_on_fast_cores(what: &str) {
+    crate::priority::enter(crate::priority::Role::Frame);
     ask(what, 2);
 }
 
