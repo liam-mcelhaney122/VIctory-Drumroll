@@ -107,13 +107,40 @@ pub struct Site {
     pub window: Window,
     /// The buffer's bytes if the place makes others too (0: any length).
     pub len: u64,
-    /// The usage word the title's buffer object has there (0: not asked).
+    /// The bits the usage word of the title's buffer object must have (0: not
+    /// asked).
     pub usage: u16,
     pub kind: Kind,
+    /// Whether the kind is sure. A row that is only likely is used with
+    /// `VICTORY_PORT_BUFFERS=all` (and shown by `look`), not with `1`.
+    pub sure: bool,
     /// What is made here, and what the kind rests on.
     pub what: &'static str,
     pub evidence: &'static str,
 }
+
+/// A buffer the title's own code names (`SetName`): the libraries it ships
+/// name their resources. Nothing of the image is compared for these: the name
+/// is what the title says at run time. The layer looks only committed
+/// buffers with unordered access up by name.
+#[derive(Clone, Copy, Debug)]
+pub struct Named {
+    pub name: &'static str,
+    pub kind: Kind,
+    pub what: &'static str,
+    pub evidence: &'static str,
+}
+
+/// The names of game_scarlett_master.exe 1.0.2.1 and the libraries beside it.
+pub const NAMES: &[Named] = &[Named {
+    name: "FSR4UPSCALER_ScratchBuffer",
+    kind: Kind::ShadersOnly,
+    what: "the scratch buffer of the title's upscaler library (20.1 MB at this console model's size): what its network's layers write and read on the card",
+    evidence: "read in run creators-0: made as a committed buffer in a default heap with unordered access, initial state unordered access, by the upscaler's library \
+               (called from title+0x28ef2d1), and named so by it; 21 MB a frame fetched, nothing ever sent up. Run readers-1: its pages were touched by the layer's own \
+               copies alone in 400 frames. Run cardauto-s-1: card-only with its title memory closed, nothing touched it. The layer gave its memory: the title has no \
+               address of its own for it, and a `Map` of it takes the kind away. Sure.",
+}];
 
 /// What became of a row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,6 +257,7 @@ pub const SITES: &[Site] = &[
         len: 0,
         usage: 0x88,
         kind: Kind::ShadersOnly,
+        sure: true,
         what: "the 45 MiB buffer of 4-byte elements kept at +0x7c177f0 (two halves used in turn by compute passes)",
         evidence: "read: made without initial data, shader resource and unordered access; of the 21 loads of its pointer in the image none takes the object's CPU address \
                    (+0x18): they read its size and view and hand it to the context's methods. Runs: no title instruction read or wrote its pages in 40 + 400 frames, \
@@ -252,10 +280,87 @@ pub const SITES: &[Site] = &[
         len: 0,
         usage: 0x88,
         kind: Kind::ShadersOnly,
+        sure: true,
         what: "the buffer of 150,000 records of 36 bytes kept at +0x7c177e0 (5.4 MB)",
         evidence: "read: made beside the 45 MiB one, the same way; of the 16 loads of its pointer none takes the CPU address. Runs: no title instruction read its pages in \
                    60 + 400 frames; the one writer seen near it (+0x5384ff5) writes behind its end, into a neighbour that shares its last page (readers-1); 1.9-2.4 MB a \
                    frame fetched, nothing sent up. Sure as the first.",
+    },
+    // +0xcd0da0: two buffers of `tiles * 416` elements of 4 bytes, where tiles
+    // is the screen's width and height in 32-pixel tiles (rounded up), no
+    // initial data, usage 88h: a list of 416 words for every screen tile.
+    Site {
+        returns: 0xcd0e68,
+        // mov ebx, 88h ; mov edx, 4 ; mov r8b, 1 ; xor r9d, r9d ; mov [rsp+38h], r15b ; mov [rsp+30h], r14b ;
+        // mov [rsp+28h], dil ; mov [rsp+20h], ebx ; call +0x6ebaa0
+        window: (
+            0xcd0e40,
+            &[
+                0xbb, 0x88, 0x00, 0x00, 0x00, 0xba, 0x04, 0x00, 0x00, 0x00, 0x41, 0xb0, 0x01, 0x45, 0x31, 0xc9, 0x44, 0x88, 0x7c, 0x24, 0x38, 0x44, 0x88, 0x74, 0x24, 0x30, 0x40, 0x88,
+                0x7c, 0x24, 0x28, 0x89, 0x5c, 0x24, 0x20, 0xe8, 0x38, 0xac, 0xa1, 0xff,
+            ],
+        ),
+        len: 0,
+        usage: 0x88,
+        kind: Kind::ShadersOnly,
+        sure: true,
+        what: "the first per-tile list (416 words for each 32-pixel screen tile; 1.5 MB at this console model's size), kept at +0x8fdc538",
+        evidence: "read: made without initial data, shader resource and unordered access; of the 7 loads of its pointer in the image none takes the object's CPU address: \
+                   they take its view or release it. Runs: no title instruction read or wrote its pages in 60 + 400 frames (reads2-s, readers-1), it has no other \
+                   view; 1.2-1.5 MB a frame fetched, nothing sent up (creators-0). Sure as far as that goes.",
+    },
+    Site {
+        returns: 0xcd0eee,
+        // mov edx, 4 ; mov r8b, 1 ; xor r9d, r9d ; mov [rsp+40h], rax ; mov [rsp+38h], r15b ; mov [rsp+30h], r14b ;
+        // mov [rsp+28h], dil ; mov [rsp+20h], ebx ; call +0x6ebaa0
+        window: (
+            0xcd0ec6,
+            &[
+                0xba, 0x04, 0x00, 0x00, 0x00, 0x41, 0xb0, 0x01, 0x45, 0x31, 0xc9, 0x48, 0x89, 0x44, 0x24, 0x40, 0x44, 0x88, 0x7c, 0x24, 0x38, 0x44, 0x88, 0x74, 0x24, 0x30, 0x40, 0x88,
+                0x7c, 0x24, 0x28, 0x89, 0x5c, 0x24, 0x20, 0xe8, 0xb2, 0xab, 0xa1, 0xff,
+            ],
+        ),
+        len: 0,
+        usage: 0x88,
+        kind: Kind::ShadersOnly,
+        sure: true,
+        what: "the second per-tile list, made right after the first with the same count, kept at +0x8d41eb8",
+        evidence: "read: as the first (6 loads of its pointer: its view, its release). Runs: as the first; in run cardauto-s-1 one of the two was card-only with its title \
+                   memory closed and nothing touched it. Sure as the first.",
+    },
+    // +0x2473e20: the placer of the frame's transient resources. It is given
+    // a list of resource objects with the first and last pass each is used
+    // in, gives each a range of addresses, and pass by pass maps 64 KiB pages
+    // of one pool into the ranges of the resources that begin there (taking
+    // pages freed by resources whose last pass is over), then makes the
+    // resource at its range through +0x131a270 (a texture or a buffer, by the
+    // object's type). So two of its resources that are not used in the same
+    // passes share the pool's pages, and what one holds does not outlive its
+    // last pass. In run creators-0 it made 128 buffers at once (361 MB of
+    // addresses), every one with unordered access: the screen-sized ones and
+    // the large ones that had traffic both ways.
+    Site {
+        returns: 0x24740d5,
+        // vmovaps [rbp-80h], xmm6 ; mov [rbp-70h], r9 ; mov [rbp-68h], rcx ; mov dword [rbp-60h], 0 ;
+        // mov byte [rbp-5Ch], 0 ; mov rcx, [rax] ; sub rsp, 20h ; lea rdx, [rbp-80h] ; mov r13, r9 ; call +0x131a270
+        window: (
+            0x24740aa,
+            &[
+                0xc5, 0xf8, 0x29, 0x75, 0x80, 0x4c, 0x89, 0x4d, 0x90, 0x48, 0x89, 0x4d, 0x98, 0xc7, 0x45, 0xa0, 0x00, 0x00, 0x00, 0x00, 0xc6, 0x45, 0xa4, 0x00, 0x48, 0x8b, 0x08, 0x48,
+                0x83, 0xec, 0x20, 0x48, 0x8d, 0x55, 0x80, 0x4d, 0x89, 0xcd, 0xe8, 0x9b, 0x61, 0xea, 0xfe,
+            ],
+        ),
+        len: 0,
+        usage: 0x80,
+        kind: Kind::ShadersOnly,
+        sure: false,
+        what: "the frame's transient buffers with unordered access, placed on shared pages of a pool by the passes they are used in",
+        evidence: "read: +0x2473e20 as above (the page map per pass, pages freed after a resource's last pass and taken by later ones, the lists of resources that \
+                   share pages). Derived: what such a buffer holds is not kept from one use to the next, so the title's CPU has nothing to read back from it later; \
+                   and bytes the layer lands for one of them show in every other that shares the pages, which the layer then sends up (the traffic both ways of the \
+                   large ones). Runs: with every known view guarded the title's code read and wrote none of the sixteen fetched buffers in 400 frames (readers-1); \
+                   10.5 MB fetched and 7.6 MB sent up a frame over all of run creators-0 for this place. Not sure: nothing read here rules out a pass whose data \
+                   the CPU writes into such a buffer after shaders wrote it, and only the opening cutscene was run.",
     },
 ];
 
@@ -264,7 +369,7 @@ mod tests {
     use super::*;
 
     fn site(returns: usize, window: usize, bytes: &'static [u8]) -> Site {
-        Site { returns, window: (window, bytes), len: 0, usage: 0, kind: Kind::ShadersOnly, what: "a test's", evidence: "none" }
+        Site { returns, window: (window, bytes), len: 0, usage: 0, kind: Kind::ShadersOnly, sure: true, what: "a test's", evidence: "none" }
     }
 
     const CALL: &[u8] = &[0xff, 0x90, 0x28, 0x04, 0x00, 0x00];
@@ -341,8 +446,9 @@ mod tests {
     /// length. The creator's last window ends with its call of the device.
     #[test]
     fn the_table_is_well_formed() {
-        // The factories (image offsets): +0x6ebaa0, +0xad0ad0, +0xb69420, +0x2477fe0.
-        const FACTORIES: [usize; 4] = [0x6ebaa0, 0xad0ad0, 0xb69420, 0x2477fe0];
+        // The factories (image offsets): +0x6ebaa0, +0xad0ad0, +0xb69420, +0x2477fe0, and +0x131a270,
+        // which makes a texture or a buffer from an object (the transient placer's call).
+        const FACTORIES: [usize; 5] = [0x6ebaa0, 0xad0ad0, 0xb69420, 0x2477fe0, 0x131a270];
         for (i, s) in SITES.iter().enumerate() {
             let (at, bytes) = s.window;
             assert_eq!(at + bytes.len(), s.returns, "{:#x}", s.returns);
@@ -356,6 +462,10 @@ mod tests {
                 assert!(s.usage & 0x80 != 0, "{:#x}: shaders cannot write a buffer made without unordered access", s.returns);
             }
             assert!(SITES[..i].iter().all(|o| (o.returns, o.len) != (s.returns, s.len)), "{:#x} twice", s.returns);
+        }
+        for (i, n) in NAMES.iter().enumerate() {
+            assert!(!n.name.is_empty() && !n.what.is_empty() && !n.evidence.is_empty());
+            assert!(NAMES[..i].iter().all(|o| o.name != n.name), "{} twice", n.name);
         }
         let (at, bytes) = *CREATOR.windows.last().unwrap();
         assert_eq!(at + bytes.len(), CREATOR.returns);

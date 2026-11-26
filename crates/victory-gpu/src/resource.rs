@@ -3158,7 +3158,9 @@ fn hand_out_resource(
         crate::shadow::register(at, resource.data() as u64, desc.width);
         // The buffer port (`VICTORY_PORT_BUFFERS`): what the place in the
         // title that made it makes buffers for.
-        crate::port_buffers::created(at, resource.data() as u64, desc.width, out as usize);
+        const ALLOW_UNORDERED_ACCESS: u32 = 4;
+        let nameable = matches!(resource.backing, Backing::Committed(_)) && desc.flags & ALLOW_UNORDERED_ACCESS != 0;
+        crate::port_buffers::created(at, resource.data() as u64, desc.width, out as usize, nameable);
         #[cfg(feature = "diagnostics")]
         crate::bufsites::created(
             at,
@@ -3625,6 +3627,10 @@ extern "system" fn resource_release(this: This) -> u32 {
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::bufsites::mapped(this as usize);
+    // The buffer port: a buffer its table calls shaders-only that the title
+    // asks a CPU pointer to is not.
+    #[cfg(windows)]
+    crate::port_buffers::mapped(this as usize);
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };
