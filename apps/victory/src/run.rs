@@ -173,6 +173,23 @@ pub fn run(
     if execute {
         victory_hle::title_image(image.base(), image.info().size_of_image as usize);
     }
+    // The buffer port (VICTORY_PORT_BUFFERS): the places of the title's code
+    // that make buffers of a known kind, those whose bytes are this image's.
+    #[cfg(windows)]
+    if execute && victory_hle::port_buffers::on() {
+        use victory_hle::port_buffers::{Kind, Rule, adopt};
+        use victory_loader::buffer_sites::{CREATOR, SITES, check};
+        // SAFETY: the image is mapped and stays so.
+        let found = unsafe { check(image.base(), image.info().size_of_image as usize, &CREATOR, SITES) };
+        println!(
+            "buffer port: {} of {} places of the title that make buffers are as expected; its buffer creation {}",
+            found.sites.len(),
+            SITES.len(),
+            if found.creator.is_some() { "is too" } else { "is not" }
+        );
+        let rules = found.sites.iter().map(|s| Rule { returns: s.returns, len: s.len, usage: s.usage, kind: Kind::of(s.kind as u8) }).collect();
+        adopt(found.creator, rules);
+    }
     // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1): the title's stores of
     // descriptor records tell the layer their slots.
     #[cfg(windows)]

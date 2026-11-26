@@ -3156,6 +3156,9 @@ fn hand_out_resource(
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
+        // The buffer port (`VICTORY_PORT_BUFFERS`): what the place in the
+        // title that made it makes buffers for.
+        crate::port_buffers::created(at, resource.data() as u64, desc.width, out as usize);
         #[cfg(feature = "diagnostics")]
         crate::bufsites::created(
             at,
@@ -3239,6 +3242,7 @@ impl Drop for Resource {
                 std::ptr::from_ref::<Resource>(self) as usize,
                 self.data() as u64,
             );
+            crate::port_buffers::released(std::ptr::from_ref::<Resource>(self) as usize, self.data() as u64, self.desc.width);
             #[cfg(feature = "diagnostics")]
             crate::bufsites::released(std::ptr::from_ref::<Resource>(self) as usize);
         }

@@ -38,6 +38,9 @@ pub use victory_gpu::port_descriptors;
 /// place in the title that called it.
 #[cfg(windows)]
 pub use victory_gpu::callers::title_image;
+/// The buffer port's switch and table, for the launcher.
+#[cfg(windows)]
+pub use victory_gpu::port_buffers;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

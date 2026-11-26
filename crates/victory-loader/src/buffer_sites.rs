@@ -4,23 +4,46 @@
 //!
 //! On the console every buffer is memory the CPU and the card both see, so
 //! its Direct3D is never told whether the title will read a buffer back. The
-//! title's own code knows: the code that makes the buffer a compute pass
-//! writes is other code, or passes other arguments, than the code that makes
-//! one the CPU fills. A row here names such a place by the return address of
-//! a call on the way to the device's creation method (an offset in the
-//! image), with the bytes of the code around it, and says what the buffers
-//! made through it are for ([`Kind`]).
+//! title's own code knows what it makes each buffer for.
 //!
-//! Nothing of the title is changed: the rows are only compared ([`check`]).
-//! A row whose bytes are not the image's is left out and said so (another
-//! build of the title), and the layer then treats buffers made there as it
-//! treats every buffer it knows nothing of.
+//! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets; read
+//! with `tools/title/dis.py`, the notes are `re_notes/creators.md`):
+//!
+//! - Every buffer resource is made by one function, +0x6dc20, from the
+//!   title's own buffer object (`rcx`): element count at +8, element size in
+//!   the low 12 bits of the word at +0xc, a **usage** word at +0xe, memory
+//!   flags at +0x10. It allocates the memory itself (+0x2474690: one of two
+//!   allocators by bits 0-1 of the memory flags) unless the caller brings
+//!   it, builds a buffer description (flag "allow unordered access" if usage
+//!   has 0x80) and calls device slot 0x428 (a resource at an address) at
+//!   +0x6dd85, with the place for the resource's pointer = object + 0x20. No
+//!   other code of the image calls a creation method of the device for a
+//!   buffer, and none calls the committed or placed creation at all.
+//! - The usage word's low byte is D3D11's bind flags: 0x01 vertex buffer,
+//!   0x02 index buffer, 0x04 constant buffer, 0x08 shader resource, 0x80
+//!   unordered access (derived from what +0x6dc20, the object allocators and
+//!   the texture creation +0x193de10 do with each bit).
+//! - +0x6dc20 is reached through the thunk +0x4ec54f0 from factories:
+//!   +0x6ebaa0 (ORs 0x80 into the usage: 268 call sites), +0xad0ad0 (87),
+//!   +0xb69420 (an object in place: 43), +0x2477fe0 (from a template: 1) and
+//!   the placement constructor of buffers that come in loaded resources
+//!   (+0x4ec5430). The callers of the factories pass the usage as a
+//!   constant: they are the places that decide what kind of buffer is made.
+//!
+//! A row here names such a place by the address its call of the factory
+//! returns to, with the bytes of the call and of the arguments before it,
+//! and says what the buffers made there are for ([`Kind`]) and what that
+//! rests on. Nothing of the title is changed: the rows are only compared
+//! ([`check`]). A row whose bytes are not the image's is left out and said
+//! so (another build of the title), and the layer then treats buffers made
+//! there as it treats every buffer it knows nothing of. If the code of
+//! +0x6dc20 itself is not as expected ([`CREATOR`]), the layer is not told
+//! where the title's buffer object is, and rows that ask for a usage word
+//! name nothing.
 //!
 //! How the rows were found: `VICTORY_BUFFER_SITES=1` (`victory-gpu`'s
 //! `bufsites`) records the call stack of every buffer the title makes and
-//! sums the bus traffic of the copies per place; the functions around the
-//! return addresses were then read in the image (`tools/title/dis.py`). What
-//! was read, derived and assumed for each row is in its `evidence`.
+//! sums the bus traffic of the copies per place.
 
 /// What a buffer is for, as far as the code that makes it says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,20 +61,56 @@ pub enum Kind {
     Both = 3,
 }
 
+/// Bytes of the image that must be as expected: where they start, and what
+/// they are.
+pub type Window = (usize, &'static [u8]);
+
+/// The title's own buffer creation: where its call of the device returns to,
+/// and the code that shows the layout the layer relies on there.
+#[derive(Clone, Copy, Debug)]
+pub struct Creator {
+    /// The image offset the device call returns to.
+    pub returns: usize,
+    pub windows: &'static [Window],
+}
+
+/// +0x6dc20 of game_scarlett_master.exe 1.0.2.1: the usage word is at +0xe of
+/// the object in `rcx` (kept in `rsi`), the pointer's place is `rsi + 0x20`,
+/// and it is what the device call at +0x6dd85 gets as its last argument.
+pub const CREATOR: Creator = Creator {
+    returns: 0x6dd8b,
+    windows: &[
+        // movzx eax, word [rcx+0Ch] ; movzx ebp, word [rcx+0Eh] ; mov rbx, rdx ; mov rsi, rcx ;
+        // and eax, 0FFFh ; imul eax, [rcx+8]
+        (0x6dc2f, &[0x0f, 0xb7, 0x41, 0x0c, 0x0f, 0xb7, 0x69, 0x0e, 0x48, 0x89, 0xd3, 0x48, 0x89, 0xce, 0x25, 0xff, 0x0f, 0x00, 0x00, 0x0f, 0xaf, 0x41, 0x08]),
+        // mov rcx, rsi ; lea rbx, [rsi+20h]
+        (0x6dd10, &[0x48, 0x89, 0xf1, 0x48, 0x8d, 0x5e, 0x20]),
+        // mov rax, [rcx] ; lea r8, [the resource interface id] ; mov r9d, -1 ; mov [rsp+30h], rbx ;
+        // mov qword [rsp+20h], 0 ; mov [rsp+28h], r8 ; lea r8, [rsp+50h] ; call [rax+428h]
+        (
+            0x6dd5d,
+            &[
+                0x48, 0x8b, 0x01, 0x4c, 0x8d, 0x05, 0x29, 0xc9, 0x38, 0x06, 0x41, 0xb9, 0xff, 0xff, 0xff, 0xff, 0x48, 0x89, 0x5c, 0x24, 0x30, 0x48, 0xc7, 0x44, 0x24, 0x20, 0x00, 0x00,
+                0x00, 0x00, 0x4c, 0x89, 0x44, 0x24, 0x28, 0x4c, 0x8d, 0x44, 0x24, 0x50, 0xff, 0x90, 0x28, 0x04, 0x00, 0x00,
+            ],
+        ),
+    ],
+};
+
 /// A place in the title that makes buffers of one kind.
 #[derive(Clone, Copy, Debug)]
 pub struct Site {
     /// The image offset a creation made through this place returns to: the
-    /// instruction after a call on the way to the device's method.
+    /// instruction after its call of a factory.
     pub returns: usize,
-    /// The bytes compared: where they start in the image, and what they are.
-    /// They hold the call that returns to `returns`.
-    pub window: usize,
-    pub bytes: &'static [u8],
+    /// The bytes compared: they end with the call that returns to `returns`.
+    pub window: Window,
     /// The buffer's bytes if the place makes others too (0: any length).
     pub len: u64,
+    /// The usage word the title's buffer object has there (0: not asked).
+    pub usage: u16,
     pub kind: Kind,
-    /// What is made here, in a few words, and what the kind rests on.
+    /// What is made here, and what the kind rests on.
     pub what: &'static str,
     pub evidence: &'static str,
 }
@@ -63,9 +122,18 @@ pub enum Checked {
     Same,
     /// They are not: left out (another build of the title).
     Differs,
-    /// The row does not lie in the image, or its return address does not
-    /// follow a byte of its window: left out.
+    /// The row does not lie in the image, or its window does not end where
+    /// it returns to: left out.
     Outside,
+}
+
+fn window_in(image: &[u8], (at, bytes): Window) -> Checked {
+    match at.checked_add(bytes.len()) {
+        Some(end) if !bytes.is_empty() && end <= image.len() => {
+            if image[at..end] == *bytes { Checked::Same } else { Checked::Differs }
+        }
+        _ => Checked::Outside,
+    }
 }
 
 /// Compares `sites` with `image` (the mapped image's bytes from its base).
@@ -73,29 +141,56 @@ pub fn check_in(image: &[u8], sites: &[Site]) -> Vec<Checked> {
     sites
         .iter()
         .map(|site| {
-            let Some(end) = site.window.checked_add(site.bytes.len()) else {
-                return Checked::Outside;
-            };
-            // The call that returns to `returns` ends inside the window.
-            if site.bytes.is_empty() || end > image.len() || site.returns <= site.window || site.returns > end {
+            // The call that returns to `returns` is the window's end.
+            if site.window.0.checked_add(site.window.1.len()) != Some(site.returns) {
                 return Checked::Outside;
             }
-            if image[site.window..end] == *site.bytes { Checked::Same } else { Checked::Differs }
+            window_in(image, site.window)
         })
         .collect()
 }
 
-/// Compares `sites` with the image of `size` bytes mapped at `base`, says
-/// what became of each, and returns the rows that are the image's.
+/// Whether the title's buffer creation is as `creator` says in `image`.
+pub fn creator_in(image: &[u8], creator: &Creator) -> Checked {
+    // The device call is the last window's end.
+    let ends = creator.windows.last().and_then(|w| w.0.checked_add(w.1.len()));
+    if ends != Some(creator.returns) {
+        return Checked::Outside;
+    }
+    creator.windows.iter().map(|&w| window_in(image, w)).find(|c| *c != Checked::Same).unwrap_or(Checked::Same)
+}
+
+/// What [`check`] found.
+#[derive(Clone, Debug)]
+pub struct Found {
+    /// Where the title's buffer creation returns to, if its code is as
+    /// expected.
+    pub creator: Option<usize>,
+    /// The rows that are the image's.
+    pub sites: Vec<Site>,
+}
+
+/// Compares `creator` and `sites` with the image of `size` bytes mapped at
+/// `base` and says what became of each.
 ///
 /// # Safety
 /// The image is mapped at `base` for `size` bytes, readable.
-pub unsafe fn check(base: usize, size: usize, sites: &[Site]) -> Vec<Site> {
+pub unsafe fn check(base: usize, size: usize, creator: &Creator, sites: &[Site]) -> Found {
     // SAFETY: the caller's mapped image.
     let image = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
-    let checked = check_in(image, sites);
+    let made = creator_in(image, creator);
+    match made {
+        Checked::Same => {
+            tracing::info!(returns = format_args!("{:#x}", creator.returns), "buffer port: the title's buffer creation is as expected (VICTORY_PORT_BUFFERS)")
+        }
+        _ => tracing::warn!(
+            returns = format_args!("{:#x}", creator.returns),
+            ?made,
+            "buffer port: the title's buffer creation is not the code expected (another build?): its buffer objects are not read"
+        ),
+    }
     let mut same = Vec::new();
-    for (site, checked) in sites.iter().zip(checked) {
+    for (site, checked) in sites.iter().zip(check_in(image, sites)) {
         let at = format_args!("{:#x}", site.returns);
         match checked {
             Checked::Same => {
@@ -108,29 +203,86 @@ pub unsafe fn check(base: usize, size: usize, sites: &[Site]) -> Vec<Site> {
             Checked::Outside => tracing::warn!(returns = %at, what = site.what, "buffer port: left out, the place does not lie in the image"),
         }
     }
-    same
+    Found { creator: (made == Checked::Same).then_some(creator.returns), sites: same }
 }
 
 /// The places of game_scarlett_master.exe 1.0.2.1 (image offsets).
-pub const SITES: &[Site] = &[];
+///
+/// Each row: what the creating code was read to do, what a run showed
+/// (`VICTORY_BUFFER_SITES`, `VICTORY_READ_SITES`), and how sure the kind is.
+/// A place whose kind is not sure is not here: it stays unknown.
+pub const SITES: &[Site] = &[
+    // +0x5701e00, first buffer: `count = size(level) >> 2` (size from
+    // +0xcbd480: 45 MiB at the level this console model runs), element 4
+    // bytes, no initial data, usage 88h.
+    Site {
+        returns: 0x5701e63,
+        // mov ebp, 88h ; mov edx, 4 ; mov r8b, 1 ; xor r9d, r9d ; mov esi, eax ; mov byte [rsp+30h], 27h ;
+        // mov ecx, edi ; mov [rsp+38h], bl ; mov [rsp+28h], bl ; mov [rsp+20h], ebp ; mov [rsp+40h], r10 ;
+        // call +0x6ebaa0
+        window: (
+            0x5701e34,
+            &[
+                0xbd, 0x88, 0x00, 0x00, 0x00, 0xba, 0x04, 0x00, 0x00, 0x00, 0x41, 0xb0, 0x01, 0x45, 0x31, 0xc9, 0x89, 0xc6, 0xc6, 0x44, 0x24, 0x30, 0x27, 0x89, 0xf9, 0x88, 0x5c, 0x24,
+                0x38, 0x88, 0x5c, 0x24, 0x28, 0x89, 0x6c, 0x24, 0x20, 0x4c, 0x89, 0x54, 0x24, 0x40, 0xe8, 0x3d, 0x9c, 0xfe, 0xfa,
+            ],
+        ),
+        len: 0,
+        usage: 0x88,
+        kind: Kind::ShadersOnly,
+        what: "the 45 MiB buffer of 4-byte elements kept at +0x7c177f0 (two halves used in turn by compute passes)",
+        evidence: "read: made without initial data, shader resource and unordered access; of the 21 loads of its pointer in the image none takes the object's CPU address \
+                   (+0x18): they read its size and view and hand it to the context's methods. Runs: no title instruction read or wrote its pages in 40 + 400 frames, \
+                   with every other view guarded (traffic-s-reads, readers-1); 7-9.5 MB a frame fetched, nothing sent up. Sure of the kind as far as that goes: not proven \
+                   for code that reaches the memory otherwise.",
+    },
+    // +0x5701e00, second buffer: `count(level)` elements (+0xcbd460: 150,000)
+    // of 24h bytes, no initial data, usage 88h.
+    Site {
+        returns: 0x5701ec7,
+        // mov ecx, esi ; mov edx, 24h ; mov r8b, 1 ; xor r9d, r9d ; mov [rsp+38h], bl ; mov [rsp+28h], bl ;
+        // mov [rsp+20h], ebp ; mov byte [rsp+30h], 2Dh ; mov rax, [+0x7c177e0] ; mov [rsp+40h], rax ; call +0x6ebaa0
+        window: (
+            0x5701e98,
+            &[
+                0x89, 0xf1, 0xba, 0x24, 0x00, 0x00, 0x00, 0x41, 0xb0, 0x01, 0x45, 0x31, 0xc9, 0x88, 0x5c, 0x24, 0x38, 0x88, 0x5c, 0x24, 0x28, 0x89, 0x6c, 0x24, 0x20, 0xc6, 0x44, 0x24,
+                0x30, 0x2d, 0x48, 0x8b, 0x05, 0x23, 0x59, 0x51, 0x02, 0x48, 0x89, 0x44, 0x24, 0x40, 0xe8, 0xd9, 0x9b, 0xfe, 0xfa,
+            ],
+        ),
+        len: 0,
+        usage: 0x88,
+        kind: Kind::ShadersOnly,
+        what: "the buffer of 150,000 records of 36 bytes kept at +0x7c177e0 (5.4 MB)",
+        evidence: "read: made beside the 45 MiB one, the same way; of the 16 loads of its pointer none takes the CPU address. Runs: no title instruction read its pages in \
+                   60 + 400 frames; the one writer seen near it (+0x5384ff5) writes behind its end, into a neighbour that shares its last page (readers-1); 1.9-2.4 MB a \
+                   frame fetched, nothing sent up. Sure as the first.",
+    },
+];
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn site(returns: usize, window: usize, bytes: &'static [u8]) -> Site {
-        Site { returns, window, bytes, len: 0, kind: Kind::ShadersOnly, what: "a test's", evidence: "none" }
+        Site { returns, window: (window, bytes), len: 0, usage: 0, kind: Kind::ShadersOnly, what: "a test's", evidence: "none" }
+    }
+
+    const CALL: &[u8] = &[0xff, 0x90, 0x28, 0x04, 0x00, 0x00];
+
+    /// An image of NOPs with `call qword ptr [rax+0x428]` at 0x100, returning
+    /// to 0x106.
+    fn image() -> Vec<u8> {
+        let mut image = vec![0x90u8; 0x200];
+        image[0x100..0x106].copy_from_slice(CALL);
+        image
     }
 
     /// A row is used only if the image holds its bytes where it says; one
-    /// byte off, a row past the image's end or one whose return address is
-    /// not in its window is left out.
+    /// byte off, a row past the image's end or one whose window does not end
+    /// where it returns to is left out.
     #[test]
     fn a_site_whose_bytes_differ_is_refused() {
-        let mut image = vec![0x90u8; 0x200];
-        // `call qword ptr [rax+0x428]` at 0x100, returning to 0x106.
-        image[0x100..0x106].copy_from_slice(&[0xff, 0x90, 0x28, 0x04, 0x00, 0x00]);
-        const CALL: &[u8] = &[0xff, 0x90, 0x28, 0x04, 0x00, 0x00];
+        let mut image = image();
         let rows = [
             site(0x106, 0x100, CALL),
             // The same bytes expected one byte further on: not there.
@@ -138,35 +290,76 @@ mod tests {
             // Another build: one byte of the displacement differs.
             site(0x106, 0x100, &[0xff, 0x90, 0x30, 0x04, 0x00, 0x00]),
             // Past the end of the image.
-            site(0x206, 0x1fd, CALL),
-            // The return address is not just after a byte of the window.
+            site(0x203, 0x1fd, CALL),
+            // The window does not end at the return address.
             site(0x120, 0x100, CALL),
             site(0x100, 0x100, CALL),
-            site(0x106, 0x100, &[]),
+            site(0x100, 0x100, &[]),
             site(usize::MAX, usize::MAX - 2, CALL),
         ];
         assert_eq!(
             check_in(&image, &rows),
             [Checked::Same, Checked::Differs, Checked::Differs, Checked::Outside, Checked::Outside, Checked::Outside, Checked::Outside, Checked::Outside]
         );
+        let creator = Creator { returns: 0x106, windows: &[(0x80, &[0x90, 0x90]), (0x100, CALL)] };
         // SAFETY: the test's own bytes.
-        let same = unsafe { check(image.as_ptr() as usize, image.len(), &rows) };
-        assert_eq!(same.len(), 1);
-        assert_eq!((same[0].returns, same[0].kind), (0x106, Kind::ShadersOnly));
+        let found = unsafe { check(image.as_ptr() as usize, image.len(), &creator, &rows) };
+        assert_eq!(found.creator, Some(0x106));
+        assert_eq!(found.sites.len(), 1);
+        assert_eq!((found.sites[0].returns, found.sites[0].kind), (0x106, Kind::ShadersOnly));
         // The image changed under a row that was the same: refused now.
         image[0x103] ^= 1;
         assert_eq!(check_in(&image, &rows[..1]), [Checked::Differs]);
+        // SAFETY: as above.
+        let found = unsafe { check(image.as_ptr() as usize, image.len(), &creator, &rows) };
+        assert!(found.sites.is_empty() && found.creator.is_none());
     }
 
-    /// Every row of the table is well formed: its return address follows a
-    /// byte of its window, it says what it makes and why, and no two rows
-    /// name the same return address and length.
+    /// The title's buffer creation is as expected only if every window of it
+    /// is, and its last window ends at the return address: else the layer is
+    /// not told where the title's buffer object is.
+    #[test]
+    fn the_creator_is_refused_if_any_of_its_code_differs() {
+        let image = image();
+        let same = Creator { returns: 0x106, windows: &[(0x80, &[0x90, 0x90]), (0x100, CALL)] };
+        assert_eq!(creator_in(&image, &same), Checked::Same);
+        // One byte of an earlier window differs (another build's prologue).
+        let other = Creator { returns: 0x106, windows: &[(0x80, &[0x90, 0x91]), (0x100, CALL)] };
+        assert_eq!(creator_in(&image, &other), Checked::Differs);
+        // The windows do not end with the call that returns there.
+        let off = Creator { returns: 0x108, windows: &[(0x100, CALL)] };
+        assert_eq!(creator_in(&image, &off), Checked::Outside);
+        let past = Creator { returns: 0x106, windows: &[(0x1ff, &[0x90, 0x90]), (0x100, CALL)] };
+        assert_eq!(creator_in(&image, &past), Checked::Outside);
+        assert_eq!(creator_in(&image, &Creator { returns: 0x106, windows: &[] }), Checked::Outside);
+    }
+
+    /// Every row of the table is well formed: its window ends with a call of
+    /// one of the title's buffer factories that returns to the row's address,
+    /// it says what it makes and why, a row that is acted on names a usage
+    /// word with "unordered access", and no two rows name the same place and
+    /// length. The creator's last window ends with its call of the device.
     #[test]
     fn the_table_is_well_formed() {
+        // The factories (image offsets): +0x6ebaa0, +0xad0ad0, +0xb69420, +0x2477fe0.
+        const FACTORIES: [usize; 4] = [0x6ebaa0, 0xad0ad0, 0xb69420, 0x2477fe0];
         for (i, s) in SITES.iter().enumerate() {
-            assert!(!s.bytes.is_empty() && s.returns > s.window && s.returns <= s.window + s.bytes.len(), "{:#x}", s.returns);
+            let (at, bytes) = s.window;
+            assert_eq!(at + bytes.len(), s.returns, "{:#x}", s.returns);
+            // `call rel32`: E8 and the distance from the return address.
+            assert!(bytes.len() >= 5 && bytes[bytes.len() - 5] == 0xe8, "{:#x}", s.returns);
+            let rel = i32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+            let target = (s.returns as i64 + i64::from(rel)) as usize;
+            assert!(FACTORIES.contains(&target), "{:#x} calls {target:#x}", s.returns);
             assert!(!s.what.is_empty() && !s.evidence.is_empty(), "{:#x}", s.returns);
+            if s.kind == Kind::ShadersOnly {
+                assert!(s.usage & 0x80 != 0, "{:#x}: shaders cannot write a buffer made without unordered access", s.returns);
+            }
             assert!(SITES[..i].iter().all(|o| (o.returns, o.len) != (s.returns, s.len)), "{:#x} twice", s.returns);
         }
+        let (at, bytes) = *CREATOR.windows.last().unwrap();
+        assert_eq!(at + bytes.len(), CREATOR.returns);
+        assert_eq!(bytes[bytes.len() - 6..], [0xff, 0x90, 0x28, 0x04, 0x00, 0x00], "call qword ptr [rax+428h]");
+        assert_eq!(creator_in(&[0u8; 16], &CREATOR), Checked::Outside);
     }
 }

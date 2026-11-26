@@ -544,9 +544,31 @@ pub(crate) fn traffic(frames: f64, copies: impl Iterator<Item = ((u64, u64), u64
         book.lines += 1;
         (book.lines % EVERY == 0).then(|| book.summary(48, 64, &|stack| crate::callers::names(stack)))
     });
+    let said = lines.is_some();
     for line in lines.into_iter().flatten() {
         tracing::info!("{line}");
     }
+    if said && let Some([from, len, to]) = translation() {
+        tracing::info!(
+            "buffer sites: the title's buffer creation hands the card memory of {from:#x}+{len:#x} at {to:#x} instead (the three words at title+{TRANSLATION:#x};              game_scarlett_master.exe 1.0.2.1 only)"
+        );
+    }
+}
+
+/// Where game_scarlett_master.exe 1.0.2.1 keeps the three words its buffer
+/// creation translates addresses with (read at image +0x6dd27 to +0x6dd4f:
+/// memory in `[first, first + second)` is handed to the device at `address -
+/// first + third`). Another build has other things there.
+const TRANSLATION: usize = 0x9e1_dac0;
+
+/// Those three words, if the title's image is told and reaches that far.
+fn translation() -> Option<[u64; 3]> {
+    let (base, size) = crate::callers::title()?;
+    let mut bytes = [0u8; 24];
+    if TRANSLATION + bytes.len() > size || !crate::host::read_into((base + TRANSLATION) as *const u8, &mut bytes) {
+        return None;
+    }
+    Some([0, 8, 16].map(|at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or_default())))
 }
 
 #[cfg(test)]
