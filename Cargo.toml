@@ -39,6 +39,9 @@ blake3 = "1.8.7"
 memchr = "2.8.3"
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# libdeflate (MIT, C, built with the MSVC toolchain): whole-buffer inflate of a
+# known output size, faster than zlib-rs on this PC (dstorage `inflate_bench`).
+libdeflater = "1.26.1"
 walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
