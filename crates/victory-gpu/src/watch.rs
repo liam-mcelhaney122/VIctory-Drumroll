@@ -1776,6 +1776,49 @@ pub(crate) fn with_guards_held<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Closes title memory `[lo, hi)` (whole blocks) for `crate::cardonly`,
+/// under the guards' lock: what the guards hold of it is opened first (and
+/// they leave it alone from now on, `crate::cardonly::holds_blocks`), then
+/// every page is made `PAGE_NOACCESS`, if every page is committed plain
+/// read-write memory; otherwise nothing changes. Whether it was closed.
+pub(crate) fn card_only_protect(lo: usize, hi: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+    };
+    let mut g = guards();
+    open(&mut g, lo, hi);
+    let mut regions: Vec<(usize, usize)> = Vec::new();
+    let mut at = lo;
+    while at < hi {
+        // SAFETY: plain data the query fills in.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0 {
+            return false;
+        }
+        let end = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(hi);
+        if info.State != MEM_COMMIT || end <= at || plain(info.Protect, at, end - at) != PAGE_READWRITE {
+            return false;
+        }
+        regions.push((at, end));
+        at = end;
+    }
+    for (i, &(a, b)) in regions.iter().enumerate() {
+        let mut old = 0;
+        // SAFETY: committed read-write title memory of one region; only its
+        // protection changes.
+        if unsafe { VirtualProtect(a as *const _, b - a, PAGE_NOACCESS, &mut old) } == 0 {
+            for &(a, b) in &regions[..i] {
+                // SAFETY: as above: what was closed is opened again.
+                unsafe { VirtualProtect(a as *const _, b - a, PAGE_READWRITE, &mut old) };
+            }
+            return false;
+        }
+    }
+    drop(g);
+    true
+}
+
 /// The protection `old` of `[at, at + len)` as the guards read it: the read
 /// diagnostic's guard flag (`crate::readsites`) is not theirs to see, nor to
 /// put back.
@@ -2207,6 +2250,10 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
 /// took it, [`open`] would have opened it. Whether it is read-only now.
 fn protect_alias(g: &mut Guards, block: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    // A card-only block is closed, and stays so (`crate::cardonly`).
+    if crate::cardonly::holds_blocks(block, block + 1) {
+        return false;
+    }
     g.aliased.insert(block);
     if g.protected.contains(block) {
         return true;
@@ -2244,6 +2291,14 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
 /// [`protect`] for one range, without the other views of its pages.
 fn protect_here(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    // Card-only blocks are closed, and stay so (`crate::cardonly`): the
+    // others.
+    if let Some(parts) = crate::cardonly::outside_blocks(from, to) {
+        for (a, b) in parts {
+            protect_here(g, a, b);
+        }
+        return;
+    }
     let set = |from: usize, to: usize| {
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
@@ -2371,6 +2426,11 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
         PUBLISHED.clear(block);
     }
     for &block in blocks {
+        // A card-only block is closed, and stays so (`crate::cardonly`).
+        if crate::cardonly::holds_blocks(block, block + 1) {
+            PROTECTED.clear(block);
+            continue;
+        }
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe {
@@ -2395,6 +2455,9 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // A card-only copy there gives the rest of its bytes back first
+    // (`crate::cardonly`); these are the kernel's to write.
+    crate::cardonly::kernel_write(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -2422,6 +2485,8 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    // As in [`writing`].
+    crate::cardonly::kernel_write(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -2505,6 +2570,9 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    // Written through another view (or by the kernel): a card-only copy
+    // there gives the rest of its bytes back (`crate::cardonly`).
+    crate::cardonly::kernel_write(at, len);
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -2536,6 +2604,13 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
 /// again - and are, the pages noted written, which also has the next check
 /// guard the new view ([`cover`]).
 pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
+    // A card-only copy shown at the new view too gives its bytes back first
+    // (`crate::cardonly`): the new view is open.
+    if crate::cardonly::any() {
+        for (at, n) in crate::inplace::views_of_section(section, offset, len) {
+            crate::cardonly::touch(at, n, "a second view of its pages was mapped");
+        }
+    }
     if !view_guard() {
         return;
     }
@@ -2563,6 +2638,9 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 /// ([`views_mapped`]). What is guarded of its pages at other views is opened,
 /// and not guarded again before the change is done ([`Remapping`]).
 pub fn title_memory_splitting(at: usize, len: usize) {
+    // A card-only copy there gives its bytes back first (`crate::cardonly`):
+    // what is mapped again is open.
+    crate::cardonly::touch(at, len, "the runtime unmaps title memory");
     let others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
     if others.is_empty() {
         return;
@@ -2797,6 +2875,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::cardonly::touch(at, len, "the runtime maps title memory");
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -2807,6 +2886,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    // A card-only copy there gives its bytes back first (`crate::cardonly`):
+    // its pages may be mapped again elsewhere.
+    crate::cardonly::touch(at, len, "the runtime unmaps title memory");
     crate::texback::remapped(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -2831,6 +2913,12 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // A card-only copy there is opened, with its bytes, and forgotten
+    // (`crate::cardonly`); a free of the whole allocation names no length.
+    if crate::cardonly::any() {
+        let n = if len == 0 { allocation_end(at, at).saturating_sub(at).max(1) } else { len };
+        crate::cardonly::touch(at, n, "the title frees its memory");
+    }
     let first = at / BLOCK;
     if len != 0 {
         forget_views(first, at.saturating_add(len).div_ceil(BLOCK));
@@ -2941,6 +3029,11 @@ pub(crate) fn install() {
         #[cfg(feature = "diagnostics")]
         // SAFETY: as above; the context of the faulting thread.
         if crate::readsites::fault(r.ExceptionCode, r.NumberParameters, &r.ExceptionInformation, r.ExceptionAddress as usize, unsafe { (*info).ContextRecord }) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // The tripwire of card-only copies (`crate::cardonly`): the card's
+        // bytes are put back, and the instruction runs again.
+        if crate::cardonly::fault(r.ExceptionCode, r.NumberParameters, &r.ExceptionInformation, r.ExceptionAddress as usize) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         const READ: usize = 0;
