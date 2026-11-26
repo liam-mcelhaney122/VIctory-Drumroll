@@ -70,6 +70,7 @@ mod safecopy;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+pub mod maps;
 #[cfg(windows)]
 mod memory;
 mod memprofile;

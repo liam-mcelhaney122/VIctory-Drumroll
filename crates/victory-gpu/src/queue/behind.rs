@@ -34,7 +34,9 @@
 //!   at what it stands at again ([`wake`], and every millisecond).
 //! - Map pages (`CopyPageMappingsBatchX`): at once, as before, where the lists
 //!   on the card may be reading them too; the bytes of uploads were read when
-//!   the lists were recorded.
+//!   the lists were recorded. With `VICTORY_MAPS_ASIDE` by a thread of ours:
+//!   each entry is stamped with the batches asked before it, and is not
+//!   done before they are applied ([`crate::maps`]).
 //! - Ask for something that has to see earlier submissions done (a read-back,
 //!   a fence waited for without an event): [`drain`] first.
 //! - Release a texture or a view's memory: what is retired waits for what is
@@ -89,6 +91,8 @@ pub(super) trait Work: Send {
 struct Entry<W> {
     number: u64,
     queue: usize,
+    /// Page-mapping batches put aside before it was given ([`crate::maps`]).
+    maps: u64,
     what: W,
 }
 
@@ -144,7 +148,8 @@ impl<W: Work> Lane<W> {
         state.runs += usize::from(what.runs());
         let number = state.next;
         state.next += 1;
-        state.items.push_back(Entry { number, queue, what });
+        let maps = crate::maps::asked();
+        state.items.push_back(Entry { number, queue, maps, what });
     }
 
     /// Adds to the end of the line, and has it looked at.
@@ -255,12 +260,12 @@ impl<W: Work> Lane<W> {
 
     /// The parts of `entry`, which stands for them, in place `at`.
     fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
-        let (number, queue, runs) = (entry.number, entry.queue, usize::from(entry.what.runs()));
+        let (number, queue, maps, runs) = (entry.number, entry.queue, entry.maps, usize::from(entry.what.runs()));
         let parts = entry.what.unfold();
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
-            state.items.insert(at + i, Entry { number, queue, what });
+            state.items.insert(at + i, Entry { number, queue, maps, what });
         }
     }
 
@@ -316,7 +321,7 @@ impl<W: Work> Lane<W> {
             state.running = Some(entry.queue);
             entry
         };
-        let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
+        let (shows, mut runs, mut maps) = (entry.what.shows(), usize::from(entry.what.runs()), entry.maps);
         if entry.what.folded() {
             // Its parts take its place: behind everything before it, before
             // everything after it (they share its number; the first of them
@@ -351,14 +356,22 @@ impl<W: Work> Lane<W> {
                 state.items.insert(at, next);
                 break;
             }
-            let Entry { number, queue, what } = next;
+            let Entry { number, queue, maps: stamp, what } = next;
             match entry.what.take_along(what) {
-                Ok(run) => runs += usize::from(run),
+                Ok(run) => {
+                    runs += usize::from(run);
+                    maps = maps.max(stamp);
+                }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what });
+                    self.lock().items.insert(at, Entry { number, queue, maps: stamp, what });
                     break;
                 }
             }
+        }
+        // The page mappings the title asked before it are there first (a
+        // present reads nothing of the title's memory).
+        if !shows {
+            crate::maps::caught_up(maps);
         }
         entry.what.go(forced);
         {
@@ -653,6 +666,9 @@ pub(super) fn on() -> bool {
 pub(super) fn leave() {
     LANE.wait_presents(0);
     LANE.drain();
+    // Submissions are prepared by the title's thread from now on, which does
+    // not wait for mappings put aside.
+    crate::maps::drain();
 }
 
 /// Starts the thread, once: whether there is one.
