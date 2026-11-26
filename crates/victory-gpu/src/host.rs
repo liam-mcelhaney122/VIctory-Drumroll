@@ -4718,8 +4718,10 @@ impl Host {
             None => 0,
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
+        card_mark(Some(1));
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
+        card_mark(Some(2));
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
         }
@@ -4743,10 +4745,12 @@ impl Host {
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
         let mut up = None;
+        card_mark(Some(3));
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
+        card_mark(Some(4));
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -4868,6 +4872,7 @@ impl Host {
             used.push((false, sync));
         }
         drop(order);
+        card_mark(Some(5));
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
@@ -6136,11 +6141,13 @@ impl Host {
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
         let flown = late && relay();
+        card_mark(None);
         if flown && self.card_results_low() {
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
+        card_mark(Some(0));
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
         let picked = crate::picked::declare(runs);
@@ -6148,12 +6155,15 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
+        card_mark(Some(1));
         let card = self.card_before(&declared, &picked, flown);
+        card_mark(Some(6));
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
+        card_mark(Some(7));
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -7986,6 +7996,35 @@ static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::
 #[cfg(feature = "diagnostics")]
 static FRONT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line, nanoseconds of the submitting thread's
+/// time for copies in the card's memory, in the order it goes: flights
+/// settled for the compare's room, what shaders may write declared, what
+/// changed taken ([`crate::shadow::card_dirty`]), copies whose writes are
+/// declared the first time made whole, the sends taken out of the CPU sides
+/// ([`send::take`]), the list of sends and hash passes recorded and sent,
+/// the compare planned and recorded, and the title's bytes placed in the
+/// references.
+#[cfg(feature = "diagnostics")]
+static CARD_SPLIT: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    static CARD_AT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// The time since the last mark goes to [`CARD_SPLIT`]`[i]` (`None`: only
+/// marks).
+#[cfg(feature = "diagnostics")]
+fn card_mark(i: Option<usize>) {
+    let now = std::time::Instant::now();
+    if let (Some(i), Some(then)) = (i, CARD_AT.replace(Some(now))) {
+        CARD_SPLIT[i].fetch_add((now - then).as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn card_mark(_: Option<usize>) {}
+
 /// Whether a flush of `refreshes` refreshes and `textures` textures is done
 /// on the calling thread alone (`VICTORY_FRONT_FEW=0`: always handed to the
 /// kept threads, as before). Handing a flush to them costs the submitting
@@ -8079,6 +8118,20 @@ fn split_line(frames: f64) {
         front[1] / 1e6,
         front[2] / 1e6,
         front[3],
+    );
+    let card: Vec<f64> = CARD_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
+    tracing::info!(
+        "copies in the card's memory per frame, the submitting thread: {:.1} ms settling flights for the compare's room, {:.1} \
+         declaring what shaders write, {:.1} taking what changed, {:.1} making copies whole, {:.1} taking the sends, {:.1} recording \
+         and sending the sends and hash passes, {:.1} planning and recording the compare, {:.1} placing the title's bytes",
+        card[0],
+        card[1],
+        card[2],
+        card[3],
+        card[4],
+        card[5],
+        card[6],
+        card[7],
     );
     let bound = crate::draw::CARD_CONSTANTS.swap(0, Ordering::Relaxed);
     if bound > 0 {
