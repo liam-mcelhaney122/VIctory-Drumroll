@@ -924,6 +924,8 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         .min(if srv { limit } else { 1 << 16 });
     let gpu = shadow.gpu(address);
     if srv || gpu % 256 == 0 {
+        #[cfg(feature = "diagnostics")]
+        crate::bufmap::reading(crate::bufmap::Read::Root);
         shadow.refresh(list, address, len);
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, len);
@@ -1568,6 +1570,8 @@ impl State {
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 continue;
             };
+            #[cfg(feature = "diagnostics")]
+            crate::bufmap::reading(crate::bufmap::Read::Vertex);
             shadow.refresh(list, v.address, u64::from(v.size));
             *view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
@@ -1586,6 +1590,8 @@ impl State {
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 return false;
             };
+            #[cfg(feature = "diagnostics")]
+            crate::bufmap::reading(crate::bufmap::Read::Index);
             shadow.refresh(list, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
@@ -1630,6 +1636,9 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // (`VICTORY_BUFFER_MAP`: whose shaders declare the writes below.)
+        #[cfg(feature = "diagnostics")]
+        let _by = crate::bufmap::by(&p.name);
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -1949,6 +1958,8 @@ impl State {
         let pipeline = self.pipeline;
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
+            #[cfg(feature = "diagnostics")]
+            crate::bufmap::reading(crate::bufmap::Read::Root);
             s.refresh(list, a, len);
             if writes {
                 #[cfg(feature = "diagnostics")]
@@ -2099,6 +2110,8 @@ impl State {
         // buffer is brought up to date. The first 1 MiB only left what lay
         // past it stale (most mesh vertex streams reach further).
         if let Some((a, s)) = &shadow {
+            #[cfg(feature = "diagnostics")]
+            crate::bufmap::reading(crate::bufmap::Read::Root);
             s.refresh(list, *a, s.left(*a));
         }
         let handle = host.gpu_handle(index);
@@ -2174,6 +2187,8 @@ impl State {
             });
         } else {
             for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
+                #[cfg(feature = "diagnostics")]
+                crate::bufmap::reading(crate::bufmap::Read::Heap);
                 shadow.refresh(list, from, to - from);
             }
         }
@@ -4083,6 +4098,8 @@ impl State {
                             && let Some(shadow) = crate::shadow::peek(address, u64::from(size)).filter(|s| s.carded())
                             && card_constant_fits(shadow.gpu(address), shadow.left(address), size)
                         {
+                            #[cfg(feature = "diagnostics")]
+                            crate::bufmap::reading(crate::bufmap::Read::Constants);
                             shadow.refresh(list, address, u64::from(size));
                             host.constant_at(index, &shadow.buffer, shadow.gpu(address), size);
                             CARD_CONSTANTS.fetch_add(1, Ordering::Relaxed);
@@ -4573,6 +4590,8 @@ impl State {
         let mut second = None;
         // Other single records can still be clamped in a batch.
         let batch = if group_base.is_none() && batches() > 0 && max == 1 && count.is_none() {
+            #[cfg(feature = "diagnostics")]
+            crate::bufmap::reading(crate::bufmap::Read::Indirect);
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
@@ -4628,8 +4647,12 @@ impl State {
                     }
                     _ => (stride, max),
                 };
+                #[cfg(feature = "diagnostics")]
+                crate::bufmap::reading(crate::bufmap::Read::Indirect);
                 args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records)));
                 if let Some((s, at)) = &counter {
+                    #[cfg(feature = "diagnostics")]
+                    crate::bufmap::reading(crate::bufmap::Read::Indirect);
                     s.refresh(list, *at, 4);
                 }
                 // Bounded first: the clamp binds a compute pipeline of its
@@ -5211,6 +5234,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+        #[cfg(feature = "diagnostics")]
+        crate::bufmap::reading(crate::bufmap::Read::View);
         shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as

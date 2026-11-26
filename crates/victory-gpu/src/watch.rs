@@ -3565,6 +3565,8 @@ pub fn filled(at: usize, len: usize) {
     crate::cardonly::kernel_write(at, len);
     // No copy of it stays sealed (`crate::seal`).
     crate::seal::writing(at, len);
+    #[cfg(feature = "diagnostics")]
+    crate::bufmap::kernel_wrote(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -3595,6 +3597,8 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // As in [`writing`].
     crate::cardonly::kernel_write(at, len);
     crate::tiletable::map_all(at, len);
+    #[cfg(feature = "diagnostics")]
+    crate::bufmap::kernel_wrote(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -3687,6 +3691,8 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
+        #[cfg(feature = "diagnostics")]
+        crate::bufmap::kernel_wrote(at, len);
         WRITTEN[0].fetch_add(1, Relaxed);
         WRITTEN[1].fetch_add(len as u64, Relaxed);
     } else {
@@ -3987,6 +3993,8 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::cardonly::touch(at, len, "the runtime maps title memory");
+    #[cfg(feature = "diagnostics")]
+    crate::bufmap::remapped(at, len);
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -4239,6 +4247,7 @@ pub(crate) fn install() {
                     crate::faultbook::note(crate::faultbook::What::Fault, block, opened << 32 | ns, held);
                     crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
                     crate::writers::guarded(at, r.ExceptionAddress as usize);
+                    crate::bufmap::faulted(r.ExceptionAddress as usize, at);
                 }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
