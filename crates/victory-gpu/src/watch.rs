@@ -3592,6 +3592,9 @@ mod tests {
             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
         } as usize;
         assert_ne!(p, 0);
+        // As the runtime tells of memory it gives the title: what was known
+        // of the address before (another test's view or hole) is forgotten.
+        title_memory_allocated(p, 4 * PAGE);
         // One range: `ask_ahead` leaves it.
         let ranges = [(p, p + 4 * PAGE)];
         ask_ahead(&ranges);
