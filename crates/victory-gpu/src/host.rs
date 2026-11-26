@@ -7979,6 +7979,36 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 #[cfg(feature = "diagnostics")]
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line, of the refreshes in front of a
+/// submission's steps ([`Batch::refresh_front`]): nanoseconds gathering
+/// them from the steps, telling those that copy nothing, and refreshing the
+/// rest; and the flushes refreshed on the submitting thread alone.
+#[cfg(feature = "diagnostics")]
+static FRONT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether a flush of `refreshes` refreshes and `textures` textures is done
+/// on the calling thread alone (`VICTORY_FRONT_FEW=0`: always handed to the
+/// kept threads, as before). Handing a flush to them costs the submitting
+/// thread 17-20 us whatever is in it, and the work of a few refreshes is
+/// less: on this PC a flush of 2, 3 or 16 refreshes of 5 us took 19, 22 and
+/// 19 us on the threads against 10, 15 and 10 us alone
+/// (`handing_a_flush_to_the_threads_costs`). Textures are the long pieces:
+/// a flush with one goes to the threads.
+fn front_alone(refreshes: usize, textures: usize) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    textures == 0 && refreshes < 4 && *ON.get_or_init(|| std::env::var_os("VICTORY_FRONT_FEW").is_none_or(|v| v != "0"))
+}
+
+/// A flush is done alone only when it is a few refreshes and no texture;
+/// done alone or on the threads, every refresh of it is done once
+/// (`crate::shadow`'s `wide_each_calls_every_number_once`).
+#[cfg(test)]
+#[test]
+fn only_a_few_refreshes_and_no_texture_stay_alone() {
+    assert!(front_alone(0, 0) && front_alone(3, 0));
+    assert!(!front_alone(4, 0) && !front_alone(1, 1) && !front_alone(0, 2));
+}
+
 /// Counts into [`SPLIT`].
 #[cfg(feature = "diagnostics")]
 struct Split(std::cell::Cell<std::time::Instant>);
@@ -8040,6 +8070,15 @@ fn split_line(frames: f64) {
         ms[15],
         e[0],
         e[1] / 1e3,
+    );
+    let front: Vec<f64> = FRONT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "refreshes in front of a submission's steps per frame: {:.1} ms gathering them from the steps, {:.1} telling those that copy \
+         nothing, {:.1} refreshing the rest; {:.1} flushes on the submitting thread alone (VICTORY_FRONT_FEW)",
+        front[0] / 1e6,
+        front[1] / 1e6,
+        front[2] / 1e6,
+        front[3],
     );
     let bound = crate::draw::CARD_CONSTANTS.swap(0, Ordering::Relaxed);
     if bound > 0 {
@@ -8460,6 +8499,8 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+        #[cfg(feature = "diagnostics")]
+        let gathering = std::time::Instant::now();
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut due = Vec::new();
         let mut touches = Vec::new();
@@ -8503,6 +8544,8 @@ impl Batch {
         }
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        FRONT[0].fetch_add((started - gathering).as_nanos() as u64, Ordering::Relaxed);
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others.
@@ -8516,14 +8559,22 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        let told = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        FRONT[1].fetch_add((told - started).as_nanos() as u64, Ordering::Relaxed);
         let ahead = spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
+        let alone = !many && front_alone(spans.len(), due.len());
         #[cfg(feature = "diagnostics")]
-        FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        FLUSHES[3].fetch_add(if alone { 0 } else { spans.len() as u64 }, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        FRONT[3].fetch_add(u64::from(alone), Ordering::Relaxed);
+        let n = spans.len() + due.len();
+        let each = move |i: usize| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 due[i].refresh();
@@ -8536,10 +8587,17 @@ impl Batch {
                 return;
             }
             Self::update(shadow, *from, *to);
-        });
+        };
+        if alone {
+            (0..n).for_each(each);
+        } else {
+            crate::shadow::wide_each(n, each);
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }
+        #[cfg(feature = "diagnostics")]
+        FRONT[2].fetch_add(told.elapsed().as_nanos() as u64, Ordering::Relaxed);
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
         let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
