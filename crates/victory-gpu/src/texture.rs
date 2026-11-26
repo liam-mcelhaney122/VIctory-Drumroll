@@ -1612,6 +1612,9 @@ impl Staging {
         // read where the table reads them, in place if they follow each
         // other there, else through this thread's buffer.
         if crate::tiletable::touches(start, size) {
+            if crate::tiletable::checking() {
+                crate::tiletable::check(start, size);
+            }
             let mut taken = |tiled: &[u8]| {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]

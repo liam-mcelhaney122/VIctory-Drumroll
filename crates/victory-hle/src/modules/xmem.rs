@@ -250,6 +250,9 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
+    if !at.is_null() && constrained && kind & MEM_RESERVE_PLACEHOLDER != 0 {
+        PAGE_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
 }
@@ -1370,6 +1373,59 @@ fn port_on() -> bool {
 /// base and bytes (one, of 185 MB, in Grand Theft Auto VI).
 static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
+/// The title's reservations that take physical pages (placeholders): base
+/// and bytes. A few hundred at most; looked at when [`TILE_SIDE`] is learnt.
+static PAGE_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// The reservation in which the title shows its tile pages to the processor
+/// (start and end; 0: not known yet): the only addresses whose scattered
+/// mappings are noted and not mapped (`VICTORY_TILES_TABLE_SCATTER`).
+///
+/// The title maps every streamed tile page twice, at the card's address by
+/// the queue's page-mapping copy and at a processor-side address by
+/// `XMemMapPhysicalPagesScatter` just before (`re_notes/tiles.md`). It maps
+/// scattered pages elsewhere too, and memory of other kinds may be handed to
+/// the kernel, which does not fault into the handler that maps a noted page
+/// when it is touched. So the reservation is learnt from what the title does,
+/// not from an address written here: at a page-mapping copy that is noted,
+/// the page's other address that is neither the copy's source nor its
+/// destination names it.
+static TILE_SIDE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// Whether `[at, at + PAGE)` lies in [`TILE_SIDE`].
+fn tile_side(at: usize) -> bool {
+    let (start, end) = (TILE_SIDE[0].load(Ordering::Relaxed), TILE_SIDE[1].load(Ordering::Relaxed));
+    start != 0 && at >= start && at + PAGE <= end
+}
+
+/// Learns [`TILE_SIDE`] from a page-mapping copy: `slice` is shown at `to`
+/// from now on, mapped from `from`.
+fn learn_tile_side(slice: &Slice, to: usize, from: usize) {
+    if TILE_SIDE[0].load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let others: Vec<usize> = {
+        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+        shown.at(slice).into_iter().map(|(at, _)| at).filter(|&at| at != to && at != from).collect()
+    };
+    let reservations = PAGE_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let holding = |at: usize| reservations.iter().copied().find(|&(base, bytes)| at >= base && at - base < bytes);
+    // Not the reservation of the source (the pool) or of the destination.
+    let (pool, card) = (holding(from), holding(to));
+    let Some((base, bytes)) = others.iter().filter_map(|&at| holding(at)).find(|r| Some(*r) != pool && Some(*r) != card) else {
+        return;
+    };
+    TILE_SIDE[1].store(base + bytes, Ordering::Relaxed);
+    TILE_SIDE[0].store(base, Ordering::Relaxed);
+    tracing::info!(
+        "the title's tile pages: shown to the card in {:#x}+{:#x}, to the processor in {base:#x}+{bytes:#x} (learnt from a page-mapping copy: \
+         {to:#x} shows the page that {:#x} shows); scattered mappings there are noted, not mapped (VICTORY_TILES_TABLE_SCATTER)",
+        card.map_or(0, |r| r.0),
+        card.map_or(0, |r| r.1),
+        others.first().copied().unwrap_or(0)
+    );
+}
+
 /// Pages given another place in their section so far by [`arrange`], and
 /// the times it found a page that was not fresh.
 static ARRANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -1531,7 +1587,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     n: usize,
     pages: *const usize,
 ) -> BOOL {
-    if !victory_gpu::tiletable::on() {
+    if !victory_gpu::tiletable::counted() {
         return scatter_call(addresses, n, pages);
     }
     // Counted for the table's line, mapped or noted.
@@ -1555,15 +1611,18 @@ fn scatter_call(addresses: *const *mut c_void, n: usize, pages: *const usize) ->
         victory_gpu::maps::clear_all(&pages);
     }
     if victory_gpu::tiletable::scatter() && n > 0 {
-        // Noted, not mapped (`victory_gpu::tiletable`): a page is mapped
-        // when something touches it.
-        let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
             // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
             .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
             .collect();
-        return scatter_noted(&wanted).into();
+        // Noted, not mapped (`victory_gpu::tiletable`), where the title
+        // shows its tile pages to the processor ([`TILE_SIDE`]): such a page
+        // is mapped when something touches it. Any other call as ever.
+        if wanted.iter().all(|w| tile_side(w.0)) {
+            let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
+            return scatter_noted(&wanted).into();
+        }
     }
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
@@ -2164,19 +2223,11 @@ fn note_run(physical: &mut Physical, base: usize, wanted: &[Option<Slice>]) -> b
     // What the run showed is gone, what it shows is new: its guards, the
     // textures placed there and the census are told, once.
     victory_gpu::title_memory_unmapping(base, len);
-    let mut i = 0;
-    while i < noted.len() {
-        let (at, first) = noted[i];
-        let mut n = 1;
-        while i + n < noted.len()
-            && noted[i + n].0 == at + n * PAGE
-            && Arc::ptr_eq(&noted[i + n].1.section, &first.section)
-            && noted[i + n].1.index == first.index + n
-        {
-            n += 1;
-        }
-        victory_gpu::title_memory_view(at, n * PAGE, first.section.handle as usize, (first.index * PAGE) as u64);
-        i += n;
+    // A view a page, as they are noted here: the GPU side forgets a view
+    // whole when a part of it changes (`victory_gpu::title_memory_unmapping`),
+    // and is told again only of what changed.
+    for &(at, slice) in &noted {
+        victory_gpu::title_memory_view(at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
     }
     {
         let mut views = views_mut();
@@ -2247,6 +2298,16 @@ pub fn aliases_noted(ranges: &[(u64, u64, u64)]) -> bool {
         }
         let slices: Vec<Option<Slice>> = wanted[start..i].iter().map(|w| w.1.clone()).collect();
         ok &= note_pages(&mut physical, wanted[start].0, &slices);
+    }
+    drop(physical);
+    if TILE_SIDE[0].load(Ordering::Relaxed) == 0 {
+        // Where the title shows these pages to the processor ([`TILE_SIDE`]).
+        let sources = ranges.iter().flat_map(|&(_, from, n)| (0..n as usize / PAGE).map(move |k| if from == 0 { 0 } else { from as usize + k * PAGE }));
+        for ((to, slice), from) in wanted.iter().zip(sources).take(64) {
+            if let Some(slice) = slice {
+                learn_tile_side(slice, *to, from);
+            }
+        }
     }
     ok
 }
@@ -4099,6 +4160,14 @@ mod tests {
                 {
                     let physical = physical();
                     assert!(same_page(physical.slice_at(old).as_ref(), physical.slice_at(new).as_ref()), "step {step}, page {k}: what it shows");
+                }
+                // What the GPU side was told of the page's view, and what its
+                // table says, are what the page shows: both ways, every step.
+                let shows = physical().slice_at(new).map(|s| (s.section.handle as usize, (s.index * PAGE) as u64));
+                assert_eq!(victory_gpu::tiletable::told(new), shows, "step {step}, page {k}: the view the GPU side was told of");
+                assert_eq!(victory_gpu::tiletable::told(old), shows, "step {step}, page {k}: the view told the old way");
+                if victory_gpu::tiletable::tabled(new) {
+                    assert_eq!(victory_gpu::tiletable::noted(new), shows, "step {step}, page {k}: what the table says");
                 }
                 let there = committed(old);
                 // A page whose mapping failed half-way the old way is a view

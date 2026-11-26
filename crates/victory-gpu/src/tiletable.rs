@@ -74,6 +74,16 @@ static HIGH: AtomicUsize = AtomicUsize::new(0);
 /// Whether the card's page-mapping copies are noted here instead of mapped
 /// (`VICTORY_TILES_TABLE=1`).
 pub fn on() -> bool {
+    // Diagnostics: on and off by turns (`VICTORY_AB=<s>,VICTORY_TILES_TABLE`).
+    // While off, mappings are made as ever; pages noted before stay noted
+    // until the title changes them.
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_TILES_TABLE") {
+        if on {
+            crate::watch::install();
+        }
+        return on;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var("VICTORY_TILES_TABLE").is_ok_and(|v| v.trim() == "1");
@@ -93,11 +103,68 @@ pub fn on() -> bool {
 /// (`XMemMapPhysicalPagesScatter`) are noted here too, and mapped when first
 /// touched (`VICTORY_TILES_TABLE_SCATTER=1`, with [`on`]).
 pub fn scatter() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(scatter) = crate::ab::pick("VICTORY_TILES_TABLE_SCATTER") {
+        return scatter && on();
+    }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VICTORY_TILES_TABLE").is_ok_and(|v| v.trim() == "1")
-            && std::env::var("VICTORY_TILES_TABLE_SCATTER").is_ok_and(|v| v.trim() == "1")
-    })
+    *ON.get_or_init(|| std::env::var("VICTORY_TILES_TABLE_SCATTER").is_ok_and(|v| v.trim() == "1")) && on()
+}
+
+/// Whether the table is in use in this run, now or by turns: its calls are
+/// counted for the line.
+pub fn counted() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("VICTORY_TILES_TABLE").is_some() {
+        return true;
+    }
+    on()
+}
+
+/// Whether what the table says a page shows is compared with what the
+/// runtime told of its views (`crate::inplace`), for every page read through
+/// the table by a texture's refresh (`VICTORY_TILES_TABLE_CHECK=1`). The two
+/// are kept by different hands (the entry by the runtime's noting, the views
+/// by its telling the GPU side): a page that is noted and unknown as a view
+/// reads as "not mapped" to whoever asks how much of a texture is there.
+pub(crate) fn checking() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TILES_TABLE_CHECK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The section and the offset in it that the table says the byte at `at`
+/// shows; `None` if its page is not the table's.
+pub fn noted(at: usize) -> Option<(usize, u64)> {
+    let _held = reading();
+    shown(at).and_then(|bytes| window_of(bytes as usize))
+}
+
+/// The section and the offset in it that the byte at `at` shows by the views
+/// the runtime told the GPU side of (mapped or noted); `None` if none.
+pub fn told(at: usize) -> Option<(usize, u64)> {
+    crate::inplace::view_of(at)
+}
+
+/// [`checking`]: the pages of `[at, at + len)` that are the table's and that
+/// the views tell otherwise of (or not at all) are counted, and the first
+/// ones said.
+pub(crate) fn check(at: usize, len: usize) {
+    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+        let page = page * PAGE;
+        let Some(by_table) = noted(page) else {
+            continue;
+        };
+        STATS[CHECKED].fetch_add(1, Relaxed);
+        let by_views = told(page);
+        if by_views != Some(by_table) && STATS[DIFFER].fetch_add(1, Relaxed) < 32 {
+            tracing::warn!(
+                page = format_args!("{page:#x}"),
+                table = ?by_table,
+                views = ?by_views,
+                "tile table check: a page the table shows is told otherwise by the views (section, offset)"
+            );
+        }
+    }
 }
 
 fn entry(at: usize) -> Option<&'static AtomicU64> {
@@ -650,7 +717,7 @@ pub fn pages() -> (u64, u64) {
 /// unmapped again in the title's calls; bytes read through the table, of
 /// them in place; then calls, pages and nanoseconds of the card's copies and
 /// of the scattered mappings; last, bytes written through the table.
-static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+static STATS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 const PUT: usize = 0;
 const CLEARED: usize = 1;
 const FAULTS: usize = 2;
@@ -662,6 +729,10 @@ const STRAIGHT: usize = 7;
 const COPIES: usize = 8;
 const SCATTERS: usize = 11;
 const WRITTEN: usize = 14;
+/// Pages compared with the views ([`check`]), and those that differed: since
+/// the start (not taken by the line).
+const CHECKED: usize = 15;
+const DIFFER: usize = 16;
 
 /// The instructions that touched a page of the table's: address, touches
 /// since the start, and of them those the line has said.
@@ -726,7 +797,7 @@ fn sites_since() -> Vec<(usize, u64, u64)> {
 
 /// For the frame-rate line: said when the table is in use.
 pub(crate) fn line(frames: f64) {
-    if !on() {
+    if !counted() {
         return;
     }
     let s: [u64; 15] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed));
@@ -734,14 +805,24 @@ pub(crate) fn line(frames: f64) {
     if s.iter().all(|&n| n == 0) && noted == 0 {
         return;
     }
+    let checked = if checking() {
+        format!(
+            "; checked against the views since the start: {} pages, {} differed",
+            STATS[CHECKED].load(Relaxed),
+            STATS[DIFFER].load(Relaxed)
+        )
+    } else {
+        String::new()
+    };
     let per = |i: usize| s[i] as f64 / frames;
     let ms = |i: usize| s[i] as f64 / 1e6 / frames;
     let sites: Vec<String> = sites_since().iter().take(16).map(|&(at, since, all)| format!("{} {since} ({all} in all)", name_of(at))).collect();
     tracing::info!(
-        "tile table per frame (VICTORY_TILES_TABLE on, scattered mappings {}): the card's copies {:.1} calls, {:.0} pages asked, {:.3} ms of the \
+        "tile table per frame (VICTORY_TILES_TABLE {}, scattered mappings {}): the card's copies {:.1} calls, {:.0} pages asked, {:.3} ms of the \
          title's thread; scattered mappings {:.1} calls, {:.0} pages, {:.3} ms; {:.0} pages noted, {:.0} let go; {:.1} pages mapped on a fault \
          ({:.1} by a write), {:.1} ahead of the kernel, {:.1} views unmapped again in the calls; {:.2} MB read through the table ({:.2} in place), \
-         {:.2} MB written through it; now {noted} pages noted, {mapped} of them mapped; touched by: {}",
+         {:.2} MB written through it; now {noted} pages noted, {mapped} of them mapped{checked}; touched by: {}",
+        if on() { "on" } else { "off now" },
         if scatter() { "noted too" } else { "mapped as ever" },
         per(COPIES),
         per(COPIES + 1),
