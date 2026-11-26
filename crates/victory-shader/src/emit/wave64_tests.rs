@@ -1374,3 +1374,144 @@ fn both_host_waves_observe_the_lds_flag_after_the_join() {
     }
     eprintln!("all 14 flag dispatches passed on a 32-lane hardware adapter");
 }
+
+/// The title's int8 network layers (`8b437ab61d8008fe` at 0x170-0x22c, `477b52e73ddeb6f2`,
+/// `17af85f170e66f30`): under a lane branch, every lane polls a flag another dispatch sets
+/// (`glc`) and the wave goes round until no lane's flag is still clear or a count runs out.
+/// Here lane t first sets flag t (dword t) to 1, or to 0 when t is s2; the lanes below s0
+/// wait, at most s1 times; every lane then stores the wave's count of tries at dword 64 + t.
+/// The console's wave leaves together: one clear flag anywhere keeps both halves waiting.
+fn wait_loop_program(store_inside: bool) -> NativeProgram {
+    let mut words = vec![
+        0xBE8E_0380, // s_mov_b32 s14, 0
+        0x7E08_0281, // v_mov_b32 v4, 1
+        0xD765_0007, 0x0001_00C1, // v_mbcnt_lo_u32_b32 v7, -1, 0
+        0xD766_0007, 0x0002_0EC1, // v_mbcnt_hi_u32_b32 v7, -1, v7 (the lane, as the layers take it)
+        0x7D8A_0002, // v_cmp_ne_u32 vcc, s2, v0
+        0x0206_0880, // v_cndmask_b32 v3, 0, v4, vcc
+        0x3404_0E82, // v_lshlrev_b32 v2, 2, v7
+        0xE070_1000, 0x8002_0302, // buffer_store_dword v3, v2, s[8:11], 0 offen
+        0x7DA8_0000, // v_cmpx_gt_u32 exec, s0, v0
+        0,           // s_cbranch_execz to the end (below)
+    ];
+    let skip = words.len() - 1;
+    let top = words.len();
+    words.extend([
+        // the loop
+        0xE030_D000, 0x8002_0502, // buffer_load_dword v5, v2, s[8:11], 0 offen glc dlc
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xD485_0012, 0x0002_0A81, // v_cmp_ne_i32 s[18:19], 1, v5
+        0x8792_7E12, // s_and_b64 s[18:19], s[18:19], exec
+        0x8592_80C1, // s_cselect_b64 s[18:19], -1, 0
+        0x800E_810E, // s_add_u32 s14, s14, 1
+        0xBF09_010E, // s_cmp_ge_u32 s14, s1
+        0x8594_80C1, // s_cselect_b64 s[20:21], -1, 0
+        0x8B92_1214, // s_orn2_b64 s[18:19], s[20:21], s[18:19]
+    ]);
+    if store_inside {
+        // buffer_store_dword v5, v2, s[8:11], 0 offen offset:512 (the loop is no wait loop)
+        words.extend([0xE070_1200, 0x8002_0502]);
+    }
+    let back = top as i32 - (words.len() as i32 + 1);
+    words.push(0xBF84_0000 | (back as u32 & 0xFFFF)); // s_cbranch_scc0 to the loop
+    words[skip] = 0xBF88_0000 | (words.len() - skip - 1) as u32; // s_cbranch_execz to the end
+    words.extend([
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0x7E0C_020E, // v_mov_b32 v6, s14
+        0xE070_1100, 0x8002_0602, // buffer_store_dword v6, v2, s[8:11], 0 offen offset:256
+    ]);
+    native(&words)
+}
+
+/// The console's count of tries: none when no lane waits, else one, or every try allowed when a
+/// waiting lane's flag is clear.
+fn tries_expected(waiting: u32, cap: u32, clear: u32) -> u32 {
+    match waiting {
+        0 => 0,
+        _ if clear < waiting => cap,
+        _ => 1,
+    }
+}
+
+#[test]
+fn a_wait_loop_under_a_lane_branch_is_left_by_both_halves_together() {
+    let native = wait_loop_program(false);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let names: Vec<String> = crate::gfx10::decode(&native.code)
+        .expect("decode")
+        .iter()
+        .map(|i| i.text(true))
+        .collect();
+    assert!(names.iter().any(|t| t.starts_with("s_orn2_b64 s[18:19], s[20:21], s[18:19]")), "{names:#?}");
+    assert!(names.iter().any(|t| t.starts_with("buffer_load_dword v5, v2, s[8:11], 0 offen glc dlc")), "{names:#?}");
+    assert!(names.iter().any(|t| t.starts_with("v_mbcnt_hi_u32_b32 v7, -1, v7")), "{names:#?}");
+    assert!(names.iter().any(|t| t.starts_with("s_add_u32 s14, s14, 1")), "{names:#?}");
+    assert!(names.iter().any(|t| t.starts_with("s_cbranch_scc0")) && names.iter().any(|t| t.starts_with("s_cbranch_execz")), "{names:#?}");
+    // per lane, the halves cannot exchange the loop's exit where not every lane runs
+    lower::take_needs();
+    let per_lane = lowered(&native, &p, &HashSet::new());
+    assert!(
+        matches!(&per_lane, Err(ShaderError::Unsupported { what, .. }) if super::lower::needs_every_lane(what)),
+        "{:?}",
+        per_lane.err()
+    );
+    let needs = lower::take_needs();
+    assert!(!needs.is_empty());
+    // ... and every block that needs both halves is in the wait loop
+    let waits = super::wait_loops(&p);
+    assert!(needs.iter().all(|&b| waits[b]), "needs {needs:?}, wait loop blocks {waits:?}");
+    // (not a wait loop with a store in it)
+    let with_store = wait_loop_program(true);
+    let q = ir::build(&with_store.code, with_store.wave64, with_store.vgprs).expect("ir::build");
+    assert!(!super::wait_loops(&q).iter().any(|&w| w));
+    let st = structure::structure(&p).expect("structure");
+    let wide: HashSet<usize> = lower::branches_around(&st, &needs).expect("branches around").into_iter().collect();
+    assert_eq!(wide.len(), 1, "the skip around the loop");
+    let shader = lowered(&native, &p, &wide).expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for warp in [false, true] {
+        let Ok(host) = Host::new(warp) else { continue };
+        // (the form is for hosts whose waves are 32 lanes: each host wave one half)
+        let caps = host.translation_caps();
+        if caps.is_none_or(|(max, _)| max != 32) {
+            eprintln!("waves of at most {caps:?} lanes on the device (WARP {warp}); not run there");
+            continue;
+        }
+        let Ok((root, pso)) = host.compute_pipeline(&shader) else {
+            eprintln!("the device (WARP {warp}) does not take this program; not run");
+            continue;
+        };
+        let cap = 50;
+        for (waiting, clear) in [(64u32, 64u32), (64, 40), (64, 5), (20, 40), (40, 35), (40, 39), (33, 32), (0, 3)] {
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                if let (RootType::Constants, 0, d @ 0..=2) = (u.root, u.slot, u.dword) {
+                    ud[u.index as usize] = [waiting, cap, clear][d as usize];
+                }
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))],
+                        views: &[View::RawUav(128)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+            let expected = tries_expected(waiting, cap, clear);
+            for t in 0..64usize {
+                assert_eq!(out[0][64 + t], expected, "WARP {warp}: {waiting} lanes wait, flag {clear} clear, lane {t}");
+            }
+        }
+        ran += 1;
+    }
+    eprintln!("ran on {ran} device(s): both halves left the wait together in every case");
+}
