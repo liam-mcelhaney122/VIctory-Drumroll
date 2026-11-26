@@ -307,6 +307,13 @@ fn views() -> std::sync::RwLockReadGuard<'static, Views> {
     VIEWS.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// For tests: whether a view the runtime told of lies in `[at, at + len)`.
+#[cfg(test)]
+pub(crate) fn any_view_in(at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len);
+    views().views.range(..end).any(|(&base, view)| base + view.0 > at)
+}
+
 fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
 }

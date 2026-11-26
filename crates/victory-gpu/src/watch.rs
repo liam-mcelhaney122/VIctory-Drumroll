@@ -838,6 +838,14 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         return;
     }
     let _all = (!held).then(Asking::hold_all);
+    // And again once everything is held: a submission's asking may have
+    // been made while this thread waited for the hold. Made over it, this
+    // one took its place and stood with it (`kept`): `ask_ahead_done` left
+    // it, and `writes` answered these ranges from it, missing every write
+    // since, until the submission's end.
+    if !held && journal().kept {
+        return;
+    }
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let mut runs = Vec::new();
     let cuts = cut_asks().then(|| CUTS.lock().unwrap_or_else(|e| e.into_inner()));
@@ -4448,9 +4456,20 @@ mod tests {
             }
             Some((answers, refused))
         };
-        let (Some((before, refused_before)), Some((now, refused_now))) = (run(true), run(false)) else {
-            // (No two reservations side by side could be had: nothing to hold.)
-            return;
+        // (Another test's submission asking may stand meanwhile, and the
+        // ranges then be asked one by one. With the cuts off a joined asking
+        // is refused whenever it is made: none refused, it was never made,
+        // and the two runs say nothing of the cuts. Run again then.)
+        let mut tries = 0;
+        let (before, refused_before, now, refused_now) = loop {
+            let (Some((before, refused_before)), Some((now, refused_now))) = (run(true), run(false)) else {
+                // (No two reservations side by side could be had: nothing to hold.)
+                return;
+            };
+            tries += 1;
+            if refused_before > 0 || tries == 8 {
+                break (before, refused_before, now, refused_now);
+            }
         };
         println!("kernel askings refused over three submissions: {refused_before} as before, {refused_now} with the cuts noted");
         assert_eq!(before, now);
@@ -4458,6 +4477,49 @@ mod tests {
         // (Another test's submission asking may stand meanwhile, and the
         // ranges then be asked one by one: no refusal either way.)
         assert!(refused_before <= 3 && refused_now <= 1 && refused_now <= refused_before, "{refused_before} {refused_now}");
+    }
+
+    /// An asking ahead that waited for the hold while a submission's asking
+    /// was made does not take that asking's place: its ranges are not left
+    /// standing as the submission's (`kept`), to be answered from it, writes
+    /// since unseen, until the submission's end.
+    #[test]
+    fn an_asking_ahead_does_not_stand_in_for_a_submissions() {
+        // SAFETY: write-watched memory of our own, freed at the end.
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        let (mine, submission) = (alloc(), alloc());
+        assert!(mine != 0 && submission != 0);
+        let two = |at: usize| [(at, at + PAGE), (at + 2 * PAGE, at + 3 * PAGE)];
+        let started = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            // The submission's asking, made as `ask_once` makes it, with the
+            // other thread past its first look and waiting for the hold.
+            let all = Asking::hold_all();
+            ask_once_end();
+            let asker = s.spawn(|| {
+                started.store(true, std::sync::atomic::Ordering::Release);
+                ask_ahead(&two(mine));
+            });
+            while !started.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            ask_ahead_held(&two(submission), true);
+            ask_rest(&two(submission), true);
+            drop(all);
+            asker.join().unwrap();
+        });
+        let left = {
+            let j = journal();
+            j.kept && j.ahead.holds(mine / PAGE, mine / PAGE + 3)
+        };
+        ask_once_end();
+        assert!(!left, "an asking ahead stood as the submission's");
+        // SAFETY: ours.
+        unsafe {
+            VirtualFree(mine as *mut _, 0, MEM_RELEASE);
+            VirtualFree(submission as *mut _, 0, MEM_RELEASE);
+        }
     }
 
     /// A placeholder of `blocks` blocks, each its own.

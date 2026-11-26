@@ -6290,6 +6290,59 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// For tests: memory of a test's own that lies alone in whole cells of the
+/// window grid ([`WINDOW`]), `commit` bytes of it committed read-write at
+/// its start (the rest reserved), and over which no record of this process
+/// lies (a window, a copy of a single view, a title buffer, a view the
+/// runtime told of, a texture read from title memory).
+///
+/// Records outlive the memory they were made over (a window stays until it
+/// idles, and a test may free its memory with its records still there), and
+/// a window spans the whole 4 MiB cell of what was asked: a test that asks
+/// about memory beside another test's, or at an address freed by a test
+/// before, finds that test's records over its own memory. In cells of its
+/// own nothing of another test's can come; a cell that already has some is
+/// kept reserved (never tried again) and another taken. Released by
+/// `VirtualFree(base, 0, MEM_RELEASE)`, or kept.
+#[cfg(test)]
+pub(crate) fn own_window_cells(commit: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    let cell = WINDOW as usize;
+    let len = commit.max(1).next_multiple_of(cell);
+    for _ in 0..64 {
+        // SAFETY (all): reservations of our own; a probe released at once
+        // and its aligned part taken again (another thread may take it
+        // first: then tried again).
+        unsafe {
+            let probe = VirtualAlloc(std::ptr::null(), len + cell, MEM_RESERVE, PAGE_NOACCESS) as usize;
+            assert_ne!(probe, 0, "address space for a test");
+            VirtualFree(probe as *mut _, 0, MEM_RELEASE);
+            let at = probe.next_multiple_of(cell);
+            let got = VirtualAlloc(at as *const _, len, MEM_RESERVE, PAGE_READWRITE) as usize;
+            if got != at {
+                if got != 0 {
+                    VirtualFree(got as *mut _, 0, MEM_RELEASE);
+                }
+                continue;
+            }
+            let (start, end) = (at as u64, (at + len) as u64);
+            let met = |a: u64, n: u64| a < end && start < a + n;
+            let recorded = LOOSE.read().unwrap_or_else(|e| e.into_inner()).keys().any(|&(a, n)| met(a, n))
+                || EXACT.read().unwrap_or_else(|e| e.into_inner()).keys().any(|&(a, n)| met(a, n))
+                || buffers_read().iter().any(|(&(a, _), e)| met(a, e.end - a))
+                || crate::inplace::any_view_in(at, len)
+                || crate::texture::reads_title(at, at + len);
+            if recorded {
+                // Kept: so that no test gets it.
+                continue;
+            }
+            assert_eq!(VirtualAlloc(at as *const _, commit, MEM_COMMIT, PAGE_READWRITE) as usize, at);
+            return at;
+        }
+    }
+    panic!("no cells of the window grid free of records for a test");
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
@@ -7040,7 +7093,7 @@ mod card_only_tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering::Relaxed;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualQuery,
+        MEM_RELEASE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READWRITE, VirtualFree, VirtualQuery,
     };
 
     /// Title memory of a test's: `blocks` blocks of 64 KiB, each byte 1 (the
@@ -7052,9 +7105,10 @@ mod card_only_tests {
     impl Title {
         fn new(blocks: usize) -> Title {
             let len = blocks * BLOCK;
-            // SAFETY: memory of the test's own, released when dropped.
-            let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
-            assert_ne!(base, 0);
+            // Alone in its cells of the window grid: no window, view or title
+            // buffer of another test's lies over it (each would make a copy no
+            // candidate, `Shadow::card_only_fits`).
+            let base = super::own_window_cells(len);
             assert!(base.is_multiple_of(BLOCK));
             // SAFETY: just committed.
             unsafe { std::ptr::write_bytes(base as *mut u8, 1, len) };
@@ -7070,6 +7124,16 @@ mod card_only_tests {
 
     impl Drop for Title {
         fn drop(&mut self) {
+            // What a test that failed midway left over it goes with it (title
+            // buffers, views): nothing of it is found at the address by the
+            // next test there.
+            let (at, end) = (self.base as u64, (self.base + super::WINDOW as usize) as u64);
+            let left: Vec<(usize, u64)> =
+                super::buffers_read().keys().filter(|&&(start, _)| at <= start && start < end).map(|&(start, resource)| (resource, start)).collect();
+            for (resource, start) in left {
+                super::unregister(resource, start);
+            }
+            crate::inplace::views_gone(self.base, super::WINDOW as usize);
             // SAFETY: the test's own memory.
             unsafe { VirtualFree(self.base as *mut _, 0, MEM_RELEASE) };
         }

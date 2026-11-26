@@ -503,7 +503,7 @@ fn rearming() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, VirtualAlloc};
 
     fn guarded(at: usize) -> bool {
         // SAFETY: plain data the query fills in.
@@ -534,7 +534,10 @@ mod tests {
     fn first_touches_are_noted_by_instruction_and_kind() {
         const P: usize = KERNEL_PAGE;
         crate::watch::install();
-        // SAFETY: (the whole test) memory of the test's own, released at the end.
+        // SAFETY: (the whole test) memory of the test's own, never released:
+        // the range named stays named for the process (`SITES` is set once),
+        // and a guard fault there is taken as this diagnostic's for good;
+        // memory of another test's at the address would lose its guard faults.
         let base = unsafe { VirtualAlloc(std::ptr::null(), 8 * P, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(base, 0);
         // A page outside the range, read-only, and a range of six.
@@ -587,7 +590,5 @@ mod tests {
         write_at(from + P, 1);
         assert_eq!(take(sites).per_range, [[0, 0]]);
         assert_eq!(old, PAGE_READWRITE);
-        // SAFETY: the test's own memory.
-        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 }
