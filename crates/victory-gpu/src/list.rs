@@ -284,6 +284,28 @@ pub(crate) fn idle_lists() -> [u64; 5] {
     [idle.0.len() as u64, idle.1, WEIGHT.load(Relaxed), FREED[0].load(Relaxed), FREED[1].load(Relaxed)]
 }
 
+/// A list of ours the thin recorder parks past its bound
+/// (`thin::parked_most`): its host list (closed, released at its
+/// submission) goes to the pool's thread, which reopens it into the pool or
+/// frees it, and the list itself is freed. Each parked list holds a host
+/// list, whose allocators hold 2-3 MB of the PC's memory shared with the
+/// card (PR #92's measurement on an RX 7800 XT).
+#[cfg(windows)]
+pub(crate) fn park_host(back: This) {
+    // SAFETY: a list of ours made by `boxed` and leaked (`thin::back_list`),
+    // closed, that nobody uses or will use again.
+    let mut list = unsafe { Box::from_raw(back.cast_mut().cast::<List>()) };
+    if let Some(host) = list.host.take() {
+        host.release();
+        let bytes = host.scratch_kept();
+        TO_REOPEN.lock().unwrap_or_else(|e| e.into_inner()).push((Idle(host, bytes, 0), true));
+        if pool_thread() {
+            POOL_WORK.notify_one();
+        }
+    }
+    drop(list);
+}
+
 /// For the memory line: lists of ours parked for the thin recorder.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn thin_parked() -> usize {
@@ -863,12 +885,15 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
+        // From the pool when it has one (an idle list is open, as a new
+        // one is), so that lists of ours made again for the thin recorder
+        // ([`park_host`]) cost no new allocator.
+        host: crate::host::host().filter(|_| !thin).and_then(|_| {
+            let list = fresh_list();
+            if list.is_none() {
+                tracing::warn!("no host command list");
             }
+            list
         }),
         #[cfg(windows)]
         state: {
@@ -2761,5 +2786,24 @@ mod tests {
             settle_pool(now + idle_ms());
             assert!(!IDLE.lock().unwrap().0.iter().any(|Idle(l, _, _)| [a, b].contains(&(l.list.as_raw() as usize))));
         }
+    }
+
+    /// A list of ours parked past the thin recorder's bound gives its host
+    /// list to the pool, which reopens it for the next list.
+    #[cfg(windows)]
+    #[test]
+    fn a_list_parked_past_the_bound_gives_its_host_list_to_the_pool() {
+        use windows::core::Interface;
+        if crate::host::host().is_none() {
+            return;
+        }
+        let back: This = Box::into_raw(boxed(0, std::ptr::null(), false)).cast_const().cast();
+        assert_eq!(close(back), S_OK);
+        let raw = host_list(back).unwrap().list.as_raw() as usize;
+        park_host(back);
+        settle_pool(crate::host::now_ms());
+        let pooled = IDLE.lock().unwrap().0.iter().any(|Idle(l, _, _)| l.list.as_raw() as usize == raw);
+        let waiting = TO_REOPEN.lock().unwrap().iter().any(|(Idle(l, _, _), _)| l.list.as_raw() as usize == raw);
+        assert!(pooled || waiting || crate::memprofile::large(), "in the pool");
     }
 }
