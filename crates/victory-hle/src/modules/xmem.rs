@@ -634,9 +634,7 @@ static STATS: Stats = Stats {
 /// this is the charge itself. Ported from `d974be060`.
 fn report() -> String {
     // Not waited for: the title's mapping calls hold it for their length.
-    let views = PHYSICAL.try_lock().ok().map(|physical| {
-        (physical.views.len(), physical.views.values().map(|(len, _)| len).sum::<usize>())
-    });
+    let views = VIEWS.try_read().ok().map(|views| (views.len(), views.values().map(|(len, _)| len).sum::<usize>()));
     let (views, bytes) =
         views.map_or(("?".to_string(), "?".to_string()), |(n, b)| (n.to_string(), (b >> 20).to_string()));
     let mb = |a: &AtomicUsize| a.load(Ordering::Relaxed) >> 20;
@@ -688,8 +686,6 @@ struct Slice {
 
 #[derive(Default)]
 struct Physical {
-    /// Mapped views by address: their length and what they show.
-    views: BTreeMap<usize, (usize, Slice)>,
     /// Placeholders that are some view's own, left by its unmapping: address
     /// and length. The title may have joined one with others since.
     holes: HashMap<usize, usize>,
@@ -698,15 +694,35 @@ struct Physical {
 impl Physical {
     /// What the page at `at` shows.
     fn slice_at(&self, at: usize) -> Option<Slice> {
-        self.views
-            .range(..=at)
-            .next_back()
-            .filter(|(base, (size, _))| at < *base + size)
-            .map(|(base, (_, s))| Slice {
-                index: s.index + (at - base) / PAGE,
-                section: s.section.clone(),
-            })
+        slice_in(&views(), at)
     }
+}
+
+/// Mapped views by address: their length and what they show. Changed only
+/// with [`PHYSICAL`] held, and only for the moment of the change; read
+/// without it where a lookup must not wait for the host calls made under it
+/// ([`aliases_later`]; such a reader may find a page that is being changed
+/// absent for that moment, never showing another page).
+type Views = BTreeMap<usize, (usize, Slice)>;
+
+static VIEWS: LazyLock<RwLock<Views>> = LazyLock::new(Default::default);
+
+fn views() -> RwLockReadGuard<'static, Views> {
+    VIEWS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// With [`PHYSICAL`] held; not with [`views`] held by this thread.
+fn views_mut() -> RwLockWriteGuard<'static, Views> {
+    VIEWS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the page at `at` shows, by `views`.
+fn slice_in(views: &Views, at: usize) -> Option<Slice> {
+    views
+        .range(..=at)
+        .next_back()
+        .filter(|(base, (size, _))| at < *base + size)
+        .map(|(base, (_, s))| Slice { index: s.index + (at - base) / PAGE, section: s.section.clone() })
 }
 
 /// The title's pages by number.
@@ -915,9 +931,9 @@ fn committed_sections() -> bool {
 /// handle stays valid while a view of the section is mapped (duplicate it to
 /// keep it longer); `None` if `at` is not in a view of physical pages.
 pub fn section_at(at: usize) -> Option<(HANDLE, u64, usize, bool)> {
-    let physical = physical();
-    let (base, (len, slice)) =
-        physical.views.range(..=at).next_back().filter(|(base, (len, _))| at < *base + len)?;
+    let _physical = physical();
+    let views = views();
+    let (base, (len, slice)) = views.range(..=at).next_back().filter(|(base, (len, _))| at < *base + len)?;
     let offset = (slice.index * PAGE + (at - base)) as u64;
     Some((slice.section.handle, offset, base + len - at, slice.section.made_committed))
 }
@@ -1335,6 +1351,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+    // After the GPU's mappings put aside over the range ([`aliases_later`]).
+    victory_gpu::maps::clear(base, n.saturating_mul(PAGE));
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
@@ -1390,6 +1408,13 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
+    // After the GPU's mappings put aside over the addresses ([`aliases_later`]).
+    if n > 0 {
+        // SAFETY: the title passes `n` addresses.
+        let all = unsafe { std::slice::from_raw_parts(addresses, n) };
+        let pages: Vec<(usize, usize)> = all.iter().map(|&a| (a as usize, (a as usize).saturating_add(PAGE))).collect();
+        victory_gpu::maps::clear_all(&pages);
+    }
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
@@ -1779,6 +1804,90 @@ fn aliases_serial(ranges: &[(u64, u64, u64)], runs: Runs) -> bool {
     true
 }
 
+/// [`map_aliases`] to be done later by the GPU side's mapper
+/// (`VICTORY_MAPS_ASIDE`, `victory_gpu::maps`): what each source page shows
+/// is looked up now, under the views' lock and with no system call; the
+/// returned work changes the destinations as [`aliases_serial`] does, run by
+/// run of consecutive addresses ([`apply`], or page by page with
+/// `VICTORY_MAP_RUNS=0`), and stops at the first the host refuses, as that
+/// does.
+///
+/// `None`, for the caller to map them now: a range not on page boundaries, a
+/// source that overlaps a destination of the batch (a later range would read
+/// what an earlier one mapped), or a source page not mapped (it fails there,
+/// after what comes before it, as before). A source that a batch put aside
+/// earlier still changes is looked up after it.
+pub fn aliases_later(ranges: &[(u64, u64, u64)]) -> Option<victory_gpu::maps::Apply> {
+    let whole = |a: u64| a.is_multiple_of(PAGE as u64);
+    if ranges.iter().any(|&(t, f, n)| !whole(t) || !whole(f) || !whole(n)) {
+        return None;
+    }
+    let mut destinations: Vec<(usize, usize)> =
+        ranges.iter().filter(|r| r.2 > 0).map(|&(t, _, n)| (t as usize, (t + n) as usize)).collect();
+    destinations.sort_unstable();
+    let mut joined: Vec<(usize, usize)> = Vec::with_capacity(destinations.len());
+    for (a, b) in destinations {
+        match joined.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => joined.push((a, b)),
+        }
+    }
+    let sources = || ranges.iter().filter(|r| r.1 != 0 && r.2 > 0).map(|&(_, f, n)| (f as usize, (f + n) as usize));
+    if sources().any(|(a, b)| victory_gpu::maps::meets(&joined, a, b)) {
+        return None;
+    }
+    for (a, b) in sources() {
+        victory_gpu::maps::clear(a, b - a);
+    }
+    // Not under [`PHYSICAL`], which the mapper holds through the host calls
+    // of a run (a page being changed reads as absent: mapped by the caller).
+    let wanted: Vec<(usize, Option<Slice>)> = {
+        let views = views();
+        ranges
+            .iter()
+            .flat_map(|&(to, from, n)| (0..n as usize / PAGE).map(move |k| (to as usize + k * PAGE, from as usize, k)))
+            .map(|(to, from, k)| match from {
+                0 => Some((to, None)),
+                _ => slice_in(&views, from + k * PAGE).map(|slice| (to, Some(slice))),
+            })
+            .collect::<Option<_>>()?
+    };
+    let runs = map_runs();
+    Some(Box::new(move || aliases_now(&wanted, runs)))
+}
+
+/// What [`aliases_later`] returns does: each run of consecutive addresses
+/// made to show what was looked up.
+fn aliases_now(wanted: &[(usize, Option<Slice>)], runs: Runs) -> bool {
+    let _costed = Costed::begin(None);
+    let _busy = Busy::begin();
+    let mut i = 0;
+    while i < wanted.len() {
+        let start = i;
+        i += 1;
+        while i < wanted.len() && wanted[i].0 == wanted[i - 1].0 + PAGE {
+            i += 1;
+        }
+        let base = wanted[start].0;
+        let slices: Vec<Option<Slice>> = wanted[start..i].iter().map(|w| w.1.clone()).collect();
+        let mut physical = physical();
+        let done = if runs == Runs::Off {
+            // As [`alias_paged`]: the run unmapped, then each page mapped.
+            let _changing = victory_gpu::title_memory_remapping();
+            unmap(&mut physical, base, slices.len() * PAGE);
+            slices.iter().enumerate().all(|(k, slice)| {
+                slice.as_ref().is_none_or(|slice| map(&mut physical, base + k * PAGE, PAGE, slice.clone()))
+            })
+        } else {
+            apply(&mut physical, base, &slices, runs == Runs::Join)
+        };
+        if !done {
+            return false;
+        }
+    }
+    true
+}
+
 /// Maps (page number not 0) or unmaps each address; false if a page is not
 /// the title's or the host refuses one.
 fn scatter(wanted: &[(usize, usize)]) -> bool {
@@ -1980,15 +2089,15 @@ impl Op {
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     for op in &mut ops {
-        let there = physical
-            .views
+        let there = views()
             .range(..=op.at)
             .next_back()
             .filter(|(base, view)| op.at < **base + view.0)
             .map(|(base, view)| (*base, view.0));
         match there {
             Some((base, PAGE)) if base == op.at => {
-                if let Some((size, slice)) = physical.views.remove(&op.at) {
+                let gone = views_mut().remove(&op.at);
+                if let Some((size, slice)) = gone {
                     shown_mut().forget(op.at, size, &slice);
                 }
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
@@ -2022,7 +2131,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 shown_mut().note(op.at, PAGE, &slice);
                 victory_gpu::title_memory_remapped(op.at, PAGE);
                 victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
-                physical.views.insert(op.at, (PAGE, slice));
+                views_mut().insert(op.at, (PAGE, slice));
             }
             None if op.had && done => {
                 physical.holes.insert(op.at, PAGE);
@@ -2168,7 +2277,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
     victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
-    physical.views.insert(base, (len, slice));
+    views_mut().insert(base, (len, slice));
     true
 }
 
@@ -2298,18 +2407,15 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
-    let first = physical
-        .views
-        .range(..=base)
-        .next_back()
-        .filter(|(at, (size, _))| *at + size > base)
-        .map(|(at, _)| *at);
-    let hit: Vec<usize> = first
-        .into_iter()
-        .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
-        .collect();
+    let hit: Vec<usize> = {
+        let views = views();
+        let first =
+            views.range(..=base).next_back().filter(|(at, (size, _))| *at + size > base).map(|(at, _)| *at);
+        first.into_iter().chain(views.range(base + 1..end).map(|(at, _)| *at)).collect()
+    };
     for at in hit {
-        let Some((size, slice)) = physical.views.remove(&at) else {
+        let gone = views_mut().remove(&at);
+        let Some((size, slice)) = gone else {
             continue;
         };
         shown_mut().forget(at, size, &slice);
@@ -2821,7 +2927,7 @@ mod tests {
         assert_eq!(XMemMapPhysicalPages(at(0), 4, pages.as_ptr()), at(0));
         assert!(map_aliases(&[(a as u64, 0, (2 * N * PAGE) as u64)]));
         assert!((0..2 * N).all(|k| query(at(k)).host.State == MEM_RESERVE));
-        assert!(physical().views.range(a..a + 2 * N * PAGE).next().is_none());
+        assert!(views().range(a..a + 2 * N * PAGE).next().is_none());
         assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
     }
 
@@ -2890,7 +2996,7 @@ mod tests {
         }
 
         // The view is still the one view it was.
-        let view = physical().views.get(&(a as usize)).map(|v| v.0);
+        let view = views().get(&(a as usize)).map(|v| v.0);
         assert_eq!(view, Some(2 * PAGE));
         assert_eq!(query(a).host.State, MEM_COMMIT);
         assert_eq!(query(second).host.State, MEM_COMMIT);
@@ -3407,5 +3513,404 @@ mod tests {
         assert_eq!(XMemMapPhysicalPages(pool as *mut c_void, POOL, std::ptr::null()) as usize, pool);
         assert_eq!(XMemFreePhysicalPages(POOL, pool_pages.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(16, other.as_ptr()), 1);
+    }
+
+    /// `VICTORY_MAPS_ASIDE`: the same random page-mapping batches as
+    /// `CopyPageMappings` gathers them go to one reservation now
+    /// ([`aliases_serial`], as before) and to another through the GPU side's
+    /// mapper ([`aliases_later`], `victory_gpu::maps`), as the queue sends
+    /// them: put aside within a random bound, or mapped by the caller after
+    /// the batches before it. Between batches the title maps other pages
+    /// into the pool the batches read (what was looked up stays what the
+    /// batch maps) and its own pages over the destinations (which wait for
+    /// the batches over them). Three readers, each given the number of
+    /// batches asked after a step, wait for them (`victory_gpu::maps::caught_up`)
+    /// and read every page of the second reservation in place: no page may
+    /// show what it showed before that step. (Checked where no later batch
+    /// is half done: one that maps a page twice shows the first for a moment,
+    /// as it does mapped now.) At the end both reservations
+    /// are compared page by page (what each shows, state, protection, all
+    /// bytes) and so are the batches' results. Counts the system calls on the
+    /// title's side and the mapper's and times the title's side;
+    /// `cargo test -p victory-hle --lib mappings_put_aside -- --nocapture`
+    /// prints them.
+    #[test]
+    fn mappings_put_aside_leave_what_mappings_now_leave() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        use std::sync::mpsc;
+        const N: usize = 48;
+        const POOL: usize = 64;
+        const STEPS: usize = 600;
+        let runs = map_runs();
+        let mut seed = 0x51ed_2701_8f3a_9c4d_u64;
+        let mut rand = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (pool_pages, spare) = (allocate(POOL), allocate(POOL));
+        let reserve = |n: usize| {
+            let at = XMemVirtualAlloc(std::ptr::null_mut(), n * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+            assert!(!at.is_null());
+            at as usize
+        };
+        let pool = reserve(POOL);
+        assert_eq!(XMemMapPhysicalPages(pool as *mut c_void, POOL, pool_pages.as_ptr()) as usize, pool);
+        for &p in pool_pages.iter().chain(&spare) {
+            let bytes: Vec<u8> = (0..PAGE / 8).flat_map(|i| (p as u64 ^ ((i as u64) << 40)).to_le_bytes()).collect();
+            assert!(write_physical(&[p], 0, &bytes));
+        }
+        let (now, later) = (reserve(N), reserve(N));
+        type Print = Option<(u64, u64)>;
+        // What a page shows, by its first and last words; `None`: nothing.
+        fn print(at: usize) -> Print {
+            let info = query(at as *const c_void).host;
+            (info.State == MEM_COMMIT).then(|| {
+                // SAFETY: a committed read-write view of ours.
+                unsafe { ((at as *const u64).read_volatile(), ((at + PAGE - 8) as *const u64).read_volatile()) }
+            })
+        }
+        let prints = |base: usize| -> Vec<Print> { (0..N).map(|k| print(base + k * PAGE)).collect() };
+        // What `now` showed after each step.
+        let states: Arc<Mutex<Vec<Vec<Print>>>> = Default::default();
+        let (checked, waited, read) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        // A batch of `later` is under way (the mapper's, or the caller's).
+        let busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        type Reader = (mpsc::Sender<(usize, u64)>, std::thread::JoinHandle<()>);
+        let readers: Vec<Reader> = (0..3)
+            .map(|_| {
+                let (tx, rx) = mpsc::channel::<(usize, u64)>();
+                let (states, checked, waited, read, busy) =
+                    (states.clone(), checked.clone(), waited.clone(), read.clone(), busy.clone());
+                let reader = std::thread::spawn(move || {
+                    for (step, number) in rx {
+                        if victory_gpu::maps::applied() < number {
+                            waited.fetch_add(1, Ordering::Relaxed);
+                        }
+                        victory_gpu::maps::caught_up(number);
+                        let seen: Option<Vec<Print>> = {
+                            // No batch changes a page while this is held,
+                            // nor is one half done if `busy` is not set.
+                            let _reading = victory_gpu::title_memory_reading();
+                            (!busy.load(Ordering::SeqCst)).then(|| (0..N).map(|k| print(later + k * PAGE)).collect())
+                        };
+                        read.fetch_add(1, Ordering::Relaxed);
+                        let Some(seen) = seen else {
+                            // A batch after its step was half done: a page it
+                            // maps twice shows what it showed in between.
+                            continue;
+                        };
+                        let states = states.lock().unwrap();
+                        for (k, seen) in seen.iter().enumerate() {
+                            assert!(
+                                states[step..].iter().any(|state| state[k] == *seen),
+                                "a reader behind step {step} saw page {k} as it was before that step"
+                            );
+                        }
+                        checked.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                (tx, reader)
+            })
+            .collect();
+        // Results by step: now, and later (filled in by the mapper).
+        type Results = Arc<Mutex<Vec<(usize, bool, Option<bool>)>>>;
+        let results: Results = Default::default();
+        let later_result = |results: &Results, step: usize, ok: bool| {
+            let mut results = results.lock().unwrap();
+            let at = results.iter().position(|r| r.0 == step).expect("the step's result");
+            results[at].2 = Some(ok);
+        };
+        let mapper_calls = Arc::new(Mutex::new([0u64; 5]));
+        let calls = || CALLS.with(|c| c.get());
+        let (mut now_calls, mut later_calls) = ([0u64; 5], [0u64; 5]);
+        let (mut now_time, mut later_time) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        let (aside, mine) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let mut swapped = [false; POOL];
+        // What `now` shows, noted before `later` may show it.
+        let note = || states.lock().unwrap().push(prints(now));
+        for step in 0..STEPS {
+            match rand(10) {
+                // The title maps other pages into the pool.
+                0 => {
+                    let s = rand(POOL - 4);
+                    let wanted: Vec<(usize, usize)> = (s..s + 4)
+                        .map(|k| {
+                            swapped[k] = !swapped[k];
+                            (pool + k * PAGE, if swapped[k] { spare[k] } else { pool_pages[k] })
+                        })
+                        .collect();
+                    let (addresses, pages): (Vec<*mut c_void>, Vec<usize>) =
+                        wanted.iter().map(|&(a, p)| (a as *mut c_void, p)).unzip();
+                    assert_eq!(XMemMapPhysicalPagesScatter(addresses.as_ptr(), 4, pages.as_ptr()), 1);
+                    note();
+                }
+                // The title maps pages of its own over destinations.
+                1 => {
+                    let t = rand(N - 3);
+                    let pages: Vec<usize> = (0..3).map(|k| if k == 1 { 0 } else { spare[rand(POOL)] }).collect();
+                    for base in [now, later] {
+                        let addresses: Vec<*mut c_void> = (0..3).map(|k| (base + (t + k) * PAGE) as *mut c_void).collect();
+                        assert_eq!(XMemMapPhysicalPagesScatter(addresses.as_ptr(), 3, pages.as_ptr()), 1);
+                        if base == now {
+                            note();
+                        }
+                    }
+                }
+                // A batch, as `CopyPageMappings` gathers them: ranges that
+                // go on from each other, one constant page repeated,
+                // unmappings, now and then a source in the destinations.
+                _ => {
+                    let mut ranges: Vec<(usize, Option<usize>, usize)> = Vec::new();
+                    let (mut t, mut s) = (rand(N), rand(POOL));
+                    for _ in 0..1 + rand(10) {
+                        let len = (1 + rand(6)).min(N - t).min(POOL - s);
+                        match rand(16) {
+                            0..=3 => ranges.extend((0..len).map(|k| (t + k, Some(s), 1))),
+                            4 | 5 => ranges.push((t, None, len)),
+                            6 => ranges.push((t, Some(usize::MAX - rand(N - len + 1)), len)),
+                            _ => ranges.push((t, Some(s), len)),
+                        }
+                        t = if rand(3) == 0 { rand(N) } else { (t + len) % N };
+                        s = if rand(3) == 0 { rand(POOL) } else { (s + len) % POOL };
+                    }
+                    let of = |base: usize| -> Vec<(u64, u64, u64)> {
+                        ranges
+                            .iter()
+                            .filter(|&&(t, _, n)| t + n <= N)
+                            .map(|&(t, s, n)| {
+                                let from = match s {
+                                    None => 0,
+                                    Some(s) if s > usize::MAX / 2 => base + (usize::MAX - s) * PAGE,
+                                    Some(s) => pool + s.min(POOL - n) * PAGE,
+                                };
+                                ((base + t * PAGE) as u64, from as u64, (n * PAGE) as u64)
+                            })
+                            .collect()
+                    };
+                    let (before, began) = (calls(), std::time::Instant::now());
+                    let ok = aliases_serial(&of(now), runs);
+                    now_time += began.elapsed();
+                    let after = calls();
+                    (0..5).for_each(|i| now_calls[i] += after[i] - before[i]);
+                    results.lock().unwrap().push((step, ok, None));
+                    note();
+                    let bound = [8, 40, 400, 4096][rand(4)];
+                    let (before, began) = (calls(), std::time::Instant::now());
+                    let put = victory_gpu::maps::put(&of(later), bound, |r| {
+                        let apply = aliases_later(r)?;
+                        let (results, mapper_calls, busy) = (results.clone(), mapper_calls.clone(), busy.clone());
+                        Some(Box::new(move || {
+                            let before = calls();
+                            busy.store(true, Ordering::SeqCst);
+                            let ok = apply();
+                            busy.store(false, Ordering::SeqCst);
+                            let after = calls();
+                            let mut counted = mapper_calls.lock().unwrap();
+                            (0..5).for_each(|i| counted[i] += after[i] - before[i]);
+                            later_result(&results, step, ok);
+                            ok
+                        }))
+                    });
+                    if put {
+                        aside.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        // As the queue does (`victory_gpu::maps::copy`).
+                        mine.fetch_add(1, Ordering::Relaxed);
+                        victory_gpu::maps::drain();
+                        busy.store(true, Ordering::SeqCst);
+                        let ok = aliases_serial(&of(later), runs);
+                        busy.store(false, Ordering::SeqCst);
+                        later_result(&results, step, ok);
+                    }
+                    later_time += began.elapsed();
+                    let after = calls();
+                    (0..5).for_each(|i| later_calls[i] += after[i] - before[i]);
+                }
+            }
+            readers[step % 3].0.send((step, victory_gpu::maps::asked())).unwrap();
+        }
+        for (tx, reader) in readers {
+            drop(tx);
+            reader.join().expect("no reader saw a page from before its step");
+        }
+        victory_gpu::maps::drain();
+        for (step, now, later) in results.lock().unwrap().iter() {
+            assert_eq!(Some(*now), *later, "step {step}: both ways succeed alike");
+        }
+        for k in 0..N {
+            let (a, b) = (now + k * PAGE, later + k * PAGE);
+            {
+                let physical = physical();
+                assert!(same_page(physical.slice_at(a).as_ref(), physical.slice_at(b).as_ref()), "page {k}: what it shows");
+            }
+            let (old, new) = (query(a as *const c_void).host, query(b as *const c_void).host);
+            assert_eq!((old.State, old.Protect), (new.State, new.Protect), "page {k}");
+            if old.State == MEM_COMMIT {
+                // SAFETY: both committed read-write views.
+                let same = unsafe {
+                    std::slice::from_raw_parts(a as *const u8, PAGE) == std::slice::from_raw_parts(b as *const u8, PAGE)
+                };
+                assert!(same, "page {k}: bytes");
+            }
+        }
+        let (aside, mine) = (aside.load(Ordering::Relaxed), mine.load(Ordering::Relaxed));
+        let mapper_calls = *mapper_calls.lock().unwrap();
+        let sum = |c: [u64; 5]| c.iter().sum::<u64>();
+        println!(
+            "{runs:?}: now {} system calls on the title's thread ({now_calls:?}: unmap, split, map, commit, join), {:.1} ms; \
+             put aside: {aside} batches, {mine} mapped by the caller; on the title's thread {} system calls ({later_calls:?}), \
+             {:.1} ms; on the mapper's {} ({mapper_calls:?}); {} reads, {} checked with no batch half done, {} waited for the mapper",
+            sum(now_calls),
+            now_time.as_secs_f64() * 1e3,
+            sum(later_calls),
+            later_time.as_secs_f64() * 1e3,
+            sum(mapper_calls),
+            read.load(Ordering::Relaxed),
+            checked.load(Ordering::Relaxed),
+            waited.load(Ordering::Relaxed),
+        );
+        assert!(aside > 0 && mine > 0, "both ways were taken: {aside} put aside, {mine} by the caller");
+        assert_eq!(read.load(Ordering::Relaxed), STEPS as u64);
+        assert!(checked.load(Ordering::Relaxed) > STEPS as u64 / 4, "most reads checked");
+        for base in [now, later] {
+            assert!(map_aliases(&[(base as u64, 0, (N * PAGE) as u64)]));
+        }
+        assert_eq!(XMemMapPhysicalPages(pool as *mut c_void, POOL, std::ptr::null()) as usize, pool);
+        assert_eq!(XMemFreePhysicalPages(POOL, pool_pages.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(POOL, spare.as_ptr()), 1);
+    }
+
+    /// What the title's thread spends in a `CopyPageMappings` of the size the
+    /// title makes (hundreds of pages: ranges of pool pages, one constant page
+    /// repeated, unmappings) mapped now and put aside (`VICTORY_MAPS_ASIDE`,
+    /// bound 4096), and the system calls on each thread. Readers on two other
+    /// threads hold reads in place, as the GPU side's do.
+    /// `cargo test -p victory-hle --lib aside_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn aside_bench() {
+        use std::sync::atomic::AtomicBool;
+        const N: usize = 1024;
+        const POOL: usize = 256;
+        const CALLS_MADE: usize = 40;
+        let pool_pages = allocate(POOL);
+        let reserve = |n: usize| {
+            let at = XMemVirtualAlloc(std::ptr::null_mut(), n * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+            assert!(!at.is_null());
+            at as usize
+        };
+        let pool = reserve(POOL);
+        assert_eq!(XMemMapPhysicalPages(pool as *mut c_void, POOL, pool_pages.as_ptr()) as usize, pool);
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut rand = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        // Batches of about 300 pages: 16-page tiles from the pool, a constant
+        // page over 16, or 16 unmapped.
+        let batches: Vec<Vec<(usize, Option<usize>, usize)>> = (0..CALLS_MADE)
+            .map(|_| {
+                (0..20)
+                    .map(|_| {
+                        let t = rand(N / 16) * 16;
+                        match rand(5) {
+                            0 => (t, None, 16),
+                            1 => (t, Some(rand(POOL)), 1),
+                            _ => (t, Some(rand(POOL / 16) * 16), 16),
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let stop = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _reading = victory_gpu::title_memory_reading();
+                        std::hint::black_box(print_pool(pool));
+                    }
+                })
+            })
+            .collect();
+        fn print_pool(pool: usize) -> u64 {
+            // SAFETY: the pool stays mapped read-write.
+            unsafe { (pool as *const u64).read_volatile() }
+        }
+        let calls = || CALLS.with(|c| c.get());
+        let sum = |c: [u64; 5]| c.iter().sum::<u64>();
+        for way in ["now", "aside", "aside, paced"] {
+            let base = reserve(N);
+            let mapper_calls = Arc::new(Mutex::new(0u64));
+            let mut times: Vec<f64> = Vec::new();
+            let mut mine = 0;
+            let before = calls();
+            let began = std::time::Instant::now();
+            for batch in &batches {
+                let pages: usize = batch.iter().map(|r| if r.1.is_some() && r.2 == 1 { 16 } else { r.2 }).sum();
+                let ranges: Vec<(u64, u64, u64)> = batch
+                    .iter()
+                    .flat_map(|&(t, s, n)| {
+                        // One constant page over 16: a range per page, as gathered.
+                        let k = if s.is_some() && n == 1 { 16 } else { 1 };
+                        (0..k).map(move |i| {
+                            let len = if k == 16 { 1 } else { n };
+                            let from = s.map_or(0, |s| pool + s * PAGE);
+                            (((base + (t + i) * PAGE) as u64), from as u64, (len * PAGE) as u64)
+                        })
+                    })
+                    .collect();
+                let _ = pages;
+                let one = std::time::Instant::now();
+                if way == "now" {
+                    assert!(aliases_serial(&ranges, map_runs()));
+                } else {
+                    let mapper_calls = mapper_calls.clone();
+                    let put = victory_gpu::maps::put(&ranges, 4096, |r| {
+                        let apply = aliases_later(r)?;
+                        Some(Box::new(move || {
+                            let before = calls();
+                            let ok = apply();
+                            *mapper_calls.lock().unwrap() += sum(calls()) - sum(before);
+                            ok
+                        }))
+                    });
+                    if !put {
+                        // Too far behind: as the queue does.
+                        mine += 1;
+                        victory_gpu::maps::drain();
+                        assert!(aliases_serial(&ranges, map_runs()));
+                    }
+                }
+                times.push(one.elapsed().as_secs_f64() * 1e3);
+                if way == "aside, paced" {
+                    // The title's rate in the world: 2.8 calls in a frame of 35 ms.
+                    std::thread::sleep(std::time::Duration::from_millis(12));
+                }
+            }
+            let title_calls = sum(calls()) - sum(before);
+            let title_ms = began.elapsed().as_secs_f64() * 1e3;
+            victory_gpu::maps::drain();
+            let all_ms = began.elapsed().as_secs_f64() * 1e3;
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{way}: {CALLS_MADE} calls of ~300 pages: the title's thread {title_ms:.1} ms in all ({:.3} ms a call, median {:.3}, \
+                 longest {:.3}), {title_calls} system calls, {mine} calls mapped by the caller (bound 4096); the mapper's {} system calls; all applied after {all_ms:.1} ms",
+                title_ms / CALLS_MADE as f64,
+                times[times.len() / 2],
+                times[times.len() - 1],
+                mapper_calls.lock().unwrap(),
+            );
+            assert!(map_aliases(&[(base as u64, 0, (N * PAGE) as u64)]));
+        }
+        stop.store(true, Ordering::Relaxed);
+        readers.into_iter().for_each(|r| r.join().unwrap());
+        assert_eq!(XMemMapPhysicalPages(pool as *mut c_void, POOL, std::ptr::null()) as usize, pool);
+        assert_eq!(XMemFreePhysicalPages(POOL, pool_pages.as_ptr()), 1);
     }
 }

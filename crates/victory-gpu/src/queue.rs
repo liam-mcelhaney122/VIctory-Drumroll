@@ -469,6 +469,7 @@ pub(crate) fn queued() -> u64 {
 /// For the frame-rate line.
 #[cfg(windows)]
 pub(crate) fn behind_line(frames: f64) {
+    crate::maps::line(frames);
     if behind::on() {
         crate::list::thin::line(frames);
         behind::line(frames);
@@ -1079,8 +1080,9 @@ const PAGE: u64 = 64 << 10;
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. The title streams textures into pool pages
 /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
-/// one constant page or of unmapped pages). Done at once: every earlier
-/// submission has run.
+/// one constant page or of unmapped pages). Done at once, or with
+/// `VICTORY_MAPS_ASIDE` by a thread of ours before any submission made after
+/// the call is prepared ([`crate::maps`]).
 extern "system" fn copy_page_mappings(
     _: This,
     count: u32,
@@ -1132,7 +1134,8 @@ extern "system" fn copy_page_mappings(
         }
     }
     if let Some(many) = many {
-        ok &= many(&gathered);
+        // Put aside for a thread of ours, or mapped here ([`crate::maps`]).
+        ok &= crate::maps::copy(&gathered, many);
     }
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
