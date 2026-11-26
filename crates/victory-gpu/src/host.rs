@@ -246,6 +246,7 @@ pub(crate) fn relieve() {
     drop(spare);
     let staging = crate::texture::relieve();
     let lists = crate::list::relieve();
+    let rested = resting::relieve();
     crate::pipeline::trim_library();
     static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if TOLD.fetch_add(1, Ordering::Relaxed) < 32 {
@@ -254,6 +255,7 @@ pub(crate) fn relieve() {
             spare_mb = bytes >> 20,
             staging_mb = staging >> 20,
             idle_lists = lists,
+            rested_mb = rested >> 20,
             "out of host memory: spare memory let go, trying again"
         );
     }
@@ -2586,7 +2588,9 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
-    uploads: Vec<ID3D12Resource>,
+    /// With, for one that may rest when the list is done with it
+    /// ([`resting`]), its mapping and width.
+    uploads: Vec<(ID3D12Resource, Option<(usize, u64)>)>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -2633,11 +2637,11 @@ struct Deferred {
 impl Deferred {
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
-    fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
+    fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64, rests: Option<usize>) {
         ALIVE[6].fetch_add(1, Ordering::Relaxed);
         ALIVE[7].fetch_add(size, Ordering::Relaxed);
         self.upload_bytes += size;
-        self.uploads.push(buffer);
+        self.uploads.push((buffer, rests.map(|data| (data, size))));
     }
 
     /// The steps recorded last write title memory: what was brought up to
@@ -2653,6 +2657,13 @@ impl Drop for Deferred {
     fn drop(&mut self) {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        // Dropped when the list is reset or freed, after its submissions
+        // ran: what it uploaded through may rest.
+        for (buffer, rests) in self.uploads.drain(..) {
+            if let Some((data, width)) = rests {
+                resting::give(resting::Kind::Shared, buffer, data, width);
+            }
+        }
     }
 }
 
@@ -4132,6 +4143,7 @@ pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
+pub(crate) mod resting;
 pub(crate) mod rec;
 mod send;
 mod upq;
@@ -6653,6 +6665,27 @@ impl OutputViews<'_> {
     }
 }
 
+
+/// A host list is freed when it has run (or never will): the buffers it
+/// made resident for itself may rest for the next list ([`resting`]).
+impl Drop for HostList {
+    fn drop(&mut self) {
+        use resting::{Kind, give};
+        if let Some(Some((buffer, data))) = self.budget.take() {
+            give(Kind::Shared, buffer, data, 256);
+        }
+        if let Some(Some(buffer)) = self.card_budget.take() {
+            give(Kind::Card, buffer, 0, 256);
+        }
+        let batches = std::mem::take(&mut self.batch_args.get_mut().unwrap_or_else(|e| e.into_inner()).0);
+        for buffer in batches {
+            give(Kind::Card, buffer, 0, u64::from(BATCHES * crate::indirect::batch::JOBS * crate::indirect::batch::SLOT));
+        }
+        if let Some((buffer, width)) = self.indirect_args.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            give(Kind::Card, buffer, 0, width);
+        }
+    }
+}
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -7456,9 +7489,13 @@ impl HostList {
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        // (Made resident and waited for: those rest for the next list,
+        // `resting`, in widths that nearby sizes share.)
+        let rests = card_steps::stage() > 1 && resting::on();
+        let width = if rests { resting::upload_width(size) } else { size };
+        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer_rested(width)? } else { host.upload_buffer(size)? };
         name(&buffer, || format!("list upload {size:#x}"));
-        self.deferred().hold_upload(buffer.clone(), size);
+        self.deferred().hold_upload(buffer.clone(), width, rests.then_some(data as usize));
         Some((buffer, data))
     }
 
@@ -7488,7 +7525,7 @@ impl HostList {
         if len > SCRATCH_CHUNK {
             let (buffer, data) = host.upload_buffer(len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
-            self.deferred().hold_upload(buffer.clone(), len);
+            self.deferred().hold_upload(buffer.clone(), len, None);
             return Some((buffer, 0, data));
         }
         // The chunk in use while `len` fits in what is left of it, else the
@@ -7525,7 +7562,7 @@ impl HostList {
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(256)?;
+                let (b, d) = host()?.shared_buffer_rested(256)?;
                 Some((b, d as usize))
             })
             .as_ref()?;
@@ -7569,7 +7606,8 @@ impl HostList {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(256)?;
+        // (The list zeroes it before every use: `zero_card_budget`.)
+        let buffer = host()?.uav_buffer_rested(256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -7650,7 +7688,9 @@ impl HostList {
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        let buffer = host()?.uav_buffer(alloc)?;
+        // (Clamps write what executions read: as from one recording to
+        // the next, a buffer a list is done with will do.)
+        let buffer = host()?.uav_buffer_rested(alloc)?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
@@ -7672,7 +7712,8 @@ impl HostList {
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
             let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = host()?.uav_buffer(size)?;
+            // (As `indirect_scratch`'s.)
+            let made = host()?.uav_buffer_rested(size)?;
             name(&made, || format!("indirect batches {size:#x}"));
             args.0.push(made);
         }
@@ -9420,6 +9461,7 @@ impl Meter {
             crate::shadow::exact_line(frames);
             crate::shadow::quick_line(frames);
             crate::draw::table_line(frames);
+            resting::line(frames);
             crate::descriptor::sync_line(frames);
             late_line(frames);
             crate::queue::behind_line(frames);
