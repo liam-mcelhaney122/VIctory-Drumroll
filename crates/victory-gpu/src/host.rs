@@ -6146,6 +6146,10 @@ impl Host {
                     if let Step::Refresh(shadow, address, len) = step
                         && shadow.asked_ahead()
                     {
+                        #[cfg(feature = "diagnostics")]
+                        if crate::copychanges::on() {
+                            crate::copychanges::asked(shadow, *address, *address + *len, this_submission);
+                        }
                         let span = spans
                             .entry(std::sync::Arc::as_ptr(shadow) as usize)
                             .or_insert((*address, *address + *len));

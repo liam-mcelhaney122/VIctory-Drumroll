@@ -86,6 +86,11 @@ pub(crate) struct Shadow {
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
+    /// For `crate::copychanges`, of the refresh under way: bytes taken again
+    /// because their pages were written, bytes of them that differed from
+    /// what the copy held, bytes taken for the first time.
+    #[cfg(feature = "diagnostics")]
+    noted: [AtomicU64; 3],
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
@@ -3670,6 +3675,49 @@ impl Shadow {
         self.id
     }
 
+    /// What the copy is, as `crate::copychanges` keeps it.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn kind_bits(&self) -> u8 {
+        use crate::copychanges::{CARD, IN_PLACE, SHADERS, WATCH_SHIFT, WINDOW};
+        let watch = match self.watched.load(Ordering::Relaxed) {
+            1 => 1,
+            NOT_WATCHED => 2,
+            GUARDED => 3,
+            _ => 0,
+        };
+        (if self.window { WINDOW } else { 0 })
+            | (if self.card.is_some() { CARD } else { 0 })
+            | (if self.written() { SHADERS } else { 0 })
+            | (if self.place.is_some() { IN_PLACE } else { 0 })
+            | watch << WATCH_SHIFT
+    }
+
+    /// For `crate::copychanges`: how many bytes of title memory `[from, to)`
+    /// (inside the buffer) differ from what the copy holds of them. Pages
+    /// that are not there count as zeros, as a refresh takes them.
+    #[cfg(feature = "diagnostics")]
+    fn count_differing(&self, from: usize, to: usize) -> u64 {
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let start = self.start as usize;
+        TITLE.with_borrow_mut(|title| {
+            let mut differing = 0u64;
+            let mut at = from;
+            while at < to {
+                let n = (PAGE - at % PAGE).min(to - at);
+                title.resize(n, 0);
+                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                // SAFETY: inside the mapping of the copy's CPU side (`from`
+                // and `to` are within the buffer); read only.
+                let held = unsafe { std::slice::from_raw_parts(self.data.add(at - start).cast_const(), n) };
+                differing += title.iter().zip(held).filter(|(a, b)| a != b).count() as u64;
+                at += n;
+            }
+            differing
+        })
+    }
+
     /// Whether it is no copy but title memory in place (`crate::inplace`).
     pub(crate) fn in_place(&self) -> bool {
         self.place.is_some()
@@ -3739,6 +3787,8 @@ impl Shadow {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
+            #[cfg(feature = "diagnostics")]
+            noted: Default::default(),
             card: None,
             window: false,
             changes_only: Default::default(),
@@ -4482,6 +4532,27 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        #[cfg(feature = "diagnostics")]
+        if crate::copychanges::on() && self.place.is_none() {
+            self.noted.iter().for_each(|n| n.store(0, Ordering::Relaxed));
+            let (began, asks) = (std::time::Instant::now(), crate::watch::asked_here());
+            let copied = self.update_now(address, len);
+            let now = crate::watch::asked_here();
+            let [written, differed, first] = [0, 1, 2].map(|i| self.noted[i].swap(0, Ordering::Relaxed));
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            crate::copychanges::refreshed(
+                self,
+                address.clamp(start, end),
+                address.saturating_add(len).clamp(start, end),
+                crate::copychanges::Found { written, differed, first, ns: began.elapsed().as_nanos() as u64, asks: (now.0 - asks.0, now.1 - asks.1) },
+            );
+            return copied;
+        }
+        self.update_now(address, len)
+    }
+
+    /// [`Shadow::update`], itself.
+    fn update_now(&self, address: usize, len: usize) -> usize {
         // In place: the card reads title memory itself.
         if self.place.is_some() {
             return 0;
@@ -4538,13 +4609,19 @@ impl Shadow {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        let began = crate::copychanges::on().then(std::time::Instant::now);
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        drop(copied);
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
             add(C::Checked, (to - from) as u64);
             add(C::Unchanged, (to - from) as u64);
+            if let Some(began) = began {
+                crate::copychanges::nothing_new(self, from, to, false, began.elapsed().as_nanos() as u64);
+            }
         }
         same
     }
@@ -4578,6 +4655,11 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
+        #[cfg(feature = "diagnostics")]
+        if crate::copychanges::on() {
+            self.noted[0].fetch_add((to - from) as u64, Ordering::Relaxed);
+            self.noted[1].fetch_add(self.count_differing(from, to), Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let taken = if self.card.is_some() && unwatched_compare() && !crate::host::upcheck::on() {
@@ -4776,6 +4858,12 @@ impl Shadow {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        #[cfg(feature = "diagnostics")]
+        if crate::copychanges::on() {
+            for &(a, b, known) in &runs {
+                self.noted[if known { 0 } else { 2 }].fetch_add((b - a) as u64, Ordering::Relaxed);
+            }
+        }
         let bytes = self.take_all(runs);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
@@ -4905,6 +4993,10 @@ impl Shadow {
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        #[cfg(feature = "diagnostics")]
+        if known && crate::copychanges::on() {
+            self.noted[1].fetch_add(self.count_differing(from, to), Ordering::Relaxed);
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {

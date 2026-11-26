@@ -285,6 +285,19 @@ thread_local! {
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// Kernel askings this thread made, and the KiB they walked.
+    static ASKED_HERE: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Kernel askings this thread has made so far, and the KiB they walked
+/// (`crate::copychanges` books a refresh's own askings to its copy).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn asked_here() -> (u64, u64) {
+    ASKED_HERE.get()
+}
+
 /// Whether an asking walks the pages without the kernel's reset, and resets
 /// only the pages it found written after (`VICTORY_ASK_NORESET=1`; off by
 /// default). What is answered is the same: a page found written is reset
@@ -396,6 +409,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             slow(started.elapsed().as_micros() as u64);
             tally(0, 1);
             tally(1, ((last - first) * (PAGE >> 10)) as u64);
+            let (n, kib) = ASKED_HERE.get();
+            ASKED_HERE.set((n + 1, kib + ((last - first) * (PAGE >> 10)) as u64));
         }
         let mut pages: Vec<(usize, u16)> = Vec::new();
         for &at in &found[..count] {
