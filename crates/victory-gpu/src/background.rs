@@ -411,10 +411,23 @@ mod tests {
             .spawn(move || {
                 // SAFETY: a plain query of the calling thread.
                 tell.send(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }).unwrap();
-                let t = Instant::now();
+                // Busy for 150 ms of its own processor time (not of the
+                // clock: other tests share the processors).
+                let own = || {
+                    use windows_sys::Win32::Foundation::FILETIME;
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+                    let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+                    let (mut a, mut b, mut k, mut u) = (z, z, z, z);
+                    // SAFETY: the calling thread; four out pointers.
+                    unsafe { GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut k, &mut u) };
+                    let ms = |t: FILETIME| ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) / 10_000;
+                    ms(k) + ms(u)
+                };
                 let mut x = 0u64;
-                while t.elapsed() < Duration::from_millis(300) {
-                    x = std::hint::black_box(x.wrapping_add(1));
+                while own() < 150 {
+                    for _ in 0..10_000 {
+                        x = std::hint::black_box(x.wrapping_add(1));
+                    }
                 }
             })
             .unwrap();
