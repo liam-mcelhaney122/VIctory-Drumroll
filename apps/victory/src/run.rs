@@ -181,6 +181,19 @@ pub fn run(
         println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
         victory_hle::port_descriptors::hooked(image.base(), size, patched);
     }
+    // The renderer port for writes (VICTORY_PORT_WRITES=1): the title's flag
+    // stores look first, and write only what changes.
+    #[cfg(windows)]
+    if execute && victory_hle::port_writes::wanted() {
+        use victory_loader::port_writes::{Hooked, SITES, apply};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // cell is a static.
+        let done = unsafe { apply(image.base(), size, victory_hle::port_writes::cell_address(), &SITES) };
+        let patched = done.iter().filter(|d| **d == Hooked::Done).count();
+        println!("renderer port for writes: {patched} of {} flag stores of the title patched", SITES.len());
+        victory_hle::port_writes::hooked(patched);
+    }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS

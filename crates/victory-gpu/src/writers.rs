@@ -226,8 +226,7 @@ fn arm() {
     }
 }
 
-/// Gives every armed page of `[first, last)` back, with its bit cleared
-/// first.
+/// Gives every armed page of `[first, last)` back, and clears its bit.
 fn disarm(first: usize, last: usize) {
     let mut page = first;
     while page < last {
@@ -239,7 +238,6 @@ fn disarm(first: usize, last: usize) {
         while end < last && ARMED.get(end) {
             end += 1;
         }
-        ARMED.clear(page, end);
         let mut old = 0;
         // SAFETY: pages this module made read-only; only their protection
         // changes. (What is not one region any more: page by page.)
@@ -251,6 +249,8 @@ fn disarm(first: usize, last: usize) {
                 }
             }
         }
+        // (After the pages are writable: see `fault`.)
+        ARMED.clear(page, end);
         page = end;
     }
 }
@@ -263,14 +263,18 @@ pub(crate) fn fault(at: usize, instruction: usize) -> bool {
     if !ARMED.get(page) {
         return false;
     }
-    // Whoever clears the bit gives the page back; another thread that
-    // faulted on it meanwhile finds it clear and writable, or faults again.
-    if !ARMED.take(page) {
-        return true;
-    }
+    // The page is given back first and its bit taken after: several threads
+    // fault on one page at once (the title fills a table from its job
+    // threads), and one that finds the bit gone must find the page writable.
+    // With the bit taken first, the second thread found neither and its
+    // fault was nobody's (run writes-changes-1 ended so).
     let mut old = 0;
     // SAFETY: a page this module made read-only.
     unsafe { VirtualProtect((page * KP) as *const _, KP, PAGE_READWRITE, &mut old) };
+    // Noted by the one that takes the bit.
+    if !ARMED.take(page) {
+        return true;
+    }
     let chain = chain_of(instruction);
     let copy = {
         let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -508,6 +512,41 @@ mod tests {
     fn write_at(at: usize, v: u8) {
         // SAFETY: committed memory of the test's.
         unsafe { std::ptr::write_volatile(at as *mut u8, v) }
+    }
+
+    /// Several threads write one armed page at the same moment: all of them
+    /// go on, and the page is noted once (run writes-changes-1 ended at the
+    /// second thread's fault).
+    #[test]
+    fn threads_that_write_one_armed_page_at_once_all_go_on() {
+        crate::watch::install();
+        // SAFETY: (all of the test) its own memory.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 4 * KP, MEM_RESERVE | MEM_COMMIT | 0x20_0000, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        let p = at / KP;
+        for round in 0..300usize {
+            ARMED.set(p + 1, p + 2);
+            let mut old = 0;
+            // SAFETY: as above.
+            assert_ne!(unsafe { VirtualProtect((at + KP) as *const _, KP, PAGE_READONLY, &mut old) }, 0);
+            let together = std::sync::Arc::new(std::sync::Barrier::new(6));
+            let threads: Vec<_> = (0..6usize)
+                .map(|t| {
+                    let together = together.clone();
+                    std::thread::spawn(move || {
+                        together.wait();
+                        write_at(at + KP + 64 * t + round, t as u8 + 1);
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            assert!(!ARMED.get(p + 1));
+            assert_eq!(query(at + KP).unwrap().Protect, PAGE_READWRITE);
+        }
+        // SAFETY: as above.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
     /// Armed pages fault at their first write, once each: the instruction is

@@ -66,6 +66,8 @@ mod port_cbv;
 #[cfg(windows)]
 pub mod port_descriptors;
 #[cfg(windows)]
+pub mod port_writes;
+#[cfg(windows)]
 mod port_journal;
 #[cfg(windows)]
 mod land;

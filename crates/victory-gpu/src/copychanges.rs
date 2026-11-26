@@ -75,8 +75,11 @@ pub(crate) struct Rec {
     pub(crate) written: u64,
     pub(crate) differed: u64,
     pub(crate) first: u64,
-    /// Nanoseconds in its refreshes.
+    /// Nanoseconds in its refreshes; and nanoseconds (summed over the
+    /// threads of a long refresh, so it can be more) that this record spent
+    /// comparing what was taken with what the copy held.
     pub(crate) ns: u64,
+    pub(crate) comparing: u64,
     /// Kernel askings its refreshes made, and the KiB they walked.
     pub(crate) own_asks: u64,
     pub(crate) own_kib: u64,
@@ -173,6 +176,8 @@ pub(crate) struct Found {
     /// Bytes taken for the first time.
     pub(crate) first: u64,
     pub(crate) ns: u64,
+    /// Nanoseconds the record spent finding `differed` (all threads).
+    pub(crate) comparing: u64,
     /// Kernel askings the refresh made, and the KiB they walked.
     pub(crate) asks: (u64, u64),
 }
@@ -182,6 +187,7 @@ pub(crate) fn refreshed(copy: &crate::shadow::Shadow, from: usize, to: usize, fo
     with(copy, |rec, frame| {
         visit(rec, frame, from, to);
         rec.ns += found.ns;
+        rec.comparing += found.comparing;
         rec.written += found.written;
         rec.differed += found.differed;
         rec.first += found.first;
@@ -252,6 +258,7 @@ pub(crate) struct Sum {
     pub(crate) written: u64,
     pub(crate) differed: u64,
     pub(crate) ns: u64,
+    pub(crate) comparing: u64,
     pub(crate) ahead_asks: u64,
     pub(crate) ahead_bytes: u64,
     pub(crate) own_asks: u64,
@@ -269,6 +276,7 @@ impl Sum {
         self.written += r.written;
         self.differed += r.differed;
         self.ns += r.ns;
+        self.comparing += r.comparing;
         self.ahead_asks += r.ahead_asks;
         self.ahead_bytes += r.ahead_bytes;
         self.own_asks += r.own_asks;
@@ -387,7 +395,7 @@ fn kind_name(kind: u8) -> String {
 fn class_line(sum: &Sum, frames: f64) -> String {
     format!(
         "{} copies of {:.1} MB ({:.1} MB of them refreshed), {:.0} refreshes a frame ({:.0} known to copy nothing, {:.0} answered by a seal) in \
-         {:.2} ms, {:.1} KB written and {:.1} KB differing a frame; askings: {:.0} ranges of {:.1} MB in submissions' askings, {:.1} kernel \
+         {:.2} ms ({:.2} ms the record's own comparing, in or beside it), {:.1} KB written and {:.1} KB differing a frame; askings: {:.0} ranges of {:.1} MB in submissions' askings, {:.1} kernel \
          askings over {:.1} MB of their own, a frame",
         sum.copies,
         mb(sum.bytes),
@@ -396,6 +404,7 @@ fn class_line(sum: &Sum, frames: f64) -> String {
         sum.known as f64 / frames,
         sum.sealed as f64 / frames,
         sum.ns as f64 / 1e6 / frames,
+        sum.comparing as f64 / 1e6 / frames,
         sum.written as f64 / 1024.0 / frames,
         sum.differed as f64 / 1024.0 / frames,
         sum.ahead_asks as f64 / frames,
@@ -409,7 +418,7 @@ fn class_line(sum: &Sum, frames: f64) -> String {
 fn copy_line(r: &Rec, frames: f64) -> String {
     format!(
         "{:#x}+{:#x} ({}; refreshed {:#x}+{:#x}): in {} frames, {:.1} refreshes a frame, written in {} frames, differing in {}, {:.1} KB \
-         written and {:.1} KB differing a frame, {:.3} ms a frame",
+         written and {:.1} KB differing a frame, {:.3} ms a frame ({:.3} the record's comparing)",
         r.start,
         r.len,
         kind_name(r.kind),
@@ -422,6 +431,7 @@ fn copy_line(r: &Rec, frames: f64) -> String {
         r.written as f64 / 1024.0 / frames,
         r.differed as f64 / 1024.0 / frames,
         r.ns as f64 / 1e6 / frames,
+        r.comparing as f64 / 1e6 / frames,
     )
 }
 
@@ -545,12 +555,12 @@ fn say(recs: &[Rec], frames: u64, at: u64) {
 fn write(file: &str, recs: &[Rec]) {
     use std::fmt::Write;
     let mut out = String::from(
-        "start\tlen\tkind\twhat\trefreshed_from\trefreshed_len\tframes\trefreshes\tknown\tsealed\twritten_frames\tdiffered_frames\twritten\tdiffered\tfirst\tns\tahead_asks\tahead_bytes\town_asks\town_kib\n",
+        "start\tlen\tkind\twhat\trefreshed_from\trefreshed_len\tframes\trefreshes\tknown\tsealed\twritten_frames\tdiffered_frames\twritten\tdiffered\tfirst\tns\tcomparing_ns\tahead_asks\tahead_bytes\town_asks\town_kib\n",
     );
     for r in recs.iter().filter(|r| r.refreshes != 0) {
         let _ = writeln!(
             out,
-            "{:#x}\t{:#x}\t{}\t{}\t{:#x}\t{:#x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{:#x}\t{:#x}\t{}\t{}\t{:#x}\t{:#x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.start,
             r.len,
             r.kind,
@@ -567,6 +577,7 @@ fn write(file: &str, recs: &[Rec]) {
             r.differed,
             r.first,
             r.ns,
+            r.comparing,
             r.ahead_asks,
             r.ahead_bytes,
             r.own_asks,

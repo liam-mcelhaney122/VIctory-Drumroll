@@ -10240,6 +10240,7 @@ impl Meter {
                     );
                     traffic::line(copy_stats_frames);
                     crate::seal::line(copy_stats_frames);
+                    crate::port_writes::line();
                     crate::cardonly::log(copy_stats_frames);
                     crate::copystat::log(copy_stats_frames);
                     for (why, n) in drops.iter().take(40) {

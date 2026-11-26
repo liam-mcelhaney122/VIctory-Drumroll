@@ -37,7 +37,7 @@
 //!
 //! What is sealed: copies of memory under the write watch only (the title's
 //! own reservations: private, committed, read-write pages, which is checked),
-//! that shaders were never declared to write, of at most
+//! with no shader writes waiting to be landed, of at most
 //! `VICTORY_SEAL_MOST_MB` (64) refreshed megabytes; at most
 //! `VICTORY_SEAL_PER_FRAME` (128) new seals a frame. View memory has its
 //! guards and is left to them. `VICTORY_SEAL_WINDOWS=0` leaves windows
@@ -48,8 +48,10 @@
 //! `writing`, ahead of the write, and the fault if that was not told), a file
 //! read of the title's into it (`kernel_writing`: the kernel does not fault
 //! into our handler, its write would fail), the memory being freed, allocated
-//! or mapped anew, shaders being declared to write the copy, a refresh of
-//! more of the copy than is sealed, and the copy going.
+//! or mapped anew, a refresh of more of the copy than is sealed, and the copy
+//! going. Shaders declared to write a sealed copy change nothing by that:
+//! what they wrote is landed in its memory by a write of ours, which takes
+//! the seal off if anything was.
 //!
 //! What a wrong seal does. A seal on memory that is written after all costs
 //! one fault and one change of protection for each time it is broken, and
@@ -103,7 +105,11 @@ fn settings() -> Settings {
             per_frame: number("VICTORY_SEAL_PER_FRAME", 128) as u32,
             windows: std::env::var_os("VICTORY_SEAL_WINDOWS").is_none_or(|v| v != "0"),
         };
-        if s.on {
+        #[cfg(feature = "diagnostics")]
+        let changing = crate::ab::bit("VICTORY_SEAL_COLD").is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let changing = false;
+        if s.on || changing {
             tracing::warn!(
                 after = s.after,
                 most_mb = s.most >> 20,
@@ -133,9 +139,19 @@ fn frame_now() -> u64 {
     crate::frame::current()
 }
 
-/// Whether cold copies are sealed.
+/// Whether cold copies are sealed. A run may change it while the title runs
+/// (`VICTORY_AB`, diagnostics): off, no copy is sealed and no refresh is
+/// answered by a seal; the seals there are stay, and are taken off by a
+/// write like any (their copies hold what title memory holds either way).
 #[inline]
 pub(crate) fn on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: OnceLock<Option<u32>> = OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_SEAL_COLD")) {
+            return crate::ab::on(bit);
+        }
+    }
     settings().on
 }
 
@@ -400,14 +416,12 @@ pub(crate) enum Why {
     Memory = 2,
     /// The copy went.
     Gone = 3,
-    /// Shaders were declared to write the copy.
-    Shaders = 4,
     /// More of the copy was refreshed than was sealed.
-    Outside = 5,
+    Outside = 4,
     /// Its pages were not read-only any more ([`frame`]).
-    Audit = 6,
+    Audit = 5,
     /// The memory turned out not to be under the write watch.
-    Unwatched = 7,
+    Unwatched = 6,
 }
 
 /// Why a copy was not sealed when it was due.
@@ -434,7 +448,7 @@ static NOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// when their seal was made (`VICTORY_SEAL_VERIFY`).
 static MADE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// Since the last line: seals taken off, by [`Why`].
-static OPENED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static OPENED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// Since the last line: copies not sealed when due, by [`Refused`].
 static REFUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
@@ -566,10 +580,15 @@ fn open(seals: &mut Seals, keys: &[(usize, u64)], why: Why) -> usize {
         NOW[0].fetch_sub(1, Relaxed);
         NOW[1].fetch_sub(((entry.last - entry.first) * KP) as u64, Relaxed);
     }
+    // The write access first, the bits after: a thread that faulted on one
+    // of these pages meanwhile finds its bit and waits for the lock (then the
+    // page is writable), or finds none and the page writable. With the bit
+    // gone first it found neither a seal nor a writable page, and its fault
+    // was nobody's (run writes-changes-1, in `crate::writers`' twin of this).
     for entry in &gone {
         for (a, b) in seals.free(entry.first, entry.last) {
-            PAGES.clear(a, b);
             unprotect(a, b);
+            PAGES.clear(a, b);
         }
     }
     OPENED[why as usize].fetch_add(gone.len() as u64, Relaxed);
@@ -590,8 +609,8 @@ pub(crate) fn fault(at: usize, instruction: usize) -> bool {
         // Another thread's write took the seal off since this one faulted.
         if PAGES.get(page) {
             // (A bit with no note: never, but then the page is given back.)
-            PAGES.clear(page, page + 1);
             unprotect(page, page + 1);
+            PAGES.clear(page, page + 1);
         }
         return true;
     }
@@ -674,7 +693,7 @@ impl Seal {
     #[inline]
     pub(crate) fn holds(&self, from: usize, to: usize) -> bool {
         match self.flag.get() {
-            Some(flag) => flag.state.load(Acquire) == SEALED && flag.lo.load(Relaxed) <= from && to <= flag.hi.load(Relaxed),
+            Some(flag) => flag.state.load(Acquire) == SEALED && flag.lo.load(Relaxed) <= from && to <= flag.hi.load(Relaxed) && on(),
             None => false,
         }
     }
@@ -709,7 +728,7 @@ impl Seal {
     /// enough.
     pub(crate) fn refreshed(&self, copy: &crate::shadow::Shadow, from: usize, to: usize, copied: usize) {
         let s = settings();
-        if !s.on || from >= to {
+        if !on() || from >= to {
             return;
         }
         let frame = frame_now();
@@ -948,7 +967,7 @@ pub(crate) fn name_of(at: usize) -> String {
 /// The line of the frame lines (diagnostics): per frame over `frames`.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn line(frames: f64) {
-    if !on() {
+    if !settings().on && crate::ab::bit("VICTORY_SEAL_COLD").is_none() {
         return;
     }
     let made: Vec<u64> = MADE.iter().map(|n| n.swap(0, Relaxed)).collect();
@@ -965,12 +984,13 @@ pub(crate) fn line(frames: f64) {
     let said: Vec<String> = by.iter().take(12).map(|(at, (n, wrote))| format!("{} {:.2}x (one wrote {wrote:#x})", name_of(*at), *n as f64 / frames)).collect();
     let (copies, megabytes) = now();
     tracing::info!(
-        "sealed copies (VICTORY_SEAL_COLD): {copies} copies of {megabytes:.1} MB are sealed; per frame: {:.0} refreshes answered by a seal ({:.0} \
+        "sealed copies (VICTORY_SEAL_COLD, {} now): {copies} copies of {megabytes:.1} MB are sealed; per frame: {:.0} refreshes answered by a seal ({:.0} \
          more of memory in place left out), {:.1} copies sealed ({:.2} MB, {:.2} ms), {:.2} seals broken by a write of the title's, {:.2} by a write of ours or the kernel's for the \
-         title, {:.2} by a change of the memory, {:.2} gone with their copy, {:.2} for shaders' writes, {:.2} for a longer refresh, {:.2} \
+         title, {:.2} by a change of the memory, {:.2} gone with their copy, {:.2} for a longer refresh, {:.2} \
          found not read-only, {:.2} not watched; not sealed when due: {:.2} too big, {:.2} not the kind, {:.2} memory not sealable, {:.2} \
          written meanwhile; looked at byte for byte {} refreshes, {} of them differed, {} copies were stale when sealed \
          (VICTORY_SEAL_VERIFY); instructions that broke a seal: {}",
+        if on() { "on" } else { "off" },
         made[2] as f64 / frames,
         made[6] as f64 / frames,
         made[0] as f64 / frames,
@@ -983,7 +1003,6 @@ pub(crate) fn line(frames: f64) {
         opened[4],
         opened[5],
         opened[6],
-        opened[7],
         refused[0],
         refused[1],
         refused[2],
@@ -1125,6 +1144,38 @@ mod tests {
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
+    /// Several threads write one sealed page at the same moment (the title
+    /// fills its tables from its job threads): each of them goes on, whoever
+    /// took the seal off. (With the page's bit cleared ahead of its write
+    /// access, the second thread's fault was nobody's.)
+    #[test]
+    fn threads_that_write_one_sealed_page_at_once_all_go_on() {
+        crate::watch::install();
+        let at = memory(4);
+        let p = at / KP;
+        for round in 0..300u64 {
+            let flag = seal(p, p + 2, 3000 + round);
+            let together = Arc::new(std::sync::Barrier::new(6));
+            let threads: Vec<_> = (0..6usize)
+                .map(|t| {
+                    let together = together.clone();
+                    std::thread::spawn(move || {
+                        together.wait();
+                        write_at(at + 64 * t + round as usize, t as u8 + 1);
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            assert_eq!(flag.state.load(Relaxed), OPEN);
+            assert_eq!(protection(at), PAGE_READWRITE);
+            assert!(!PAGES.any(p, p + 2));
+        }
+        // SAFETY: the test's own memory.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
     /// Memory that is not read-write, not committed, or guarded is not
     /// sealed, and nothing of it is changed.
     #[test]
@@ -1243,10 +1294,21 @@ mod tests {
         }
         assert!(copy.sealed(title, LEN));
         assert_eq!(protection(title + 5 * KP), PAGE_READONLY);
-        // Shaders are declared to write it: never sealed again.
+        // Shaders are declared to write it: the seal stays, title memory is
+        // as it was. What they wrote being landed takes it off, and while a
+        // range of the copy waits for that it is not sealed again.
         copy.writing(from, 64);
+        assert!(copy.sealed(title, LEN));
+        crate::watch::landing(from, 64);
         assert!(!copy.sealed(title, LEN));
         assert_eq!(protection(title + 5 * KP), PAGE_READWRITE);
+        for _ in 0..40 {
+            if !copy.nothing_new(title, LEN) {
+                copy.update(title, LEN);
+            }
+            TEST_FRAME.set(TEST_FRAME.get() + 1);
+        }
+        assert!(!copy.sealed(title, LEN), "not while shader writes wait to be landed");
         TEST.set(None);
     }
 
