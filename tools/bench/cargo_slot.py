@@ -10,11 +10,17 @@ allocations, so every heavy cargo command goes through here: it waits for a free
 file in the temp folder), then runs `cargo <args>` in the current directory with the same exit
 code. A benchmark run takes every slot (`--all`, used by the orchestrator) so nothing compiles
 while frame times are measured.
+
+Two `--all` commands must not each hold one slot and wait for the other (that never ends, and every
+build queues behind them): only one of them at a time takes slots (a gate, `all.lock`), and one that
+gets no further slot for a while lets go of what it holds and starts again, which also ends a wait
+against a copy of this script from before the gate.
 """
 from __future__ import annotations
 
 import msvcrt
 import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -23,11 +29,14 @@ from pathlib import Path
 
 SLOTS = 2
 FOLDER = Path(tempfile.gettempdir()) / "victory-cargo-slots"
+# Seconds an `--all` command keeps some of the slots without getting another, before it lets go.
+PATIENCE = 180.0
 
 
-def try_lock(index: int):
+def try_lock(index):
+    """The lock of slot `index`, or of the gate (`index` "all"), if nobody holds it."""
     FOLDER.mkdir(parents=True, exist_ok=True)
-    handle = open(FOLDER / f"slot-{index}.lock", "a+b")
+    handle = open(FOLDER / ("all.lock" if index == "all" else f"slot-{index}.lock"), "a+b")
     try:
         handle.seek(0)
         msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
@@ -57,12 +66,50 @@ def take(count: int):
     return held
 
 
+def take_all(patience: float = PATIENCE, pause=lambda: time.sleep(random.uniform(3.0, 9.0)), tick: float = 2.0):
+    """Every slot, and the gate: no other `--all` command takes slots meanwhile."""
+    waited = False
+    gate = try_lock("all")
+    while gate is None:
+        if not waited:
+            print("[cargo_slot] waiting for another benchmark run to end...", file=sys.stderr, flush=True)
+            waited = True
+        time.sleep(tick)
+        gate = try_lock("all")
+    held = []
+    last = time.monotonic()
+    while len(held) < SLOTS:
+        for index in range(SLOTS):
+            if any(h.name.endswith(f"slot-{index}.lock") for h in held):
+                continue
+            handle = try_lock(index)
+            if handle:
+                held.append(handle)
+                last = time.monotonic()
+        if len(held) == SLOTS:
+            break
+        if not waited:
+            print(f"[cargo_slot] waiting for {SLOTS - len(held)} build slot(s)...", file=sys.stderr, flush=True)
+            waited = True
+        if held and time.monotonic() - last > patience:
+            # Whoever holds the rest may be waiting for these (a copy of this script without the gate).
+            print("[cargo_slot] no further slot in a while: letting go and starting again", file=sys.stderr, flush=True)
+            for handle in held:
+                handle.close()
+            held = []
+            pause()
+            last = time.monotonic()
+            continue
+        time.sleep(tick)
+    return [gate, *held]
+
+
 def main() -> int:
     args = sys.argv[1:]
     if args and args[0] == "--all":
         # Hold every slot while another command runs: `cargo_slot.py --all -- <command...>`.
         command = args[2:] if len(args) > 1 and args[1] == "--" else args[1:]
-        held = take(SLOTS)
+        held = take_all()
         try:
             return subprocess.call(command)
         finally:
