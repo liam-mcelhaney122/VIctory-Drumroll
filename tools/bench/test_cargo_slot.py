@@ -84,6 +84,63 @@ class TakeAll(unittest.TestCase):
         for handle in got[0]:
             handle.close()
 
+    def test_a_build_that_asked_first_goes_before_a_benchmark_run(self):
+        # Both slots are busy; a build asks, then a benchmark run.
+        busy = [cargo_slot.try_lock(0), cargo_slot.try_lock(1)]
+        builds, runs = [], []
+        build = threading.Thread(target=lambda: builds.append(cargo_slot.take(1, tick=0.01)))
+        build.start()
+        time.sleep(0.2)
+        run = threading.Thread(target=lambda: runs.append(cargo_slot.take_all(tick=0.01)))
+        run.start()
+        time.sleep(0.2)
+        # The run waits for its turn and has not taken the gate: the build is not held up by it.
+        self.assertTrue(self.free("all"), "a benchmark run that asked later took the gate")
+        busy[0].close()
+        build.join(5)
+        self.assertEqual(len(builds), 1, "the build that asked first did not get the free slot")
+        self.assertEqual(runs, [])
+        # The build ends, the other slot too: now the run has everything.
+        for handle in (*builds[0], busy[1]):
+            handle.close()
+        run.join(5)
+        self.assertEqual(len(runs), 1)
+        for handle in runs[0]:
+            handle.close()
+
+    def test_a_build_that_asked_later_waits_for_a_benchmark_run(self):
+        # A build holds slot 0; a benchmark run asks (it takes the gate and slot 1), then a build.
+        first = cargo_slot.try_lock(0)
+        runs, builds = [], []
+        run = threading.Thread(target=lambda: runs.append(cargo_slot.take_all(tick=0.01)))
+        run.start()
+        time.sleep(0.2)
+        build = threading.Thread(target=lambda: builds.append(cargo_slot.take(1, tick=0.01)))
+        build.start()
+        time.sleep(0.2)
+        first.close()
+        run.join(5)
+        self.assertEqual(len(runs), 1, "the benchmark run did not get the slot a build let go")
+        self.assertEqual(builds, [], "a build that asked later went ahead of the benchmark run")
+        for handle in runs[0]:
+            handle.close()
+        build.join(5)
+        self.assertEqual(len(builds), 1)
+        for handle in builds[0]:
+            handle.close()
+
+    def test_a_ticket_whose_owner_is_gone_holds_nobody_up(self):
+        # A benchmark run asked and was killed while it waited: its ticket is left, unlocked.
+        gone = cargo_slot.Ticket("all")
+        gone.handle.close()
+        gone.handle = None
+        self.assertTrue(gone.path.exists())
+        held = cargo_slot.take(1, tick=0.01)
+        self.assertEqual(len(held), 1)
+        self.assertFalse(gone.path.exists(), "the ticket nobody holds was left in the line")
+        for handle in held:
+            handle.close()
+
 
 if __name__ == "__main__":
     unittest.main()
