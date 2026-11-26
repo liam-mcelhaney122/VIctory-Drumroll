@@ -5124,9 +5124,17 @@ mod land_tests {
     }
 }
 
-struct Entry {
+struct Entry<T = Shadow> {
     end: u64,
-    shadow: Option<Arc<Shadow>>,
+    shadow: Option<Arc<T>>,
+}
+
+/// Of `map`, the innermost title buffer that holds `[address, end)`: the
+/// first of the 64 that start at or below `address` (from the nearest) that
+/// reaches `end`. It looks at entries that start in `[its start, address]`
+/// and no others ([`crate::stamps`]).
+fn innermost<T>(map: &BTreeMap<(u64, usize), Entry<T>>, address: u64, end: u64) -> Option<(&(u64, usize), &Entry<T>)> {
+    map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end)
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -5145,19 +5153,45 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
-/// Answers a thread remembers.
-const FOUND_MOST: usize = 1024;
+/// Where [`BUFFERS`] changed, and when ([`crate::stamps`]): stamped under
+/// its write lock before each change, by the changed entry's start.
+static BUFFER_STAMPS: crate::stamps::Stamps = crate::stamps::Stamps::new();
 
-/// An ask (address, bytes), the count of changes it was answered at, and the
-/// answer.
-type Found = (u64, u64, u64, std::sync::Weak<Shadow>);
+/// The entry of [`BUFFERS`] at `start` is about to change (under its write
+/// lock).
+fn buffer_changed(start: u64) {
+    BUFFER_STAMPS.changed(start);
+}
 
 thread_local! {
     /// The last answers of [`lookup`] out of [`BUFFERS`], by a hash of the
     /// ask: the same buffers are asked about draw after draw, from five
     /// threads, each time through the map's lock and a dozen of its nodes
     /// (7 % of the recording threads' time, profile waits-1).
-    static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
+    static FOUND: std::cell::RefCell<Vec<crate::stamps::Found<Shadow>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Of [`lookup`]'s asks on this thread not yet added to
+    /// [`QUICK_STATS`]: asks, and those [`FOUND`] answered.
+    static QUICK_COUNT: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Since the last frame line: [`lookup`]'s asks while [`FOUND`] is kept, and
+/// those it answered (counted by each thread, added here every 1,024: one
+/// line shared by the recording threads at every ask would cost more than
+/// the answer).
+static QUICK_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn quick_count(answered: bool) {
+    QUICK_COUNT.with(|c| {
+        let (asked, hits) = c.get();
+        let (asked, hits) = (asked + 1, hits + u64::from(answered));
+        if asked < 1024 {
+            c.set((asked, hits));
+            return;
+        }
+        QUICK_STATS[0].fetch_add(asked, Ordering::Relaxed);
+        QUICK_STATS[1].fetch_add(hits, Ordering::Relaxed);
+        c.set((0, 0));
+    });
 }
 
 /// Whether [`FOUND`] is kept (`VICTORY_QUICK_FIND=0`: not).
@@ -5165,34 +5199,57 @@ fn quick_find() -> bool {
     crate::toggled!("VICTORY_QUICK_FIND")
 }
 
-fn found_at(address: u64, len: u64) -> usize {
-    let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> 54) as usize % FOUND_MOST
+/// Whether an answer of [`FOUND`] holds until an entry its walk looked at
+/// changes ([`crate::stamps`]), not until any entry of the map does: every
+/// buffer the title made or released anywhere made every thread forget
+/// every answer. On by default; `VICTORY_QUICK_FIND_RANGES=0`: as before.
+/// The answers are the walk's either way (test `stamps_give_the_walks_answers`).
+fn quick_ranges() -> bool {
+    crate::toggled!("VICTORY_QUICK_FIND_RANGES")
 }
 
-/// What this thread remembers of an ask, if nothing changed since.
+/// The stamp an answer found now is remembered with (under [`BUFFERS`]'s
+/// lock).
+fn found_now() -> u64 {
+    if quick_ranges() { BUFFER_STAMPS.now() } else { BUFFERS_CHANGED.load(Ordering::SeqCst) }
+}
+
+/// What this thread remembers of an ask, if nothing its answer depends on
+/// changed since. Whoever takes the map to let a copy go that nobody holds
+/// finds it held now, or had stamped before: then it is not handed out.
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
-    let shadow = FOUND.with(|f| {
-        let f = f.borrow();
-        let (a, n, at, shadow) = f.get(found_at(address, len))?;
-        ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
-    })?;
-    // Whoever takes the map to let a copy go that nobody holds finds it held
-    // now, or had counted before: then it is not handed out.
-    std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    let ranges = quick_ranges();
+    FOUND.with(|f| {
+        crate::stamps::recall(&f.borrow(), address, len, |start, at| {
+            if ranges {
+                BUFFER_STAMPS.quiet(start, address, at)
+            } else {
+                BUFFERS_CHANGED.load(Ordering::SeqCst) == at
+            }
+        })
+    })
 }
 
-/// Remembers an answer given while `changed` was the count.
-fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
-    FOUND.with(|f| {
-        let mut f = f.borrow_mut();
-        if f.is_empty() {
-            f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
-        }
-        f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
-    });
+/// Remembers an answer found at `at` ([`found_now`]) in the entry that
+/// starts at `start`.
+fn remember(address: u64, len: u64, at: u64, start: u64, shadow: &Arc<Shadow>) {
+    FOUND.with(|f| crate::stamps::note(&mut f.borrow_mut(), address, len, at, start, shadow));
+}
+
+/// With the frame line: [`lookup`]'s asks per frame over `frames`, and how
+/// many of them the thread's own memory of them answered. Nothing while
+/// there are none.
+pub(crate) fn quick_line(frames: f64) {
+    let [asked, answered] = [0, 1].map(|i| QUICK_STATS[i].swap(0, Ordering::Relaxed));
+    if asked == 0 {
+        return;
+    }
+    tracing::info!(
+        "buffer copies looked up per frame (VICTORY_QUICK_FIND_RANGES={}): {:.0} asked, {:.1} % answered by the thread's memory of them",
+        u8::from(quick_ranges()),
+        asked as f64 / frames,
+        100.0 * answered as f64 / asked as f64
+    );
 }
 
 fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
@@ -5201,7 +5258,9 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
+    let mut map = buffers();
+    buffer_changed(start);
+    map.insert(
         (start, resource),
         Entry {
             end: start + len,
@@ -5212,7 +5271,9 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let mut map = buffers();
+    buffer_changed(start);
+    map.remove(&(start, resource));
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -5246,8 +5307,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     {
         // As `lookup` finds a buffer: among the 256 that start below.
         let mut map = buffers();
-        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
+        for (key, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+                buffer_changed(key.0);
                 gone.extend(entry.shadow.take());
             }
         }
@@ -5309,18 +5371,22 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
-    if quick && let Some(shadow) = found(address, len) {
-        return Some(shadow);
+    if quick {
+        let answer = found(address, len);
+        quick_count(answer.is_some());
+        if answer.is_some() {
+            return answer;
+        }
     }
     let end = address.checked_add(len.max(1))?;
     {
         let map = buffers_read();
-        match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+        match innermost(&map, address, end) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
+            Some((key, Entry { shadow: Some(shadow), .. })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    remember(address, len, found_now(), key.0, shadow);
                 }
                 return Some(shadow.clone());
             }
@@ -5344,6 +5410,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
+        buffer_changed(key.0);
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
@@ -6053,4 +6120,231 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod quick_tests {
+    use super::*;
+    use crate::stamps::{Rng, Stamps, note, recall};
+
+    /// A map like [`BUFFERS`] of `n` buffers in 1 GiB: most of 4-256 KiB,
+    /// some of 1 and 16 MiB that others lie in.
+    fn buffers_like(rng: &mut Rng, n: usize) -> BTreeMap<(u64, usize), Entry<u32>> {
+        let base = 0x8_0000_0000u64;
+        let mut map = BTreeMap::new();
+        for i in 0..n {
+            let start = base + (rng.next() % (1 << 30)) & !0xff;
+            let len = match rng.next() % 16 {
+                0 => 16 << 20,
+                1..=3 => 1 << 20,
+                _ => 4096 << (rng.next() % 7),
+            };
+            map.insert((start, i), Entry { end: start + len, shadow: Some(Arc::new(i as u32)) });
+        }
+        map
+    }
+
+    /// An ask inside a buffer of `map`: the whole buffer (as `buffer_copy`
+    /// asks), or a part of it.
+    fn ask_in(rng: &mut Rng, map: &BTreeMap<(u64, usize), Entry<u32>>, keys: &[(u64, usize)]) -> (u64, u64) {
+        let key = keys[rng.next() as usize % keys.len()];
+        let end = map.get(&key).map_or(key.0 + 256, |e| e.end);
+        if rng.next() % 2 == 0 {
+            (key.0, end - key.0)
+        } else {
+            let at = key.0 + (rng.next() % (end - key.0)) & !15;
+            (at, (end - at).min(256))
+        }
+    }
+
+    /// The answer the walk gives, as `lookup` hands it out, with where its
+    /// entry starts.
+    fn walked(map: &BTreeMap<(u64, usize), Entry<u32>>, address: u64, len: u64) -> Option<(u64, Arc<u32>)> {
+        let (key, entry) = innermost(map, address, address + len.max(1))?;
+        Some((key.0, entry.shadow.clone()?))
+    }
+
+    #[test]
+    fn stamps_give_the_walks_answers() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut map = buffers_like(&mut rng, 4000);
+        let stamps = Box::new(Stamps::new());
+        let mut count = 1u64;
+        // Answers remembered by one count of all changes (as before), and by stamps.
+        let (mut by_count, mut by_stamps) = (Vec::new(), Vec::new());
+        let (mut hits_count, mut hits_stamps, mut asks) = (0u64, 0u64, 0u64);
+        // Copies lists still hold after the map let them go.
+        let mut held: Vec<Arc<u32>> = Vec::new();
+        let mut next = map.len();
+        let mut keys: Vec<(u64, usize)> = map.keys().copied().collect();
+        for round in 0..400_000u32 {
+            let roll = rng.next() % 1000;
+            if roll < 15 {
+                // A buffer made: often inside one that is there.
+                let start = if rng.next() % 2 == 0 {
+                    let key = keys[rng.next() as usize % keys.len()];
+                    key.0 + (rng.next() % 4096) & !0xff
+                } else {
+                    0x8_0000_0000 + (rng.next() % (1 << 30)) & !0xff
+                };
+                count += 1;
+                stamps.changed(start);
+                map.insert((start, next), Entry { end: start + (4096 << (rng.next() % 6)), shadow: None });
+                keys.push((start, next));
+                next += 1;
+            } else if roll < 30 && keys.len() > 100 {
+                // One released, its copy held by a list for a while.
+                let key = keys.swap_remove(rng.next() as usize % keys.len());
+                count += 1;
+                stamps.changed(key.0);
+                if let Some(entry) = map.remove(&key) {
+                    held.extend(entry.shadow);
+                }
+            } else if roll < 40 {
+                // A copy made for one that had none, or let go (in place).
+                let key = keys[rng.next() as usize % keys.len()];
+                let entry = map.get_mut(&key).expect("a key of the map");
+                count += 1;
+                stamps.changed(key.0);
+                if entry.shadow.is_none() {
+                    entry.shadow = Some(Arc::new(key.1 as u32));
+                } else {
+                    held.extend(entry.shadow.take());
+                }
+            } else {
+                let (address, len) = ask_in(&mut rng, &map, &keys);
+                asks += 1;
+                let truth = walked(&map, address, len).map(|(_, s)| s);
+                let same = |a: &Arc<u32>| truth.as_ref().is_some_and(|b| Arc::ptr_eq(a, b));
+                if let Some(old) = recall(&by_count, address, len, |_, at| at == count) {
+                    hits_count += 1;
+                    assert!(same(&old), "round {round}: by count");
+                } else if let Some((start, s)) = walked(&map, address, len) {
+                    note(&mut by_count, address, len, count, start, &s);
+                }
+                if let Some(new) = recall(&by_stamps, address, len, |start, at| stamps.quiet(start, address, at)) {
+                    hits_stamps += 1;
+                    assert!(same(&new), "round {round}: {address:#x}+{len} by stamps");
+                } else if let Some((start, s)) = walked(&map, address, len) {
+                    note(&mut by_stamps, address, len, stamps.now(), start, &s);
+                }
+            }
+            if held.len() > 64 {
+                held.drain(..32);
+            }
+        }
+        eprintln!(
+            "{asks} asks: remembered answers given {:.1} % by one count, {:.1} % by stamps",
+            100.0 * hits_count as f64 / asks as f64,
+            100.0 * hits_stamps as f64 / asks as f64
+        );
+        assert!(hits_stamps > hits_count);
+    }
+
+    /// Asks a second on `threads` threads under a map like [`BUFFERS`] while
+    /// one thread makes or releases a buffer `changes` times a second, each
+    /// thread's answers remembered by one count (`by_stamps` false) or by
+    /// stamps; and the share of asks answered so. Each thread asks over
+    /// 1,500 buffers.
+    fn asks_a_second(threads: usize, changes: u64, by_stamps: bool) -> (f64, f64) {
+        use std::sync::atomic::AtomicBool;
+        let mut rng = Rng(42);
+        let map = buffers_like(&mut rng, 20_000);
+        let keys: Vec<(u64, usize)> = map.keys().copied().collect();
+        let map = RwLock::new(map);
+        let stamps = Box::new(Stamps::new());
+        let count = AtomicU64::new(1);
+        let stop = AtomicBool::new(false);
+        let took = std::time::Duration::from_millis(1500);
+        let (asked, answered) = std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut rng = Rng(7);
+                let began = std::time::Instant::now();
+                let mut made = 0u64;
+                let mut mine: Vec<(u64, usize)> = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    if changes == 0 || made * 1_000_000 > began.elapsed().as_micros() as u64 * changes {
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                        continue;
+                    }
+                    let mut map = map.write().unwrap();
+                    count.fetch_add(1, Ordering::SeqCst);
+                    if mine.len() > 50 {
+                        let key = mine.swap_remove(0);
+                        stamps.changed(key.0);
+                        map.remove(&key);
+                    } else {
+                        let start = 0x8_0000_0000 + (rng.next() % (1 << 30)) & !0xff;
+                        let key = (start, 1_000_000 + made as usize);
+                        stamps.changed(start);
+                        map.insert(key, Entry { end: start + 65536, shadow: Some(Arc::new(0)) });
+                        mine.push(key);
+                    }
+                    made += 1;
+                }
+            });
+            let workers: Vec<_> = (0..threads)
+                .map(|t| {
+                    let (map, keys, stamps, count) = (&map, &keys, &stamps, &count);
+                    s.spawn(move || {
+                        let mut rng = Rng(1000 + t as u64);
+                        let set: Vec<(u64, u64)> = {
+                            let map = map.read().unwrap();
+                            (0..1500).map(|_| ask_in(&mut rng, &map, keys)).collect()
+                        };
+                        let mut found = Vec::new();
+                        let (mut asked, mut answered, mut sum) = (0u64, 0u64, 0u64);
+                        let began = std::time::Instant::now();
+                        while began.elapsed() < took {
+                            for _ in 0..256 {
+                                let (address, len) = set[rng.next() as usize % set.len()];
+                                asked += 1;
+                                let remembered = if by_stamps {
+                                    recall(&found, address, len, |start, at| stamps.quiet(start, address, at))
+                                } else {
+                                    recall(&found, address, len, |_, at| count.load(Ordering::SeqCst) == at)
+                                };
+                                if let Some(s) = remembered {
+                                    answered += 1;
+                                    sum += u64::from(*s);
+                                    continue;
+                                }
+                                let map = map.read().unwrap();
+                                let at = if by_stamps { stamps.now() } else { count.load(Ordering::SeqCst) };
+                                if let Some((start, s)) = walked(&map, address, len) {
+                                    sum += u64::from(*s);
+                                    note(&mut found, address, len, at, start, &s);
+                                }
+                            }
+                        }
+                        std::hint::black_box(sum);
+                        (asked, answered)
+                    })
+                })
+                .collect();
+            let all: Vec<(u64, u64)> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+            stop.store(true, Ordering::Relaxed);
+            all.iter().fold((0, 0), |(a, b), &(x, y)| (a + x, b + y))
+        });
+        (asked as f64 / took.as_secs_f64(), 100.0 * answered as f64 / asked.max(1) as f64)
+    }
+
+    /// `cargo test -p victory-gpu --profile diag --features diagnostics --lib
+    /// -- quick_find_bench --ignored --nocapture`
+    #[test]
+    #[ignore = "a micro-benchmark: run on its own"]
+    fn quick_find_bench() {
+        for threads in [1, 4] {
+            for changes in [0, 1_000, 10_000, 50_000] {
+                let (old, old_hit) = asks_a_second(threads, changes, false);
+                let (new, new_hit) = asks_a_second(threads, changes, true);
+                eprintln!(
+                    "{threads} threads, {changes} buffer changes/s: by one count {:.1} M asks/s ({old_hit:.1} % remembered), by stamps {:.1} M asks/s ({new_hit:.1} % remembered), x{:.2}",
+                    old / 1e6,
+                    new / 1e6,
+                    new / old
+                );
+            }
+        }
+    }
 }
