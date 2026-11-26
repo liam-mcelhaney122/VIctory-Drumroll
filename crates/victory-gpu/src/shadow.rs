@@ -2924,15 +2924,19 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
-/// Optional byte cap for loose title-window copies, in MiB. Unset or `0`
-/// keeps today's sweep. A positive value caps the copies only in the Watch
-/// and High RAM bands; Calm is unchanged.
+/// Optional byte cap for loose title-window copies, in MiB. `0` keeps
+/// today's sweep; unset, 2048 by default and none with
+/// `VICTORY_MEMORY_PROFILE=64` (the findings: 7 GB of windows on a PC of
+/// 64 GB; the perf line's world held 1.9 GB of them on a PC of 32). A
+/// positive value caps the copies only in the Watch and High RAM bands;
+/// Calm is unchanged.
 fn window_budget() -> Option<u64> {
     static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *MB.get_or_init(|| {
         std::env::var("VICTORY_WINDOW_BUDGET_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
+            .or(crate::memprofile::pick(Some(2048), None))
             .filter(|&v| v > 0)
             .map(|v| v.saturating_mul(1 << 20))
     })
