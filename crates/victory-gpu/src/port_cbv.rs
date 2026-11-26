@@ -34,7 +34,36 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// (`victory_shader::emit::constants_raw`) and the host's views follow the
 /// same switch.
 pub(crate) fn on() -> bool {
+    #[cfg(test)]
+    if let Some((on, _)) = HERE.get() {
+        return on;
+    }
     victory_shader::emit::constants_raw()
+}
+
+/// Whether the shaders read tables' constant buffers through their slots
+/// themselves (`victory_shader::emit::constants_in_slot`): the port on a host
+/// without raw twins (NVIDIA refuses a shader-visible view heap of more than
+/// 1,000,000 descriptors, so an RTX 3080 Ti has none). Every slot that holds
+/// a constant buffer is a raw view of its bytes then, never a constant buffer
+/// view, and an empty one a null raw view.
+pub(crate) fn in_slot() -> bool {
+    #[cfg(test)]
+    if let Some((on, slot)) = HERE.get() {
+        return on && slot;
+    }
+    if !on() {
+        return false;
+    }
+    // (What the shaders were told: the host is asked once, before.)
+    crate::descriptor::host::probe_view_limit();
+    victory_shader::emit::raw_views() == 0
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`on`] and whether [`in_slot`].
+    pub(crate) static HERE: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether a table's constant buffer in title memory in place is given to the
@@ -63,7 +92,8 @@ pub(crate) fn copied(aligned: bool) {
     STATS[if aligned { 2 } else { 3 }].fetch_add(1, Relaxed);
 }
 
-/// A title slot's constant buffer view got a raw twin.
+/// A title slot's constant buffer got a raw view: its twin, or ([`in_slot`])
+/// the slot itself.
 pub(crate) fn twinned() {
     STATS[4].fetch_add(1, Relaxed);
 }
@@ -80,9 +110,10 @@ pub(crate) fn log(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames.max(1e-9)).collect();
+    let through = if in_slot() { "their slots themselves (no raw twins on this host)" } else { "the raw twins of their slots" };
     tracing::info!(
-        "renderer port 5 (VICTORY_PORT_CBV=1) per frame: {:.0} tables' constant buffers read by the card in place ({:.1} KB not copied, \
-         no step at submission); copied as before: {:.0} not in place, {:.0} not on 16 bytes; {:.0} title slots' constant buffers with a raw twin",
+        "renderer port 5 (VICTORY_PORT_CBV=1, read through {through}) per frame: {:.0} tables' constant buffers read by the card in place ({:.1} KB not copied, \
+         no step at submission); copied as before: {:.0} not in place, {:.0} not on 16 bytes; {:.0} title slots' constant buffers made raw views",
         s[0],
         s[1] / 1024.0,
         s[2],

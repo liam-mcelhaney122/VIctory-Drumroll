@@ -3703,7 +3703,7 @@ impl State {
                             CARD_CONSTANTS.fetch_add(1, Ordering::Relaxed);
                         } else {
                             let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
-                                host.make_null(index);
+                                host.null_constant(index);
                                 continue;
                             };
                             let slot = (std::ptr::from_ref(heap) as usize, index);
@@ -3734,7 +3734,13 @@ impl State {
                         }
                     }
                     None => {
-                        host.make_null(index);
+                        // (Read as raw bytes by a shader of renderer port 5
+                        // without twins: a null raw view.)
+                        if used.is_some_and(|u| u.kind == ResourceType::Cbv) {
+                            host.null_constant(index);
+                        } else {
+                            host.make_null(index);
+                        }
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                         }
