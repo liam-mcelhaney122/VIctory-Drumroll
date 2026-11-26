@@ -76,3 +76,8 @@
 *.swp
 Thumbs.db
 .DS_Store
+
+# Per-agent worktrees and the lean build folder
+/.worktrees/
+/target-plain/
+__pycache__/
