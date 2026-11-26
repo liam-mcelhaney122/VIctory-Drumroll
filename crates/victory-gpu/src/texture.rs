@@ -1124,6 +1124,168 @@ fn trim_after_upload() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TRIM_TEXTURE_READS").is_some_and(|v| v == "1"))
 }
 
+/// Whether the trims of [`trim_after_upload`] are left to a thread of their
+/// own (`VICTORY_TRIM_LATER=0`: done where the texture was read, as before).
+///
+/// A trim is a kernel call that takes the pages out of the working set one by
+/// one under the process's working-set lock: in the stack samples of run
+/// fast-heavy-stacks 4 of the submitting thread's and 11 of the wide threads'
+/// were in `ZwUnlockVirtualMemory` under `Staging::detile`, and the
+/// submitting thread waits for the wide threads' textures before it goes on.
+/// What the title and the card see is the same either way (a trim moves no
+/// byte); the pages only leave the working set some microseconds later.
+/// Measured by `trims_left_to_a_thread_cost_the_reader_less` on the user's
+/// PC: see the commit.
+fn trim_later() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TRIM_LATER").is_none_or(|v| v != "0"))
+}
+
+/// Ranges (start, end) of title memory waiting for the trimming thread.
+static TRIMS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// Told when [`TRIMS`] got something.
+static TRIMS_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+/// Waiting at most: beyond it the reader trims for itself (the thread is
+/// behind, and nothing may pile up without bound).
+const TRIMS_MOST: usize = 4096;
+
+/// Takes `[at, at + len)` out of the working set: now, or by the trimming
+/// thread ([`trim_later`]).
+fn trim(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    if trim_later() {
+        let mut waiting = TRIMS.lock().unwrap_or_else(|e| e.into_inner());
+        if waiting.len() < TRIMS_MOST {
+            waiting.push((at, at.saturating_add(len)));
+            drop(waiting);
+            TRIMS_MOVED.notify_one();
+            static STARTED: std::sync::Once = std::sync::Once::new();
+            STARTED.call_once(|| {
+                let _ = std::thread::Builder::new().name("victory-trim".into()).spawn(trimming);
+            });
+            return;
+        }
+    }
+    trim_now(at, len);
+}
+
+fn trim_now(at: usize, len: usize) {
+    // Nothing here locks title pages (`VirtualUnlock` of pages never
+    // locked only trims them, and nothing in the runtime calls
+    // `VirtualLock`); an in-place heap's pages are locked by the driver,
+    // not by `VirtualLock`, and stay. A range that was let go since it was
+    // noted is refused, one that shows other memory now is only trimmed.
+    // SAFETY: an address range; Windows checks it.
+    unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const std::ffi::c_void, len) };
+}
+
+/// The trimming thread: whatever waits, the same pages once.
+fn trimming() {
+    loop {
+        let taken = {
+            let mut waiting = TRIMS.lock().unwrap_or_else(|e| e.into_inner());
+            while waiting.is_empty() {
+                waiting = TRIMS_MOVED.wait(waiting).unwrap_or_else(|e| e.into_inner());
+            }
+            std::mem::take(&mut *waiting)
+        };
+        for (from, to) in overlapping_joined(taken) {
+            trim_now(from, to - from);
+        }
+    }
+}
+
+/// `ranges` (start, end) in order, those that share bytes as one. Ranges
+/// that only touch stay apart: they may be two allocations, and one call
+/// over both would be refused.
+fn overlapping_joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.retain(|r| r.0 < r.1);
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (from, to) in ranges {
+        match out.last_mut() {
+            Some(last) if from < last.1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_ranges_are_one_touching_ones_stay_apart() {
+        assert!(overlapping_joined(Vec::new()).is_empty());
+        assert_eq!(
+            overlapping_joined(vec![(30, 40), (0, 10), (10, 20), (5, 8), (35, 50), (60, 60), (0, 10)]),
+            vec![(0, 10), (10, 20), (30, 50)]
+        );
+    }
+
+    /// The pages of `len` bytes, committed and written (in the working set).
+    fn resident(len: usize) -> usize {
+        use windows_sys::Win32::System::Memory::*;
+        // SAFETY: a fresh allocation of our own, written inside its size.
+        unsafe {
+            let p = VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+            assert!(!p.is_null());
+            for i in (0..len).step_by(4096) {
+                p.add(i).write_volatile(i as u8);
+            }
+            p as usize
+        }
+    }
+
+    fn touch(at: usize, len: usize) {
+        for i in (0..len).step_by(4096) {
+            // SAFETY: inside the allocation of `resident`.
+            unsafe { ((at + i) as *mut u8).write_volatile(i as u8) };
+        }
+    }
+
+    /// The reader's cost of a trim done where it reads and of one left to
+    /// the trimming thread, for textures of 1 and 4 MiB. Prints the numbers
+    /// (`cargo test ... trims_left -- --ignored --nocapture`).
+    #[test]
+    #[ignore = "a micro-benchmark: prints, asserts only that the reader is not slower"]
+    fn trims_left_to_a_thread_cost_the_reader_less() {
+        for size in [1usize << 20, 4 << 20] {
+            const N: usize = 64;
+            let at = resident(size * N);
+            let inline = {
+                let started = std::time::Instant::now();
+                for i in 0..N {
+                    trim_now(at + i * size, size);
+                }
+                started.elapsed()
+            };
+            touch(at, size * N);
+            let later = {
+                let started = std::time::Instant::now();
+                for i in 0..N {
+                    trim(at + i * size, size);
+                }
+                started.elapsed()
+            };
+            // Until the thread is done with them.
+            while !TRIMS.lock().unwrap().is_empty() {
+                std::thread::yield_now();
+            }
+            println!(
+                "{} KiB textures: {:.1} us a trim where it reads, {:.2} us left to the thread",
+                size >> 10,
+                inline.as_secs_f64() * 1e6 / N as f64,
+                later.as_secs_f64() * 1e6 / N as f64
+            );
+            assert!(later < inline);
+        }
+    }
+}
+
 impl Staging {
     /// Levels on demand: what says, beside the mapping, which levels of
     /// the texture are the title's now. First the lowest level a live view
@@ -1460,11 +1622,7 @@ impl Staging {
             // (every `hash_every` frames while the texture is in use), and
             // under a working-set ceiling something must leave it. Contents
             // stay; a later touch is a soft fault while they are in memory.
-            // Nothing here locks title pages (`VirtualUnlock` of pages never
-            // locked only trims them); an in-place heap's pages are locked by
-            // the driver, not by `VirtualLock`, and stay.
-            // SAFETY: an address range; Windows checks it.
-            unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(self.memory.cast(), self.read) };
+            trim(self.memory as usize, self.read);
         }
     }
 

@@ -95,6 +95,47 @@ fn early_budgets() -> (u64, u64) {
     })
 }
 
+/// Whether the constant buffers of fresh tables that lie in a copy in the
+/// card's memory (256-byte aligned there, the view's bytes inside the title
+/// buffer) are bound to that copy instead of being filled into the list's
+/// upload memory from title memory at the submission
+/// (`VICTORY_CARD_CONSTANTS=1`; off by default here).
+///
+/// Ported from Steenax6 `09af101a8` (theinkbit/victory-lot9-next
+/// `ffd04e130`; on an RTX 4070, Series S profile, 10.7 -> 11.1 frames a
+/// second, realblastex/flamingo run 41). There the fill read title memory
+/// behind every flight; in this tree a fill is a step the card may do
+/// (`VICTORY_CARD_STEPS`), and the copy's range becomes a refresh step
+/// instead, so which is cheaper here is for a run to say: off until then.
+/// What the draw sees changes in one way: what earlier lists of the frame
+/// wrote to that buffer on the card, as the console would show it.
+fn card_constants() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_CONSTANTS").is_some_and(|v| v == "1"))
+}
+
+/// Since the last frame line: constant views of fresh tables bound to a copy
+/// in the card's memory ([`card_constants`]).
+pub(crate) static CARD_CONSTANTS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a constant view of `size` bytes at `gpu` of a copy, `left` bytes
+/// before the title buffer ends, can be bound there: a constant view starts
+/// on 256 bytes and reads its size rounded up to 256 (at most 64 KiB).
+fn card_constant_fits(gpu: u64, left: u64, size: u32) -> bool {
+    size > 0 && gpu.is_multiple_of(256) && u64::from(size.min(64 << 10).next_multiple_of(256)) <= left
+}
+
+#[cfg(test)]
+#[test]
+fn card_constants_fit_only_aligned_and_inside() {
+    assert!(card_constant_fits(0x1000, 0x100, 0x100));
+    assert!(card_constant_fits(0x1000, 0x100, 0xf0));
+    assert!(!card_constant_fits(0x1040, 0x1000, 0x100));
+    assert!(!card_constant_fits(0x1000, 0xff, 0x40));
+    assert!(!card_constant_fits(0x1000, 0x1000, 0));
+    assert!(card_constant_fits(0x1000, 64 << 10, 128 << 10));
+}
+
 /// Whether a draw of the title's bake finds the textures it picks by index
 /// as title memory has them at that moment (`VICTORY_BAKE_EXACT=0`: as the
 /// pass leaves them, as before). The pass looks at a slot whose memory was
@@ -3390,13 +3431,24 @@ impl State {
                 let used = entries().find(|u| u.table_offset_dwords / 8 == k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
-                        let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
-                            host.make_null(index);
-                            continue;
-                        };
-                        let slot = (std::ptr::from_ref(heap) as usize, index);
-                        list.defer_constants(to, address as *const u8, size as usize, slot);
-                        host.constant_at(index, &buffer, gpu, size);
+                        // In a copy in the card's memory ([`card_constants`]):
+                        // bound there, brought up to date with the copy.
+                        if card_constants()
+                            && let Some(shadow) = crate::shadow::peek(address, u64::from(size)).filter(|s| s.carded())
+                            && card_constant_fits(shadow.gpu(address), shadow.left(address), size)
+                        {
+                            shadow.refresh(list, address, u64::from(size));
+                            host.constant_at(index, &shadow.buffer, shadow.gpu(address), size);
+                            CARD_CONSTANTS.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+                                host.make_null(index);
+                                continue;
+                            };
+                            let slot = (std::ptr::from_ref(heap) as usize, index);
+                            list.defer_constants(to, address as *const u8, size as usize, slot);
+                            host.constant_at(index, &buffer, gpu, size);
+                        }
                     }
                     Some(view) => {
                         host.make_at(index, &view);
