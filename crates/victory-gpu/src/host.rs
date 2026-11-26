@@ -3801,17 +3801,10 @@ impl Host {
     /// queue. Without it (the lock is held by the thread that touched the
     /// memory, it may be) the copy goes behind what is on the queue now.
     pub(crate) fn card_only_fetch(&self, buffer: &ID3D12Resource, at: u64, n: u64) -> Option<Vec<u8>> {
-        let until = std::time::Instant::now() + std::time::Duration::from_millis(50);
-        let _held = loop {
-            match self.submitted.try_lock() {
-                Ok(held) => break Some(held),
-                Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
-                Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(std::sync::TryLockError::WouldBlock) => break None,
-            }
-        };
+        // (If it is free now: waiting for it made every demotion of run
+        // portbuf-s-1 50-60 ms, the submitting thread holding it nearly
+        // always.)
+        let _held = self.submitted.try_lock().ok();
         fetch_buffer(&self.device, &self.queue, buffer, at, n)
     }
 }
@@ -9217,6 +9210,7 @@ fn copy_mapped_as(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, str
     if title_dst {
         // The kernel writes the destination: it must not be guarded.
         crate::watch::writing(dst as usize, len);
+        crate::cardonly::ours(dst as usize, len, "a copy of the layer's into title memory");
     }
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
@@ -9420,6 +9414,7 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // A card-only copy there gives its bytes back first (`crate::cardonly`).
     crate::cardonly::touch(dst as usize, len, "a landing of the layer's");
+    crate::cardonly::ours(dst as usize, len, "a landing of the layer's (written)");
     let direct = direct_writes();
     let since = crate::watch::changes();
     let write = |at: usize, n: usize| {

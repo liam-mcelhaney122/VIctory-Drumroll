@@ -296,6 +296,7 @@ pub(crate) struct Merged {
 pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: usize, take: bool) -> Merged {
     // A card-only copy there gives its bytes back first (`crate::cardonly`).
     crate::cardonly::touch(title as usize, len, "a landing of the layer's");
+    crate::cardonly::ours(title as usize, len, "a landing of the layer's (merged)");
     let mut out = Merged { there: true, ..Merged::default() };
     let mut at = 0;
     while at < len {
@@ -407,6 +408,7 @@ pub(crate) unsafe fn put_changed(dst: *mut u8, was: &[u8], now: &[u8]) -> bool {
     assert_eq!(was.len(), now.len());
     // A card-only copy there gives its bytes back first (`crate::cardonly`).
     crate::cardonly::touch(dst as usize, now.len(), "a landing of the layer's");
+    crate::cardonly::ours(dst as usize, now.len(), "a landing of the layer's (changed bytes)");
     let n = now.len();
     let head = dst.addr().wrapping_neg() & 3;
     let head = head.min(n);

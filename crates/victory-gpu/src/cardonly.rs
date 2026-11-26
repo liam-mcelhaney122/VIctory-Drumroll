@@ -221,7 +221,14 @@ pub(crate) struct Only {
     /// A copy of the buffer port's, pending: frames its title memory was
     /// looked at and held the same ([`look`]), and what it held.
     looks: AtomicU32,
-    seen: Mutex<Option<u128>>,
+    seen: Mutex<Vec<u128>>,
+    /// Looks that found its pages changed by a landing of ours ([`look`]).
+    ours: AtomicU32,
+    /// The frame before which it is not looked at again (a window in use).
+    retry_at: AtomicU64,
+    /// Whether its region is the whole 64 KiB pages it lies on, not only the
+    /// whole blocks inside it ([`region`]).
+    whole: AtomicBool,
 }
 
 impl Only {
@@ -257,13 +264,54 @@ impl Only {
     }
 }
 
+/// What `copy` is to card-only, in words (for lines).
+pub(crate) fn state_of(copy: &Shadow) -> &'static str {
+    match copy.only().state.load(Acquire) {
+        ON => "card-only",
+        DEMOTING => "being demoted",
+        DEMOTED => "ordinary for good",
+        PENDING => "pending",
+        _ if by_place(copy).is_some() => "ordinary, the buffer port's",
+        _ => "ordinary",
+    }
+}
+
 /// The interior of `copy` while it is card-only.
 pub(crate) fn of(copy: &Shadow) -> Option<(usize, usize)> {
     if !copy.only().now() {
         return None;
     }
+    region(copy)
+}
+
+/// The return address of the title's placer of the frame's transient
+/// resources (`re_notes/creators.md` section 5, read: `+0x2473e20` maps
+/// whole 64 KiB pool pages at each entry's address and makes the resource
+/// there, returning through `+0x24740d5`): a page it gives an entry holds
+/// nothing of anyone else's while the entry lives.
+const TRANSIENT_PLACER: usize = 0x24740d5;
+
+/// What of `copy`'s title memory is closed when it is card-only: its whole
+/// 64 KiB blocks; for a buffer of the transient placer that starts on a page,
+/// every page it lies on, its last one whole (a tail left open is landed as
+/// ordinary memory, onto a pool page another transient holds: the echo
+/// between transients).
+pub(crate) fn region(copy: &Shadow) -> Option<(usize, usize)> {
     let (start, len) = copy.span();
-    interior_of(start as usize, len as usize)
+    let (start, len) = (start as usize, len as usize);
+    if copy.only().whole.load(Relaxed) && start.is_multiple_of(BLOCK) && len > 0 {
+        return Some((start, (start + len).next_multiple_of(BLOCK)));
+    }
+    interior_of(start, len)
+}
+
+/// Marks `copy` pending ([`PENDING`]) for the buffer port, its region whole
+/// pages if the transient placer made it.
+pub(crate) fn pend(copy: &Shadow, place: crate::port_buffers::Place) {
+    if place == crate::port_buffers::Place::At(TRANSIENT_PLACER) {
+        copy.only().whole.store(true, Relaxed);
+    }
+    copy.only().pend();
 }
 
 /// `[from, to)` (title addresses) of `copy` without its card-only interior.
@@ -358,6 +406,9 @@ pub(crate) enum Who {
     Fault { at: usize, write: bool, layer: bool },
     /// A copy of the layer's, a kernel call, a change of mapping...
     Asked(&'static str),
+    /// The same, with the address touched and (diagnostics builds) the
+    /// layer's functions on the stack.
+    Touched(&'static str, usize, usize),
 }
 
 #[derive(Default)]
@@ -518,6 +569,19 @@ fn touch_but(but: Option<&Shadow>, at: usize, len: usize, who: Who, keep: Option
         .filter(|l| l.meets(at, end) && !but.is_some_and(|b| std::ptr::eq(Arc::as_ptr(&l.copy), b)))
         .map(|l| (l.job.clone(), l.copy.clone(), l.lo, l.hi))
         .collect();
+    if met.is_empty() {
+        return;
+    }
+    let who = match who {
+        Who::Asked(why) => {
+            let stack = stack();
+            if !stack.is_empty() {
+                tracing::info!(at = format_args!("{at:#x}+{len:#x}"), why, stack = %stack, "VICTORY_CARD_ONLY: the layer's code that touches a card-only copy");
+            }
+            Who::Touched(why, at, len)
+        }
+        who => who,
+    };
     for (job, copy, lo, hi) in met {
         demote(&job, &copy, lo, hi, who, keep);
     }
@@ -903,7 +967,27 @@ fn said(who: Who) -> String {
             format!("{} {} ({})", name_of(at), if write { "wrote" } else { "read" }, if layer { "a copy of the layer's" } else { "an instruction" })
         }
         Who::Asked(why) => why.to_owned(),
+        Who::Touched(why, at, len) => format!("{why} at {at:#x}+{len:#x} ({})", crate::shadow::copy_at(at)),
     }
+}
+
+/// The layer's functions on this thread's stack, innermost first, the first
+/// few (diagnostics builds; empty otherwise): who touched a card-only copy.
+fn stack() -> String {
+    #[cfg(feature = "diagnostics")]
+    {
+        let trace = std::backtrace::Backtrace::force_capture().to_string();
+        let names: Vec<&str> = trace
+            .lines()
+            .map(str::trim)
+            .filter_map(|l| l.split_once(": ").map(|(_, f)| f))
+            .filter(|f| f.starts_with("victory_gpu::") && !f.starts_with("victory_gpu::cardonly") && !f.starts_with("victory_gpu::safecopy"))
+            .take(6)
+            .collect();
+        names.join(" < ")
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    String::new()
 }
 
 // ---------------------------------------------------------------------------
@@ -937,8 +1021,7 @@ fn per_place(place: Option<crate::port_buffers::Place>, f: impl FnOnce(&mut [u64
 /// another card-only copy closed already (the same pool page) stays as it
 /// is: the two are demoted together.
 pub(crate) fn promote(copy: &Arc<Shadow>, place: Option<crate::port_buffers::Place>) -> Result<(), &'static str> {
-    let (start, len) = copy.span();
-    let (lo, hi) = interior_of(start as usize, len as usize).ok_or("no whole 64 KiB block")?;
+    let (lo, hi) = region(copy).ok_or("no whole 64 KiB block")?;
     // Every other view of its pages is closed with it (the title shows the
     // same physical pages at several addresses, `re_notes/pools.md`).
     let aliases = crate::inplace::aliases_of(lo, hi)?;
@@ -973,8 +1056,17 @@ pub(crate) fn promote(copy: &Arc<Shadow>, place: Option<crate::port_buffers::Pla
         ever.extend(job.aliases.iter().map(|&(_, other)| (other, other + BLOCK)));
         EVER_ANY.store(true, Release);
     }
-    let closed = runs.iter().position(|&(a, b)| !crate::watch::card_only_protect(a, b));
+    let mut why = String::new();
+    let closed = runs.iter().position(|&(a, b)| match crate::watch::card_only_protect(a, b) {
+        Ok(()) => false,
+        Err(e) => {
+            why = e;
+            true
+        }
+    });
     if let Some(failed) = closed {
+        let (start, len) = copy.span();
+        tracing::info!(copy = format_args!("{start:#x}+{len:#x}"), page = %why, "VICTORY_CARD_ONLY: a page of the copy or of another view of it could not be closed");
         for &(a, b) in &runs[..failed] {
             protect(a, b - a, PAGE_READWRITE_);
         }
@@ -1053,49 +1145,118 @@ fn look_frames() -> u32 {
     *FRAMES.get_or_init(|| std::env::var("VICTORY_PORT_BUFFERS_LOOK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8u32).max(1))
 }
 
-/// A copy of the buffer port's, pending (nothing of ours writes its pages: its
-/// own refresh, sends and landings are cut, and so are those of the copies
-/// that share its pages, which are pending or closed too): a digest of its
-/// title memory now (blocks another card-only copy closed are left out).
-/// `Some(true)` if it held the same as at the last look, `Some(false)` if
-/// not: something we do not see wrote it (the title's processor, the kernel,
-/// a view not told of), and it is no candidate. `None` at the first look.
-pub(crate) fn look(copy: &Shadow) -> Option<bool> {
-    let (start, len) = copy.span();
-    let (lo, hi) = interior_of(start as usize, len as usize)?;
+/// What a look at a pending copy of the port's found ([`look`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// The first look: nothing to compare with.
+    First,
+    /// The same bytes as at the last look.
+    Same,
+    /// Changed, and a write of ours lay on each changed page (at any of its
+    /// views): which, and of what copy.
+    Ours(String),
+    /// Changed with nothing of ours writing there: the title's processor,
+    /// the kernel, or a view nobody told of.
+    Unknown(String),
+}
+
+/// While copies of the port's are looked at: the layer's own writes into
+/// title memory since the last look (address, bytes, which path), at most
+/// [`JOURNAL_MOST`]; more are counted and make every change "ours".
+static JOURNAL: Mutex<Vec<(usize, usize, &'static str)>> = Mutex::new(Vec::new());
+static JOURNAL_ON: AtomicBool = AtomicBool::new(false);
+static JOURNAL_LOST: AtomicBool = AtomicBool::new(false);
+const JOURNAL_MOST: usize = 1 << 16;
+
+/// The layer writes title memory `[at, at + len)` (a landing, a copy into
+/// title memory, a texture read back): noted while copies of the port's are
+/// looked at, so that what changes their pages is told apart from a writer we
+/// do not see. One atomic load otherwise.
+#[inline]
+pub(crate) fn ours(at: usize, len: usize, path: &'static str) {
+    if !JOURNAL_ON.load(Relaxed) || len == 0 {
+        return;
+    }
+    let mut journal = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    if journal.len() < JOURNAL_MOST {
+        journal.push((at, len, path));
+    } else {
+        JOURNAL_LOST.store(true, Relaxed);
+    }
+}
+
+/// A copy of the buffer port's, pending (its own refresh, sends and landings
+/// are cut): a digest of each 64 KiB block of its region now (blocks another
+/// card-only copy closed are left out), compared with the last look. A
+/// changed block on whose page (at any view) the layer wrote since
+/// ([`ours`], `journal`) is ours; one with no such write is a writer we do
+/// not see.
+pub(crate) fn look(copy: &Shadow, journal: &[(usize, usize, &'static str)], lost: bool) -> Look {
+    let Some((lo, hi)) = region(copy) else {
+        return Look::First;
+    };
     let mut block = vec![0u8; BLOCK];
-    let mut sum: u128 = 0;
+    let mut now: Vec<u128> = Vec::with_capacity((hi - lo) / BLOCK);
     for at in (lo..hi).step_by(BLOCK) {
         if holds_blocks(at / BLOCK, at / BLOCK + 1) {
+            now.push(0);
             continue;
         }
         if !crate::host::read_into(at as *const u8, &mut block) {
             block.fill(0);
         }
-        sum = sum.rotate_left(13) ^ crate::texture::digest(&block).0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        now.push(crate::texture::digest(&block).0 | 1);
     }
     let only = copy.only();
-    let mut seen = only.seen.lock().unwrap_or_else(|e| e.into_inner());
-    let was = seen.replace(sum);
-    let same = was.map(|w| w == sum);
-    match same {
-        Some(true) => {
-            only.looks.fetch_add(1, Relaxed);
-        }
-        _ => only.looks.store(0, Relaxed),
+    let was = std::mem::replace(&mut *only.seen.lock().unwrap_or_else(|e| e.into_inner()), now.clone());
+    if was.len() != now.len() {
+        only.looks.store(0, Relaxed);
+        return Look::First;
     }
-    same
+    let changed: Vec<usize> = (0..now.len()).filter(|&i| was[i] != now[i] && was[i] != 0 && now[i] != 0).map(|i| lo + i * BLOCK).collect();
+    if changed.is_empty() {
+        only.looks.fetch_add(1, Relaxed);
+        return Look::Same;
+    }
+    only.looks.store(0, Relaxed);
+    let aliases = crate::inplace::aliases_of(lo, hi).unwrap_or_default();
+    let mut said = None;
+    for &at in &changed {
+        let views: Vec<usize> = std::iter::once(at).chain(aliases.iter().filter(|a| a.0 == at).map(|a| a.1)).collect();
+        let by = journal.iter().find(|&&(x, n, _)| views.iter().any(|&v| x < v + BLOCK && v < x + n));
+        match by {
+            Some(&(x, _, path)) => {
+                if said.is_none() {
+                    said = Some(format!("{path} at {x:#x} ({}) over its page {at:#x}", crate::shadow::copy_at(x)));
+                }
+            }
+            None if lost => {}
+            None => {
+                return Look::Unknown(format!("{} of its pages changed, the first at {at:#x} ({} other views), with no write of ours there", changed.len(), views.len() - 1));
+            }
+        }
+    }
+    Look::Ours(format!("{} of its pages changed by writes of ours, the first: {}", changed.len(), said.unwrap_or_else(|| "(the journal was full)".into())))
 }
+
+/// Looks of a copy of the port's that find a write of ours on its pages
+/// before it is no candidate (what lands there is an ordinary copy that stays
+/// one).
+const OURS_MOST: u32 = 4;
+
+/// Frames a copy waits before it is looked at again after a window in use
+/// kept it ordinary.
+const RETRY_FRAMES: u64 = 120;
 
 /// A pending copy of the buffer port's that is not to be card-only: what
 /// shaders wrote (the card's bytes where they differ from the CPU's side)
 /// goes into title memory, and what was written there meanwhile by others
 /// stays and goes up with the next refresh (the CPU's side keeps the card's
 /// bytes there, as after a landing). Then an ordinary copy for good.
-pub(crate) fn give_back(copy: &Arc<Shadow>, why: &'static str) {
-    let (start, len) = copy.span();
+pub(crate) fn give_back(copy: &Arc<Shadow>, why: &str) {
+    let (start, _) = copy.span();
     let start = start as usize;
-    if let Some((lo, hi)) = interior_of(start, len as usize)
+    if let Some((lo, hi)) = region(copy)
         && let Some(card) = card_bytes(copy, lo - start, hi - lo)
     {
         let mut title = vec![0u8; BLOCK];
@@ -1135,7 +1296,15 @@ pub(crate) fn by_place(copy: &Shadow) -> Option<crate::port_buffers::Place> {
 /// shares, may stay beside it card-only: it is one of those itself (closed,
 /// or to be), so it neither reads nor lands those pages.
 pub(crate) fn may_share(other: &Shadow) -> bool {
-    other.only().now() || by_place(other).is_some()
+    // (One refused or demoted is an ordinary copy again: it refreshes and
+    // lands those pages.)
+    may_share_as(other.only().now(), by_place(other).is_some(), other.only().state.load(Acquire))
+}
+
+/// [`may_share`] of a copy card-only or pending (`now`), the port's (`port`),
+/// in `state`.
+pub(crate) fn may_share_as(now: bool, port: bool, state: u8) -> bool {
+    now || (port && state == ORDINARY)
 }
 
 /// A frame ended (the title's present): the copies that are to become
@@ -1147,7 +1316,11 @@ pub(crate) fn frame() {
     let mode = mode();
     let after = after();
     let mut want: Vec<(Arc<Shadow>, Option<crate::port_buffers::Place>)> = Vec::new();
-    let mut back: Vec<(Arc<Shadow>, &'static str)> = Vec::new();
+    let mut back: Vec<(Arc<Shadow>, String)> = Vec::new();
+    let frame = crate::frame::current();
+    let journal = std::mem::take(&mut *JOURNAL.lock().unwrap_or_else(|e| e.into_inner()));
+    let lost = JOURNAL_LOST.swap(false, Relaxed);
+    let mut looking = false;
     for copy in crate::shadow::carded_copies() {
         if let Some(place) = by_place(&copy) {
             let only = copy.only();
@@ -1155,26 +1328,54 @@ pub(crate) fn frame() {
             only.sent.swap(false, Relaxed);
             // (A buffer named after its copy was made, by its name: pending
             // from now on.)
-            only.pend();
-            if only.state.load(Acquire) == PENDING && copy.written() {
-                match look(&copy) {
-                    Some(false) => back.push((copy, "its title memory changed with nothing of ours writing it (the title's processor, the kernel, or a view nobody told of)")),
-                    Some(true) if only.looks.load(Relaxed) >= look_frames() => want.push((copy, Some(place))),
-                    _ => {}
+            pend(&copy, place);
+            if only.state.load(Acquire) != PENDING || !copy.written() || frame < only.retry_at.load(Relaxed) {
+                continue;
+            }
+            looking = true;
+            match look(&copy, &journal, lost) {
+                Look::Unknown(why) => back.push((copy, format!("its title memory changed with nothing of ours writing it: {why}"))),
+                Look::Ours(why) => {
+                    let n = only.ours.fetch_add(1, Relaxed) + 1;
+                    if n == 1 {
+                        let (s, l) = copy.span();
+                        tracing::info!(copy = format_args!("{s:#x}+{l:#x}"), why, "VICTORY_CARD_ONLY: a copy the buffer port named is looked at again: a write of ours changed its pages");
+                    }
+                    if n >= OURS_MOST {
+                        back.push((copy, format!("an ordinary copy of ours keeps writing its pages: {why}")));
+                    }
                 }
+                Look::Same if only.looks.load(Relaxed) >= look_frames() => want.push((copy, Some(place))),
+                _ => {}
             }
             continue;
         }
         if copy.only().state.load(Acquire) == PENDING {
-            back.push((copy, "the buffer port no longer names it shaders-only (the title mapped it)"));
+            back.push((copy, "the buffer port no longer names it shaders-only (the title mapped it)".into()));
             continue;
         }
         if wanted(&copy, mode, after) {
             want.push((copy, None));
         }
     }
+    JOURNAL_ON.store(looking, Relaxed);
     for (copy, why) in back {
-        give_back(&copy, why);
+        give_back(&copy, &why);
+    }
+    // What does not fit now waits, without the submission lock: entering it,
+    // and settling everything in the air, every frame for a copy kept out by
+    // a window in use cost the submitting thread 4-12 ms a frame (run
+    // portbuf-s-1).
+    let mut back: Vec<Arc<Shadow>> = Vec::new();
+    want.retain(|(copy, place)| match copy.card_only_fits_as(place.is_some()) {
+        Ok(()) => true,
+        Err(why) => {
+            refused(copy, *place, why, frame, &mut back);
+            false
+        }
+    });
+    for copy in back.drain(..) {
+        give_back(&copy, "refused (above)");
     }
     if want.is_empty() {
         return;
@@ -1185,7 +1386,6 @@ pub(crate) fn frame() {
     // the other views of a copy's pages are what they were when listed until
     // they are closed; a view mapped after that demotes it
     // (`crate::watch::views_mapped`).
-    let mut back: Vec<Arc<Shadow>> = Vec::new();
     crate::host::quiet(|| {
         let _mapping = crate::watch::title_memory_reading();
         for (copy, place) in &want {
@@ -1199,39 +1399,48 @@ pub(crate) fn frame() {
                     by = %by,
                     "VICTORY_CARD_ONLY: a copy is card-only (its title memory, at every view, is closed until something touches it)"
                 ),
-                Err(why) if why.starts_with("a window in use") => {
-                    // A window may fall idle: asked again after as many frames.
-                    copy.only().streak.store(0, Relaxed);
-                    if !copy.only().said.swap(true, Relaxed) {
-                        tracing::info!(copy = format_args!("{start:#x}+{len:#x}"), why, by = %by, "VICTORY_CARD_ONLY: a copy stays ordinary for now");
-                    }
-                }
-                Err(why) => {
-                    // Not again: what made it unfit stays, as a rule (a copy the
-                    // port named that was pending gives its bytes back below).
-                    if copy.only().state.load(Acquire) == PENDING {
-                        back.push(copy.clone());
-                    } else {
-                        copy.only().state.store(DEMOTED, Release);
-                    }
-                    let (from, to) = (start as usize, (start + len) as usize);
-                    let others = crate::inplace::other_views(from, to, 4096);
-                    let said: Vec<String> = others.iter().take(16).map(|at| format!("{at:#x}")).collect();
-                    tracing::info!(
-                        copy = format_args!("{start:#x}+{len:#x}"),
-                        why,
-                        by = %by,
-                        other_views = others.len(),
-                        at = %said.join(" "),
-                        "VICTORY_CARD_ONLY: a copy stays ordinary (other_views: 64 KiB pages of other addresses showing its pages, the first 16 named)"
-                    );
-                }
+                Err(why) => refused(copy, *place, why, frame, &mut back),
             }
         }
     });
     for copy in back {
         give_back(&copy, "refused (above)");
     }
+}
+
+/// A copy that does not fit or could not be closed: a window in use keeps it
+/// waiting [`RETRY_FRAMES`] (looked at afresh then); anything else for good
+/// (a pending copy of the port's gives its bytes back, `back`).
+fn refused(copy: &Arc<Shadow>, place: Option<crate::port_buffers::Place>, why: &'static str, frame: u64, back: &mut Vec<Arc<Shadow>>) {
+    let (start, len) = copy.span();
+    let by = place.map_or_else(|| "observation".to_owned(), |p| format!("its place of creation, {p}"));
+    let only = copy.only();
+    if why.starts_with("a window in use") {
+        only.streak.store(0, Relaxed);
+        only.looks.store(0, Relaxed);
+        only.seen.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        only.retry_at.store(frame + RETRY_FRAMES, Relaxed);
+        if !only.said.swap(true, Relaxed) {
+            tracing::info!(copy = format_args!("{start:#x}+{len:#x}"), why, by = %by, "VICTORY_CARD_ONLY: a copy stays ordinary for now");
+        }
+        return;
+    }
+    if only.state.load(Acquire) == PENDING {
+        back.push(copy.clone());
+    } else {
+        only.state.store(DEMOTED, Release);
+    }
+    let (from, to) = (start as usize, (start + len) as usize);
+    let others = crate::inplace::other_views(from, to, 4096);
+    let said: Vec<String> = others.iter().take(16).map(|at| format!("{at:#x}")).collect();
+    tracing::info!(
+        copy = format_args!("{start:#x}+{len:#x}"),
+        why,
+        by = %by,
+        other_views = others.len(),
+        at = %said.join(" "),
+        "VICTORY_CARD_ONLY: a copy stays ordinary (other_views: 64 KiB pages of other addresses showing its pages, the first 16 named)"
+    );
 }
 
 /// For the frame-rate line, over `frames` frames.

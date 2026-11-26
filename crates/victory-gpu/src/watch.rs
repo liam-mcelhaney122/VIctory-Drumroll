@@ -1779,9 +1779,12 @@ pub(crate) fn with_guards_held<R>(f: impl FnOnce() -> R) -> R {
 /// Closes title memory `[lo, hi)` (whole blocks) for `crate::cardonly`,
 /// under the guards' lock: what the guards hold of it is opened first (and
 /// they leave it alone from now on, `crate::cardonly::holds_blocks`), then
-/// every page is made `PAGE_NOACCESS`, if every page is committed plain
-/// read-write memory; otherwise nothing changes. Whether it was closed.
-pub(crate) fn card_only_protect(lo: usize, hi: usize) -> bool {
+/// every committed page is made `PAGE_NOACCESS`, if each is plain
+/// read-write memory; otherwise nothing changes, and the page that is not is
+/// said. A page that is not committed (a view's placeholder) is left: nothing
+/// reads it, and the runtime tells us when it maps it (which demotes the copy:
+/// `title_memory_remapped`, `views_mapped`).
+pub(crate) fn card_only_protect(lo: usize, hi: usize) -> Result<(), String> {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READWRITE, VirtualProtect, VirtualQuery,
     };
@@ -1794,11 +1797,25 @@ pub(crate) fn card_only_protect(lo: usize, hi: usize) -> bool {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
         if unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0 {
-            return false;
+            return Err(format!("{at:#x}: not asked"));
         }
         let end = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(hi);
-        if info.State != MEM_COMMIT || end <= at || plain(info.Protect, at, end - at) != PAGE_READWRITE {
-            return false;
+        if end <= at {
+            return Err(format!("{at:#x}: an empty region"));
+        }
+        if info.State != MEM_COMMIT {
+            at = end;
+            continue;
+        }
+        if plain(info.Protect, at, end - at) != PAGE_READWRITE {
+            return Err(format!(
+                "{at:#x}+{:#x}: protection {:#x} (state {:#x}, type {:#x}, guarded by the watch: {})",
+                end - at,
+                info.Protect,
+                info.State,
+                info.Type,
+                PROTECTED.any(at / BLOCK, end.div_ceil(BLOCK))
+            ));
         }
         regions.push((at, end));
         at = end;
@@ -1812,11 +1829,11 @@ pub(crate) fn card_only_protect(lo: usize, hi: usize) -> bool {
                 // SAFETY: as above: what was closed is opened again.
                 unsafe { VirtualProtect(a as *const _, b - a, PAGE_READWRITE, &mut old) };
             }
-            return false;
+            return Err(format!("{a:#x}+{:#x}: not closed", b - a));
         }
     }
     drop(g);
-    true
+    Ok(())
 }
 
 /// The protection `old` of `[at, at + len)` as the guards read it: the read

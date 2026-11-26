@@ -3692,9 +3692,11 @@ impl Shadow {
     /// (a card-only copy demoted: the CPU's side holds what the card holds,
     /// as after a landing). Nothing outside the copy.
     pub(crate) fn put_side(&self, at: usize, bytes: &[u8]) {
-        if self.place.is_some() || at.saturating_add(bytes.len()) > self.len as usize {
+        if self.place.is_some() || at >= self.len as usize {
             return;
         }
+        // (A region of whole pages may reach past the copy's end.)
+        let bytes = &bytes[..bytes.len().min(self.len as usize - at)];
         // SAFETY: inside the mapping of the CPU side (checked above). The
         // bytes are a card-only interior's, which no refresh, merge or
         // landing writes while it is one (`crate::cardonly`).
@@ -3728,7 +3730,7 @@ impl Shadow {
             return Err("no shader was declared to write it");
         }
         let (start, end) = (self.start, self.start + self.len);
-        let (lo, hi) = crate::cardonly::interior_of(start as usize, self.len as usize).ok_or("no whole 64 KiB block of title memory")?;
+        let (lo, hi) = crate::cardonly::region(self).ok_or("no whole 64 KiB block of title memory")?;
         {
             let map = buffers_read();
             let mut own = false;
@@ -6128,8 +6130,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             card_listed(&shadow);
             // A buffer the buffer port names shaders-only: card-only from now
             // on, closed at a frame's end (`crate::cardonly`).
-            if crate::cardonly::by_place(&shadow).is_some() {
-                shadow.only.pend();
+            if let Some(place) = crate::cardonly::by_place(&shadow) {
+                crate::cardonly::pend(&shadow, place);
             }
         }
         entry.shadow = Some(shadow);
@@ -7084,6 +7086,23 @@ mod exact_tests {
     }
 }
 
+/// What host copy holds title address `at`, for `crate::cardonly`'s lines:
+/// the title buffer's copy (innermost) or a window, with its state there.
+pub(crate) fn copy_at(at: usize) -> String {
+    let at = at as u64;
+    let said = |s: &Shadow, what: &str| {
+        let (start, len) = s.span();
+        format!("{what} {start:#x}+{len:#x}, {}", crate::cardonly::state_of(s))
+    };
+    if let Some(s) = innermost(&buffers_read(), at, at + 1).and_then(|(_, e)| e.shadow.clone()) {
+        return said(&s, "the copy of title buffer");
+    }
+    if let Some(s) = LOOSE.read().unwrap_or_else(|e| e.into_inner()).iter().find(|((a, n), _)| *a <= at && at < *a + *n).map(|(_, s)| s.clone()) {
+        return said(&s, "the window");
+    }
+    "no host copy".to_owned()
+}
+
 /// Card-only copies (`crate::cardonly`) on title memory of the tests' own:
 /// the tripwire, the layer's own paths, the end of a copy, the automatic
 /// rule; and a demotion that reads the card on the software adapter.
@@ -7683,12 +7702,24 @@ mod card_only_tests {
         copy.only().pend();
         assert!(copy.only().now(), "pending: its own paths leave it alone");
         assert_eq!(copy.update(start, len), 0);
-        assert_eq!(cardonly::look(&copy), None);
-        assert_eq!(cardonly::look(&copy), Some(true));
-        // Something writes byte 9000 (the title, the kernel, another view).
+        use cardonly::Look;
+        assert_eq!(cardonly::look(&copy, &[], false), Look::First);
+        assert_eq!(cardonly::look(&copy, &[], false), Look::Same);
+        // A landing of ours on its page: ours, said with the path, not a
+        // reason to refuse it.
+        // SAFETY: the test's open memory.
+        unsafe { std::ptr::write_volatile((start + BLOCK + 7) as *mut u8, 0x66) };
+        let ours = [(start + BLOCK, 64, "a landing of the layer's (merged)")];
+        assert!(matches!(cardonly::look(&copy, &ours, false), Look::Ours(why) if why.contains("a landing of the layer's (merged)")));
+        // SAFETY: as above.
+        unsafe { std::ptr::write_volatile((start + BLOCK + 7) as *mut u8, 1) };
+        let _ = cardonly::look(&copy, &ours, false);
+        assert_eq!(cardonly::look(&copy, &[], false), Look::Same);
+        // Something writes byte 9000 (the title, the kernel, another view),
+        // and ours lands on another page meanwhile: not ours.
         // SAFETY: the test's open memory.
         unsafe { std::ptr::write_volatile((start + 9000) as *mut u8, 0x55) };
-        assert_eq!(cardonly::look(&copy), Some(false));
+        assert!(matches!(cardonly::look(&copy, &ours, false), Look::Unknown(_)));
         cardonly::give_back(&copy, "a test");
         assert!(!copy.only().now());
         let now = title.bytes(start, len);
@@ -7722,5 +7753,43 @@ mod card_only_tests {
         super::unregister(r2, other as u64);
         super::unregister(r1, own as u64);
         assert!(copy.only().demoted(), "released: given back");
+    }
+
+    /// A buffer of the transient placer closes every pool page it lies on,
+    /// its last one whole: the tail is no ordinary memory to land (it was the
+    /// echo between transients). A read in the tail past the copy's end
+    /// demotes it like any other.
+    #[test]
+    fn a_transient_closes_its_last_page_whole() {
+        let title = Title::new(3);
+        let (start, len) = (title.base, BLOCK + 0x5ac);
+        let card = Arc::new(card_bytes(2 * BLOCK));
+        let (copy, _side) = copy_of(start, len, card.clone());
+        cardonly::pend(&copy, crate::port_buffers::Place::At(0x24740d5));
+        assert_eq!(cardonly::region(&copy), Some((start, start + 2 * BLOCK)));
+        assert_eq!(cardonly::cut(&copy, start, start + len), [], "nothing of it is ordinary");
+        cardonly::promote(&copy, Some(crate::port_buffers::Place::At(0x24740d5))).expect("card-only");
+        assert_eq!(protection(start + BLOCK + 0x1000), PAGE_NOACCESS, "the tail page closed");
+        assert_eq!(protection(start + 2 * BLOCK), PAGE_READWRITE);
+        assert_eq!(title_reads(start + BLOCK + 0x800), card[BLOCK + 0x800]);
+        assert!(copy.only().demoted());
+        assert!(title.bytes(start, 2 * BLOCK) == *card);
+
+        // Another place's buffer keeps its tail ordinary.
+        let (other, _other_side) = copy_of(start, len, card.clone());
+        cardonly::pend(&other, crate::port_buffers::Place::At(0x5701e63));
+        assert_eq!(cardonly::region(&other), Some((start, start + BLOCK)));
+    }
+
+    /// Who may stay beside a copy of the port's on its pages: one card-only
+    /// or pending, or one of the port's still to be (ordinary); not one of
+    /// the port's that was refused or demoted, which is ordinary for good and
+    /// lands there (run portbuf-s-1: nine demotions by such a copy's landings).
+    #[test]
+    fn a_refused_copy_of_the_port_is_no_partner() {
+        assert!(cardonly::may_share_as(true, false, 1));
+        assert!(cardonly::may_share_as(false, true, 0));
+        assert!(!cardonly::may_share_as(false, true, 3), "refused or demoted");
+        assert!(!cardonly::may_share_as(false, false, 0), "not the port's");
     }
 }
