@@ -206,6 +206,8 @@ pub(crate) struct Only {
     /// the CPU's side was sent up to it.
     declared: AtomicBool,
     sent: AtomicBool,
+    /// Whether a refusal that may pass (a window in use) was said.
+    said: AtomicBool,
 }
 
 impl Only {
@@ -306,12 +308,25 @@ fn cut_sends_of(ranges: &[(usize, usize)], start: usize, runs: Vec<(usize, usize
 // The card-only copies, for the tripwire.
 
 /// A card-only copy: its interior, the copy (held while it is card-only:
-/// it is let go only after it was demoted) and its demotion.
+/// it is let go only after it was demoted) and its demotion, which knows the
+/// other views of its pages.
 struct Live {
     lo: usize,
     hi: usize,
     copy: Arc<Shadow>,
     job: Arc<Job>,
+}
+
+impl Live {
+    /// Whether `[at, end)` meets the interior or one of its other views.
+    fn meets(&self, at: usize, end: usize) -> bool {
+        (self.lo < end && at < self.hi) || self.job.aliases.iter().any(|&(_, other)| other < end && at < other + BLOCK)
+    }
+
+    /// The interior and the other views' blocks, as ranges.
+    fn ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        std::iter::once((self.lo, self.hi)).chain(self.job.aliases.iter().map(|&(_, other)| (other, other + BLOCK)))
+    }
 }
 
 /// Who asked for a demotion.
@@ -336,6 +351,10 @@ struct JobState {
 struct Job {
     state: Mutex<JobState>,
     moved: Condvar,
+    /// The other views of the interior's pages, closed with it: per 64 KiB
+    /// block, the block's address in the interior and another address that
+    /// shows the same physical page (`crate::inplace::aliases_of`).
+    aliases: Vec<(usize, usize)>,
 }
 
 /// The card-only copies, by interior.
@@ -349,21 +368,24 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static EVER: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 static EVER_ANY: AtomicBool = AtomicBool::new(false);
 
-/// A bit per 64 MiB of the address space (folded into 4,096): a range that
-/// meets no set bit meets no card-only copy.
+/// A bit per MiB of the address space (hashed into 4,096): a range that
+/// meets no set bit meets no card-only copy nor another view of one.
 static FILTER: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 
 fn chunks(at: usize, len: usize) -> impl Iterator<Item = usize> {
-    let first = at >> 26;
-    let last = at.saturating_add(len.max(1) - 1) >> 26;
-    (first..=last.min(first + 4096)).map(|c| c & 4095)
+    let first = at >> 20;
+    let last = at.saturating_add(len.max(1) - 1) >> 20;
+    // (More than 4,096 MiB: every bit is looked at anyway.)
+    (first..=last.min(first + 4096)).map(|c| (c ^ (c >> 12) ^ (c >> 24)) & 4095)
 }
 
 fn refilter(live: &[Live]) {
     let mut bits = [0u64; 64];
     for l in live {
-        for c in chunks(l.lo, l.hi - l.lo) {
-            bits[c / 64] |= 1 << (c % 64);
+        for (a, b) in l.ranges() {
+            for c in chunks(a, b - a) {
+                bits[c / 64] |= 1 << (c % 64);
+            }
         }
     }
     for (word, bits) in FILTER.iter().zip(bits) {
@@ -397,7 +419,7 @@ pub(crate) fn holds_blocks(from: usize, to: usize) -> bool {
     if !filtered(at, end - at) {
         return false;
     }
-    LIVE.read().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l.lo < end && at < l.hi)
+    LIVE.read().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l.meets(at, end))
 }
 
 /// Block numbers `[from, to)` without the card-only ones, in runs; `None` if
@@ -406,8 +428,12 @@ pub(crate) fn outside_blocks(from: usize, to: usize) -> Option<Vec<(usize, usize
     if !holds_blocks(from, to) {
         return None;
     }
-    let inner: Vec<(usize, usize)> =
-        LIVE.read().unwrap_or_else(|e| e.into_inner()).iter().map(|l| (l.lo / BLOCK, l.hi / BLOCK)).collect();
+    let inner: Vec<(usize, usize)> = LIVE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .flat_map(|l| l.ranges().map(|(a, b)| (a / BLOCK, b / BLOCK)).collect::<Vec<_>>())
+        .collect();
     let mut inner = inner;
     inner.sort_unstable();
     Some(outside_of(&inner, from, to))
@@ -451,6 +477,11 @@ pub(crate) fn kernel_write(at: usize, len: usize) {
 }
 
 fn touch_slow(at: usize, len: usize, who: Who, keep: Option<(usize, usize)>) {
+    touch_but(None, at, len, who, keep);
+}
+
+/// [`touch_slow`], but not of the card-only copy `but` itself.
+fn touch_but(but: Option<&Shadow>, at: usize, len: usize, who: Who, keep: Option<(usize, usize)>) {
     if DEMOTER.with(std::cell::Cell::get) || !filtered(at, len) {
         return;
     }
@@ -459,12 +490,26 @@ fn touch_slow(at: usize, len: usize, who: Who, keep: Option<(usize, usize)>) {
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .filter(|l| l.lo < end && at < l.hi)
+        .filter(|l| l.meets(at, end) && !but.is_some_and(|b| std::ptr::eq(Arc::as_ptr(&l.copy), b)))
         .map(|l| (l.job.clone(), l.copy.clone(), l.lo, l.hi))
         .collect();
     for (job, copy, lo, hi) in met {
         demote(&job, &copy, lo, hi, who, keep);
     }
+}
+
+/// A host copy (`copy`: a title buffer's, a window, ...) is given to a list
+/// for `[at, at + len)` (`Shadow::refresh`): a card-only copy whose memory,
+/// or another view of it, lies there is demoted first (the copy's refresh
+/// asks the watch what the title wrote, which cannot say what shaders wrote
+/// into the card-only copy: its bytes must be in title memory first). Not
+/// the card-only copy itself.
+#[inline]
+pub(crate) fn asked(copy: &Shadow, at: usize, len: usize) {
+    if ACTIVE.load(Relaxed) == 0 || len == 0 {
+        return;
+    }
+    touch_but(Some(copy), at, len, Who::Asked("another host copy of its memory was given to a list"), None);
 }
 
 /// From the exception handler of `crate::watch`, first: an access violation
@@ -481,7 +526,7 @@ pub(crate) fn fault(code: i32, parameters: u32, information: &[usize], instructi
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .find(|l| l.lo <= at && at < l.hi)
+        .find(|l| l.meets(at, at + 1))
         .map(|l| (l.job.clone(), l.copy.clone(), l.lo, l.hi));
     if let Some((job, copy, lo, hi)) = met {
         let layer = crate::safecopy::failing_exit(instruction).is_some();
@@ -540,7 +585,7 @@ fn demote(job: &Arc<Job>, copy: &Arc<Shadow>, lo: usize, hi: usize, who: Who, ke
             // it may be): the pages are opened with what title memory holds.
             state.abandoned = true;
             drop(state);
-            open_pages(lo, hi);
+            open_pages(job, lo, hi);
             done(job, copy, lo, hi);
             tracing::warn!(
                 at = format_args!("{lo:#x}+{:#x}", hi - lo),
@@ -597,7 +642,9 @@ fn demote_now(d: Demotion) {
         return;
     }
     let keep = {
-        let mut keep = std::mem::take(&mut state.keep);
+        // (What the kernel writes at another view is these bytes of the
+        // interior.)
+        let mut keep = in_interior(&d.job, d.lo, d.hi, std::mem::take(&mut state.keep));
         keep.sort_unstable();
         let mut joined: Vec<(usize, usize)> = Vec::new();
         for (a, b) in keep {
@@ -609,7 +656,7 @@ fn demote_now(d: Demotion) {
         joined
     };
     let landing = std::time::Instant::now();
-    let landed = land(&d.copy, d.lo, d.hi, bytes.as_deref(), &keep);
+    let landed = land(&d.copy, &d.job, d.lo, d.hi, bytes.as_deref(), &keep);
     done(&d.job, &d.copy, d.lo, d.hi);
     state.done = true;
     d.job.moved.notify_all();
@@ -639,7 +686,7 @@ fn demote_now(d: Demotion) {
 /// waits); `keep` is left to the kernel (its CPU side too: what the kernel
 /// writes then differs from it and goes up). Without bytes the blocks are
 /// opened as they are. The bytes put into title memory.
-fn land(copy: &Shadow, lo: usize, hi: usize, bytes: Option<&[u8]>, keep: &[(usize, usize)]) -> usize {
+fn land(copy: &Shadow, job: &Job, lo: usize, hi: usize, bytes: Option<&[u8]>, keep: &[(usize, usize)]) -> usize {
     let start = copy.span().0 as usize;
     let mut landed = 0;
     let mut at = lo;
@@ -657,9 +704,32 @@ fn land(copy: &Shadow, lo: usize, hi: usize, bytes: Option<&[u8]>, keep: &[(usiz
                 copy.put_side(a - start, from);
             }
         }
+        // The same physical page at its other views shows those bytes now:
+        // they are opened after them.
+        for &(_, other) in job.aliases.iter().filter(|&&(own, _)| own == at) {
+            protect(other, BLOCK, PAGE_READWRITE_);
+        }
         at = end;
     }
     landed
+}
+
+/// `keep` (title addresses, some at other views of the interior's pages) as
+/// addresses of the interior `[lo, hi)`.
+fn in_interior(job: &Job, lo: usize, hi: usize, keep: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for (a, b) in keep {
+        if a < hi && lo < b {
+            out.push((a.max(lo), b.min(hi)));
+        }
+        for &(own, other) in &job.aliases {
+            let (x, y) = (a.max(other), b.min(other + BLOCK));
+            if x < y {
+                out.push((own + (x - other), own + (y - other)));
+            }
+        }
+    }
+    out
 }
 
 const PAGE_READWRITE_: u32 = windows_sys::Win32::System::Memory::PAGE_READWRITE;
@@ -692,8 +762,11 @@ fn protect(at: usize, len: usize, to: u32) -> bool {
     all
 }
 
-fn open_pages(lo: usize, hi: usize) {
+fn open_pages(job: &Job, lo: usize, hi: usize) {
     protect(lo, hi - lo, PAGE_READWRITE_);
+    for &(_, other) in &job.aliases {
+        protect(other, BLOCK, PAGE_READWRITE_);
+    }
 }
 
 /// The demotion of `copy` is over: it is an ordinary copy for good, and
@@ -758,9 +831,12 @@ static HITS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub(crate) fn promote(copy: &Arc<Shadow>) -> Result<(), &'static str> {
     let (start, len) = copy.span();
     let (lo, hi) = interior_of(start as usize, len as usize).ok_or("no whole 64 KiB block")?;
+    // Every other view of its pages is closed with it (the title shows the
+    // same physical pages at several addresses, `re_notes/pools.md`).
+    let aliases = crate::inplace::aliases_of(lo, hi)?;
     copy.only().state.compare_exchange(ORDINARY, ON, AcqRel, Acquire).map_err(|_| "card-only or demoted before")?;
     crate::watch::install();
-    let job = Arc::new(Job::default());
+    let job = Arc::new(Job { aliases, ..Job::default() });
     {
         let mut live = LIVE.write().unwrap_or_else(|e| e.into_inner());
         let at = live.partition_point(|l| l.lo < lo);
@@ -772,9 +848,23 @@ pub(crate) fn promote(copy: &Arc<Shadow>) -> Result<(), &'static str> {
     {
         let mut ever = EVER.write().unwrap_or_else(|e| e.into_inner());
         ever.push((lo, hi));
+        ever.extend(job.aliases.iter().map(|&(_, other)| (other, other + BLOCK)));
         EVER_ANY.store(true, Release);
     }
-    if !crate::watch::card_only_protect(lo, hi) {
+    let mut runs: Vec<(usize, usize)> = vec![(lo, hi)];
+    let mut others: Vec<usize> = job.aliases.iter().map(|a| a.1).collect();
+    others.sort_unstable();
+    for other in others {
+        match runs.last_mut() {
+            Some(last) if runs.len() > 1 && last.1 == other => last.1 = other + BLOCK,
+            _ => runs.push((other, other + BLOCK)),
+        }
+    }
+    let closed = runs.iter().position(|&(a, b)| !crate::watch::card_only_protect(a, b));
+    if let Some(failed) = closed {
+        for &(a, b) in &runs[..failed] {
+            protect(a, b - a, PAGE_READWRITE_);
+        }
         // Nothing was protected: as it was, and not asked again.
         job.state.lock().unwrap_or_else(|e| e.into_inner()).done = true;
         done(&job, copy, lo, hi);
@@ -842,7 +932,12 @@ pub(crate) fn frame() {
     }
     // Under the submission lock, with nothing in the air: no refresh or
     // landing of these copies is under way while their pages close.
+    // And no change of mapping meanwhile (`crate::watch::title_memory_reading`):
+    // the other views of a copy's pages are what they were when listed until
+    // they are closed; a view mapped after that demotes it
+    // (`crate::watch::views_mapped`).
     crate::host::quiet(|| {
+        let _mapping = crate::watch::title_memory_reading();
         for copy in &want {
             let fits = copy.card_only_fits();
             let made = fits.and_then(|()| promote(copy));
@@ -852,6 +947,13 @@ pub(crate) fn frame() {
                     copy = format_args!("{start:#x}+{len:#x}"),
                     "VICTORY_CARD_ONLY: a copy is card-only (its title memory is closed until something touches it)"
                 ),
+                Err(why) if why.starts_with("a window in use") => {
+                    // A window may fall idle: asked again after as many frames.
+                    copy.only().streak.store(0, Relaxed);
+                    if !copy.only().said.swap(true, Relaxed) {
+                        tracing::info!(copy = format_args!("{start:#x}+{len:#x}"), why, "VICTORY_CARD_ONLY: a copy stays ordinary for now");
+                    }
+                }
                 Err(why) => {
                     // Not again: what made it unfit stays, as a rule.
                     copy.only().state.store(DEMOTED, Release);

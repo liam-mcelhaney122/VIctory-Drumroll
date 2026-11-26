@@ -781,6 +781,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let Some(staging) = staging(resource, &copy, first) else {
         return;
     };
+    // A card-only copy of its memory gives its bytes back first
+    // (`crate::cardonly`): the texture's refresh asks what the title wrote.
+    let (at, n) = staging.memory();
+    crate::cardonly::touch(at, n, "a texture of the title's is read from its memory");
     use std::sync::atomic::Ordering::Relaxed;
     let picking = PICKING.get();
     if picking.is_none() {

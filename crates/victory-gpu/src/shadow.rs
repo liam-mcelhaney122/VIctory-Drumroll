@@ -3693,9 +3693,11 @@ impl Shadow {
     /// Whether the copy may become card-only (`crate::cardonly`): a title
     /// buffer's copy in the card's memory (not a window, not in place) that
     /// shaders were declared to write, the copy of the one title buffer
-    /// that lies there, with no other host copy of any of its title memory
-    /// (another title buffer's copy, a window, a copy of a single view, a
-    /// texture's staging), nor its pages shown at another address.
+    /// that lies there, and no other host copy of any of its title memory,
+    /// at its own address or at another view of its pages (another title
+    /// buffer's copy, a copy of a single view, a texture's staging, a window
+    /// that was used lately: one idle for two seconds and 60 frames may stay,
+    /// as its next use demotes the copy first, `crate::cardonly::asked`).
     pub(crate) fn card_only_fits(&self) -> Result<(), &'static str> {
         if self.card.is_none() || self.window || self.place.is_some() {
             return Err("not a title buffer's copy in the card's memory");
@@ -3704,35 +3706,54 @@ impl Shadow {
             return Err("no shader was declared to write it");
         }
         let (start, end) = (self.start, self.start + self.len);
-        crate::cardonly::interior_of(start as usize, self.len as usize).ok_or("no whole 64 KiB block of title memory")?;
+        let (lo, hi) = crate::cardonly::interior_of(start as usize, self.len as usize).ok_or("no whole 64 KiB block of title memory")?;
         {
             let map = buffers_read();
             let mut own = false;
-            for (&(at, _), entry) in map.iter() {
-                if at >= end || entry.end <= start {
+            for (&(at, _), entry) in map.range(..(end, 0)) {
+                if entry.end <= start {
                     continue;
                 }
-                match &entry.shadow {
-                    Some(s) if std::ptr::eq(Arc::as_ptr(s), self) && at == start && entry.end == end => own = true,
-                    Some(_) => return Err("another title buffer's copy holds some of its memory"),
-                    None => {}
+                if let Some(s) = &entry.shadow
+                    && std::ptr::eq(Arc::as_ptr(s), self)
+                    && at == start
+                    && entry.end == end
+                {
+                    own = true;
                 }
             }
             if !own {
                 return Err("not the copy of one whole title buffer");
             }
         }
-        if LOOSE.read().unwrap_or_else(|e| e.into_inner()).iter().any(|(&(at, len), s)| at < end && start < at + len && !std::ptr::eq(Arc::as_ptr(s), self)) {
-            return Err("a window holds some of its memory");
+        self.no_other_copy(start, end, "")?;
+        for (_, other) in crate::inplace::aliases_of(lo, hi)? {
+            if other < end as usize && (start as usize) < other + crate::cardonly::BLOCK {
+                return Err("a page of it is shown twice inside it");
+            }
+            self.no_other_copy(other as u64, (other + crate::cardonly::BLOCK) as u64, "at another view of its pages")?;
         }
-        if EXACT.read().unwrap_or_else(|e| e.into_inner()).iter().any(|(&(at, len), c)| at < end && start < at + len && !std::ptr::eq(Arc::as_ptr(&c.shadow), self)) {
-            return Err("a copy of a single view holds some of its memory");
+        Ok(())
+    }
+
+    /// Whether no host copy but this one holds title memory `[from, to)`
+    /// (`at`: said when it is another view of this copy's pages).
+    fn no_other_copy(&self, from: u64, to: u64, at: &'static str) -> Result<(), &'static str> {
+        let me = |s: &Arc<Shadow>| std::ptr::eq(Arc::as_ptr(s), self);
+        let pick = |own: &'static str, other: &'static str| if at.is_empty() { own } else { other };
+        if buffers_read().range(..(to, 0)).any(|(_, e)| e.end > from && e.shadow.as_ref().is_some_and(|s| !me(s))) {
+            return Err(pick("another title buffer's copy holds some of its memory", "another title buffer's copy holds its pages at another view"));
         }
-        if crate::texture::reads_title(start as usize, end as usize) {
-            return Err("a texture is read from some of its memory");
+        if LOOSE.read().unwrap_or_else(|e| e.into_inner()).iter().any(|(&(at, len), s)| {
+            at < to && from < at + len && !me(s) && !crate::host::long_ago(s.used.load(Ordering::Relaxed), 2_000, 60)
+        }) {
+            return Err(pick("a window in use holds some of its memory", "a window in use holds its pages at another view"));
         }
-        if crate::inplace::shown_twice(start as usize, end as usize) {
-            return Err("its pages are shown at another address too");
+        if EXACT.read().unwrap_or_else(|e| e.into_inner()).iter().any(|(&(at, len), c)| at < to && from < at + len && !me(&c.shadow)) {
+            return Err(pick("a copy of a single view holds some of its memory", "a copy of a single view holds its pages at another view"));
+        }
+        if crate::texture::reads_title(from as usize, to as usize) {
+            return Err(pick("a texture is read from some of its memory", "a texture is read from its pages at another view"));
         }
         Ok(())
     }
@@ -3768,6 +3789,10 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        // A card-only copy of this memory (or of another view of its pages)
+        // gives its bytes back first (`crate::cardonly`): this copy's refresh
+        // would not see what shaders wrote there.
+        crate::cardonly::asked(self, address as usize, len as usize);
         list.defer_refresh(self, address as usize, len as usize);
     }
 
@@ -7358,12 +7383,12 @@ mod card_only_tests {
 
     /// The title shows the same physical pages at several addresses
     /// (`re_notes/pools.md` section 0): a guard at one address says nothing
-    /// of the others. A copy whose pages are shown at another address too
-    /// is no candidate; one that is card-only is demoted (its bytes back,
-    /// its pages open) as soon as the runtime maps a second view of its
-    /// pages, before the title can use that view.
+    /// of the others. The other views are known (and closed with the copy);
+    /// a card-only copy is demoted (its bytes back, its pages open) as soon
+    /// as the runtime maps a new view of its pages, before the title can use
+    /// that view.
     #[test]
-    fn pages_shown_at_another_address_are_never_card_only() {
+    fn a_view_mapped_later_demotes_a_card_only_copy() {
         let title = Title::new(2);
         let elsewhere = Title::new(2);
         let (start, len) = (title.base, 2 * BLOCK);
@@ -7377,7 +7402,8 @@ mod card_only_tests {
         crate::inplace::title_memory_view(start, len, section, 0);
         assert_eq!(copy.card_only_fits(), Ok(()), "one view: a candidate");
         crate::inplace::title_memory_view(elsewhere.base + BLOCK, BLOCK, section, BLOCK as u64);
-        assert_eq!(copy.card_only_fits(), Err("its pages are shown at another address too"));
+        assert_eq!(copy.card_only_fits(), Ok(()), "no host copy at the other view: it is closed with it");
+        assert_eq!(crate::inplace::aliases_of(start, start + len), Ok(vec![(start + BLOCK, elsewhere.base + BLOCK)]));
         assert_eq!(crate::inplace::other_views(start, start + len, 16), [elsewhere.base + BLOCK]);
         crate::inplace::views_gone(elsewhere.base + BLOCK, BLOCK);
         assert_eq!(copy.card_only_fits(), Ok(()), "the second view is gone");
@@ -7390,6 +7416,176 @@ mod card_only_tests {
         assert!(title.bytes(start, len) == *card, "with the card's bytes");
         crate::inplace::views_gone(elsewhere.base, BLOCK);
         crate::inplace::views_gone(start, len);
+        super::unregister(resource, start as u64);
+    }
+
+    /// Physical pages the title shows at two addresses: a section of the
+    /// tests' own mapped twice, both views told to `crate::inplace` as the
+    /// runtime tells the title's.
+    struct TwoViews {
+        section: windows_sys::Win32::Foundation::HANDLE,
+        views: [usize; 2],
+        len: usize,
+    }
+
+    impl TwoViews {
+        fn new(blocks: usize) -> TwoViews {
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile};
+            let len = blocks * BLOCK;
+            // SAFETY: a section of the test's own and two views of it, let go
+            // when dropped.
+            unsafe {
+                let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null());
+                assert!(!section.is_null());
+                let view = || MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, len).Value as usize;
+                let views = [view(), view()];
+                assert!(views.iter().all(|&v| v != 0 && v.is_multiple_of(BLOCK)));
+                std::ptr::write_bytes(views[0] as *mut u8, 1, len);
+                assert_eq!(*(views[1] as *const u8), 1, "one memory");
+                for &v in &views {
+                    crate::inplace::title_memory_view(v, len, section as usize, 0);
+                }
+                TwoViews { section, views, len }
+            }
+        }
+
+        fn bytes(&self, view: usize) -> Vec<u8> {
+            // SAFETY: a view of the test's, open when asked.
+            unsafe { std::slice::from_raw_parts(self.views[view] as *const u8, self.len) }.to_vec()
+        }
+    }
+
+    impl Drop for TwoViews {
+        fn drop(&mut self) {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+            for &v in &self.views {
+                crate::inplace::views_gone(v, self.len);
+                // SAFETY: the test's own view.
+                unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: v as *mut _ }) };
+            }
+            // SAFETY: the test's own section.
+            unsafe { CloseHandle(self.section) };
+        }
+    }
+
+    /// A copy whose pages the title also shows at another address is closed
+    /// at both; a read at the other view (where no copy of the layer's lies)
+    /// gets the card's bytes, and the copy is demoted, both views open.
+    #[test]
+    fn a_read_at_another_view_of_a_card_only_copy_gets_the_cards_bytes() {
+        let two = TwoViews::new(2);
+        let [own, other] = two.views;
+        let len = two.len;
+        let card = Arc::new(card_bytes(len));
+        let (copy, _side) = copy_of(own, len, card.clone());
+        let resource = own ^ 0x7e7e;
+        super::register(resource, own as u64, len as u64);
+        buffers().get_mut(&(own as u64, resource)).unwrap().shadow = Some(copy.clone());
+        assert_eq!(copy.card_only_fits(), Ok(()), "no host copy at the other view");
+        cardonly::promote(&copy).expect("card-only");
+        assert!([own, own + BLOCK, other, other + BLOCK].iter().all(|&at| protection(at) == PAGE_NOACCESS), "every view closed");
+        assert!(cardonly::holds_blocks(other / BLOCK, other / BLOCK + 1), "the guards leave the other view alone");
+
+        assert_eq!(title_reads(other + BLOCK + 9), card[BLOCK + 9]);
+        assert!(copy.only().demoted());
+        assert!([own, other + BLOCK].iter().all(|&at| protection(at) == PAGE_READWRITE));
+        assert!(two.bytes(1) == *card && two.bytes(0) == *card);
+        super::unregister(resource, own as u64);
+    }
+
+    /// A write at the other view lands on the card's bytes: not lost.
+    #[test]
+    fn a_write_at_another_view_of_a_card_only_copy_is_not_lost() {
+        let two = TwoViews::new(2);
+        let [own, other] = two.views;
+        let len = two.len;
+        let card = Arc::new(card_bytes(len));
+        let (copy, _side) = copy_of(own, len, card.clone());
+        cardonly::promote(&copy).expect("card-only");
+        title_writes(other + 3, 0x22);
+        assert!(copy.only().demoted());
+        let now = two.bytes(0);
+        assert_eq!(now[3], 0x22);
+        assert!(now.iter().enumerate().all(|(i, &b)| i == 3 || b == card[i]));
+    }
+
+    /// The layer's own paths at the other view: a copy of title memory
+    /// there (the kernel's read through `crate::host`), a kernel write there
+    /// (its bytes are the kernel's), and another host copy of that memory
+    /// given to a list (`crate::cardonly::asked`, from `Shadow::refresh`)
+    /// each demote the copy first. A host copy at the other view makes the
+    /// copy no candidate.
+    #[test]
+    fn the_layer_at_another_view_goes_through_the_card_only_copy() {
+        let two = TwoViews::new(2);
+        let [own, other] = two.views;
+        let len = two.len;
+        let card = Arc::new(card_bytes(len));
+
+        let (copy, _side) = copy_of(own, len, card.clone());
+        cardonly::promote(&copy).expect("card-only");
+        let mut read = vec![0u8; 32];
+        assert!(crate::host::read_into((other + 100) as *const u8, &mut read));
+        assert!(read == card[100..132] && copy.only().demoted());
+
+        // (The same pages again, written stale by the title.)
+        // SAFETY: open now.
+        unsafe { std::ptr::write_bytes(own as *mut u8, 1, len) };
+        let (copy, _side) = copy_of(own, len, card.clone());
+        cardonly::promote(&copy).expect("card-only");
+        crate::watch::writing(other + BLOCK, 16);
+        assert!(copy.only().demoted());
+        let now = two.bytes(0);
+        assert!(now[BLOCK..BLOCK + 16].iter().all(|&b| b == 1), "left to the kernel");
+        assert!(now[..BLOCK] == card[..BLOCK] && now[BLOCK + 16..] == card[BLOCK + 16..]);
+
+        // SAFETY: open now.
+        unsafe { std::ptr::write_bytes(own as *mut u8, 1, len) };
+        let (copy, _side) = copy_of(own, len, card.clone());
+        let (elsewhere, _elsewhere_side) = copy_of(other, BLOCK, Arc::new(card_bytes(BLOCK)));
+        cardonly::promote(&copy).expect("card-only");
+        cardonly::asked(&copy, own, len);
+        assert!(copy.only().now(), "its own refresh does not demote it");
+        cardonly::asked(&elsewhere, other, BLOCK);
+        assert!(copy.only().demoted());
+        assert!(two.bytes(1) == *card);
+
+        let (copy, _side) = copy_of(own, len, card.clone());
+        let resource = own ^ 0x1f1f;
+        let at_other = other ^ 0x2e2e;
+        super::register(resource, own as u64, len as u64);
+        buffers().get_mut(&(own as u64, resource)).unwrap().shadow = Some(copy.clone());
+        super::register(at_other, other as u64, BLOCK as u64);
+        buffers().get_mut(&(other as u64, at_other)).unwrap().shadow = Some(elsewhere.clone());
+        assert_eq!(copy.card_only_fits(), Err("another title buffer's copy holds its pages at another view"));
+        super::unregister(at_other, other as u64);
+        assert_eq!(copy.card_only_fits(), Ok(()));
+        super::unregister(resource, own as u64);
+    }
+
+    /// A window over a copy's memory that was used lately makes it no
+    /// candidate for now (and asked again later); a window given to a list
+    /// after the copy was closed demotes it first.
+    #[test]
+    fn a_window_over_a_card_only_copy_goes_through_it() {
+        let title = Title::new(2);
+        let (start, len) = (title.base, 2 * BLOCK);
+        let card = Arc::new(card_bytes(len));
+        let (copy, _side) = copy_of(start, len, card.clone());
+        let resource = start ^ 0x0f0f;
+        super::register(resource, start as u64, len as u64);
+        buffers().get_mut(&(start as u64, resource)).unwrap().shadow = Some(copy.clone());
+        let (window, _window_side) = copy_of(start, len, Arc::new(card_bytes(len)));
+        super::LOOSE.write().unwrap().insert((start as u64, len as u64), window.clone());
+        assert_eq!(copy.card_only_fits(), Err("a window in use holds some of its memory"));
+        super::LOOSE.write().unwrap().remove(&(start as u64, len as u64));
+        assert_eq!(copy.card_only_fits(), Ok(()));
+        cardonly::promote(&copy).expect("card-only");
+        cardonly::asked(&window, start + BLOCK, 64);
+        assert!(copy.only().demoted());
+        assert!(title.bytes(start, len) == *card);
         super::unregister(resource, start as u64);
     }
 }
