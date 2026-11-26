@@ -2847,6 +2847,9 @@ impl HostHeap {
                 }
                 let twin = twinned(&view);
                 let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                if crate::tablecensus::on() {
+                    crate::tablecensus::view_made(words);
+                }
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
@@ -3471,6 +3474,12 @@ impl HostHeap {
             self.unmake_stale(index, stale);
         }
         Some(view)
+    }
+
+    /// Whether title slot `index` is made from the record `key` (its two
+    /// words, as [`HostHeap::mirror`] keeps them; not 0).
+    pub(crate) fn shows_record(&self, index: u32, key: u64) -> bool {
+        self.made.get(index) == Some(key)
     }
 
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]

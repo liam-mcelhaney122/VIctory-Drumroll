@@ -99,6 +99,8 @@ mod shadow;
 #[cfg(windows)]
 mod stamps;
 #[cfg(windows)]
+mod tablecensus;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 mod switch;

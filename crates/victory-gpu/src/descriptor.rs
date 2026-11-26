@@ -1111,6 +1111,21 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
+/// The constant buffer view the record `words` names whole: its address and
+/// size. `None` for any other record, and for a constant buffer view that is a
+/// table entry (one that did not fit a record, or all of them with
+/// `VICTORY_VIEW_INLINE=0`).
+#[cfg(windows)]
+pub(crate) fn constant_record(words: [u32; 3]) -> Option<(u64, u32)> {
+    if words[0] != VIEW_TAG || words[2] >> KIND_SHIFT != CONSTANT {
+        return None;
+    }
+    match constant_of(words[1], words[2]) {
+        View::Constant(address, size) => Some((address, size)),
+        _ => None,
+    }
+}
+
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];

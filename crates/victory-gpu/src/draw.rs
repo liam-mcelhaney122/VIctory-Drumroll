@@ -504,6 +504,9 @@ impl State {
 
     /// Release the GPU's descriptor slots while keeping the list's other state alive.
     pub(crate) fn release_dynamic_slots(&mut self) {
+        if self.recording != 0 && crate::tablecensus::on() {
+            crate::tablecensus::list_done(self.recording);
+        }
         for (heap, first, count) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, count);
         }
@@ -3472,6 +3475,8 @@ impl State {
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        let census = crate::tablecensus::on().then(std::time::Instant::now);
+        let (mut census_making, mut census_plain) = (0u64, 0u64);
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -3486,6 +3491,8 @@ impl State {
                 };
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+            } else if census.is_some() {
+                census_plain += u64::from(matches!(self.roots_ref(compute).get(usize::from(slot)), Some(Root::Table(_))));
             }
         }
         for &(g, e) in &plan.direct {
@@ -3552,6 +3559,9 @@ impl State {
             table_count(TableCount::Asked, 1);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 table_count(TableCount::Again, 1);
+                if census.is_some() {
+                    crate::tablecensus::again();
+                }
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -3609,6 +3619,7 @@ impl State {
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            let census_began = census.map(|_| std::time::Instant::now());
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -3751,7 +3762,45 @@ impl State {
             table_count(TableCount::Constants, u64::from(constants));
             table_count(TableCount::Slots, u64::from(n));
             table_count(TableCount::Listed, listed_slots);
+            if let Some(began) = census_began {
+                census_making += began.elapsed().as_nanos() as u64;
+                let (mut views, mut constants, mut unshown) = (RecordHash::default(), Vec::new(), [0u32; 3]);
+                for k in 0..n {
+                    let handle = table + u64::from(k) * 32;
+                    // SAFETY: a descriptor slot in title memory.
+                    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                    if let Some(constant) = crate::descriptor::constant_record(words) {
+                        constants.push(constant);
+                        views.add([k, u32::MAX, 0]);
+                        continue;
+                    }
+                    views.add(words);
+                    let Some(title) = title_first else { continue };
+                    match crate::descriptor::view(handle) {
+                        Some(view) => {
+                            let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+                            if !host.shows_record(title + k, key) {
+                                unshown[if crate::descriptor::host::is_texture_view(&view) { 0 } else { 1 }] += 1;
+                            }
+                        }
+                        None => unshown[2] += u32::from(!host.shows_none(title + k)),
+                    }
+                }
+                crate::tablecensus::made(crate::tablecensus::Table {
+                    list: recording,
+                    address: table,
+                    slots: n,
+                    hash: key.2,
+                    views: views.0,
+                    constants,
+                    in_host: title_first.is_some(),
+                    unshown,
+                });
+            }
             made.push((slot, first * 32));
+        }
+        if let Some(began) = census {
+            crate::tablecensus::took(began.elapsed().as_nanos() as u64, census_making, census_plain);
         }
         made
     }
@@ -4527,6 +4576,7 @@ pub(crate) fn table_line(frames: f64) {
         at(TableCount::RootAsked),
         at(TableCount::RootMade),
     );
+    crate::tablecensus::line();
 }
 
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
