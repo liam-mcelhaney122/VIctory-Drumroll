@@ -137,6 +137,9 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
     }
+    // Shaders would read the title's bytes themselves: a card-only copy there
+    // gives its bytes back first (`crate::cardonly`).
+    crate::cardonly::touch(start as usize, len as usize, "title memory opened in place");
     // View memory: known from the runtime without asking Windows.
     if cover(start as usize, len as usize) != Cover::None {
         STATS[4].fetch_add(1, Ordering::Relaxed);
@@ -407,6 +410,44 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
         }
     }
     out
+}
+
+/// The other addresses at which the 64 KiB pages of `[start, end)` are
+/// shown, however many (`crate::cardonly`'s log), in order, at most `most`.
+pub(crate) fn other_views(start: usize, end: usize, most: usize) -> Vec<usize> {
+    let v = views();
+    let mut out = std::collections::BTreeSet::new();
+    if start >= end || v.pages_twice == 0 {
+        return Vec::new();
+    }
+    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
+    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+        let from = start.max(base) & !(K64 - 1);
+        for page in (from..end.min(base + bytes)).step_by(K64) {
+            if let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) {
+                out.extend(shown.iter().copied().filter(|&at| at < start || at >= end));
+            }
+            if out.len() >= most {
+                return out.into_iter().take(most).collect();
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Whether any 64 KiB page of `[start, end)` is shown at another address
+/// too, however many (`crate::cardonly`: a title access there would not
+/// fault).
+pub(crate) fn shown_twice(start: usize, end: usize) -> bool {
+    let v = views();
+    if start >= end || v.pages_twice == 0 {
+        return false;
+    }
+    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
+    v.views.range(first.unwrap_or(start)..end).any(|(&base, &(bytes, section, offset))| {
+        let from = start.max(base) & !(K64 - 1);
+        (from..end.min(base + bytes)).step_by(K64).any(|page| v.pages.get(&(section, offset + (page - base) as u64)).is_some_and(|shown| shown.len() >= 2))
+    })
 }
 
 /// The address of the 64 KiB page shown at `page` in every title view that

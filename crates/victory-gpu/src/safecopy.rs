@@ -259,6 +259,8 @@ unsafe extern "system" {
 /// 0; `title` is as [`copy`]'s source. [`on`] must have been asked.
 pub(crate) unsafe fn changed(title: *const u8, seen: *mut u8, records: usize, bits: &mut [u64]) -> bool {
     assert!(bits.len() >= records.div_ceil(64));
+    // A card-only copy there gives its bytes back first (`crate::cardonly`).
+    crate::cardonly::touch(title as usize, records * 32, "a compare of the layer's");
     // SAFETY: a fault reading title memory leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
     unsafe { victory_safe_changed(title, seen, records, bits.as_mut_ptr()) != 0 }
@@ -292,6 +294,8 @@ pub(crate) struct Merged {
 /// [`copy`]'s. The stretch lies in one page of 4 KiB of title memory. [`on`]
 /// must have been asked.
 pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: usize, take: bool) -> Merged {
+    // A card-only copy there gives its bytes back first (`crate::cardonly`).
+    crate::cardonly::touch(title as usize, len, "a landing of the layer's");
     let mut out = Merged { there: true, ..Merged::default() };
     let mut at = 0;
     while at < len {
@@ -401,6 +405,8 @@ pub(crate) unsafe fn differ(a: *const u8, b: *const u8, len: usize) -> bool {
 /// As [`copy`]'s.
 pub(crate) unsafe fn put_changed(dst: *mut u8, was: &[u8], now: &[u8]) -> bool {
     assert_eq!(was.len(), now.len());
+    // A card-only copy there gives its bytes back first (`crate::cardonly`).
+    crate::cardonly::touch(dst as usize, now.len(), "a landing of the layer's");
     let n = now.len();
     let head = dst.addr().wrapping_neg() & 3;
     let head = head.min(n);
@@ -451,6 +457,9 @@ pub(crate) fn on() -> bool {
 /// Of the two ranges, what is not title memory must be valid, and no Rust
 /// reference may cover the destination. [`on`] must have been asked.
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    // A card-only copy on either side gives its bytes back first
+    // (`crate::cardonly`; one atomic load while there is none).
+    crate::cardonly::touch2(dst as usize, src as usize, len);
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
     unsafe { victory_safe_copy(dst, src, len) != 0 }
@@ -465,6 +474,8 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
 /// # Safety
 /// As [`copy`].
 pub(crate) unsafe fn copy_streaming(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    // As in [`copy`].
+    crate::cardonly::touch2(dst as usize, src as usize, len);
     // SAFETY: as [`copy`]'s.
     unsafe { victory_safe_stream(dst, src, len) != 0 }
 }
