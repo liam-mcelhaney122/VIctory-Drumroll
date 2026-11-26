@@ -1076,6 +1076,7 @@ fn frame_ends() {
     crate::readsites::frame();
     crate::writers::frame();
     crate::copychanges::frame();
+    crate::port_locks::frame();
     crate::ab::presented(|switch, was, will| {
         if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
             behind::leave();

@@ -206,6 +206,23 @@ pub fn run(
         println!("renderer port for writes: {patched} of {} flag stores of the title patched", SITES.len());
         victory_hle::port_writes::hooked(patched);
     }
+    // The lock census (VICTORY_LOCK_CENSUS=1, diagnostics): the title's
+    // buffer lock and unlock tell the layer first.
+    #[cfg(windows)]
+    if execute && victory_hle::port_locks::wanted() {
+        use victory_loader::port_locks::{Hooked, LOCK, UNLOCK, apply};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // hooks are the layer's.
+        let (lock, unlock) = unsafe {
+            (
+                apply(image.base(), size, victory_hle::port_locks::lock_hook(), &LOCK) == Hooked::Done,
+                apply(image.base(), size, victory_hle::port_locks::unlock_hook(), &UNLOCK) == Hooked::Done,
+            )
+        };
+        println!("lock census: the title's lock {}, its unlock {}", if lock { "patched" } else { "not patched" }, if unlock { "patched" } else { "not patched" });
+        victory_hle::port_locks::hooked(lock, unlock);
+    }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS

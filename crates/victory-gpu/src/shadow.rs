@@ -93,7 +93,7 @@ pub(crate) struct Shadow {
     /// what the copy held, bytes taken for the first time; and the
     /// nanoseconds the record spent finding the second (on whichever threads).
     #[cfg(feature = "diagnostics")]
-    noted: [AtomicU64; 4],
+    noted: [AtomicU64; 9],
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
@@ -3802,6 +3802,14 @@ impl Shadow {
     /// 350 ms each (run writes-changes-1).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn count_differing(&self, from: usize, to: usize) -> u64 {
+        self.differing_under(from, to, &[]).0
+    }
+
+    /// [`Shadow::count_differing`], and of those bytes the ones in each kind
+    /// of `cover`'s ranges (`crate::port_locks`: what the title's locks say
+    /// of the range).
+    #[cfg(feature = "diagnostics")]
+    fn differing_under(&self, from: usize, to: usize, cover: &[crate::port_locks::Seg]) -> (u64, [u64; 4]) {
         use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         thread_local! {
@@ -3817,6 +3825,7 @@ impl Shadow {
         let start = self.start as usize;
         TITLE.with_borrow_mut(|title| {
             let mut differing = 0u64;
+            let mut by = [0u64; 4];
             let mut at = from;
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
@@ -3836,10 +3845,10 @@ impl Shadow {
                 // SAFETY: inside the mapping of the copy's CPU side (`from`
                 // and `to` are within the buffer); read only.
                 let held = unsafe { std::slice::from_raw_parts(self.data.add(at - start).cast_const(), n) };
-                differing += title.iter().zip(held).filter(|(a, b)| a != b).count() as u64;
+                differing += crate::port_locks::differing_by(title, held, at, cover, &mut by, &mut crate::port_locks::credit);
                 at += n;
             }
-            differing
+            (differing, by)
         })
     }
 
@@ -3849,7 +3858,13 @@ impl Shadow {
     #[cfg(feature = "diagnostics")]
     fn note_differing(&self, from: usize, to: usize) {
         let began = std::time::Instant::now();
-        self.noted[1].fetch_add(self.count_differing(from, to), Ordering::Relaxed);
+        // What the title's locks say of the range (the lock census).
+        let cover = crate::port_locks::cover(from, to, self.noted[8].load(Ordering::Relaxed));
+        let (differing, by) = self.differing_under(from, to, &cover);
+        self.noted[1].fetch_add(differing, Ordering::Relaxed);
+        for (i, n) in by.into_iter().enumerate() {
+            self.noted[4 + i].fetch_add(n, Ordering::Relaxed);
+        }
         self.noted[3].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
@@ -4682,7 +4697,7 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         let noting = (crate::copychanges::on() && self.place.is_none()).then(|| {
-            self.noted.iter().for_each(|n| n.store(0, Ordering::Relaxed));
+            self.noted[..8].iter().for_each(|n| n.store(0, Ordering::Relaxed));
             (std::time::Instant::now(), crate::watch::asked_here())
         });
         let copied = self.update_now(address, len);
@@ -4690,6 +4705,9 @@ impl Shadow {
         if let Some((began, asks)) = noting {
             let now = crate::watch::asked_here();
             let [written, differed, first, comparing] = [0, 1, 2, 3].map(|i| self.noted[i].swap(0, Ordering::Relaxed));
+            let under = [4, 5, 6, 7].map(|i| self.noted[i].swap(0, Ordering::Relaxed));
+            // Looked at: what is unlocked from here on is news to it.
+            self.noted[8].store(crate::port_locks::seq(), Ordering::Relaxed);
             crate::copychanges::refreshed(
                 self,
                 from,
@@ -4701,6 +4719,7 @@ impl Shadow {
                     ns: began.elapsed().as_nanos() as u64,
                     comparing,
                     asks: (now.0 - asks.0, now.1 - asks.1),
+                    under,
                 },
             );
         }
@@ -4785,6 +4804,7 @@ impl Shadow {
             add(C::Checked, (to - from) as u64);
             add(C::Unchanged, (to - from) as u64);
             if let Some(began) = began {
+                self.noted[8].store(crate::port_locks::seq(), Ordering::Relaxed);
                 crate::copychanges::nothing_new(self, from, to, false, began.elapsed().as_nanos() as u64);
             }
         }

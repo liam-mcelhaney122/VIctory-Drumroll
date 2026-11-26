@@ -80,3 +80,12 @@ debug = "line-tables-only"
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+# Test builds that come back fast (the test binary in seconds, not a minute):
+# `cargo test --profile quick ...`. `diag` stays for anything the title is
+# run with and for the last run of the suite.
+[profile.quick]
+inherits = "release"
+incremental = true
+codegen-units = 256
+opt-level = 1

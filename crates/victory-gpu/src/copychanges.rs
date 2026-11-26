@@ -88,6 +88,11 @@ pub(crate) struct Rec {
     pub(crate) ahead_asks: u64,
     pub(crate) ahead_bytes: u64,
     asking: (u64, usize, usize),
+    /// Of the bytes that differed (`crate::port_locks`, the lock census):
+    /// those in a range the title unlocked since the copy was last looked at,
+    /// in one it unlocked in the three frames before, in a resource mapped
+    /// in the last two frames, in one mapped for longer.
+    pub(crate) under: [u64; 4],
 }
 
 impl Rec {
@@ -180,6 +185,9 @@ pub(crate) struct Found {
     pub(crate) comparing: u64,
     /// Kernel askings the refresh made, and the KiB they walked.
     pub(crate) asks: (u64, u64),
+    /// Of `differed`, by what the title's locks said of the bytes
+    /// ([`Rec::under`]).
+    pub(crate) under: [u64; 4],
 }
 
 /// A refresh of `[from, to)` of `copy` was done.
@@ -193,6 +201,9 @@ pub(crate) fn refreshed(copy: &crate::shadow::Shadow, from: usize, to: usize, fo
         rec.first += found.first;
         rec.own_asks += found.asks.0;
         rec.own_kib += found.asks.1;
+        for (to, from) in rec.under.iter_mut().zip(found.under) {
+            *to += from;
+        }
         // (Memory nothing watches is taken whole: that is not a write.)
         if found.written != 0 && !rec.unwatched() && rec.last[1] != frame + 1 {
             rec.last[1] = frame + 1;
@@ -263,6 +274,7 @@ pub(crate) struct Sum {
     pub(crate) ahead_bytes: u64,
     pub(crate) own_asks: u64,
     pub(crate) own_kib: u64,
+    pub(crate) under: [u64; 4],
 }
 
 impl Sum {
@@ -281,6 +293,9 @@ impl Sum {
         self.ahead_bytes += r.ahead_bytes;
         self.own_asks += r.own_asks;
         self.own_kib += r.own_kib;
+        for (to, from) in self.under.iter_mut().zip(r.under) {
+            *to += from;
+        }
     }
 }
 
@@ -414,6 +429,22 @@ fn class_line(sum: &Sum, frames: f64) -> String {
     )
 }
 
+/// What the title's locks said of the bytes that differed, of a sum of
+/// `differed` bytes (the lock census).
+fn under_line(differed: u64, under: [u64; 4], frames: f64) -> String {
+    let kb = |bytes: u64| bytes as f64 / 1024.0 / frames;
+    format!(
+        "{:.1} KB a frame differing: {:.1} in a range unlocked since the copy was last looked at, {:.1} in one unlocked in the three frames before that, {:.1} in a \
+         resource mapped in the last two frames, {:.1} in one mapped for longer, {:.1} under none of them",
+        kb(differed),
+        kb(under[0]),
+        kb(under[1]),
+        kb(under[2]),
+        kb(under[3]),
+        kb(differed.saturating_sub(under.iter().sum())),
+    )
+}
+
 /// A copy's line.
 fn copy_line(r: &Rec, frames: f64) -> String {
     format!(
@@ -471,6 +502,7 @@ pub(crate) fn frame() {
         if let Some(file) = file {
             write(&format!("{file}.{}.tsv", n - 1), &recs);
         }
+        crate::port_locks::say(*frames, file.as_ref().map(|file| format!("{file}.{}", n - 1)).as_deref());
         // Who writes the ones that change: `crate::writers`.
         if crate::writers::wanted() {
             crate::writers::begin(hot(&recs));
@@ -549,18 +581,40 @@ fn say(recs: &[Rec], frames: u64, at: u64) {
     top("never written, by the time of its refreshes", &|r| class(r) == Class::Never, &|r| r.ns, 16);
     top("never written, by its refreshes", &|r| class(r) == Class::Never, &|r| r.refreshes, 8);
     top("of all, by the time of its refreshes", &|_| true, &|r| r.ns, 16);
+    if crate::port_locks::on() {
+        // What the title's locks said of the bytes that differed.
+        let none = |r: &Rec| r.differed.saturating_sub(r.under.iter().sum());
+        for (class, name) in CLASSES {
+            let sum = &s.written[class as usize];
+            tracing::info!("copy changes: locks: written {name}: {}", under_line(sum.differed, sum.under, f));
+        }
+        for (watch, name) in [(1, "under the write watch"), (3, "guarded (view memory)"), (2, "not watched")] {
+            let mut sum = Sum::default();
+            recs.iter().filter(|r| r.refreshes != 0 && r.watch() == watch).for_each(|r| sum.add(r));
+            tracing::info!("copy changes: locks: {name}: {}", under_line(sum.differed, sum.under, f));
+        }
+        let mut of: Vec<&Rec> = recs.iter().filter(|r| r.refreshes != 0 && r.differed != 0).collect();
+        of.sort_unstable_by_key(|r| std::cmp::Reverse(none(r)));
+        for r in of.iter().take(32) {
+            tracing::info!("copy changes: locks: most differing under no lock: {:#x}+{:#x} ({}): {}", r.start, r.len, kind_name(r.kind), under_line(r.differed, r.under, f));
+        }
+        of.sort_unstable_by_key(|r| std::cmp::Reverse(r.under[0] + r.under[1]));
+        for r in of.iter().take(24).filter(|r| r.under[0] + r.under[1] != 0) {
+            tracing::info!("copy changes: locks: most differing in unlocked ranges: {:#x}+{:#x} ({}): {}", r.start, r.len, kind_name(r.kind), under_line(r.differed, r.under, f));
+        }
+    }
 }
 
 /// Every copy's row.
 fn write(file: &str, recs: &[Rec]) {
     use std::fmt::Write;
     let mut out = String::from(
-        "start\tlen\tkind\twhat\trefreshed_from\trefreshed_len\tframes\trefreshes\tknown\tsealed\twritten_frames\tdiffered_frames\twritten\tdiffered\tfirst\tns\tcomparing_ns\tahead_asks\tahead_bytes\town_asks\town_kib\n",
+        "start\tlen\tkind\twhat\trefreshed_from\trefreshed_len\tframes\trefreshes\tknown\tsealed\twritten_frames\tdiffered_frames\twritten\tdiffered\tfirst\tns\tcomparing_ns\tahead_asks\tahead_bytes\town_asks\town_kib\tunder_unlocked\tunder_unlocked_before\tunder_mapped\tunder_mapped_long\n",
     );
     for r in recs.iter().filter(|r| r.refreshes != 0) {
         let _ = writeln!(
             out,
-            "{:#x}\t{:#x}\t{}\t{}\t{:#x}\t{:#x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{:#x}\t{:#x}\t{}\t{}\t{:#x}\t{:#x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.start,
             r.len,
             r.kind,
@@ -582,6 +636,10 @@ fn write(file: &str, recs: &[Rec]) {
             r.ahead_bytes,
             r.own_asks,
             r.own_kib,
+            r.under[0],
+            r.under[1],
+            r.under[2],
+            r.under[3],
         );
     }
     match std::fs::write(file, out) {

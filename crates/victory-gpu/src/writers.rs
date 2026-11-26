@@ -78,6 +78,10 @@ struct Notes {
     /// Of the write faults on guarded view memory, by the instruction and its
     /// callers: how many, and some addresses written.
     guards: HashMap<[usize; CALLERS + 1], (u64, [usize; 4])>,
+    /// Of both, by the instruction and its callers: those written while the
+    /// thread was in a lock of its own that held the address
+    /// (`crate::port_locks`, the lock census).
+    locked: HashMap<[usize; CALLERS + 1], u64>,
 }
 
 static NOTES: Mutex<Option<Notes>> = Mutex::new(None);
@@ -276,6 +280,7 @@ pub(crate) fn fault(at: usize, instruction: usize) -> bool {
         return true;
     }
     let chain = chain_of(instruction);
+    let locked = crate::port_locks::under_lock(at);
     let copy = {
         let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
         let i = targets.partition_point(|t| t.last <= page);
@@ -285,6 +290,9 @@ pub(crate) fn fault(at: usize, instruction: usize) -> bool {
         notes.counts[2] += 1;
         let e = notes.chains.entry(chain).or_insert((0, at));
         e.0 += 1;
+        if locked {
+            *notes.locked.entry(chain).or_default() += 1;
+        }
         *notes.copies.entry((instruction, copy)).or_default() += 1;
     }
     true
@@ -316,7 +324,11 @@ pub(crate) fn guarded(at: usize, instruction: usize) {
         return;
     }
     let chain = chain_of(instruction);
+    let locked = crate::port_locks::under_lock(at);
     if let Some(notes) = NOTES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if locked {
+            *notes.locked.entry(chain).or_default() += 1;
+        }
         let e = notes.guards.entry(chain).or_insert((0, [0; 4]));
         if let Some(place) = e.1.get_mut(e.0 as usize) {
             *place = at;
@@ -398,7 +410,12 @@ fn say(notes: &Notes, targets: &[Target], frames: u64, n: u64) {
             .take(3)
             .map(|(chain, (pages, at))| {
                 let above: Vec<String> = chain[1..].iter().take_while(|&&a| a != 0).map(|&a| name(a)).collect();
-                format!("{:.1} a frame (one wrote {at:#x}) from {}", *pages as f64 / f, if above.is_empty() { "?".to_owned() } else { above.join(" < ") })
+                format!(
+                    "{:.1} a frame ({:.1} of them under a lock of the thread's; one wrote {at:#x}) from {}",
+                    *pages as f64 / f,
+                    notes.locked.get(*chain).copied().unwrap_or(0) as f64 / f,
+                    if above.is_empty() { "?".to_owned() } else { above.join(" < ") }
+                )
             })
             .collect();
         tracing::info!(
@@ -448,19 +465,26 @@ fn say(notes: &Notes, targets: &[Target], frames: u64, n: u64) {
     let guard_line = |chain: &[usize; CALLERS + 1], faults: u64, wrote: &[usize; 4]| {
         let above: Vec<String> = chain[1..].iter().take_while(|&&a| a != 0).map(|&a| name(a)).collect();
         let places: Vec<String> = wrote.iter().filter(|&&at| at != 0).take(2).map(|&at| format!("{at:#x} ({})", read_in(at))).collect();
-        format!("{:.2} a frame by {} from {}; wrote {}", faults as f64 / f, name(chain[0]), if above.is_empty() { "?".to_owned() } else { above.join(" < ") }, places.join("; "))
+        format!(
+            "{:.2} a frame ({:.2} of them under a lock of the thread's) by {} from {}; wrote {}",
+            faults as f64 / f,
+            notes.locked.get(chain).copied().unwrap_or(0) as f64 / f,
+            name(chain[0]),
+            if above.is_empty() { "?".to_owned() } else { above.join(" < ") },
+            places.join("; ")
+        )
     };
     for (chain, (faults, wrote)) in guards.iter().take(48) {
         tracing::info!("copy writers: guarded: {}", guard_line(chain, *faults, wrote));
     }
     if let Some((_, _, Some(file))) = settings() {
         use std::fmt::Write;
-        let mut out = String::from("pages\tsite\tone_address\tcallers\n");
+        let mut out = String::from("pages\tunder_lock\tsite\tone_address\tcallers\n");
         let mut chains: Vec<(&[usize; CALLERS + 1], &(u64, usize))> = notes.chains.iter().collect();
         chains.sort_unstable_by_key(|(_, (pages, _))| std::cmp::Reverse(*pages));
         for (chain, (pages, at)) in chains {
             let above: Vec<String> = chain[1..].iter().take_while(|&&a| a != 0).map(|&a| name(a)).collect();
-            let _ = writeln!(out, "{pages}\t{}\t{at:#x}\t{}", name(chain[0]), above.join(" < "));
+            let _ = writeln!(out, "{pages}\t{}\t{}\t{at:#x}\t{}", notes.locked.get(chain).copied().unwrap_or(0), name(chain[0]), above.join(" < "));
         }
         out.push_str("\npages\tsite\tcopy\n");
         let mut rows: Vec<(&(usize, usize), &u64)> = notes.copies.iter().collect();

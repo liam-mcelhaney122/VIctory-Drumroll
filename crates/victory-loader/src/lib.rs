@@ -27,6 +27,7 @@ mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
 #[cfg(windows)]
+pub mod port_locks;
 pub mod port_writes;
 pub mod frame_rate;
 pub mod prepare;
