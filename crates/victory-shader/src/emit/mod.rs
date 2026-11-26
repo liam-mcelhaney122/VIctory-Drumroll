@@ -563,7 +563,17 @@ pub fn emit(
         // lost the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
+        // Unset, it is taken for wait loops only ([`wait_loops`]): a console wave that polls
+        // flags another dispatch sets, under a lane branch, and leaves when every lane's flag
+        // is up. Per host wave a half would leave on its own flags and read rows the other
+        // half's still guard (the host orders nothing between dispatches, `list.rs` `sync`),
+        // so the halves exchange the decision; refused instead, the title's int8 network
+        // layers `477b52e73ddeb6f2`, `8b437ab61d8008fe`, `17af85f170e66f30` were dropped
+        // every frame and the next layer (`8e614708143ef917`, 11 ms a frame on an RTX 3080 Ti,
+        // run loop-gputiming-dred) polled flags nobody set until its loop limit.
+        // `VICTORY_WAVE_WIDE=0`: never.
         let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
+        let waits_on = std::env::var_os("VICTORY_WAVE_WIDE").is_none();
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -585,7 +595,7 @@ pub fn emit(
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
-                if wide_on {
+                if wide_on || waits_on {
                     let bases = [
                         deep.as_ref().map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
@@ -593,8 +603,8 @@ pub fn emit(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why);
-                        report("wave-wide branches", &again);
+                        let again = widen(c, native, base, why, !wide_on);
+                        report(if wide_on { "wave-wide branches" } else { "wave-wide branches around wait loops" }, &again);
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
                         }
@@ -655,7 +665,7 @@ pub fn emit(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some());
+            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -687,12 +697,16 @@ pub fn emit(
 /// it translates or a branch cannot be widened. Only where a thread group is one console
 /// wave: with several, the waves of a group would decide differently and a barrier inside
 /// such a branch would wait for threads that never come.
+/// `waits_only`: only while every block where the halves must meet lies in a wait loop
+/// ([`wait_loops`]); otherwise the refusal is given back as it is.
 fn widen(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
     why: bool,
+    waits_only: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let waits = if waits_only { wait_loops(p) } else { Vec::new() };
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
@@ -728,6 +742,12 @@ fn widen(
             }
             return r;
         }
+        if waits_only && !needs.iter().all(|&b| waits.get(b).copied().unwrap_or(false)) {
+            if why {
+                eprintln!("WAVE64-WIDE not tried: blocks {needs:?} need both halves outside a wait loop");
+            }
+            return r;
+        }
         let more: Vec<usize> = lower::branches_around(&st, &needs)
             .unwrap_or_default()
             .into_iter()
@@ -741,6 +761,89 @@ fn widen(
         }
         wide.extend(more);
     }
+}
+
+/// Per block of `p`: whether it lies in a wait loop, a loop that polls memory (a `glc` load)
+/// and does nothing else anyone can see: no store, atomic, LDS access, export, barrier or message, and
+/// no read of another lane (`v_readlane`, permutes, DPP). The console's compiler makes one of
+/// a spin on flags (`while (some lane's flag != 1 && ++n < 65536)`, the title's int8 network
+/// layers at 0x18c-0x218). A wave-wide exit is all such a loop decides, so with the branches
+/// around it taken wave-wide the two host waves of a console wave run it the same number of
+/// times and meet at every one of its group barriers.
+pub(crate) fn wait_loops(p: &ir::Program) -> Vec<bool> {
+    let n = p.blocks.len();
+    let effect = |i: &ir::Inst| {
+        let name = i.name();
+        name.contains("store")
+            || name.contains("atomic")
+            || name.starts_with("ds_")
+            || name.starts_with("exp")
+            || name.starts_with("s_barrier")
+            || name.starts_with("s_sendmsg")
+            || name.starts_with("s_setpc")
+            || name.starts_with("s_swappc")
+            || name.starts_with("s_dcache_wb")
+            || name.contains("readlane")
+            || name.contains("writelane")
+            || name.contains("permlane")
+            || name.contains("permute")
+            || matches!(&i.fields, crate::gfx10::Fields::Valu(v) if v.dpp.is_some())
+    };
+    // (a poll: a load past the caches, `glc`, of what another wave or dispatch writes)
+    let poll = |i: &ir::Inst| {
+        use crate::gfx10::Fields;
+        let name = i.name();
+        let coherent = match &i.fields {
+            Fields::Buffer { cache, .. } | Fields::Flat { cache, .. } | Fields::Smem { cache, .. } | Fields::Image { cache, .. } => cache.glc,
+            _ => false,
+        };
+        coherent && name.contains("_load") && !name.contains("lds")
+    };
+    // Back edges by a depth-first walk from the entry (every loop has one entry, `ir`: an
+    // edge to a block on the walk's stack goes back to a loop's header).
+    let mut back = Vec::new();
+    let mut state = vec![0u8; n]; // 0 unseen, 1 on the stack, 2 done
+    let mut stack = vec![(0usize, 0usize)];
+    if n > 0 {
+        state[0] = 1;
+    }
+    while let Some(&mut (b, ref mut next)) = stack.last_mut() {
+        let succ = p.blocks[b].exit.successors();
+        if let Some(&s) = succ.get(*next) {
+            *next += 1;
+            match state.get(s) {
+                Some(0) => {
+                    state[s] = 1;
+                    stack.push((s, 0));
+                }
+                Some(1) => back.push((b, s)),
+                _ => {}
+            }
+        } else {
+            state[b] = 2;
+            stack.pop();
+        }
+    }
+    let mut out = vec![false; n];
+    for (latch, header) in back {
+        // the loop: the header and every block that reaches the latch without passing it
+        let mut body = vec![false; n];
+        body[header] = true;
+        let mut work = vec![latch];
+        while let Some(b) = work.pop() {
+            if b < n && !body[b] {
+                body[b] = true;
+                work.extend(p.blocks[b].preds.iter().copied());
+            }
+        }
+        let insts = || (0..n).filter(|&b| body[b]).flat_map(|b| &p.blocks[b].insts);
+        if insts().any(poll) && !insts().any(effect) {
+            for (o, &inside) in out.iter_mut().zip(&body) {
+                *o |= inside;
+            }
+        }
+    }
+    out
 }
 
 /// The translated program, and the wave size it requires of the host.

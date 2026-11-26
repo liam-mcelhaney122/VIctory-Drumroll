@@ -215,7 +215,22 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// `count_iteration`). Stopped at 512 such a ray costs an eighth; a march
 /// that meets its exit within 512 steps is as before.
 /// shortcut: what the march reads that keeps it from its exit is not
-/// known; with that found the limit can go.
+/// known; with that found the limit can go. (It polls nothing: no `glc`
+/// load and no cap of its own in its loops.)
+///
+/// A lane stopped by a loop limit leaves the program (`lower.rs`
+/// `abort_block`): what the code after the loop would have written is not
+/// written. So a limit only trades time for a program's output.
+///
+/// Not here: `8e614708143ef917`, the last of the title's int8 network
+/// layers, which waits for ready-flags at +0x0140e200 that the layer before
+/// it (`8b437ab61d8008fe`) sets. That layer did not translate on 32-lane
+/// hosts until wait loops exchanged their exit, so the flags stayed clear
+/// and every group polled to the limit (11 ms a frame on an RTX 3080 Ti),
+/// then left without its work: a limit of 1 gave the same output as 512.
+/// With the layer translated the wait is a real one (the host orders
+/// nothing between dispatches): a limit below what the layer before takes
+/// would cut it short, so it should not be set.
 const OWN_LOOP_LIMITS: &str = "39f0e9aeb156a61c:512";
 
 /// [`OWN_LOOP_LIMITS`] for `container`.
