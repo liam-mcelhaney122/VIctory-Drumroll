@@ -122,8 +122,8 @@ pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_GROUP_BASE, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_GROUP_BASE, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    constants_in_slot, constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -2358,7 +2358,9 @@ mod tests {
     /// read as raw bytes through the raw twin of its slot, at a constant and
     /// at a computed offset, and gives the dwords the constant buffer read
     /// gives without the switch; the slot itself (a constant buffer view, of
-    /// other bytes here) is not read.
+    /// other bytes here) is not read. On a host without twins
+    /// ([`super::shader::constants_in_slot`]) the slot itself is read as raw
+    /// bytes, at its own index (the two views here have no twins past them).
     #[test]
     #[cfg(windows)]
     fn table_constant_buffers_read_as_raw_bytes_through_their_twins() {
@@ -2404,9 +2406,9 @@ mod tests {
         };
         // The twins start at slot 2: the constant buffer's (slot 0) is 2, the UAV's (1) 3.
         const TWINS: u32 = 2;
-        let lowered = |raw: bool| {
+        let lowered = |raw: bool, twins: bool| {
             super::shader::CONSTANTS_RAW_HERE.set(Some(raw));
-            super::shader::RAW_VIEWS_HERE.set(Some(if raw { TWINS } else { 0 }));
+            super::shader::RAW_VIEWS_HERE.set(Some(if raw && twins { TWINS } else { 0 }));
             let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
             let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
             let io = crate::io::raise(&p, &native).unwrap();
@@ -2427,14 +2429,16 @@ mod tests {
             super::shader::RAW_VIEWS_HERE.set(None);
             l
         };
-        let (before, after) = (lowered(false), lowered(true));
+        let (before, after, in_slot) = (lowered(false, false), lowered(true, true), lowered(true, false));
         assert_ne!(before.dxil, after.dxil, "the switch changes the translation");
+        assert_ne!(before.dxil, in_slot.dxil, "the switch changes the translation without twins");
+        assert_ne!(after.dxil, in_slot.dxil, "through the slot, not the twin");
         let data: Vec<u32> = (0..16u32).map(|i| 0x0101_0101u32.wrapping_mul(i + 3) ^ 0x4000_0000).collect();
         let other: Vec<u32> = vec![0xdead_beef; 64];
         let s0 = 8u32;
         let want: Vec<u32> = vec![data[4], data[5], data[6], data[7], data[(s0 / 4) as usize]];
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        for (raw, l) in [(false, before), (true, after)] {
+        for ((raw, twins), l) in [((false, false), before), ((true, true), after), ((true, false), in_slot)] {
             let mut dxil = l.dxil;
             if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
                 v.validate(&mut dxil).unwrap();
@@ -2455,7 +2459,10 @@ mod tests {
                 root_indexed_views: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
-            let views: Vec<super::host::View> = if raw {
+            let views: Vec<super::host::View> = if raw && !twins {
+                // The slot itself a raw view of the constant buffer's bytes.
+                vec![super::host::View::Buffer { data: &data, stride: super::host::Stride::Raw }, super::host::View::RawUav(8)]
+            } else if raw {
                 vec![
                     super::host::View::Cbv(&other),
                     super::host::View::RawUav(8),
@@ -2479,8 +2486,144 @@ mod tests {
                 .unwrap();
             // The UAV is written where the program reads it: its twin with the switch.
             let got = out.iter().find(|o| o[..5].iter().any(|&w| w != 0)).map(|o| o[..5].to_vec());
-            assert_eq!(got.as_deref(), Some(&want[..]), "switch {raw}: {out:x?}");
+            assert_eq!(got.as_deref(), Some(&want[..]), "switch {raw}, twins {twins}: {out:x?}");
         }
+    }
+
+    /// Renderer port 5 on a host without twins: a constant buffer a program
+    /// picks from the view heap at an index it computes is read as raw bytes
+    /// through the slot itself where the host's table of strides marks a
+    /// constant buffer (`VIEW_CONSTANT`), and gives zeros where it marks
+    /// nothing (a texture's slot, which is not read as a buffer). A buffer
+    /// view's slot is read as raw bytes as before.
+    #[test]
+    #[cfg(windows)]
+    fn picked_constant_buffers_are_read_through_their_slots_without_twins() {
+        use super::host::{Dispatch, Root, Stride, View};
+        let words: Vec<u32> = vec![
+            0xBE86_0305, // s_mov_b32 s6, s5 (the view heap)
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0302,
+            0xFA00_0000, // s_load_dwordx4 s[12:15], s[4:5], 0x0 (the UAV)
+            0x8F11_8500, // s_lshl_b32 s17, s0, 5 (the slot's byte offset)
+            0xF408_0203,
+            0x2200_0000, // s_load_dwordx4 s[8:11], s[6:7], s17 (picked)
+            0xF420_0404,
+            0xFA00_0010, // s_buffer_load_dword s16, s[8:11], 0x10
+            0x7E00_0000 | 1 << 17 | 0x001 << 9 | 16, // v_mov_b32 v1, s16
+            0x38 << 26 | 0x1C << 18,                 // buffer_store_dword v1, s[12:15], 0
+            0x80 << 24 | (12 >> 2) << 16 | 1 << 8,
+            0xBF81_0000, // s_endpgm
+        ];
+        let param = |root, user_data, sgprs, slot| crate::RootParam { root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot };
+        let native = super::NativeProgram {
+            stage: super::HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                param(crate::RootType::Constants, 0, 4, 0),
+                param(crate::RootType::Table, 4, 1, 1),
+                param(crate::RootType::ResourceHeap, 5, 1, 2),
+            ],
+            used: vec![crate::UsedResource {
+                kind: crate::ResourceType::Uav,
+                root: crate::RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 4,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 6 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        super::shader::CONSTANTS_RAW_HERE.set(Some(true));
+        super::shader::RAW_VIEWS_HERE.set(Some(0));
+        let built = (|| {
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).map_err(|e| format!("{e:?}"))?;
+            let res = crate::resource::track(&p, &native.layout, native.stage, None).map_err(|e| format!("{e:?}"))?;
+            let io = crate::io::raise(&p, &native).map_err(|e| format!("{e:?}"))?;
+            let st = crate::structure::structure(&p).map_err(|e| format!("{e:?}"))?;
+            super::lower::lower(&super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .map_err(|e| format!("{e:?}"))
+        })();
+        super::shader::CONSTANTS_RAW_HERE.set(None);
+        super::shader::RAW_VIEWS_HERE.set(None);
+        let l = built.unwrap_or_else(|e| panic!("the program lowers: {e}"));
+        assert!(l.root_srvs.contains(&super::SLOT_STRIDES), "{:?}", l.root_srvs);
+        let mut dxil = l.dxil;
+        if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut dxil).unwrap();
+        }
+        let cs = super::HostShader {
+            stage: super::HwStage::Cs,
+            dxil,
+            user_data: l.user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_indexed_views: Vec::new(),
+        };
+        let data: Vec<u32> = (0..16u32).map(|i| 0x5100_0000 + i).collect();
+        let buffer: Vec<u32> = (0..16u32).map(|i| 0x7700_0000 + i).collect();
+        let texel = [[0.5f32; 4]; 1];
+        // Slots: 0 the UAV (the table), 1 a constant buffer's raw view, 2 a
+        // texture, 3 a raw buffer view of stride 1.
+        let views = [
+            View::RawUav(8),
+            View::Buffer { data: &data, stride: Stride::Raw },
+            View::Texture(1, 1, &texel),
+            View::Buffer { data: &buffer, stride: Stride::Raw },
+        ];
+        let mut table = vec![0u32; super::SLOT_STRIDES_BYTES as usize / 4];
+        table[1] = super::VIEW_CONSTANT;
+        table[3] = 1;
+        // The same, the constant buffer's slot not marked: not read.
+        let mut unmarked = table.clone();
+        unmarked[1] = 0;
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = super::host::Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            let (root, pso) = host.compute_pipeline(&cs).unwrap_or_else(|e| panic!("{label}: {e}"));
+            // (slot, the dword the program should store)
+            for (slot, want, table) in [(1u32, data[4], &table), (2, 0, &table), (3, buffer[4], &table), (1, 0, &unmarked)] {
+                let mut ud = vec![0u32; cs.user_data_dwords().max(1) as usize];
+                ud[0] = slot;
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![(0, Root::Constants(ud)), (1, Root::View { srv: true, data: table.clone() })],
+                            views: &views,
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+                assert_eq!(out[0][0], want, "{label}: slot {slot}: {:x?}", &out[0][..4]);
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device available");
     }
 
     #[test]
