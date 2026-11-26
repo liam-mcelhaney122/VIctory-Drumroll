@@ -52,6 +52,12 @@ pub(super) fn line(frames: f64) {
         mb(crate::shadow::ECHO[1].swap(0, std::sync::atomic::Ordering::Relaxed)),
     );
     tracing::info!(
+        "refreshes of memory nobody watches, of copies in the card's memory, per frame (VICTORY_UNWATCHED_COMPARE=0: all of it sent up): \
+         {:.1} MB the same and left, {:.1} MB sent up",
+        mb(crate::shadow::UNWATCHED[0].swap(0, std::sync::atomic::Ordering::Relaxed)),
+        mb(crate::shadow::UNWATCHED[1].swap(0, std::sync::atomic::Ordering::Relaxed)),
+    );
+    tracing::info!(
         "bytes of host copies over the bus per frame: {:.1} MB up ({:.1} of copies nothing was fetched from), {:.1} MB fetched \
          ({:.1} of copies nothing was sent up to), {} copies; the most:",
         mb(sum(UP)),
