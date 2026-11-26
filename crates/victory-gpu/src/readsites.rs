@@ -33,6 +33,12 @@
 //! diagnostic only arms with `VICTORY_SAFE_COPY` on (the default), where the
 //! layer's reads do not go through the kernel.
 //!
+//! A range may be named by its length alone, `*+<length>`: every host copy
+//! (title buffer, window, copy in the card's memory) of exactly that many
+//! bytes, wherever it lies when a window begins: for a buffer the title
+//! allocates at another address every run. What it stood for is logged at
+//! each window.
+//!
 //! Safety: guard flags are set and taken off under the guards' lock of
 //! `crate::watch`, so no protection of the watch's is put back stale; the
 //! watch reads a protection without the guard flag in the named ranges
@@ -43,7 +49,7 @@
 //! guard flag the title itself sets in a named range (taken as one of ours).
 #![cfg(feature = "diagnostics")]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::OnceLock;
 
 use windows_sys::Win32::System::Memory::{
@@ -77,29 +83,42 @@ impl Range {
     }
 }
 
-/// What the switch named, and the notes of the frame.
+/// What a window watches, and the notes of the frame.
 pub(crate) struct Sites {
     ranges: Vec<Range>,
     /// Two banks of notes (the frame's, and the one being logged): each two
     /// words, the instruction's address and `kind | range << 2 | page << 8`
-    /// (plus one, so that zero is no note yet).
-    notes: [Box<[AtomicU64]>; 2],
+    /// (plus one, so that zero is no note yet). Every window's are the same
+    /// two ([`banks`]).
+    notes: &'static [Box<[AtomicU64]>; 2],
     next: [AtomicUsize; 2],
     bank: AtomicUsize,
     /// Since the frame's guards were set: faults of the layer's copies, notes
     /// lost (more than [`MOST`]), faults while not armed.
     counts: [AtomicU64; 3],
+    /// What earlier windows of the run watched: a guard fault there that
+    /// comes late is taken too.
+    ever: Vec<(usize, usize)>,
+}
+
+/// The notes' two banks, made once.
+fn banks() -> &'static [Box<[AtomicU64]>; 2] {
+    static BANKS: OnceLock<[Box<[AtomicU64]>; 2]> = OnceLock::new();
+    BANKS.get_or_init(|| {
+        let bank = || (0..2 * MOST).map(|_| AtomicU64::new(0)).collect::<Box<[_]>>();
+        [bank(), bank()]
+    })
 }
 
 impl Sites {
-    pub(crate) fn new(ranges: &[(usize, usize)]) -> Sites {
-        let bank = || (0..2 * MOST).map(|_| AtomicU64::new(0)).collect::<Box<[_]>>();
+    pub(crate) fn new(ranges: &[(usize, usize)], ever: Vec<(usize, usize)>) -> Sites {
         Sites {
             ranges: ranges.iter().take(64).map(|&(a, b)| Range::new(a, b)).collect(),
-            notes: [bank(), bank()],
+            notes: banks(),
             next: [AtomicUsize::new(0), AtomicUsize::new(0)],
             bank: AtomicUsize::new(0),
             counts: [const { AtomicU64::new(0) }; 3],
+            ever,
         }
     }
 
@@ -108,38 +127,111 @@ impl Sites {
     }
 }
 
-static SITES: OnceLock<Option<Sites>> = OnceLock::new();
+/// What the window watches (none before the first). One is made for each
+/// window and never freed: a fault may be looking at it.
+static SITES: AtomicPtr<Sites> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Whether the guards are set for the frames asked for.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// The settings: the ranges, the times, the frames.
-fn settings() -> Option<&'static (Vec<u64>, u64)> {
-    static SETTINGS: OnceLock<Option<(Vec<u64>, u64)>> = OnceLock::new();
+/// What the switch names: ranges of title memory by address, and lengths
+/// (`*+<length>`): every host copy of exactly that many bytes.
+#[derive(Default, Debug, PartialEq)]
+struct Named {
+    fixed: Vec<(usize, usize)>,
+    lengths: Vec<u64>,
+}
+
+/// `<address>+<length>` and `*+<length>` items, with commas between.
+fn named(text: &str) -> Named {
+    let (by_length, by_address): (Vec<&str>, Vec<&str>) = text.split(',').map(str::trim).filter(|t| !t.is_empty()).partition(|t| t.starts_with('*'));
+    let mut lengths = Vec::new();
+    for item in by_length {
+        match item.strip_prefix("*+").and_then(crate::cardonly::number).filter(|&n| n > 0) {
+            Some(n) if !lengths.contains(&n) => lengths.push(n),
+            Some(_) => {}
+            None => tracing::warn!(item, "read sites (VICTORY_READ_SITES): a length not understood (*+<length>, hex with 0x or decimal): left out"),
+        }
+    }
+    Named { fixed: crate::cardonly::parse(&by_address.join(",")), lengths }
+}
+
+/// The ranges `named` stands for when the host copies there are lie at
+/// `spans` (start, bytes): those named by address, then each copy of a named
+/// length that no range before it holds already.
+fn resolved(named: &Named, spans: &[(u64, u64)]) -> Vec<(usize, usize)> {
+    let mut out = named.fixed.clone();
+    let mut found: Vec<(usize, usize)> =
+        spans.iter().filter(|s| named.lengths.contains(&s.1)).map(|&(a, n)| (a as usize, (a + n) as usize)).collect();
+    found.sort_unstable();
+    found.dedup();
+    for (a, b) in found {
+        if !out.iter().any(|r| r.0 <= a && b <= r.1) {
+            out.push((a, b));
+        }
+    }
+    out
+}
+
+/// The settings: the times, the frames, what is named.
+fn settings() -> Option<&'static (Vec<u64>, u64, Named)> {
+    static SETTINGS: OnceLock<Option<(Vec<u64>, u64, Named)>> = OnceLock::new();
     SETTINGS
         .get_or_init(|| {
-            let ranges = crate::cardonly::parse(&std::env::var("VICTORY_READ_SITES").ok()?);
-            if ranges.is_empty() {
+            let named = named(&std::env::var("VICTORY_READ_SITES").ok()?);
+            if named == Named::default() {
                 return None;
             }
             let times = std::env::var("VICTORY_READ_SITES_AT").unwrap_or_else(|_| "150".into());
             let times: Vec<u64> = times.split(',').filter_map(|t| t.trim().parse().ok()).collect();
             let frames = std::env::var("VICTORY_READ_SITES_FRAMES").ok().and_then(|f| f.trim().parse().ok()).unwrap_or(40u64).max(1);
-            let _ = SITES.set(Some(Sites::new(&ranges)));
-            let named: Vec<String> = ranges.iter().map(|&(a, b)| format!("{a:#x}+{:#x}", b - a)).collect();
+            let said: Vec<String> = named.fixed.iter().map(|&(a, b)| format!("{a:#x}+{:#x}", b - a)).collect();
+            let lengths: Vec<String> = named.lengths.iter().map(|n| format!("*+{n:#x}")).collect();
             tracing::warn!(
-                ranges = ?named,
+                ranges = ?said,
+                by_length = ?lengths,
                 at = ?times,
                 frames,
                 "read sites (VICTORY_READ_SITES): these ranges of title memory get guard pages for the frames asked for"
             );
-            Some((times, frames))
+            Some((times, frames, named))
         })
         .as_ref()
 }
 
 fn sites() -> Option<&'static Sites> {
-    SITES.get().and_then(Option::as_ref)
+    // SAFETY: null, or a `Sites` that [`watch`] leaked.
+    unsafe { SITES.load(Acquire).as_ref() }
+}
+
+/// `sites` is what faults look at from now on (set while no guard of an
+/// earlier one is on).
+fn watch(sites: Sites) -> &'static Sites {
+    let sites: &'static Sites = Box::leak(Box::new(sites));
+    SITES.store(std::ptr::from_ref(sites).cast_mut(), Release);
+    sites
+}
+
+/// A window begins: what the switch names is looked up among the host copies
+/// there are now, and said.
+fn begin(named: &Named) -> &'static Sites {
+    let mut spans: Vec<(u64, u64)> = crate::shadow::spans().into_iter().map(|(start, bytes, _)| (start, bytes)).collect();
+    spans.extend(crate::shadow::carded_copies().iter().map(|copy| copy.span()));
+    let ranges = resolved(named, &spans);
+    let by_length: Vec<String> = ranges[named.fixed.len().min(ranges.len())..].iter().map(|&(a, b)| format!("{a:#x}+{:#x}", b - a)).collect();
+    if !named.lengths.is_empty() {
+        tracing::info!(
+            copies = ?by_length,
+            "read sites (VICTORY_READ_SITES): the host copies of the named lengths now (none: no copy of that length exists)"
+        );
+    }
+    let mut ever = Vec::new();
+    if let Some(before) = sites() {
+        ever.extend(before.ever.iter().copied());
+        ever.extend(before.ranges.iter().map(|r| (r.start, r.end)));
+        ever.dedup();
+    }
+    watch(Sites::new(&ranges, ever))
 }
 
 /// From the exception handler of `crate::watch`, first: whether the exception
@@ -154,6 +246,11 @@ pub(crate) fn fault(code: i32, parameters: u32, information: &[usize], instructi
     };
     let at = information[1];
     let Some((index, range)) = sites.range_of(at) else {
+        // A guard of an earlier window, met late.
+        if sites.ever.iter().any(|r| r.0 <= at && at < r.1) {
+            sites.counts[2].fetch_add(1, Relaxed);
+            return true;
+        }
         return false;
     };
     if !ACTIVE.load(Acquire) {
@@ -413,13 +510,13 @@ pub(crate) fn frame() {
     static LEFT: AtomicU64 = AtomicU64::new(0);
     static MADE: AtomicUsize = AtomicUsize::new(0);
     let began = *BEGAN.get_or_init(std::time::Instant::now);
-    let Some((times, frames)) = settings() else {
-        return;
-    };
-    let Some(sites) = sites() else {
+    let Some((times, frames, named)) = settings() else {
         return;
     };
     if ACTIVE.load(Acquire) {
+        let Some(sites) = sites() else {
+            return;
+        };
         let seen = take(sites);
         say(sites, crate::frame::current(), &seen, AGAIN.swap(0, Relaxed));
         {
@@ -445,6 +542,7 @@ pub(crate) fn frame() {
         }
         crate::watch::install();
         rearming();
+        let sites = begin(named);
         LEFT.store(*frames, Relaxed);
         ARMED.iter().for_each(|a| a.store(0, Relaxed));
         ACTIVE.store(true, Release);
@@ -539,8 +637,8 @@ mod tests {
         assert_ne!(base, 0);
         // A page outside the range, read-only, and a range of six.
         let (from, to) = (base + P, base + 7 * P);
-        assert!(SITES.set(Some(Sites::new(&[(from, to)]))).is_ok(), "only this test names ranges");
-        let sites = sites().unwrap();
+        assert!(sites().is_none(), "only this test names ranges");
+        let sites = watch(Sites::new(&[(from, to)], Vec::new()));
         let mut old = 0;
         // SAFETY: the test's page.
         unsafe { VirtualProtect((from + 5 * P) as *const _, P, PAGE_READONLY, &mut old) };
@@ -583,11 +681,32 @@ mod tests {
 
         end(sites);
         assert!((0..6).all(|p| !guarded(from + p * P)), "every guard flag off at the end");
+        // A later window watches other memory: a guard of this one met late
+        // is still taken.
+        let later = watch(Sites::new(&[(base, base + P)], vec![(from, to)]));
+        let information = [0usize, from + 3 * P];
+        assert!(fault(GUARD_FAULT, 2, &information, read_at as *const () as usize));
+        assert!(!fault(GUARD_FAULT, 2, &[0, base + 7 * P], read_at as *const () as usize));
+        assert_eq!(later.counts[2].swap(0, Relaxed), 1);
+        let sites = watch(Sites::new(&[(from, to)], Vec::new()));
         assert_eq!(read_at(from + 3 * P), 0);
         write_at(from + P, 1);
         assert_eq!(take(sites).per_range, [[0, 0]]);
         assert_eq!(old, PAGE_READWRITE);
         // SAFETY: the test's own memory.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Ranges are named by address or by length; a length stands for every
+    /// host copy of exactly that many bytes, once each, unless a range named
+    /// by address holds it already.
+    #[test]
+    fn ranges_named_by_length_are_the_copies_of_that_length() {
+        let n = named("0x1000+0x2000, *+0x1412200,*+4096,*+0x1412200,*nonsense,*+0");
+        assert_eq!(n, Named { fixed: vec![(0x1000, 0x3000)], lengths: vec![0x141_2200, 4096] });
+        assert_eq!(named(""), Named::default());
+        let spans = [(0x2_34b3_9600_00, 0x141_2200), (0x9_0000_0000, 0x141_2201), (0x2000, 4096), (0x7000, 4096), (0x7000, 4096), (0x9000, 8192)];
+        assert_eq!(resolved(&n, &spans), [(0x1000, 0x3000), (0x7000, 0x8000), (0x2_34b3_9600_00, 0x2_34b3_9600_00 + 0x141_2200)]);
+        assert!(resolved(&named("*+5"), &spans).is_empty());
     }
 }
