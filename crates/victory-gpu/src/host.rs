@@ -139,15 +139,43 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
+/// Available physical RAM and commit headroom in bytes, from
+/// `GlobalMemoryStatusEx`.
+pub(crate) fn available_system_memory() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    ok.then_some((m.ullAvailPhys, m.ullAvailPageFile))
+}
+
+/// Idle time for caches backed by system memory when the PC's commit
+/// headroom is low (`ullAvailPageFile`: physical memory can still be free
+/// when the commit limit is nearly reached, which is this PC's case with
+/// 1 to 2 GB left while the title runs). Never less than 1,000 ms: a host
+/// texture handed out and not yet recorded into a list or slot is protected
+/// by its idle time alone ([`vram_idle_ms`] keeps the same floor).
+/// `VICTORY_COMMIT_TRIM=0`: commit headroom is not looked at. Ported from
+/// the perf line (`2b7c02740`, DexNom/VIctory#43, with the floor of
+/// `79d375859`).
+pub(crate) fn commit_idle_ms(avail_commit: Option<u64>) -> u64 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_COMMIT_TRIM").is_none_or(|v| v != "0"));
+    match avail_commit.filter(|_| on) {
+        Some(avail) if avail < 2 * GIB => 1_000,
+        Some(avail) if avail < 4 * GIB => 2_500,
+        _ => u64::MAX,
+    }
+}
+
+/// Idle time for caches backed by system memory: the shorter of what free
+/// physical memory and commit headroom ask for.
+pub(crate) fn system_ram_idle_ms() -> u64 {
+    let available = available_system_memory();
+    ram_idle_ms(available.map(|a| a.0)).min(commit_idle_ms(available.map(|a| a.1)))
 }
 
 /// How long host copies of textures the title fills must have been idle to
@@ -10440,6 +10468,24 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             SIZE >> 20,
             before.as_secs_f64() / after.as_secs_f64()
         );
+    }
+
+    #[test]
+    fn commit_idle_ms_scales_with_commit_headroom() {
+        use super::commit_idle_ms;
+        let mib = 1024 * 1024;
+        let gib = 1024 * mib;
+        if std::env::var_os("VICTORY_COMMIT_TRIM").is_some_and(|v| v == "0") {
+            return;
+        }
+        assert_eq!(commit_idle_ms(Some(8 * gib)), u64::MAX);
+        assert_eq!(commit_idle_ms(Some(3 * gib)), 2_500);
+        assert_eq!(commit_idle_ms(Some(gib)), 1_000);
+        // Never under the 1,000 ms that protects a texture handed out and
+        // not yet recorded, however little is left.
+        assert_eq!(commit_idle_ms(Some(267 * mib)), 1_000);
+        assert_eq!(commit_idle_ms(Some(0)), 1_000);
+        assert_eq!(commit_idle_ms(None), u64::MAX);
     }
 
     #[test]

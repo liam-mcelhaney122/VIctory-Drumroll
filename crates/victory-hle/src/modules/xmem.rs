@@ -84,6 +84,69 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// `VICTORY_WORKING_SET_MAX_MB`: a hard ceiling on the process's working set
+/// (unset or 0: none), set once, when the title first asks for memory.
+/// Ported from the perf line (`ef42072b7`), where 12000 held the title at
+/// 11.8 GB resident (peak 12,002 MB) against 14.6 GB without it.
+///
+/// What Windows does with it: the working set never grows past the ceiling;
+/// to take in a page beyond it, Windows first takes out the pages the
+/// process used least lately. Nothing is lost and nothing is charged
+/// differently: a page taken out goes to the standby list (to the modified
+/// list first if written), and touching it again is a soft fault while it is
+/// still in memory, a read from the page file once the system reused it.
+///
+/// What it cannot take out: pages locked into memory, which count against
+/// the ceiling all the same. In this tree that is the in-place heaps
+/// (`VICTORY_INPLACE`, off by default; opening one locks every page of it,
+/// at most `VICTORY_INPLACE_MB`, 4096 by default): keep the ceiling well
+/// above what is in place. Nothing else here locks pages (no `VirtualLock`,
+/// no large pages, no `MEM_RESET`); the driver's own locked memory is not
+/// in the process's working set.
+fn limit_working_set() {
+    use windows_sys::Win32::System::Memory::{
+        GetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_ENABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE,
+        SetProcessWorkingSetSizeEx,
+    };
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Some(max) = working_set_max() else {
+            return;
+        };
+        let (mut min, mut was, mut flags) = (0, 0, 0);
+        // SAFETY: our own process; plain out values.
+        unsafe { GetProcessWorkingSetSizeEx(GetCurrentProcess(), &mut min, &mut was, &mut flags) };
+        let min = min.min(max / 2);
+        // SAFETY: as above.
+        let set = unsafe {
+            SetProcessWorkingSetSizeEx(
+                GetCurrentProcess(),
+                min,
+                max,
+                QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE,
+            )
+        } != 0;
+        if set {
+            tracing::info!(max_mb = max >> 20, min_mb = min >> 20, "working set held under a hard ceiling");
+        } else {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(max_mb = max >> 20, %error, "the working set's hard ceiling was refused");
+        }
+    });
+}
+
+/// [`limit_working_set`]'s ceiling in bytes, if one is asked for.
+fn working_set_max() -> Option<usize> {
+    ceiling_of(std::env::var("VICTORY_WORKING_SET_MAX_MB").ok().as_deref())
+}
+
+/// A ceiling in megabytes as the switch gives it, in bytes; none for 0 or
+/// anything that is not a number.
+fn ceiling_of(value: Option<&str>) -> Option<usize> {
+    let mb = value.and_then(|v| v.trim().parse::<usize>().ok());
+    mb.filter(|&mb| mb > 0).and_then(|mb| mb.checked_mul(MIB))
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -91,6 +154,7 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    limit_working_set();
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -392,6 +456,16 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Made with `SEC_COMMIT` (all its pages committed from the start).
+    made_committed: bool,
+    /// Committed pages of it the title has freed; they stay committed (and
+    /// charged) while the section lives.
+    freed: AtomicUsize,
+    /// Bytes written through [`Section::window`] since its pages last left
+    /// the working set, and the span they went to ([`Section::wrote`]).
+    unlock_due: AtomicUsize,
+    due_from: AtomicUsize,
+    due_to: AtomicUsize,
 }
 
 impl Section {
@@ -435,7 +509,7 @@ impl Section {
                 return None;
             }
             for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+                self.mark(p);
             }
             page += run;
         }
@@ -463,11 +537,118 @@ impl Section {
             return false;
         }
         for p in pages {
-            let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
+            self.mark(p);
         }
         true
     }
+
+    fn new(handle: HANDLE, pages: usize, committed: bool) -> Section {
+        let section = Section {
+            handle,
+            pages,
+            window: std::sync::OnceLock::new(),
+            committed: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            made_committed: committed,
+            freed: AtomicUsize::new(0),
+            unlock_due: AtomicUsize::new(0),
+            due_from: AtomicUsize::new(usize::MAX),
+            due_to: AtomicUsize::new(0),
+        };
+        STATS.allocated.fetch_add(pages * PAGE, Ordering::Relaxed);
+        if committed {
+            (0..pages).for_each(|p| section.mark(p));
+        }
+        section
+    }
+
+    /// Notes page `p` committed (counted once, for the diagnostics line).
+    fn mark(&self, p: usize) {
+        let bit = 1u64 << (p % 64);
+        if self.committed[p / 64].fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+            STATS.committed.fetch_add(PAGE, Ordering::Relaxed);
+        }
+    }
+
+    fn is_committed(&self, p: usize) -> bool {
+        p < self.pages && self.committed[p / 64].load(Ordering::Acquire) >> (p % 64) & 1 != 0
+    }
+
+    fn committed_pages(&self) -> usize {
+        self.committed.iter().map(|w| w.load(Ordering::Relaxed).count_ones() as usize).sum()
+    }
+
+    /// We wrote `[at, at + len)` of [`Section::window`]. The working set
+    /// counts a page once per address it is touched at (measured on the
+    /// perf line, `section_view_facts`: 128 MB written through one view and
+    /// read through another counted 256 MB), so the pages written here would
+    /// be counted a second time beside the title's views, and under a
+    /// working-set ceiling crowd out others. They leave it again
+    /// (`VirtualUnlock` of pages never locked: contents kept) by the span
+    /// written, every 32 MB of writes: 0.044 ms per MiB resident and
+    /// 0.0006 ms per MiB of nothing to walk past (measured there), where a
+    /// call per write cost what an unmap did. Ported from `6acc0a877`.
+    fn wrote(&self, at: usize, len: usize) {
+        use windows_sys::Win32::System::Memory::VirtualUnlock;
+        const TRIM_EVERY: usize = 32 * MIB;
+        let Some(&base) = self.window.get().filter(|&&b| b != 0) else { return };
+        if len == 0 || at < base {
+            return;
+        }
+        self.due_from.fetch_min(at - base, Ordering::Relaxed);
+        self.due_to.fetch_max(at - base + len, Ordering::Relaxed);
+        if self.unlock_due.fetch_add(len, Ordering::Relaxed) + len >= TRIM_EVERY
+            && self.unlock_due.swap(0, Ordering::Relaxed) >= TRIM_EVERY
+        {
+            // Writes ending meanwhile widen the next span instead.
+            let from = self.due_from.swap(usize::MAX, Ordering::Relaxed);
+            let to = self.due_to.swap(0, Ordering::Relaxed);
+            if from < to {
+                // SAFETY: part of our kept view; a write of another thread's
+                // under way only faults its pages back in.
+                unsafe { VirtualUnlock((base + from) as *const c_void, to - from) };
+            }
+        }
+    }
+}
+
+/// What the physical pages cost, for the diagnostics line ([`report`]).
+struct Stats {
+    /// Bytes of physical pages in sections alive.
+    allocated: AtomicUsize,
+    /// Of them committed (charged to the PC's commit, not to private bytes).
+    committed: AtomicUsize,
+    /// Of the committed ones, those the title has freed, still held.
+    freed_held: AtomicUsize,
+}
+
+static STATS: Stats = Stats {
+    allocated: AtomicUsize::new(0),
+    committed: AtomicUsize::new(0),
+    freed_held: AtomicUsize::new(0),
+};
+
+/// The diagnostics line of the title's physical pages (printed with the GPU
+/// side's memory lines; `tools/bench/bench.py` reads it). Committed pages of
+/// a section are charged to the PC's commit but not to the process's private
+/// bytes, and the memory map counts a page once per view that shows it:
+/// this is the charge itself. Ported from `d974be060`.
+fn report() -> String {
+    // Not waited for: the title's mapping calls hold it for their length.
+    let views = PHYSICAL.try_lock().ok().map(|physical| {
+        (physical.views.len(), physical.views.values().map(|(len, _)| len).sum::<usize>())
+    });
+    let (views, bytes) =
+        views.map_or(("?".to_string(), "?".to_string()), |(n, b)| (n.to_string(), (b >> 20).to_string()));
+    let mb = |a: &AtomicUsize| a.load(Ordering::Relaxed) >> 20;
+    format!(
+        "title physical pages: {} MB allocated, {} MB of them committed (charged to the PC's commit, \
+         not to private bytes), {} MB of those freed by the title and still held; {} views show {} MB",
+        mb(&STATS.allocated),
+        mb(&STATS.committed),
+        mb(&STATS.freed_held),
+        views,
+        bytes,
+    )
 }
 
 // SAFETY: a section handle may be used from any thread.
@@ -489,6 +670,9 @@ impl Drop for Section {
             };
         }
         victory_gpu::title_memory_section_gone(self.handle as usize);
+        STATS.allocated.fetch_sub(self.pages * PAGE, Ordering::Relaxed);
+        STATS.committed.fetch_sub(self.committed_pages() * PAGE, Ordering::Relaxed);
+        STATS.freed_held.fetch_sub(self.freed.load(Ordering::Relaxed) * PAGE, Ordering::Relaxed);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
     }
@@ -637,6 +821,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     count: *mut usize,
     pages: *mut usize,
 ) -> BOOL {
+    limit_working_set();
     if count.is_null() || pages.is_null() {
         return 0;
     }
@@ -649,20 +834,30 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // first mapped or written (`commit`): the title asks for 6.1
     // GiB at once, which a busy host often cannot commit (error 1450).
     // SAFETY: plain section creation.
-    let handle = unsafe {
+    let create = |kind: u32| unsafe {
         CreateFileMappingW(
             INVALID_HANDLE_VALUE,
             std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+            PAGE_READWRITE | kind,
             (size as u64 >> 32) as u32,
             size as u32,
             std::ptr::null(),
         )
     };
+    // Under Wine a committed section is a sparse file, free until touched,
+    // and committing a reserved one page by page costs a wineserver request
+    // each that scans every range committed so far: commit it whole there.
+    // `VICTORY_POOL_SECTIONS=committed` asks for it here too
+    // ([`committed_sections`]), and falls back to a reserved one if the PC
+    // cannot commit it now.
+    let mut committed = on_wine() || committed_sections();
+    let mut handle = create(if committed { SEC_COMMIT } else { SEC_RESERVE });
+    if handle.is_null() && committed && !on_wine() {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(n, %error, "a committed section of physical pages was refused: a reserved one instead");
+        committed = false;
+        handle = create(SEC_RESERVE);
+    }
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
@@ -677,13 +872,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section {
-        handle,
-        pages: n,
-        window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-    });
+    victory_gpu::title_memory_section(handle as usize, size as u64, committed);
+    let section = Arc::new(Section::new(handle, n, committed));
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;
@@ -704,6 +894,34 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     1
 }
 
+/// Whether physical pages are made as committed sections
+/// (`VICTORY_POOL_SECTIONS=committed`; default reserved, as before). Only a
+/// committed section opens as a host heap in place
+/// (`OpenExistingHeapFromFileMapping` refuses a reserved one on the RTX 3080
+/// Ti's driver 621.14, per the perf line's in-place probe). Cost: the
+/// whole allocation is charged to the PC's commit at once instead of page by
+/// page; on the perf line the title had 7,090 of its 7,131 MB committed
+/// anyway ("title physical pages"), so about 41 MB more, charged at the
+/// start. Ported from `0455c88e2`.
+fn committed_sections() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_POOL_SECTIONS").is_ok_and(|v| v.trim() == "committed"));
+    *ON
+}
+
+/// The section and the byte offset in it that title address `at` shows,
+/// the bytes of that view from `at` on, and whether the section was made
+/// committed (only such a one opens as a heap): for heaps in place. The
+/// handle stays valid while a view of the section is mapped (duplicate it to
+/// keep it longer); `None` if `at` is not in a view of physical pages.
+pub fn section_at(at: usize) -> Option<(HANDLE, u64, usize, bool)> {
+    let physical = physical();
+    let (base, (len, slice)) =
+        physical.views.range(..=at).next_back().filter(|(base, (len, _))| at < *base + len)?;
+    let offset = (slice.index * PAGE + (at - base)) as u64;
+    Some((slice.section.handle, offset, base + len - at, slice.section.made_committed))
+}
+
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of
 /// 16: the title keeps them as 21-bit `number >> 4` and rebuilds
 /// them with `<< 4` (128 GiB of pages at most).
@@ -720,6 +938,11 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    for slice in gone.iter().filter(|s| s.section.is_committed(s.index)) {
+        // Committed, it stays so until the section's last page or view goes.
+        slice.section.freed.fetch_add(1, Ordering::Relaxed);
+        STATS.freed_held.fetch_add(PAGE, Ordering::Relaxed);
+    }
     drop(gone);
     1
 }
@@ -840,6 +1063,7 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
             // SAFETY: committed bytes of the section's view, which `runs`
             // holds; the title's other uses of them race as on the console.
             unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (at + within) as *mut u8, k) };
+            slice.section.wrote(at + within, k);
         } else {
             let Some(mut view) = View::map(slice, *n) else {
                 return false;
@@ -862,8 +1086,16 @@ pub(crate) struct PageWindow {
 
 enum Window {
     /// In the section's own view, which the section holds.
-    Kept(usize, #[expect(dead_code, reason = "held for the view")] Arc<Section>),
+    Kept(usize, Arc<Section>),
     Own(View),
+}
+
+impl Drop for PageWindow {
+    fn drop(&mut self) {
+        if let Window::Kept(at, section) = &self.view {
+            section.wrote(*at + self.within, self.len);
+        }
+    }
 }
 
 impl PageWindow {
@@ -1881,6 +2113,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
 }
 
 pub(crate) fn module() -> HleModule {
+    victory_gpu::set_title_memory_report(report);
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
@@ -2525,6 +2758,100 @@ mod tests {
         assert!(busy_after(true, ms(15), ms(250)) && !busy_after(true, ms(12), ms(250)));
         // A window without a call, then one short one.
         assert!(!busy_after(true, ms(5), ms(4000)));
+    }
+
+    #[test]
+    fn the_working_set_ceiling_reads_megabytes() {
+        assert_eq!(ceiling_of(Some("12000")), Some(12000 * MIB));
+        assert_eq!(ceiling_of(Some(" 512 ")), Some(512 * MIB));
+        assert_eq!(ceiling_of(Some("0")), None);
+        assert_eq!(ceiling_of(Some("lots")), None);
+        assert_eq!(ceiling_of(None), None);
+    }
+
+    /// Each section knows which of its pages are committed (charged), by
+    /// mapping or by our writes, and which committed ones the title freed;
+    /// the diagnostics line says so in the words the harness reads.
+    #[test]
+    fn sections_count_committed_and_freed_pages() {
+        let pages = allocate(4);
+        let section = page_table().pages[&pages[0]].section.clone();
+        assert_eq!(section.committed_pages(), if on_wine() || committed_sections() { 4 } else { 0 });
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        let second = a.wrapping_byte_add(PAGE);
+        assert_eq!(XMemMapPhysicalPages(second, 2, pages[1..].as_ptr()), second);
+        assert!(section.is_committed(1) && section.is_committed(2));
+        // A page shown at a second address is charged once.
+        let before = section.committed_pages();
+        assert_eq!(XMemMapPhysicalPages(a, 1, &pages[1]), a);
+        assert_eq!(section.committed_pages(), before);
+        // Our writes commit what they reach.
+        assert!(write_physical(&pages[3..], 0, &[1]));
+        assert!(section.is_committed(3));
+        // Of two pages freed, only a committed one is still held.
+        let held = usize::from(section.is_committed(0)) + 1;
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        assert_eq!(section.freed.load(Ordering::Relaxed), held);
+        let line = report();
+        assert!(line.starts_with("title physical pages: ") && line.contains(" MB of them committed "), "{line}");
+        assert_eq!(XMemMapPhysicalPages(a, 4, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(2, pages[2..].as_ptr()), 1);
+    }
+
+    /// A title address in a view names its section and the offset in it.
+    #[test]
+    fn section_at_names_the_section_and_offset() {
+        let pages = allocate(3);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages[1..].as_ptr()), a);
+        let handle = page_table().pages[&pages[0]].section.handle;
+        let (h, offset, bytes, committed) = section_at(a as usize + PAGE + 5).expect("in a view");
+        assert_eq!((h, offset, bytes), (handle, (2 * PAGE + 5) as u64, PAGE - 5));
+        assert_eq!(committed, committed_sections() || on_wine());
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert!(section_at(a as usize).is_none());
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    /// Writes through the section's kept view leave the working set at its
+    /// address every 32 MB, by the span written; the title's view still
+    /// shows the bytes.
+    #[test]
+    fn writes_through_the_kept_view_leave_the_working_set() {
+        use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+        let pages = allocate(3);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        let section = page_table().pages[&pages[0]].section.clone();
+        let at = loop {
+            let due = section.unlock_due.load(Ordering::Relaxed);
+            let mut window = page_window(&pages, PAGE + 1, PAGE).expect("one run");
+            let Window::Kept(base, _) = &window.view else {
+                return; // VICTORY_SECTION_WINDOW=0: no kept view to let go
+            };
+            let base = *base;
+            window.bytes().fill(0x3c);
+            drop(window);
+            if section.unlock_due.load(Ordering::Relaxed) < due {
+                break base;
+            }
+        };
+        // SAFETY: mapped read-write.
+        unsafe {
+            assert_eq!(a.cast::<u8>().add(PAGE).read(), 0);
+            assert_eq!(a.cast::<u8>().add(PAGE + 1).read(), 0x3c);
+            assert_eq!(a.cast::<u8>().add(2 * PAGE).read(), 0x3c);
+        }
+        let mut asked: Vec<[usize; 2]> = (0..2 * PAGE).step_by(4096).map(|o| [at + o, 0]).collect();
+        // SAFETY: our process; room for the answers.
+        let ok = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), (asked.len() * 16) as u32) };
+        assert_ne!(ok, 0);
+        assert!(asked.iter().all(|a| a[1] & 1 == 0), "out of the working set at the kept view's address");
+        assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
     }
 
     #[test]

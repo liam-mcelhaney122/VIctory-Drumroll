@@ -105,6 +105,20 @@ pub fn switched(switch: &str) -> Option<bool> {
 pub fn frame_phase() -> u32 {
     copystat::phase()
 }
+/// What the side that maps the title's physical pages (`xmem`) says of them,
+/// printed with the memory lines of diagnostics builds.
+static TITLE_MEMORY_REPORT: std::sync::OnceLock<fn() -> String> = std::sync::OnceLock::new();
+
+/// Sets the line [`TITLE_MEMORY_REPORT`] prints (the first setting stays).
+pub fn set_title_memory_report(report: fn() -> String) {
+    let _ = TITLE_MEMORY_REPORT.set(report);
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn title_memory_report() -> Option<String> {
+    TITLE_MEMORY_REPORT.get().map(|report| report())
+}
+
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]

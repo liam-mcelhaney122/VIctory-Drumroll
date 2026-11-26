@@ -2044,6 +2044,11 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    // Host copies the title fills also take the PC's commit (their memory on
+    // the card is charged to the process too): with little commit left,
+    // every one idle that long goes, however much the card has free.
+    let pressed = crate::host::commit_idle_ms(crate::host::available_system_memory().map(|a| a.1));
+    let (idle_ms, most) = if pressed < idle_ms { (pressed, u64::MAX) } else { (idle_ms, most) };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
