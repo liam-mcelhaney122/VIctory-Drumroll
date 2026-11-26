@@ -1880,6 +1880,11 @@ pub(crate) fn take_snapshots() {
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
 fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
+    copy_jobs_of(copies, WIDE_JOB)
+}
+
+/// [`copy_jobs`] in pieces of about `job` bytes.
+fn copy_jobs_of(copies: Vec<(usize, usize, usize)>, job: usize) -> Vec<Job> {
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<(usize, usize, usize)> = Vec::new();
     let mut bytes = 0;
@@ -1898,11 +1903,11 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
     for (src, dst, len) in copies {
         let mut at = 0;
         while at < len {
-            let n = (WIDE_JOB - bytes).min(len - at);
+            let n = (job - bytes).min(len - at);
             group.push((src + at, dst + at, n));
             at += n;
             bytes += n;
-            if bytes >= WIDE_JOB {
+            if bytes >= job {
                 flush(&mut group, &mut jobs);
                 bytes = 0;
             }
@@ -1910,6 +1915,140 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
     }
     flush(&mut group, &mut jobs);
     jobs
+}
+
+#[cfg(test)]
+mod wide_bench {
+    use super::{copy_jobs_of, copy_streaming, wide, wide_each};
+    use std::time::{Duration, Instant};
+
+    fn per_call(n: u32, mut f: impl FnMut()) -> Duration {
+        f();
+        let started = Instant::now();
+        for _ in 0..n {
+            f();
+        }
+        started.elapsed() / n
+    }
+
+    /// Every number below `n` is given to `work` once, on whichever thread:
+    /// a flush done on the threads does what one done alone does.
+    #[test]
+    fn wide_each_calls_every_number_once() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        for n in [0usize, 1, 2, 3, 4, 17, 100, 3000] {
+            let seen: std::sync::Arc<Vec<AtomicU32>> = std::sync::Arc::new((0..n).map(|_| AtomicU32::new(0)).collect());
+            let counted = seen.clone();
+            wide_each(n, move |i| {
+                counted[i].fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(seen.iter().all(|c| c.load(Ordering::Relaxed) == 1), "n = {n}");
+        }
+    }
+
+    /// What handing a flush to the kept threads costs against doing it on
+    /// the calling thread, for flushes shaped as a frame's: a few
+    /// refreshes, or about a hundred of which one in ten does some work.
+    /// Prints (`-- --ignored --nocapture`).
+    #[test]
+    #[ignore = "a micro-benchmark: prints"]
+    fn handing_a_flush_to_the_threads_costs() {
+        let spin = |us: u64| {
+            let until = Instant::now() + Duration::from_micros(us);
+            while Instant::now() < until {
+                std::hint::spin_loop();
+            }
+        };
+        for &(n, heavy_us) in &[(1usize, 0u64), (2, 0), (3, 0), (4, 0), (16, 0), (100, 0), (2, 5), (3, 5), (16, 5), (100, 5), (100, 20)] {
+            let work = move |i: usize| {
+                if heavy_us > 0 && (i % 10 == 0 || n < 10) {
+                    spin(heavy_us);
+                }
+            };
+            // Calls apart in time, as flushes are (a millisecond or so):
+            // the threads are asleep when the next comes.
+            let threads = per_call(200, || {
+                std::thread::sleep(Duration::from_millis(1));
+                let started = Instant::now();
+                wide_each(n, work);
+                std::hint::black_box(started.elapsed());
+            });
+            let alone = per_call(200, || {
+                std::thread::sleep(Duration::from_millis(1));
+                (0..n).for_each(work);
+            });
+            // Without the sleep in the measure: what the flush itself took.
+            let mut on_threads = Duration::ZERO;
+            let mut on_caller = Duration::ZERO;
+            for _ in 0..200 {
+                std::thread::sleep(Duration::from_millis(1));
+                let t = Instant::now();
+                wide_each(n, work);
+                on_threads += t.elapsed();
+                std::thread::sleep(Duration::from_millis(1));
+                let t = Instant::now();
+                (0..n).for_each(work);
+                on_caller += t.elapsed();
+            }
+            let _ = (threads, alone);
+            println!(
+                "flush of {n:3} ({} us of work each, one in ten or all below ten): {:6.1} us on the threads, {:6.1} us on the calling thread",
+                heavy_us,
+                on_threads.as_secs_f64() * 1e6 / 200.0,
+                on_caller.as_secs_f64() * 1e6 / 200.0
+            );
+        }
+    }
+
+    /// What a submission's sends cost to copy (`send::take`: 35.7 MB a
+    /// frame in 942 runs, 58 submissions, so some 0.6 MB in 16 runs each)
+    /// on the calling thread and spread over the kept threads in pieces of
+    /// a quarter. Sources rotate through 512 MB, past the processor's
+    /// caches, as the title's memory is. Prints. On this PC: 640 KB 52.2 us
+    /// alone, 52.7 spread; 1 MB 83 against 73; 4 MB 309 against 267: the
+    /// copy goes at the memory's pace, and `copy_all` stays as it is.
+    #[test]
+    #[ignore = "a micro-benchmark: prints"]
+    fn copying_a_submissions_sends_spread_or_not() {
+        const POOL: usize = 512 << 20;
+        let src = vec![1u8; POOL];
+        let mut dst = vec![0u8; 64 << 20];
+        let (s, d) = (src.as_ptr() as usize, dst.as_mut_ptr() as usize);
+        for &kb in &[128usize, 256, 512, 640, 1024, 2048, 4096] {
+            let total = kb << 10;
+            let run = total / 16;
+            let mut at = 0usize;
+            let mut next = || {
+                let copies: Vec<(usize, usize, usize)> = (0..16).map(|i| (s + at + i * (run + 4096), d + i * run, run)).collect();
+                at = (at + 17 * (run + 4096)) % (POOL - 17 * (run + 4096));
+                copies
+            };
+            let mut alone = Duration::ZERO;
+            let mut spread = Duration::ZERO;
+            const N: u32 = 300;
+            for _ in 0..N {
+                let copies = next();
+                std::thread::sleep(Duration::from_micros(300));
+                let t = Instant::now();
+                for (from, to, len) in copies {
+                    // SAFETY: inside the two vectors, apart.
+                    unsafe { copy_streaming(from as *const u8, to as *mut u8, len) };
+                }
+                alone += t.elapsed();
+                let copies = next();
+                std::thread::sleep(Duration::from_micros(300));
+                let t = Instant::now();
+                wide(copy_jobs_of(copies, (total / 4).max(64 << 10)));
+                spread += t.elapsed();
+            }
+            println!(
+                "a submission's sends of {kb:5} KB in 16 runs: {:7.1} us on the calling thread, {:7.1} us spread",
+                alone.as_secs_f64() * 1e6 / f64::from(N),
+                spread.as_secs_f64() * 1e6 / f64::from(N)
+            );
+        }
+        drop(dst);
+    }
 }
 
 /// With [`wide_back`]: for each of `work` (a copy not in the card's memory
