@@ -3699,6 +3699,8 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+// Read by the device-removed report of diagnostics builds alone.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
@@ -7686,7 +7688,8 @@ enum Touch {
     Refresh(usize, usize, usize),
     /// The copy is given to shaders.
     Write(usize),
-    /// Title memory is written.
+    /// Title memory is written (matched below; nothing makes it today).
+    #[allow(dead_code)]
     Title,
     Nothing,
     /// Another part of the submission begins.
