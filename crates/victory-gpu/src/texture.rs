@@ -1071,6 +1071,36 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
     });
 }
 
+/// The frames between hashes of a guarded texture in view memory that the
+/// guard saw unwritten (`VICTORY_TEXTURE_HASH_EVERY`, 1 to 1024; default 8,
+/// as before). The hash is what finds a write the guard cannot see (through
+/// another view), and every hash touches all of the texture's pages, which
+/// under a working-set ceiling fault back in (20.5 MB of textures hashed a
+/// frame on the perf line's memory-profile run). Larger is fewer touches and
+/// later news of such writes; the textures still take turns by address.
+/// Ported from the perf line (`11368ea6b`).
+fn hash_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_HASH_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(8, |n| n.clamp(1, 1024))
+    })
+}
+
+/// Whether a texture's title pages leave the working set right after they
+/// were read into its staging buffer (`VICTORY_TRIM_TEXTURE_READS=1`;
+/// default 0). What the title and the card see is unchanged; it costs a soft
+/// fault per page at the next read of them (a hash, or a refresh after a
+/// write), so it pays only under a working-set ceiling, where the system
+/// would otherwise take out pages of its own choosing. Ported from
+/// `11368ea6b`.
+fn trim_after_upload() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TRIM_TEXTURE_READS").is_some_and(|v| v == "1"))
+}
+
 impl Staging {
     /// Levels on demand: what says, beside the mapping, which levels of
     /// the texture are the title's now. First the lowest level a live view
@@ -1214,13 +1244,12 @@ impl Staging {
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
-            const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(HASH_EVERY);
+                .is_multiple_of(hash_every());
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
             if last.hot_until == 0 {
@@ -1401,6 +1430,22 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        self.detile_into_staging(tiled);
+        if trim_after_upload() {
+            // The title's pages of the texture leave the working set: until
+            // the title writes them again only the guards' hash reads them
+            // (every `hash_every` frames while the texture is in use), and
+            // under a working-set ceiling something must leave it. Contents
+            // stay; a later touch is a soft fault while they are in memory.
+            // Nothing here locks title pages (`VirtualUnlock` of pages never
+            // locked only trims them); an in-place heap's pages are locked by
+            // the driver, not by `VirtualLock`, and stay.
+            // SAFETY: an address range; Windows checks it.
+            unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(self.memory.cast(), self.read) };
+        }
+    }
+
+    fn detile_into_staging(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
