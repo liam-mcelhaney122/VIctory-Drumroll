@@ -1182,6 +1182,50 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// Made reserved without its largest levels ([`skip_setting`]): how
+    /// many, counted in this host copy's own levels (after `base`), and the
+    /// heap of its own its tiles are in when they are not a piece of a
+    /// block of [`crate::pool`]. After `texture`: the texture goes before
+    /// its memory.
+    pub(crate) skipped: Option<Skipped>,
+}
+
+/// What a host copy made without its largest levels leaves out, and the
+/// heap of its own that holds the tiles of the others (none when they are a
+/// piece of a block of [`crate::pool`], given back with the texture).
+#[cfg(windows)]
+pub(crate) struct Skipped {
+    levels: u32,
+    _heap: Option<windows::Win32::Graphics::Direct3D12::ID3D12Heap>,
+}
+
+#[cfg(windows)]
+impl HostTexture {
+    /// The title's first level this host copy has memory for: its `base`
+    /// and the levels it leaves out after that ([`skip_setting`]). Uploads
+    /// and detiling begin there.
+    pub(crate) fn kept_from(&self) -> u32 {
+        self.base + self.skipped_levels()
+    }
+
+    /// The levels it leaves out ([`skip_setting`]), in its own numbering.
+    pub(crate) fn skipped_levels(&self) -> u32 {
+        self.skipped.as_ref().map_or(0, |s| s.levels)
+    }
+
+    /// Made without its largest levels: its bytes are the tiles it has.
+    fn with_skipped(mut self, skipped: Skipped, bytes: u64) -> HostTexture {
+        use std::sync::atomic::Ordering::Relaxed;
+        HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        self.bytes = bytes;
+        self.skipped = Some(skipped);
+        // Not uploaded ahead on the copy queue (`crate::texture::ahead`):
+        // its tiles are mapped on the drawing queue, ahead of the lists
+        // that upload it there.
+        self.ahead.store(crate::texture::ahead::LISTED, Relaxed);
+        self
+    }
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1585,9 +1629,21 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 base = base_level(&r.desc, first);
             }
         }
+        // Without its largest levels ([`skip_setting`]): not one made level
+        // by level, which has its own rule for which levels have memory.
+        let mut skipped = None;
         let texture = match texture {
             Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+            None => {
+                let desc = r.desc.from_level(base);
+                match skipped_texture(&desc, r.host.state, clear) {
+                    Some((texture, kept, bytes)) => {
+                        skipped = Some((kept, bytes));
+                        Some(texture)
+                    }
+                    None => host_texture(&desc, r.host.state, clear),
+                }
+            }
         };
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
@@ -1606,9 +1662,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             );
         }
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
-        let mut host = match tiled {
-            Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
-            None => HostTexture::new(texture, state),
+        let mut host = match (tiled, skipped) {
+            (Some(tiled), _) => HostTexture::new_tiled(texture, state, tiled),
+            (None, Some((kept, bytes))) => HostTexture::new(texture, state).with_skipped(kept, bytes),
+            (None, None) => HostTexture::new(texture, state),
         };
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
@@ -1770,6 +1827,158 @@ fn room_percent() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map_or(90, |percent| percent.clamp(50, 97))
     })
+}
+
+/// The host copy's quality: `VICTORY_TEXTURE_SKIP_MIPS=n` (1 to 4; 0, the
+/// default, off) makes the host copy of a texture the title fills without
+/// its `n` largest mip levels where the largest it has is at least
+/// `VICTORY_TEXTURE_SKIP_MIPS_MIN` texels wide or high (1024)
+/// ([`mips_to_skip`]). One level left out of a full chain is about three
+/// quarters of the texture's bytes. Ported from perf/main 8212459d0 (on a
+/// 12 GB card in the world: host textures 9.9 to 6.3 GB, card memory in
+/// use 10.9 to 8.1 GB, textures waiting for upload 7,100 to 1,100, the
+/// picture intact).
+///
+/// What the title sees stays as it was, but for the picture: the host copy
+/// is a reserved texture of the description it would have had (the
+/// title's, from [`held_only`]'s `base` on), so size queries in shaders,
+/// copies and views name the same levels; the levels left out have no
+/// memory, and reads of them return zeros (tiled resources tier 2 and up;
+/// on a card without, nothing is left out). Its tiles are a piece of a
+/// block of [`crate::pool`] where one fits (and it is then shown by the
+/// pool's rules: `VICTORY_SHOW_NEW_LATER`, `VICTORY_SHOW_AFTER`), else a
+/// heap of its own. Views clamp sampling to the first level kept
+/// (`descriptor::host::clamp_to_kept`); uploads and detiling begin there
+/// ([`HostTexture::kept_from`]); `CopyResource` goes level by level
+/// (`list.rs`). It is not uploaded ahead on the copy queue
+/// (`crate::texture::ahead`). What still differs: a shader that reads a
+/// left-out level by integer coordinates (a load, not a sample) reads
+/// zeros. A texture made level by level (`VICTORY_LEVELS_ON_DEMAND=1`,
+/// `crate::tiles`) is not also made this way.
+#[cfg(windows)]
+fn skip_setting() -> (u32, u64) {
+    static SETTING: std::sync::OnceLock<(u32, u64)> = std::sync::OnceLock::new();
+    *SETTING.get_or_init(|| {
+        let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let levels = number("VICTORY_TEXTURE_SKIP_MIPS").unwrap_or(0).min(4) as u32;
+        let least = number("VICTORY_TEXTURE_SKIP_MIPS_MIN").unwrap_or(1024);
+        if levels > 0 {
+            tracing::info!(levels, least, "host copies of textures the title fills leave out their largest mip levels (VICTORY_TEXTURE_SKIP_MIPS)");
+        }
+        (levels, least)
+    })
+}
+
+/// How many of its largest mip levels the host copy of a texture described
+/// by `desc` leaves out when `levels` are to be and the largest level must
+/// be at least `least` texels wide or high: none for anything but a 2-D
+/// texture of one slice and one sample the title fills (no target, depth,
+/// unordered access or denied shader access), for one without a chain, and
+/// always at least one level kept.
+pub(crate) fn mips_to_skip(desc: &ResourceDesc, levels: u32, least: u64) -> u32 {
+    const TEXTURE_2D: u32 = 3;
+    const HOST_FLAGS: u32 = 0xf;
+    if levels == 0
+        || desc.dimension != TEXTURE_2D
+        || desc.flags & HOST_FLAGS != 0
+        || desc.depth_or_array_size != 1
+        || desc.sample_count > 1
+    {
+        return 0;
+    }
+    let largest = desc.width.max(u64::from(desc.height));
+    if largest < least.max(2) {
+        return 0;
+    }
+    // A full chain: down to 1x1. A count of 0 asks for one.
+    let chain = 64 - largest.leading_zeros();
+    let mips = match desc.mip_levels {
+        0 => chain,
+        n => u32::from(n).min(chain),
+    };
+    levels.min(mips.saturating_sub(1))
+}
+
+/// The tiles a reserved texture maps when its `skip` largest levels are
+/// left out: for each level kept that is not packed, its subresource and
+/// tiles (`standard` has the tiles of every such level, the largest
+/// first), then the packed levels' tiles (`packed`, addressed by the first
+/// packed level); and the tiles in all. `None` when no level is left out
+/// or a level to be left out is packed (nothing worth leaving out).
+pub(crate) fn kept_tiles(standard: &[u32], packed: u32, skip: u32) -> Option<(Vec<(u32, u32)>, u32)> {
+    let skip = skip as usize;
+    if skip == 0 || skip >= standard.len() + usize::from(packed > 0) {
+        return None;
+    }
+    let mut regions: Vec<(u32, u32)> = standard
+        .iter()
+        .enumerate()
+        .skip(skip)
+        .filter(|&(_, &tiles)| tiles > 0)
+        .map(|(level, &tiles)| (level as u32, tiles))
+        .collect();
+    if packed > 0 {
+        regions.push((standard.len() as u32, packed));
+    }
+    let total = regions.iter().try_fold(0u32, |sum, r| sum.checked_add(r.1))?;
+    (total > 0).then_some((regions, total))
+}
+
+/// Host copies made without their largest levels, and the bytes of the
+/// card's memory that saved ([`skip_setting`]).
+#[cfg(windows)]
+pub(crate) static RESERVED_SKIPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// How many of its largest levels the host copy of title texture `this`
+/// leaves out ([`skip_setting`]), in the host copy's own levels: 0 without
+/// a host copy. Not a use.
+#[cfg(windows)]
+pub(crate) fn skipped_levels(this: This) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return 0;
+    }
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    made.as_ref().map_or(0, |(host, _)| host.skipped_levels())
+}
+
+/// The host copy of a texture of `desc` without its largest levels, if
+/// [`skip_setting`] applies to it: a reserved texture whose other levels'
+/// tiles are mapped, what it leaves out, and the bytes of its tiles.
+#[cfg(windows)]
+fn skipped_texture(
+    desc: &ResourceDesc,
+    state: u32,
+    clear: *const c_void,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Skipped, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (levels, least) = skip_setting();
+    let skip = mips_to_skip(desc, levels, least);
+    if skip == 0 || !clear.is_null() || !fills(desc) {
+        return None;
+    }
+    let host = crate::host::host()?;
+    if !host.reads_zeros_without_tiles() {
+        return None;
+    }
+    let texture = host_texture_as(desc, state, clear, true)?;
+    let (heap, bytes) = host.map_kept_tiles(&texture, skip)?;
+    let full = footprint(desc).map_or(0, |f| f.size).max(host_bytes(&texture));
+    let n = RESERVED_SKIPPED[0].fetch_add(1, Relaxed) + 1;
+    let saved = RESERVED_SKIPPED[1].fetch_add(full.saturating_sub(bytes), Relaxed) + full.saturating_sub(bytes);
+    if n.is_power_of_two() || n.is_multiple_of(4096) {
+        tracing::info!(
+            "host copies made without their {skip} largest mip levels (VICTORY_TEXTURE_SKIP_MIPS): {n} so far, {} MB of the card's memory not taken",
+            saved >> 20
+        );
+    }
+    crate::host::name(&texture, || {
+        format!("texture {}x{} f{} without {skip} levels", desc.width, desc.height, desc.format)
+    });
+    Some((texture, Skipped { levels: skip, _heap: heap }, bytes))
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture
@@ -2299,6 +2508,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            skipped: None,
         }
     }
 
@@ -2324,6 +2534,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            skipped: None,
         }
     }
 }
@@ -2473,7 +2684,8 @@ fn host_texture_as(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
-    if fills(desc)
+    if !reserved
+        && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
@@ -3346,6 +3558,97 @@ mod tests {
             mip_levels: mips,
             layout: 0,
             ..buffer(0)
+        }
+    }
+
+    /// Which textures leave out levels, and how many: 2-D textures the
+    /// title fills, with a chain, from the size given up; never the last
+    /// level; a count of 0 is a full chain. (Ported from perf/main
+    /// 8212459d0.)
+    #[test]
+    fn largest_levels_are_left_out_of_large_filled_textures_only() {
+        let bc1 = |w: u64, h: u32, mips: u16| texture(w, h, 71, mips);
+        assert_eq!(mips_to_skip(&bc1(2048, 2048, 12), 1, 1024), 1);
+        assert_eq!(mips_to_skip(&bc1(2048, 2048, 12), 0, 1024), 0, "off");
+        assert_eq!(mips_to_skip(&bc1(2048, 2048, 12), 2, 1024), 2);
+        assert_eq!(mips_to_skip(&bc1(1024, 256, 11), 1, 1024), 1, "either side counts");
+        assert_eq!(mips_to_skip(&bc1(512, 512, 10), 1, 1024), 0, "too small");
+        assert_eq!(mips_to_skip(&bc1(2048, 2048, 1), 1, 1024), 0, "no chain");
+        assert_eq!(mips_to_skip(&bc1(2048, 2048, 2), 4, 1024), 1, "one level stays");
+        assert_eq!(mips_to_skip(&bc1(2048, 1024, 0), 4, 1024), 4, "a full chain of 12");
+        for (flags, what) in [(1, "target"), (2, "depth"), (4, "unordered"), (8, "no shader access")] {
+            let d = ResourceDesc { flags, ..bc1(2048, 2048, 12) };
+            assert_eq!(mips_to_skip(&d, 1, 1024), 0, "{what}");
+        }
+        let array = ResourceDesc { depth_or_array_size: 6, ..bc1(2048, 2048, 12) };
+        assert_eq!(mips_to_skip(&array, 1, 1024), 0, "arrays and cubes");
+        let volume = ResourceDesc { dimension: 4, ..bc1(2048, 2048, 12) };
+        assert_eq!(mips_to_skip(&volume, 1, 1024), 0, "volumes");
+        // From a held level on ([`held_only`]): the size is the host copy's.
+        assert_eq!(mips_to_skip(&bc1(2048, 2048, 12).from_level(1), 1, 1024), 1);
+        assert_eq!(mips_to_skip(&bc1(2048, 2048, 12).from_level(2), 1, 1024), 0, "512 from level 2");
+    }
+
+    /// A 2048x2048 BC1 texture in 64 KiB tiles: levels of 32, 8, 2 tiles
+    /// not packed, then one tile for the packed tail.
+    #[test]
+    fn the_tiles_kept_begin_after_the_levels_left_out() {
+        let standard = [32, 8, 2];
+        assert_eq!(kept_tiles(&standard, 1, 1), Some((vec![(1, 8), (2, 2), (3, 1)], 11)));
+        assert_eq!(kept_tiles(&standard, 1, 3), Some((vec![(3, 1)], 1)), "the tail alone");
+        assert_eq!(kept_tiles(&standard, 1, 4), None, "a packed level is not left out");
+        assert_eq!(kept_tiles(&standard, 1, 0), None);
+        assert_eq!(kept_tiles(&standard, 0, 3), None, "one level stays");
+    }
+
+    /// On the host's card: a host copy without its largest level is a
+    /// reserved texture of the full description taking a quarter of the
+    /// memory, its tiles a piece of a block of the pool; a view clamped to
+    /// the first level kept can be made on it. (perf/main measured 720,896
+    /// of 2,818,048 bytes on the RTX 3080 Ti.)
+    #[cfg(windows)]
+    #[test]
+    fn a_texture_without_its_largest_level_takes_a_quarter_of_the_memory() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        if !host.reads_zeros_without_tiles() {
+            eprintln!("no reserved textures with zero reads on this device");
+            return;
+        }
+        let d = texture(2048, 2048, 71, 12);
+        let made = host_texture_as(&d, 0, std::ptr::null(), true).expect("a reserved texture");
+        let full = host_bytes(&made);
+        let (own, bytes) = host.map_kept_tiles(&made, 1).expect("tiles");
+        eprintln!(
+            "2048x2048 BC1 of 12 levels: {full} bytes in full, {bytes} without its largest level, {}",
+            if own.is_some() { "in a heap of its own" } else { "in a block of the pool" }
+        );
+        assert!(bytes * 3 < full, "{bytes} of {full}");
+        assert!(bytes >= full / 4 - (64 << 10), "{bytes} of {full}");
+        // SAFETY: a live texture.
+        let desc = unsafe { made.GetDesc() };
+        assert_eq!((desc.Width, desc.Height, desc.MipLevels), (2048, 2048, 12), "the title's own description");
+        let mut view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: desc.Format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: u32::MAX, ..Default::default() },
+            },
+        };
+        assert!(crate::descriptor::host::clamp_to_kept(&mut view, 1));
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 1,
+            ..Default::default()
+        };
+        // SAFETY: plain creation; a slot of that heap and a live texture.
+        unsafe {
+            let views: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&heap_desc).unwrap();
+            host.device.CreateShaderResourceView(&made, Some(&view), views.GetCPUDescriptorHandleForHeapStart());
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
     }
 

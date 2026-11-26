@@ -8453,6 +8453,97 @@ impl Host {
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
+    /// Whether tiles of a reserved texture without memory read as zeros and
+    /// take no writes (tiled resources tier 2 and up), asked once.
+    pub(crate) fn reads_zeros_without_tiles(&self) -> bool {
+        static ZEROS: OnceLock<bool> = OnceLock::new();
+        *ZEROS.get_or_init(|| {
+            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            // SAFETY: a plain query that fills our structure.
+            let asked = unsafe {
+                self.device
+                    .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut o).cast(), size_of_val(&o) as u32)
+            };
+            let tier = o.TiledResourcesTier.0;
+            tracing::info!(tier, "tiled resources tier (host copies without their largest levels need 2)");
+            asked.is_ok() && tier >= D3D12_TILED_RESOURCES_TIER_2.0
+        })
+    }
+
+    /// Gives the reserved `texture` (one layer) memory for its levels from
+    /// `skip` on (`crate::resource::skip_setting`): a piece of a block of
+    /// `crate::pool` where one fits, else a heap of its own, mapped in
+    /// order on the drawing queue now, before any list that names the
+    /// texture can be submitted to it. The heap of its own if one was made,
+    /// and the bytes of the tiles; `None` where the levels to be left out
+    /// include packed ones (nothing worth leaving out) or the host refuses.
+    pub(crate) fn map_kept_tiles(&self, texture: &ID3D12Resource, skip: u32) -> Option<(Option<ID3D12Heap>, u64)> {
+        const TILE: u64 = 64 << 10;
+        // SAFETY: a live texture.
+        let levels = u32::from(unsafe { texture.GetDesc() }.MipLevels);
+        let mut packed = D3D12_PACKED_MIP_INFO::default();
+        let mut count = levels;
+        let mut tilings = vec![D3D12_SUBRESOURCE_TILING::default(); levels as usize];
+        // SAFETY: room for `levels` tilings (one layer); our out pointers.
+        unsafe {
+            self.device.GetResourceTiling(texture, None, Some(&mut packed), None, Some(&mut count), 0, tilings.as_mut_ptr())
+        };
+        let standard: Vec<u32> = tilings[..usize::from(packed.NumStandardMips).min(tilings.len())]
+            .iter()
+            .map(|t| t.WidthInTiles * u32::from(t.HeightInTiles) * u32::from(t.DepthInTiles))
+            .collect();
+        let (regions, tiles) = crate::resource::kept_tiles(&standard, packed.NumTilesForPackedMips, skip)?;
+        let bytes = u64::from(tiles) * TILE;
+        let (heap, start, own) = match crate::pool::tiles(&self.device, texture, bytes) {
+            Some((heap, at)) => (heap, (at / TILE) as u32, false),
+            None => {
+                let desc = D3D12_HEAP_DESC {
+                    SizeInBytes: bytes,
+                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | not_resident(),
+                };
+                let mut heap: Option<ID3D12Heap> = None;
+                // SAFETY: a plain heap description; the out pointer is ours.
+                if let Err(e) = unsafe { self.device.CreateHeap(&desc, &mut heap) } {
+                    tracing::warn!(error = %e, tiles, "no heap for a texture without its largest levels: made whole");
+                    return None;
+                }
+                let heap = heap?;
+                if let Err(e) = resident(&self.device, &heap).and_then(|()| mapped(&self.device)) {
+                    tracing::warn!(error = %e, "a heap for a texture without its largest levels is not resident: made whole");
+                    return None;
+                }
+                (heap, 0, true)
+            }
+        };
+        let coordinates: Vec<D3D12_TILED_RESOURCE_COORDINATE> = regions
+            .iter()
+            .map(|&(level, _)| D3D12_TILED_RESOURCE_COORDINATE { X: 0, Y: 0, Z: 0, Subresource: level })
+            .collect();
+        let sizes: Vec<D3D12_TILE_REGION_SIZE> =
+            regions.iter().map(|&(_, n)| D3D12_TILE_REGION_SIZE { NumTiles: n, ..Default::default() }).collect();
+        let flags = D3D12_TILE_RANGE_FLAG_NONE;
+        // SAFETY: a live texture and heap; `regions.len()` coordinates and
+        // sizes; one range of `tiles` tiles of the heap from `start`, taken
+        // by the regions in order.
+        unsafe {
+            self.queue.UpdateTileMappings(
+                texture,
+                regions.len() as u32,
+                Some(coordinates.as_ptr()),
+                Some(sizes.as_ptr()),
+                &heap,
+                1,
+                Some(&raw const flags),
+                Some(&raw const start),
+                Some(&raw const tiles),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            )
+        };
+        Some((own.then_some(heap), bytes))
+    }
+
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
