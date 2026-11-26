@@ -205,7 +205,8 @@ pub(crate) struct Replay {
     /// Only translate the capture's shaders, into this folder (for --shaders),
     /// with the translator's settings of this run. Containers are looked up in
     /// `containers` beside the capture, and first collected there from the
-    /// title's files.
+    /// pipelines earlier runs kept (the cache's `pipelines` folder), then from
+    /// the title's files.
     #[arg(long)]
     retranslate: Option<PathBuf>,
     /// With --retranslate: the view heap's null slot, and where raw twins of
@@ -456,6 +457,20 @@ fn retranslate(
         .map(|w| w.1.as_str())
         .filter(|h| !kept.join(format!("{h}.cdxil")).exists())
         .collect();
+    // First in what earlier runs kept of the title's pipelines (`VICTORY_PIPELINE_BOOK=1`,
+    // the cache's `pipelines` folder): every shader a run made a pipeline of is there, and
+    // it is one file to read instead of the title's.
+    if !missing.is_empty()
+        && let Ok(book) = victory_core::Config::load().and_then(|cfg| cfg.cache_subdir("pipelines"))
+    {
+        let names: std::collections::HashSet<String> = missing.iter().map(|h| (*h).to_owned()).collect();
+        let found = victory_hle::known_pipelines::containers(&book, &names);
+        for (hash, bytes) in &found {
+            std::fs::write(kept.join(format!("{hash}.cdxil")), bytes)?;
+        }
+        missing.retain(|h| !found.iter().any(|(name, _)| name == h));
+        println!("{} containers taken from the pipelines earlier runs kept ({})", found.len(), book.display());
+    }
     if !missing.is_empty() {
         println!("{} of {} containers are looked for in the title's files", missing.len(), wanted.len());
         for root in crate::default_paths(Vec::new())? {
