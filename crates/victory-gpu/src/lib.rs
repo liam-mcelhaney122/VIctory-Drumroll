@@ -76,6 +76,8 @@ mod memprofile;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+mod stamps;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 mod switch;
