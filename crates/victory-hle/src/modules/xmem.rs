@@ -84,6 +84,69 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// `VICTORY_WORKING_SET_MAX_MB`: a hard ceiling on the process's working set
+/// (unset or 0: none), set once, when the title first asks for memory.
+/// Ported from the perf line (`ef42072b7`), where 12000 held the title at
+/// 11.8 GB resident (peak 12,002 MB) against 14.6 GB without it.
+///
+/// What Windows does with it: the working set never grows past the ceiling;
+/// to take in a page beyond it, Windows first takes out the pages the
+/// process used least lately. Nothing is lost and nothing is charged
+/// differently: a page taken out goes to the standby list (to the modified
+/// list first if written), and touching it again is a soft fault while it is
+/// still in memory, a read from the page file once the system reused it.
+///
+/// What it cannot take out: pages locked into memory, which count against
+/// the ceiling all the same. In this tree that is the in-place heaps
+/// (`VICTORY_INPLACE`, off by default; opening one locks every page of it,
+/// at most `VICTORY_INPLACE_MB`, 4096 by default): keep the ceiling well
+/// above what is in place. Nothing else here locks pages (no `VirtualLock`,
+/// no large pages, no `MEM_RESET`); the driver's own locked memory is not
+/// in the process's working set.
+fn limit_working_set() {
+    use windows_sys::Win32::System::Memory::{
+        GetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_ENABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE,
+        SetProcessWorkingSetSizeEx,
+    };
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Some(max) = working_set_max() else {
+            return;
+        };
+        let (mut min, mut was, mut flags) = (0, 0, 0);
+        // SAFETY: our own process; plain out values.
+        unsafe { GetProcessWorkingSetSizeEx(GetCurrentProcess(), &mut min, &mut was, &mut flags) };
+        let min = min.min(max / 2);
+        // SAFETY: as above.
+        let set = unsafe {
+            SetProcessWorkingSetSizeEx(
+                GetCurrentProcess(),
+                min,
+                max,
+                QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE,
+            )
+        } != 0;
+        if set {
+            tracing::info!(max_mb = max >> 20, min_mb = min >> 20, "working set held under a hard ceiling");
+        } else {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(max_mb = max >> 20, %error, "the working set's hard ceiling was refused");
+        }
+    });
+}
+
+/// [`limit_working_set`]'s ceiling in bytes, if one is asked for.
+fn working_set_max() -> Option<usize> {
+    ceiling_of(std::env::var("VICTORY_WORKING_SET_MAX_MB").ok().as_deref())
+}
+
+/// A ceiling in megabytes as the switch gives it, in bytes; none for 0 or
+/// anything that is not a number.
+fn ceiling_of(value: Option<&str>) -> Option<usize> {
+    let mb = value.and_then(|v| v.trim().parse::<usize>().ok());
+    mb.filter(|&mb| mb > 0).and_then(|mb| mb.checked_mul(MIB))
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -91,6 +154,7 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    limit_working_set();
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -637,6 +701,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     count: *mut usize,
     pages: *mut usize,
 ) -> BOOL {
+    limit_working_set();
     if count.is_null() || pages.is_null() {
         return 0;
     }
@@ -2525,6 +2590,15 @@ mod tests {
         assert!(busy_after(true, ms(15), ms(250)) && !busy_after(true, ms(12), ms(250)));
         // A window without a call, then one short one.
         assert!(!busy_after(true, ms(5), ms(4000)));
+    }
+
+    #[test]
+    fn the_working_set_ceiling_reads_megabytes() {
+        assert_eq!(ceiling_of(Some("12000")), Some(12000 * MIB));
+        assert_eq!(ceiling_of(Some(" 512 ")), Some(512 * MIB));
+        assert_eq!(ceiling_of(Some("0")), None);
+        assert_eq!(ceiling_of(Some("lots")), None);
+        assert_eq!(ceiling_of(None), None);
     }
 
     #[test]
