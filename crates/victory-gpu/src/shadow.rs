@@ -657,9 +657,12 @@ fn card_listed(shadow: &Arc<Shadow>) {
 }
 
 /// Of a copy whose `touched` [`card_dirty`] found set: its ranges, taken.
-fn card_take(card: &Card, sent_as: u64, fetched: u64) -> Vec<(usize, usize)> {
+/// Not what `VICTORY_CARD_ONLY` names, once shaders were declared to write
+/// the copy (`crate::cardonly`): the card's bytes there are the only current
+/// ones. (`start`: the copy's title address; `written`: [`Shadow::written`].)
+fn card_take(card: &Card, start: usize, written: bool, sent_as: u64, fetched: u64) -> Vec<(usize, usize)> {
     let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
-    let ranges = joined(std::mem::take(&mut *dirty));
+    let ranges = crate::cardonly::cut_sends(start, written, joined(std::mem::take(&mut *dirty)));
     if relay() {
         let mut sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
         sent.forget(fetched);
@@ -682,7 +685,7 @@ fn card_dirty_touched(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
             .card
             .as_ref()
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
-            .map(|c| card_take(c, sent_as, fetched))
+            .map(|c| card_take(c, shadow.start as usize, shadow.written(), sent_as, fetched))
             .unwrap_or_default();
         if !ranges.is_empty() {
             out.push((shadow, ranges));
@@ -708,7 +711,7 @@ fn card_dirty_scan(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
             .card
             .as_ref()
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
-            .map(|c| card_take(c, sent_as, fetched))
+            .map(|c| card_take(c, shadow.start as usize, shadow.written(), sent_as, fetched))
             .unwrap_or_default();
         if !ranges.is_empty() {
             out.push((shadow, ranges));

@@ -4978,7 +4978,8 @@ impl Host {
                 }
             }
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
-            for (from, to) in spans {
+            // (`VICTORY_CARD_ONLY`: what shaders write there stays on the card.)
+            for (from, to) in spans.into_iter().flat_map(|(from, to)| crate::cardonly::to_fetch(from, to)) {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
@@ -9976,6 +9977,7 @@ impl Meter {
                         put[3]
                     );
                     traffic::line(copy_stats_frames);
+                    crate::cardonly::log(copy_stats_frames);
                     crate::copystat::log(copy_stats_frames);
                     for (why, n) in drops.iter().take(40) {
                         tracing::info!(
