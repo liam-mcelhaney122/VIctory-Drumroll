@@ -58,6 +58,13 @@ impl Player {
         if let Some([budget, used, pc]) = self.memory() {
             text.push_str(&format!("; {used} MB of the card's memory used of a budget of {budget} MB, {pc} MB of the PC's"));
         }
+        // (with --debug-layer: what the call was that the system refused)
+        if let Some(q) = &self.info {
+            for message in debug_messages(q).into_iter().take(8) {
+                text.push_str("; ");
+                text.push_str(&message);
+            }
+        }
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             return text;
         };
@@ -126,6 +133,19 @@ impl Player {
                 shown += 1;
                 let op = history[done as usize];
                 text.push_str(&format!("; {name}: {done} of {} calls completed, stopped at a call of kind {op}", p.BreadcrumbCount));
+                // (a list of copies of the capture's contents: which copy)
+                // (the system counts other calls too, the list's start among them: by the copies)
+                let copy = |op: &i32| {
+                    [D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION.0, D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION.0].contains(op)
+                };
+                let copies = history.iter().filter(|op| copy(op)).count();
+                let before = history[..done as usize].iter().filter(|op| copy(op)).count();
+                if built.is_none()
+                    && let Some(calls) = self.own_calls.borrow().iter().find(|c| c.len() == copies)
+                    && let Some(call) = calls.get(before)
+                {
+                    text.push_str(&format!(": copy {before} of {copies}, {call}"));
+                }
                 let (completed, at_run) = stopped_run(&history, done as usize);
                 if let Some(b) = built {
                     let run = |k: usize| {
