@@ -1813,9 +1813,11 @@ impl State {
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
+        table_count(TableCount::RootAsked, 1);
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
+                table_count(TableCount::RootMade, 1);
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = self.reserve_dynamic(heap, host, 1) else {
                     return false;
@@ -1883,9 +1885,11 @@ impl State {
             std::ptr::from_ref(heap) as usize,
             address.unwrap_or(0) | u64::from(biased) << 63,
         );
+        table_count(TableCount::RootAsked, 1);
         let (index, shadow) = match self.root_srv_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
+                table_count(TableCount::RootMade, 1);
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
                 let Some(index) = self.reserve_dynamic(heap, host, 1) else {
                     return false;
@@ -3307,7 +3311,9 @@ impl State {
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (used.as_ptr() as usize, used.len(), STORES.get(), TESTED_DEPTH.get().0);
+            table_count(TableCount::Asked, 1);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
+                table_count(TableCount::Again, 1);
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -3382,6 +3388,7 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            let (mut constants, mut listed_slots) = (false, 0u64);
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -3392,6 +3399,7 @@ impl State {
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
+                    listed_slots += 1;
                     let kind = entries()
                         .find(|u| u.table_offset_dwords / 8 == k)
                         .map(|u| u.kind)
@@ -3431,6 +3439,7 @@ impl State {
                 let used = entries().find(|u| u.table_offset_dwords / 8 == k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        constants = true;
                         // In a copy in the card's memory ([`card_constants`]):
                         // bound there, brought up to date with the copy.
                         if card_constants()
@@ -3480,6 +3489,10 @@ impl State {
                     }
                 }
             }
+            table_count(TableCount::Made, 1);
+            table_count(TableCount::Constants, u64::from(constants));
+            table_count(TableCount::Slots, u64::from(n));
+            table_count(TableCount::Listed, listed_slots);
             made.push((slot, first * 32));
         }
         made
@@ -4183,6 +4196,74 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
     fn deref_mut(&mut self) -> &mut [T] {
         if self.many.is_empty() { &mut self.few[..self.len] } else { &mut self.many }
     }
+}
+
+/// What [`State::tables`] and the one-view root tables count for
+/// [`table_line`].
+#[derive(Clone, Copy)]
+enum TableCount {
+    /// Tables made afresh that draws asked for.
+    Asked,
+    /// Of them, the list's own made before (`fresh_tables`).
+    Again,
+    /// Made in dynamic slots.
+    Made,
+    /// Of those, holding a constant buffer (whose bytes are the list's own,
+    /// copied at its submission: such a table cannot serve another list).
+    Constants,
+    /// Their slots.
+    Slots,
+    /// Of those, copied from the views the list made before
+    /// (`HostHeap::make_listed`).
+    Listed,
+    /// Root SRVs and UAVs bound as one-view tables, and those made.
+    RootAsked,
+    RootMade,
+}
+
+const TABLE_COUNTS: usize = 8;
+
+/// [`TableCount`] since the last frame line, added from each thread's own
+/// every 4,096 tables (as `shadow::quick_count`).
+static TABLE_COUNTED: [AtomicU64; TABLE_COUNTS] = [const { AtomicU64::new(0) }; TABLE_COUNTS];
+
+thread_local! {
+    static TABLE_COUNTING: std::cell::Cell<[u64; TABLE_COUNTS]> = const { std::cell::Cell::new([0; TABLE_COUNTS]) };
+}
+
+fn table_count(what: TableCount, n: u64) {
+    TABLE_COUNTING.with(|c| {
+        let mut counts = c.get();
+        counts[what as usize] += n;
+        if counts[TableCount::Asked as usize] + counts[TableCount::RootAsked as usize] >= 4096 {
+            for (total, n) in TABLE_COUNTED.iter().zip(counts) {
+                total.fetch_add(n, Ordering::Relaxed);
+            }
+            counts = [0; TABLE_COUNTS];
+        }
+        c.set(counts);
+    });
+}
+
+/// With the frame line: descriptor tables per frame over `frames`. Nothing
+/// while there are none.
+pub(crate) fn table_line(frames: f64) {
+    let c = TABLE_COUNTED.each_ref().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames);
+    let at = |what: TableCount| c[what as usize];
+    if at(TableCount::Asked) + at(TableCount::RootAsked) == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "descriptor tables per frame: {:.0} tables made afresh asked by draws, {:.0} of them the list's own again, {:.0} made ({:.0} holding a constant buffer) with {:.0} slots, {:.0} of those copied from views the list made before; {:.0} root views bound as tables, {:.0} made",
+        at(TableCount::Asked),
+        at(TableCount::Again),
+        at(TableCount::Made),
+        at(TableCount::Constants),
+        at(TableCount::Slots),
+        at(TableCount::Listed),
+        at(TableCount::RootAsked),
+        at(TableCount::RootMade),
+    );
 }
 
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
