@@ -219,7 +219,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 const OWN_LOOP_LIMITS: &str = "39f0e9aeb156a61c:512";
 
 /// [`OWN_LOOP_LIMITS`] for `container`.
-fn own_loop_limit(container: &[u8]) -> Option<u32> {
+pub(crate) fn own_loop_limit(container: &[u8]) -> Option<u32> {
     static LIMITS: OnceLock<Vec<(String, u32)>> = OnceLock::new();
     let limits = LIMITS.get_or_init(|| {
         let text = std::env::var("VICTORY_SHADER_LOOP_LIMITS").unwrap_or_else(|_| OWN_LOOP_LIMITS.to_owned());

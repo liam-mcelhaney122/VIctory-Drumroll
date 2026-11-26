@@ -372,6 +372,12 @@ pub fn title_shaders(folder: &Path) -> Result<std::collections::BTreeSet<(String
     Ok(all)
 }
 
+/// The loop limit of its own a run gives the shader in `container`, if it names it
+/// (`VICTORY_SHADER_LOOP_LIMITS`): a translation made for a replay has it too.
+pub fn own_loop_limit(container: &[u8]) -> Option<u32> {
+    crate::shader_cache::own_loop_limit(container)
+}
+
 /// The hash by which the runtime names the title's shader that code blob
 /// `blob` of pipeline `p` is the translation of.
 fn title_hash(p: &wire::Pipeline, blob: u32) -> Option<&str> {
