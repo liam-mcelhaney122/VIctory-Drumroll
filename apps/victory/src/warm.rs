@@ -204,6 +204,10 @@ fn make(dir: &Path, these: &str) -> Result<()> {
             std::process::exit(1);
         }
     });
+    // The driver re-optimises what was just made on its background
+    // threads: ask it to commit that before the process ends (perf/main
+    // cf83fc5a5), so the run finds it done.
+    victory_hle::background::commit_made(Duration::from_secs(60));
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)

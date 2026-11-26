@@ -321,6 +321,24 @@ fn owned(i: usize) -> u64 {
     OWN.iter().fold(0u64, |sum, b| sum.wrapping_add(b.0[i].load(Relaxed)))
 }
 
+/// The processor time of the host's background shader threads (the
+/// driver re-optimising pipelines) per frame since the last line: high in
+/// a program's first runs, about nothing once the driver is warm (ported
+/// from perf/main 0407ca409, read from kept handles as in 1a13abd8d).
+fn log_host_background(frames: f64) {
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    let (cpu, threads) = crate::background::host_background_cpu();
+    let before = LAST.swap(cpu, Relaxed);
+    if before == u64::MAX {
+        return;
+    }
+    tracing::info!(
+        "driver background threads: {threads} threads, {:.0} ms CPU per frame ({} ms since the start)",
+        cpu.saturating_sub(before) as f64 / frames.max(1.0),
+        cpu
+    );
+}
+
 /// The class of [`OWN`] a block of `size` bytes counts in.
 fn block_class(size: usize) -> usize {
     match size {
@@ -1144,6 +1162,7 @@ pub(crate) fn log(frames: f64) {
     let faults = page_faults();
     let faults = faults - FAULTS.swap(faults, Relaxed).min(faults);
     let c: Vec<f64> = (0..COUNTERS).map(|i| taken(i) as f64 / frames).collect();
+    log_host_background(frames);
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
     tracing::info!(

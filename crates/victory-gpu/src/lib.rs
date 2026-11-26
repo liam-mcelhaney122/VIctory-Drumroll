@@ -17,6 +17,10 @@
 
 #[cfg(windows)]
 mod ambient;
+#[cfg(windows)]
+pub mod background;
+#[cfg(windows)]
+pub mod priority;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 pub mod console;

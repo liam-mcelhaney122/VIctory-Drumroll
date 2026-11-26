@@ -23,7 +23,7 @@ spec.loader.exec_module(bench)
 
 # Patterns of lines this tree does not print (our earlier line's own diagnostics, not ported):
 # the frame line's busy and RAM tail, console instruction traps, title physical pages, host pipelines.
-NOT_PRINTED = {"frame_tail", "console_traps", "title_pages", "host_pipelines", "driver_background"}
+NOT_PRINTED = {"frame_tail", "console_traps", "title_pages", "host_pipelines"}
 # Built from the kinds of the memory map at run time (`VICTORY_MEMORY_MAP`), not from one format string.
 FROM_PARTS = {"map_title_heaps", "map_title_views", "map_title_pool"}
 
@@ -75,7 +75,7 @@ class SampleLines(unittest.TestCase):
             seen.update(row[1])
         for key in ("frame_ms", "draws", "private_mb", "resident_mb", "list_calls_ms", "cpu_user_ms",
                     "card_busy_pct", "relay_wait_card_ms", "relay_landing_ms", "prep_thread_ms",
-                    "card_working_ms", "thin_ms", "land_new_mb", "own_alloc_mb", "map_heaps_mb"):
+                    "card_working_ms", "thin_ms", "land_new_mb", "own_alloc_mb", "map_heaps_mb", "driver_bg_ms"):
             self.assertIn(key, seen)
 
 
