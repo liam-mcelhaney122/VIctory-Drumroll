@@ -146,6 +146,7 @@ pub(crate) enum Holder {
 pub(crate) struct RunSlot {
     place: u32,
     stamp: u32,
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) holder: Holder,
     /// The record words the filler wrote.
     pub(crate) words: [u32; 3],
@@ -845,6 +846,7 @@ pub(crate) enum Count {
     // The bind.
     Bound,
     BoundSlots,
+    BoundAgain,
     NoRun,
     Stale,
     Short,
@@ -853,6 +855,8 @@ pub(crate) enum Count {
     NoBatch,
     NoRoom,
     PlaceMoved,
+    NoHeap,
+    OldSlots,
     ReadyAsked,
     ReadySkipped,
     BindCycles,
@@ -950,8 +954,8 @@ pub(crate) fn line(frames: f64) {
          slots: {:.0} outside holders, {:.0} own, {:.0} default records, {:.0} no view, {:.0} constant buffers, {:.0} of views let go; \
          made: {:.0} for outside holders, {:.0} own, {:.0} defaults, again {:.0} (copies gone) {:.0} (views released); store full {:.0}, evicted {:.0}, places in use {}; \
          {:.3} ms of the title's threads in the fill; \
-         bind: {:.0} tables bound by a run copy with {:.0} slots, {:.0} without a run (given from outside the fill, or bound past a fill's start), {:.0} records changed since the fill, \
-         {:.0} reading past the run, {:.0} picking by index, {:.0} not rooted, {:.0} heap with raw twins, {:.0} no dynamic room, {:.0} a place made again; \
+         bind: {:.0} tables bound by a run with {:.0} slots ({:.0} of them a run the list had copied already), {:.0} without a run (given from outside the fill, or bound past a fill's start), {:.0} records changed since the fill, \
+         {:.0} reading past the run, {:.0} picking by index, {:.0} not rooted, {:.0} heap with raw twins, {:.0} no dynamic room, {:.0} not in a view heap, {:.0} slots of tables gone the old way, {:.0} a place made again; \
          readiness {:.0} entries, {:.0} skipped as known; {:.3} ms of the list threads in the run binds; \
          check: {:.0} compared, {:.0} stale records, differ: {:.0} outside {:.0} own {:.0} default ({:.0} bytes, {:.0} words, {:.0} views, {:.0} gone); \
          own holders at the fill: same {:.0} graphics {:.0} compute, changed {:.0} graphics {:.0} compute: record moved {:.0}, made by our device {:.0}, copied by our device {:.0}, no device write seen {:.0}",
@@ -979,6 +983,7 @@ pub(crate) fn line(frames: f64) {
         c(Count::FillCycles) / per_ms(),
         c(Count::Bound),
         c(Count::BoundSlots),
+        c(Count::BoundAgain),
         c(Count::NoRun),
         c(Count::Stale),
         c(Count::Short),
@@ -986,6 +991,8 @@ pub(crate) fn line(frames: f64) {
         c(Count::NotRooted),
         c(Count::NoBatch),
         c(Count::NoRoom),
+        c(Count::NoHeap),
+        c(Count::OldSlots),
         c(Count::PlaceMoved),
         c(Count::ReadyAsked),
         c(Count::ReadySkipped),

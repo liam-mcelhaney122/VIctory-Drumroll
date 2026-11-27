@@ -535,6 +535,9 @@ pub(crate) struct State {
     /// The title's slots of texture views read through such runs that were
     /// taken out of the queue of textures picked by index in this recording.
     run_tabled: std::collections::HashSet<(usize, u32), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Tables bound by a run in this list: (table, slots) -> the run and the
+    /// first dynamic slot it was copied to (bound there again).
+    run_slots: std::collections::HashMap<(u64, u32), (usize, u32), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl Drop for State {
@@ -574,6 +577,7 @@ impl State {
         // (What runs show is let go by the host's rule when the last one goes.)
         self.runs.clear();
         self.run_tabled.clear();
+        self.run_slots.clear();
         // The title's own slots it had for itself: another list's to take.
         if !self.in_place.is_empty() {
             let list = claimer(self.recording);
@@ -4220,46 +4224,58 @@ impl State {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
             return None;
         };
+        let n = group.max_dword / 8 + 1;
+        // (A table gone the old way: why, and its slots.)
+        let old = |why: Count| {
+            count(why, 1);
+            count(Count::OldSlots, u64::from(n));
+            None
+        };
         // (A constant buffer of the table reads nothing through it only where
         // constant buffers are root views.)
         if !plan.rooted || group.has_cbv || crate::port_cbv::on() || card_constants() {
-            count(Count::NotRooted, 1);
-            return None;
+            return old(Count::NotRooted);
         }
         // (A shader that picks slots by index reads the title's own.)
         if !group.indexed.is_empty() {
-            count(Count::Indexed, 1);
-            return None;
+            return old(Count::Indexed);
         }
-        let heap = self.heap_of(table)?;
-        if heap.samplers() || (table - heap.start) % 32 != 0 {
-            return None;
-        }
-        let host = heap.host()?;
-        let Some(run) = crate::bindholders::run(table) else {
-            count(Count::NoRun, 1);
-            return None;
+        let Some(heap) = self.heap_of(table).filter(|heap| !heap.samplers() && (table - heap.start) % 32 == 0) else {
+            return old(Count::NoHeap);
         };
-        let n = group.max_dword / 8 + 1;
+        let Some(host) = heap.host() else {
+            return old(Count::NoHeap);
+        };
+        let Some(run) = crate::bindholders::run(table) else {
+            return old(Count::NoRun);
+        };
         if n as usize > run.slots.len() {
-            count(Count::Short, 1);
-            return None;
+            return old(Count::Short);
         }
         if !run.current(n).0 {
-            count(Count::Stale, 1);
-            return None;
+            return old(Count::Stale);
         }
         if !host.batches() {
-            count(Count::NoBatch, 1);
-            return None;
+            return old(Count::NoBatch);
         }
-        let Some(first) = host.dynamic(n) else {
-            count(Count::NoRoom, 1);
-            return None;
-        };
         let heap_at = std::ptr::from_ref(heap) as usize;
-        self.batched.push((heap_at, first, n));
-        if !crate::bindholders::put(host, first, &run, n) {
+        let run_at = std::sync::Arc::as_ptr(&run) as usize;
+        // Bound by this list before (the same run): its slots again.
+        let again = self.run_slots.get(&(table, n)).filter(|(at, _)| *at == run_at).map(|&(_, first)| first);
+        let first = match again {
+            Some(first) => {
+                count(Count::BoundAgain, 1);
+                first
+            }
+            None => {
+                let Some(first) = host.dynamic(n) else {
+                    return old(Count::NoRoom);
+                };
+                self.batched.push((heap_at, first, n));
+                first
+            }
+        };
+        if again.is_none() && !crate::bindholders::put(host, first, &run, n) {
             // A place made again since the fill: the slots made one by one.
             count(Count::PlaceMoved, 1);
             for (k, slot) in run.slots.iter().enumerate().take(n as usize) {
@@ -4272,7 +4288,7 @@ impl State {
         count(Count::Bound, 1);
         count(Count::BoundSlots, u64::from(n));
         #[cfg(feature = "diagnostics")]
-        if crate::bindholders::check() {
+        if again.is_none() && crate::bindholders::check() {
             crate::bindholders::check_run(&run, n);
         }
         // The title's own slots of this table are a table's, as of one made
@@ -4315,7 +4331,10 @@ impl State {
                 readable(list, u.kind, &side.view);
             }
         }
-        self.runs.push(run);
+        if again.is_none() {
+            self.run_slots.insert((table, n), (run_at, first));
+            self.runs.push(run);
+        }
         Some(first * 32)
     }
 
@@ -4590,6 +4609,7 @@ impl State {
             }
             crate::bindholders::count(crate::bindholders::Count::BindCycles, crate::bindholders::cycles().wrapping_sub(began));
         }
+        clock.lap(Part::Runs);
         // Who reads, and as what, as far as [`readable`] goes by it.
         let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
         // The tables of the title's own slots ([`own_tables_once`]): one
@@ -7263,6 +7283,9 @@ mod in_place_tests {
             let first = offset / 32;
             assert!(first >= views.count(), "in dynamic slots");
             assert_eq!(state.runs.len(), 1);
+            // Bound again by the list: the same slots, nothing copied again.
+            assert_eq!(state.bind_run(&list, &plan, group, false), Some(offset));
+            assert_eq!((state.runs.len(), state.batched.len()), (1, 1));
             let in_run: Vec<_> = (0..SLOTS).map(|k| views.slot_bytes(first + k)).collect();
             // The old way, slot by slot, in dynamic slots of a list of its own.
             let Some(old) = views.dynamic(SLOTS) else {
