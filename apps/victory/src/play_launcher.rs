@@ -251,7 +251,7 @@ fn preload(child: Command, game: &Path, cache: &Path, path: &Path, log: &mut Fil
     let root = game.parent().context("Game install folder is missing")?;
     let job = Job::new()?;
     println!("Translating the shaders of {}\nLive log: {}", root.display(), path.display());
-    let shaders = step(clone(&child).arg("shaders").arg(root), log, &job, |_| {})?;
+    let shaders = step(clone(&child).arg("shaders").arg(root), log, &job, |_, _| {})?;
     let translated = shaders.shaders.filter(|&n| n > 0);
     let Some(translated) = translated.filter(|_| shaders.status.success()) else {
         bail!("The shader step did not translate anything ({}). See the log\n{}", shaders.status, path.display());
@@ -259,7 +259,7 @@ fn preload(child: Command, game: &Path, cache: &Path, path: &Path, log: &mut Fil
     keep_stamp(cache, game, shaders.translation.as_deref(), translated, log)?;
     println!("Making the pipelines earlier runs drew with, {jobs} processes at once");
     let jobs = jobs.to_string();
-    let warm = step(clone(&child).args(["warm", "--used", "--jobs", jobs.as_str()]), log, &job, |_| {})?;
+    let warm = step(clone(&child).args(["warm", "--used", "--jobs", jobs.as_str()]), log, &job, |_, _| {})?;
     if !warm.status.success() {
         bail!("The pipeline step ended with {}. See the log\n{}", warm.status, path.display());
     }
@@ -292,12 +292,14 @@ struct Ran {
     translation: Option<String>,
     /// Pipelines left to make, from the pipeline step's first line.
     to_make: Option<u64>,
+    /// Pipelines left to put in the library a run loads from.
+    to_store: Option<u64>,
 }
 
 /// Runs one step inside `job`, its output into the log and onto the console
 /// (none in the windowed launcher); each line it prints is also given to
-/// `each` as what it says.
-fn step(command: &mut Command, log: &mut File, job: &Job, mut each: impl FnMut(&Progress)) -> anyhow::Result<Ran> {
+/// `each` as what it says, with the log.
+fn step(command: &mut Command, log: &mut File, job: &Job, mut each: impl FnMut(&Progress, &mut File)) -> anyhow::Result<Ran> {
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut worker = command
@@ -309,7 +311,7 @@ fn step(command: &mut Command, log: &mut File, job: &Job, mut each: impl FnMut(&
     // Suspended until it is in the job, so the processes it starts are too.
     job.add(&mut worker)?;
     let stdout = worker.stdout.take().context("Warm-up output pipe is missing")?;
-    let mut ran = Ran { status: ExitStatus::default(), shaders: None, translation: None, to_make: None };
+    let mut ran = Ran { status: ExitStatus::default(), shaders: None, translation: None, to_make: None, to_store: None };
     for line in BufReader::new(stdout).lines() {
         let line = line?;
         writeln!(log, "{line}")?;
@@ -319,9 +321,10 @@ fn step(command: &mut Command, log: &mut File, job: &Job, mut each: impl FnMut(&
             Progress::ShadersDone { shaders, .. } => ran.shaders = Some(*shaders),
             Progress::Translation(key) => ran.translation = Some(key.clone()),
             Progress::Plan { to_make } => ran.to_make = Some(*to_make),
+            Progress::ToStore(n) => ran.to_store = Some(*n),
             _ => {}
         }
-        each(&said);
+        each(&said, log);
     }
     ran.status = worker.wait()?;
     writeln!(log, "VIctory exited with {}", ran.status)?;
@@ -344,6 +347,10 @@ enum Progress {
     Pipelines { made: u64, of: u64 },
     /// "N made in S s (...)"
     PipelinesDone(u64),
+    /// "N to put in the pipeline library"
+    ToStore(u64),
+    /// "C of N in the library, S s"
+    Library(u64),
 }
 
 fn progress(line: &str) -> Option<Progress> {
@@ -363,6 +370,13 @@ fn progress(line: &str) -> Option<Progress> {
         let (_, rest) = line.split_once("; ")?;
         let (to_make, _) = rest.split_once(" to make")?;
         return Some(Progress::Plan { to_make: number(to_make)? });
+    }
+    if let Some(n) = line.strip_suffix(" to put in the pipeline library") {
+        return number(n).map(Progress::ToStore);
+    }
+    if line.contains(" in the library, ") {
+        let (done, _) = line.split_once(" of ")?;
+        return number(done).map(Progress::Library);
     }
     if let Some((n, rest)) = line.split_once(" made in ") {
         return rest.contains(" s (").then_some(()).and(number(n)).map(Progress::PipelinesDone);
@@ -446,10 +460,11 @@ struct Todo {
 
 /// The shader step runs when no stamp says it ran to its end under this
 /// translation key for this game executable; the pipeline step when the
-/// pipeline step's own count of what is left is above zero.
-fn todo(stamp: Option<&Stamp>, translation: &str, game: (u64, u64), to_make: u64) -> Todo {
+/// pipeline step's own count of what is left to make or to put in the
+/// library is above zero.
+fn todo(stamp: Option<&Stamp>, translation: &str, game: (u64, u64), to_make: u64, to_store: u64) -> Todo {
     let shaders = stamp.is_none_or(|s| s.translation != translation || (s.game_size, s.game_changed) != game);
-    Todo { shaders, pipelines: to_make }
+    Todo { shaders, pipelines: to_make + to_store }
 }
 
 /// Whether to prepare: not with `--no-prepare`, nor with `VICTORY_PREPARE=0`
@@ -530,7 +545,7 @@ fn prepare(child: &Command, game: &Path, cache: &Path, path: &Path, log: &mut Fi
     let mut fine = clone(child);
     fine.env("VICTORY_PROGRESS_EVERY", "10");
     writeln!(log, "Preparation: asking what is left to make")?;
-    let plan = step(clone(&fine).args(["warm", "--used", "--plan", "--jobs", jobs.as_str()]), log, &job, |_| {})?;
+    let plan = step(clone(&fine).args(["warm", "--used", "--plan", "--jobs", jobs.as_str()]), log, &job, |_, _| {})?;
     let (Some(translation), Some(to_make), true) = (plan.translation.clone(), plan.to_make, plan.status.success()) else {
         let text = format!(
             "Could not find out whether shaders or pipelines are left to make ({}).\n\n\
@@ -545,7 +560,8 @@ fn prepare(child: &Command, game: &Path, cache: &Path, path: &Path, log: &mut Fi
     };
     let stamp = fs::read_to_string(cache.join(STAMP_FILE)).ok().as_deref().and_then(parse_stamp);
     let identity = game_identity(game)?;
-    let todo = todo(stamp.as_ref(), &translation, identity, to_make);
+    // (A runtime from before the library step prints no such line.)
+    let todo = todo(stamp.as_ref(), &translation, identity, to_make, plan.to_store.unwrap_or(0));
     writeln!(log, "Preparation: stamp {stamp:?}, translation {translation}, game {identity:?}: {todo:?}")?;
     if !todo.shaders && todo.pipelines == 0 {
         writeln!(log, "Preparation: nothing to do")?;
@@ -623,7 +639,7 @@ fn work(
     if todo.shaders {
         let root = game.parent().context("Game install folder is missing")?;
         begin("Translating shaders", "shaders", estimate.filter(|&n| n > 0), true, log)?;
-        let ran = step(clone(fine).arg("shaders").arg(root), log, job, |p| match p {
+        let ran = step(clone(fine).arg("shaders").arg(root), log, job, |p, _| match p {
             Progress::Shaders(n) | Progress::ShadersDone { shaders: n, .. } => view(shared).done = *n,
             _ => {}
         })?;
@@ -638,14 +654,25 @@ fn work(
     }
     if todo.pipelines > 0 {
         begin("Making pipelines", "pipelines", Some(todo.pipelines), false, log)?;
-        let ran = step(clone(fine).args(["warm", "--used", "--jobs", jobs]), log, job, |p| {
+        // One bar for both parts: those to make, then those to put in the library.
+        let (mut first, mut second) = (0, 0);
+        let ran = step(clone(fine).args(["warm", "--used", "--jobs", jobs]), log, job, |p, log| {
             let mut v = view(shared);
             match *p {
-                Progress::Plan { to_make } => v.total = Some(to_make),
-                Progress::Pipelines { made, of } => (v.done, v.total) = (made, Some(of)),
+                Progress::Plan { to_make } => first = to_make,
+                Progress::ToStore(n) => second = n,
+                Progress::Pipelines { made, .. } => v.done = made,
                 Progress::PipelinesDone(made) => v.done = made,
-                _ => {}
+                Progress::Library(n) => {
+                    if v.done < first + n && !v.step.contains("Saving") {
+                        let _ = writeln!(log, "Window: Saving pipelines for the game");
+                        v.step = v.step.replacen("Making pipelines", "Saving pipelines for the game", 1);
+                    }
+                    v.done = first + n;
+                }
+                _ => return,
             }
+            v.total = Some(first + second).filter(|&t| t > 0).or(v.total);
         })?;
         if shared.cancel.load(Ordering::Relaxed) {
             return Ok(Outcome::Cancelled);
@@ -1264,6 +1291,9 @@ mod tests {
             Some(Progress::Plan { to_make: 286 })
         );
         assert_eq!(progress("120 of 286, 40 s"), Some(Progress::Pipelines { made: 120, of: 286 }));
+        assert_eq!(progress("2928 to put in the pipeline library"), Some(Progress::ToStore(2928)));
+        assert_eq!(progress("500 of 2928 in the library, 12 s"), Some(Progress::Library(500)));
+        assert_eq!(progress("2928 in the library in 70 s (0 not saved)"), None);
         assert_eq!(
             progress(
                 "286 made in 61 s (3 have no host pipeline, 0 ended their process); ms each: median 80.1, p90 300.2, p99 900.0, most 1200, sum 30 s"
@@ -1292,12 +1322,13 @@ mod tests {
     #[test]
     fn shaders_are_translated_unless_the_stamp_names_this_key_and_game() {
         let stamp = Stamp { translation: "k1".into(), game_size: 10, game_changed: 20, shaders: 5 };
-        assert_eq!(todo(Some(&stamp), "k1", (10, 20), 0), Todo { shaders: false, pipelines: 0 });
-        assert_eq!(todo(Some(&stamp), "k1", (10, 20), 7), Todo { shaders: false, pipelines: 7 });
-        assert!(todo(Some(&stamp), "k2", (10, 20), 0).shaders, "another translator or its settings");
-        assert!(todo(Some(&stamp), "k1", (11, 20), 0).shaders, "another game executable");
-        assert!(todo(Some(&stamp), "k1", (10, 21), 0).shaders, "the game executable changed");
-        assert!(todo(None, "k1", (10, 20), 0).shaders, "never stamped");
+        assert_eq!(todo(Some(&stamp), "k1", (10, 20), 0, 0), Todo { shaders: false, pipelines: 0 });
+        assert_eq!(todo(Some(&stamp), "k1", (10, 20), 7, 0), Todo { shaders: false, pipelines: 7 });
+        assert_eq!(todo(Some(&stamp), "k1", (10, 20), 0, 2928), Todo { shaders: false, pipelines: 2928 }, "only the library");
+        assert!(todo(Some(&stamp), "k2", (10, 20), 0, 0).shaders, "another translator or its settings");
+        assert!(todo(Some(&stamp), "k1", (11, 20), 0, 0).shaders, "another game executable");
+        assert!(todo(Some(&stamp), "k1", (10, 21), 0, 0).shaders, "the game executable changed");
+        assert!(todo(None, "k1", (10, 20), 0, 0).shaders, "never stamped");
     }
 
     #[test]
@@ -1347,7 +1378,7 @@ mod tests {
                 .raw_arg("echo 5 shaders in the cache, 0 do not translate, 1 s&echo translation abc&exit /b 3"),
             &mut log,
             &job,
-            |p| seen.push(format!("{p:?}")),
+            |p, _| seen.push(format!("{p:?}")),
         )
         .unwrap();
         assert_eq!(ran.status.code(), Some(3));
@@ -1377,7 +1408,7 @@ mod tests {
             Command::new(&cmd).args(["/d", "/c"]).raw_arg("echo 1 of 2, 0 s&ping -n 60 127.0.0.1 >nul"),
             &mut log,
             &job,
-            |_| {},
+            |_, _| {},
         )
         .unwrap();
         killer.join().unwrap();

@@ -288,6 +288,19 @@ pub fn translation_key() -> String {
     crate::shader_cache::translation().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The host pipeline library a run loads from is kept in `dir` (the
+/// pipelines folder): what is made from now on is stored there and
+/// [`save_library`] writes it, as at the end of a run.
+pub fn use_library(dir: PathBuf) {
+    super::library::use_pipeline_cache(dir);
+}
+
+/// Writes the library now if anything was added; false if it could not
+/// be (or there is no library).
+pub fn save_library() -> bool {
+    super::library::save(true)
+}
+
 /// The translations of earlier runs are in `dir` (the pipeline library is
 /// not used: what is made here is the driver's to keep).
 pub fn use_translations(dir: PathBuf) {

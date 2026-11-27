@@ -579,22 +579,24 @@ pub(crate) fn pipeline(
 }
 
 /// Writes the library and the early list if pipelines were added since the
-/// last save and `SAVE_EVERY` has passed (or `now`).
-pub(crate) fn save(now: bool) {
+/// last save and `SAVE_EVERY` has passed (or `now`). False when there is no
+/// library or folder, or what was to be written was not: `victory warm`'s
+/// library processes count what they made as kept only on true.
+pub(crate) fn save(now: bool) -> bool {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
-    let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    let (Some(dir), Some(library)) = (DIR.get(), library()) else { return false };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
-            return;
+            return true;
         }
         *last = Some(std::time::Instant::now());
     }
     let _saving = crate::timeline::span("pipeline: save the library and early list");
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
-        return;
+        return false;
     }
     let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
     // The bytes of the library written to `tmp`; 0 when no pipeline was
@@ -607,7 +609,7 @@ pub(crate) fn save(now: bool) {
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
         let added = library.added.load(Ordering::Relaxed);
         if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
-            return;
+            return true;
         }
         if added == 0 {
             0
@@ -619,7 +621,7 @@ pub(crate) fn save(now: bool) {
             if let Err(e) = serialise(&library.library, &tmp, size) {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
                 let _ = std::fs::remove_file(&tmp);
-                return;
+                return false;
             }
             library.added.store(0, Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
@@ -649,15 +651,21 @@ pub(crate) fn save(now: bool) {
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
     match written {
-        Ok(()) => tracing::info!(
-            bytes,
-            early = used.len(),
-            made = MADE.load(Ordering::Relaxed),
-            loaded = LOADED.load(Ordering::Relaxed),
-            started_early = EARLY.load(Ordering::Relaxed),
-            "host pipeline library saved"
-        ),
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
+        Ok(()) => {
+            tracing::info!(
+                bytes,
+                early = used.len(),
+                made = MADE.load(Ordering::Relaxed),
+                loaded = LOADED.load(Ordering::Relaxed),
+                started_early = EARLY.load(Ordering::Relaxed),
+                "host pipeline library saved"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "host pipeline library not saved");
+            false
+        }
     }
 }
 
@@ -918,6 +926,67 @@ mod tests {
             pattern(page * 4096, &mut expected);
             assert!(bytes == &expected[..], "page {page} of the replaced library no longer reads as the old file");
         }
+    }
+
+    /// What `victory warm`'s library processes do, and what a run then
+    /// finds: a pipeline stored in a library, saved as a save writes it
+    /// (serialised into a new file, renamed over the library's file), is
+    /// loaded from the file by the next start, as the library a run opens.
+    #[test]
+    fn a_stored_pipeline_is_loaded_from_the_saved_file() {
+        let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
+            return; // no host GPU here
+        };
+        let dxc = match std::env::var_os("VICTORY_PC_DXC") {
+            Some(p) => PathBuf::from(p),
+            None => match victory_shader::emit::validator::Validator::default_path() {
+                Some(v) => v.with_file_name("dxc.exe"),
+                None => return,
+            },
+        };
+        if !dxc.exists() {
+            eprintln!("no PC dxc.exe; skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (hlsl, out) = (dir.path().join("cs.hlsl"), dir.path().join("cs.dxil"));
+        std::fs::write(&hlsl, "RWByteAddressBuffer o : register(u0);\n[RootSignature(\"DescriptorTable(UAV(u0))\")]\n[numthreads(8, 1, 1)] void main(uint i : SV_DispatchThreadID) { o.Store(i * 4, i); }\n").unwrap();
+        let built = std::process::Command::new(&dxc)
+            .args(["-nologo", "-T", "cs_6_0", "-E", "main", "-Fo"])
+            .arg(&out)
+            .arg(&hlsl)
+            .status()
+            .unwrap();
+        assert!(built.success(), "dxc failed");
+        let code = std::fs::read(&out).unwrap();
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        let name = HSTRING::from(name("compute", b"", &[&code], ""));
+        let library = open(&device, Blob::None).expect("an empty library");
+        // SAFETY: the description points at live data.
+        let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&desc) }.expect("made");
+        // SAFETY: a live pipeline and library.
+        unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), &pso) }.expect("stored");
+        // SAFETY: a plain query.
+        let size = unsafe { library.library.GetSerializedSize() };
+        let tmp = dir.path().join(LIBRARY_FILE).with_extension("tmp");
+        serialise(&library.library, &tmp, size).unwrap();
+        replace_library(dir.path(), &tmp).unwrap();
+        drop(library);
+        let reopened = open(&device, Blob::of(dir.path())).expect("the saved library");
+        assert!(!matches!(reopened._blob, Blob::None), "the host refused the saved file");
+        // SAFETY: as above.
+        let loaded: windows::core::Result<ID3D12PipelineState> =
+            unsafe { reopened.library.LoadComputePipeline(PCWSTR(name.as_ptr()), &desc) };
+        assert!(loaded.is_ok(), "the saved pipeline did not load: {loaded:?}");
+        // A name never stored does not load: the load above came from the file.
+        let other = HSTRING::from("not stored");
+        // SAFETY: as above.
+        let missing: windows::core::Result<ID3D12PipelineState> =
+            unsafe { reopened.library.LoadComputePipeline(PCWSTR(other.as_ptr()), &desc) };
+        assert!(missing.is_err());
     }
 
     #[test]
