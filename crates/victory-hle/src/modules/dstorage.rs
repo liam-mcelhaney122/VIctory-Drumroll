@@ -1535,7 +1535,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     }
     // The store of unpacked pieces: a piece stored is read straight into
     // the destination, as an uncompressed request is.
-    let stored = store::store().and_then(|store| Some((store, key_of(request)?)));
+    let stored = store::store().filter(|_| store_in_use()).and_then(|store| Some((store, key_of(request)?)));
     if let Some((store, (key, hash))) = &stored
         && let Some(found) = store.find(key, hash)
     {
@@ -1584,6 +1584,18 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// Whether the store answers and takes requests now: always when it is
+/// open, but in diagnostics builds `VICTORY_AB` naming
+/// `VICTORY_UNPACKED_STORE_ON` turns it on and off by phases (off: requests
+/// are decoded as without a store, and nothing is written).
+fn store_in_use() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = victory_gpu::switched("VICTORY_UNPACKED_STORE_ON") {
+        return on;
+    }
+    true
 }
 
 /// The store's key of a packed request from a file, and its hash.
