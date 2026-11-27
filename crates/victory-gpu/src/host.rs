@@ -4378,6 +4378,7 @@ fn late_line(frames: f64) {
     crate::port::log(frames);
     crate::port_alloc::log(frames);
     crate::port_alloc::log_heap(frames);
+    crate::pool_cpu::log(frames);
     ask_cut_log(frames);
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
@@ -5177,6 +5178,7 @@ impl Host {
                             }
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
+                        crate::pool_cpu::sent(shadow.span(), ranges);
                         crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
@@ -5522,6 +5524,10 @@ impl Host {
                             crate::narrow::flagged(&r.shadow, r.span.first + p);
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                        if r.compared && lo < hi {
+                            let start = r.shadow.span().0 as usize;
+                            crate::pool_cpu::flagged(r.shadow.span(), start + lo, start + hi);
+                        }
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
                             if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
@@ -5704,6 +5710,7 @@ impl Host {
                 let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
                 let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
                 shadow.walls_merged(gpu.len(), merged);
+                crate::pool_cpu::landed(shadow.span(), shadow.span().0 as usize + lo, shadow.span().0 as usize + hi, merged);
                 written += merged as u64;
             }
         }
@@ -6448,6 +6455,7 @@ impl Host {
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        crate::pool_cpu::submission();
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -8139,12 +8147,21 @@ impl HostList {
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
         // (A fill of nothing is no step: the card's steps refuse one.)
-        if size > 0 && crate::rootcb::early_on() {
+        // Constants out of the title's pool of frame blocks are final when
+        // the draw is recorded (`VICTORY_POOL_EARLY`, `crate::pool_cpu`).
+        let pooled = size > 0 && crate::pool_cpu::early(src as usize, size as usize);
+        if size > 0 && (pooled || crate::rootcb::early_on()) {
             // Now, on the thread that records the list, and no step at the
             // submission (`crate::rootcb::early_on` says what that leans on).
             copy_mapped(data, src, size as usize, false);
             crate::rootcb::count(crate::rootcb::Count::Early);
             crate::rootcb::add(crate::rootcb::Count::Bytes, u64::from(size));
+            if pooled && crate::pool_cpu::check_due() {
+                // A share of them compared at the submission with what the
+                // title holds then (the census of `VICTORY_POOL_EARLY`).
+                let (copy, title, n) = (data as usize, src as usize, size as usize);
+                self.defer_host(move || crate::pool_cpu::early_checked(copy, title, n));
+            }
         } else if size > 0 {
             let to = shared.then(|| card_steps::FillTo::Buffer(buffer.clone(), at));
             self.deferred().copies.push(Step::Fill(data as usize, src as usize, size as usize, to));

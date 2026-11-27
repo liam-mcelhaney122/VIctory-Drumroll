@@ -4181,6 +4181,7 @@ impl Shadow {
         crate::cardonly::asked(self, address as usize, len as usize);
         #[cfg(feature = "diagnostics")]
         crate::bufmap::read(address as usize, len as usize);
+        crate::pool_cpu::read((self.start, self.len), address as usize, len as usize);
         // Title buffers classed written once (`crate::port_classes`): what
         // this copy took of them needs no refresh, and the list gets no
         // step for it (the copy's buffer is kept for the list all the
@@ -4280,6 +4281,17 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        // The title's pool of frame blocks is the processor's alone
+        // (`VICTORY_POOL_CPU`): not declared, so not compared, landed or
+        // put in under these writes.
+        if let Some(parts) = crate::pool_cpu::declared(address as usize, len as usize) {
+            for (at, n) in parts {
+                #[cfg(feature = "diagnostics")]
+                crate::bufmap::declared(at, n);
+                list.defer_gpu_write(self, at, n);
+            }
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         crate::bufmap::declared(address as usize, len as usize);
         list.defer_gpu_write(self, address as usize, len as usize);
@@ -4866,6 +4878,7 @@ impl Shadow {
                 let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
                 runs_in += runs.len() as u64;
                 bytes_in += runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                crate::pool_cpu::under((self.start, self.len), lo, runs.len(), runs.iter().map(|r| r.1 as u64).sum());
                 if self.card.is_some() {
                     changed.extend(runs.into_iter().map(|(r, m)| (lo - start + r, lo - start + r + m)));
                 }
@@ -6091,6 +6104,7 @@ impl Shadow {
             crate::bufmap::landed(self.start as usize + lo, merged);
             if merged > 0 {
                 self.note_landing(lo, hi);
+                crate::pool_cpu::landed((self.start, self.len), self.start as usize + lo, self.start as usize + hi, merged as usize);
             }
             put += merged;
         }
