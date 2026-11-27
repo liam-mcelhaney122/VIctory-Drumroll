@@ -758,9 +758,11 @@ fn heap_census_line(frames: f64) {
     let parts: Vec<String> = (0..HEAP_LOOKS)
         .map(|i| format!("{} {:.0} ({:.2} ms)", HEAP_LOOK_NAMES[i], n[i] as f64 / frames, n[HEAP_LOOKS + i] as f64 / frames / 1e6))
         .collect();
+    let kept = ROUND_KEPT.swap(0, Ordering::Relaxed) as f64 / frames;
     tracing::info!(
-        "the heap pass's slots per frame: {passes:.1} passes, {slots:.0} slots, {written:.0} of them written since the pass before; {};          made again and once read by a table: {tabled_once:.0}",
-        parts.join(", ")
+        "the heap pass's slots per frame: {passes:.1} passes, {slots:.0} slots, {written:.0} of them written since the pass before; {}; made again and once read by a table: {tabled_once:.0}; slots of the round kept as they were {kept:.0} (VICTORY_ROUND_KEEPS now {})",
+        parts.join(", "),
+        if round_keeps() { "on" } else { "off" },
     );
 }
 /// Passes over the view heap's buffer views for shaders that pick them by
@@ -774,6 +776,65 @@ pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Passes after which every buffer slot of the heap was looked at again.
 const HEAP_ROUND: u64 = 16;
+
+/// Whether the pass keeps, for a slot of its round that nothing touched,
+/// the range it found last instead of looking at the slot again
+/// (`VICTORY_ROUND_KEEPS=1`; off by default; with `VICTORY_AB`).
+///
+/// A slot of the round not written since the pass before (not among the
+/// written ones), whose record is the one its range was found with, whose
+/// host slot is still made from that record (`HostHeap::quick_shows`: not
+/// made otherwise, null or held back since), that is not left to the draws'
+/// tables now, and whose record still names a view (`records_live`: a view
+/// of a released resource does not, and is looked at as before, which makes
+/// it null). For such a slot the look found the quick way and the same host
+/// copy, since the host slot made from it shows the copy it was made with
+/// (the range follows `buffer_copy`'s choice of the copy the slot shows).
+/// Without it, the round's 10,000-odd unchanged slots a pass cost as much
+/// as the slots it made (run `ds-ab1`, census).
+pub(crate) fn round_keeps() -> bool {
+    crate::opted!("VICTORY_ROUND_KEEPS")
+}
+
+/// Of `slots` (one part of the round), those for which `unchanged` finds
+/// the record and range kept, not in `written` (sorted), whose record still
+/// names a view (`records_live`), are taken out of `slots` and returned with
+/// their range; the others stay to be looked at.
+fn round_unchanged<R>(
+    slots: &mut Vec<u32>,
+    written: &[u32],
+    mut unchanged: impl FnMut(u32) -> Option<(u64, R)>,
+) -> Vec<(u32, R)> {
+    let mut candidates = Vec::new();
+    slots.retain(|&index| {
+        if written.binary_search(&index).is_ok() {
+            return true;
+        }
+        match unchanged(index) {
+            Some((key, range)) => {
+                candidates.push((index, key, range));
+                false
+            }
+            None => true,
+        }
+    });
+    let live = crate::descriptor::records_live(&candidates.iter().map(|c| c.1).collect::<Vec<_>>());
+    let mut kept = Vec::with_capacity(candidates.len());
+    for ((index, _, range), live) in candidates.into_iter().zip(live) {
+        if live {
+            kept.push((index, range));
+        } else {
+            slots.push(index);
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    ROUND_KEPT.fetch_add(kept.len() as u64, Ordering::Relaxed);
+    kept
+}
+
+/// Slots of the round kept as they were since the last line ([`round_keeps`]).
+#[cfg(feature = "diagnostics")]
+static ROUND_KEPT: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the slots looked at again for no write are a part of them at
 /// every pass, each slot at every sixteenth (`VICTORY_HEAP_SPREAD=0`: all of
@@ -808,13 +869,16 @@ fn sweep_per_heap() -> bool {
 pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    /// By slot, the record its range was found with (0: none;
+    /// [`round_keeps`]).
+    keys: Vec<u64>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
 }
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
+        Self { passes: 0, ranges: HeapRanges(Vec::new()), keys: Vec::new(), unwatched: Default::default() }
     }
 }
 
@@ -843,7 +907,29 @@ impl<T> HeapRanges<T> {
 
 #[cfg(test)]
 mod heap_range_tests {
-    use super::{HEAP_ROUND, HeapRanges};
+    use super::{HEAP_ROUND, HeapRanges, round_unchanged};
+
+    /// A slot of the round is kept only if it was not written, its record
+    /// and range were kept, and its record still names a view.
+    #[test]
+    fn the_round_keeps_only_what_nothing_touched() {
+        // A constant buffer's record names its view whole (always there); a
+        // table entry far past any made does not.
+        let constant = |i: u64| (1u64 << 30 | 1) << 32 | i;
+        let gone = 0x7fff_fff0u64 | 1 << 32;
+        let mut slots = vec![1, 2, 3, 4, 5];
+        let written = [2];
+        let kept = round_unchanged(&mut slots, &written, |index| match index {
+            1 | 2 => Some((constant(u64::from(index)), index * 10)),
+            3 => None,
+            4 => Some((gone, 40)),
+            _ => Some((constant(5), 50)),
+        });
+        assert_eq!(kept, vec![(1, 10), (5, 50)]);
+        slots.sort_unstable();
+        // Written (2), nothing kept (3), the view gone (4): looked at.
+        assert_eq!(slots, vec![2, 3, 4]);
+    }
 
     /// Round by round every slot is looked at again once, whatever was
     /// written between, and what a slot holds is what was found last.
@@ -1079,7 +1165,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched } = &mut *kept;
+    let BufferSweep { passes, ranges, keys, unwatched } = &mut *kept;
+    // (Ranges kept for slots of the round nothing touched: `round_keeps`.)
+    let keeps = round_keeps() && heap_spread() && !crate::picked::on();
     let changed = host.buffer_changes();
     #[cfg(feature = "diagnostics")]
     let changed_count = changed.len();
@@ -1090,8 +1178,26 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        ranges.forget_part(part, parts);
         let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
+        let unchanged = if keeps {
+            let mut written = changed.clone();
+            written.sort_unstable();
+            round_unchanged(&mut slots, &written, |index| {
+                let key = heap.handle(index).and_then(crate::descriptor::record_at).map_or(0, crate::listcost::key_of);
+                let range = ranges.0.get(index as usize).and_then(Option::as_ref)?;
+                (key != 0
+                    && keys.get(index as usize) == Some(&key)
+                    && host.quick_shows(index, key)
+                    && !host.copied_tabled(index, frame))
+                .then(|| (key, range.clone()))
+            })
+        } else {
+            Vec::new()
+        };
+        ranges.forget_part(part, parts);
+        for (index, range) in unchanged {
+            ranges.set(index, Some(range));
+        }
         slots.extend(changed);
         slots
     } else {
@@ -1129,6 +1235,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             HEAP_CENSUS[HeapLook::Tabled as usize].fetch_add(1, Ordering::Relaxed);
             return None;
         }
+        // (The record the range is found with, for `round_keeps`.)
+        let key = if keeps {
+            heap.handle(index).and_then(crate::descriptor::record_at).map_or(0, crate::listcost::key_of)
+        } else {
+            0
+        };
         #[cfg(feature = "diagnostics")]
         let (class, began) = (heap.handle(index).map(|h| heap_look(host, index, h)), std::time::Instant::now());
         #[cfg(feature = "diagnostics")]
@@ -1142,7 +1254,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
-        Some(((shadow, address, address + len), written))
+        Some(((shadow, address, address + len), written, key))
     };
     // Some slots at a time, on several threads.
     const AT_A_TIME: usize = 256;
@@ -1166,12 +1278,23 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let _ = found[n].set(looked);
     });
     for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
-        let range = shows.map(|(range, written)| {
+        let range = shows.map(|(range, written, key)| {
             if written {
                 unordered.push(range.clone());
             }
+            if keeps {
+                if keys.len() <= index as usize {
+                    keys.resize(index as usize + 1, 0);
+                }
+                keys[index as usize] = key;
+            }
             range
         });
+        if range.is_none()
+            && let Some(key) = keys.get_mut(index as usize)
+        {
+            *key = 0;
+        }
         ranges.set(index, range);
     }
     if crate::picked::on() {
