@@ -88,6 +88,8 @@ pub struct Tables {
     bucket: Box<[[u8; 256]; MODELS]>,
     /// ceil(2^32 / freq): exact division for the offsets inside a bucket.
     recip: [[u64; BUCKETS]; MODELS],
+    /// The same per model in one place, for [`decode_fast`].
+    models: Box<[Model; MODELS]>,
     rank1: [u8; 256],
     rank3a: [u8; 64],
     rank3c: [u8; 256],
@@ -231,11 +233,26 @@ impl Tables {
                 (ep, ix)
             })
             .collect();
+        let mut models = Box::new([Model::default(); MODELS]);
+        for (m, model) in models.iter_mut().enumerate() {
+            model.next = start[m];
+            model.window = bucket[m];
+            for b in 0..BUCKETS {
+                let zero = u32::from(b == 0);
+                let f = freq[m][b].saturating_sub(zero);
+                model.buckets[b] = Bucket {
+                    first: start[m][b] + zero,
+                    freq: f,
+                    recip: if f == 0 { 0 } else { (1u64 << 32).div_ceil(u64::from(f)) },
+                };
+            }
+        }
         Ok(Tables {
             freq,
             start,
             bucket,
             recip,
+            models,
             rank1,
             rank3a,
             rank3c,
@@ -287,6 +304,53 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
         6 => bc6(records, out, &t.bc6),
         _ => bc7(records, out, t),
+    }
+}
+
+/// [`decode`], timed: nanoseconds in the lanes (the rANS symbols) and in
+/// the blocks (records to BC blocks). For the offline bench.
+#[doc(hidden)]
+pub fn decode_timed(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<[u64; 2], Error> {
+    let block = match bc {
+        1 | 4 => 8,
+        3 | 5 | 6 | 7 => 16,
+        _ => return Err(Error("unsupported BC format")),
+    };
+    if dst.is_empty() || !dst.len().is_multiple_of(block) {
+        return Err(Error("destination is not a whole number of blocks"));
+    }
+    let blocks = dst.len() / block;
+    let (widths, per) = schedule(bc);
+    let stride = widths.len() * per;
+    let started = std::time::Instant::now();
+    let mut records = vec![0u8; blocks * stride];
+    let mut next = src.iter().copied();
+    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+    let lanes_ns = started.elapsed().as_nanos() as u64;
+    let started = std::time::Instant::now();
+    let records = records.chunks_exact(stride);
+    let out = dst.chunks_exact_mut(block);
+    let t = tables;
+    match bc {
+        1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+        3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+        4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+        5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+        6 => bc6(records, out, &t.bc6),
+        _ => bc7(records, out, t),
+    }?;
+    Ok([lanes_ns, started.elapsed().as_nanos() as u64])
+}
+
+/// Each format's lane widths and symbols per block per lane.
+fn schedule(bc: u8) -> (&'static [u8], usize) {
+    match bc {
+        1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+        3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+        4 => (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
+        5 => (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+        6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
+        _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     }
 }
 
@@ -397,6 +461,245 @@ fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
         b += 1;
     }
     b
+}
+
+// The decoder of `decode_fast`: the same schedule and arithmetic as
+// `lanes`, with each model's tables in one place, the lane count a constant,
+// the input a slice and no `Option`s in the lanes.
+
+/// A model's bucket: its first slot (one past bucket 0's start, whose slot 0
+/// is never used), its symbols' frequency (one less for bucket 0) and the
+/// reciprocal of that.
+#[derive(Clone, Copy, Default)]
+struct Bucket {
+    first: u32,
+    freq: u32,
+    recip: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Model {
+    buckets: [Bucket; BUCKETS],
+    /// [`Tables::start`]: where each bucket starts, 65536 past the last.
+    next: [u32; BUCKETS + 1],
+    /// [`Tables::bucket`].
+    window: [u8; 256],
+}
+
+impl Default for Model {
+    fn default() -> Model {
+        Model { buckets: [Bucket::default(); BUCKETS], next: [0; BUCKETS + 1], window: [0; 256] }
+    }
+}
+
+/// No byte latched, no symbol out.
+const NONE: u16 = 0x100;
+
+#[derive(Clone, Copy)]
+struct Fast {
+    x: u32,
+    left: u32,
+    latch: u16,
+    out: u16,
+    model: u8,
+    width: u8,
+    phase: u8,
+    long: bool,
+    reset: bool,
+    need: bool,
+    stalled: bool,
+}
+
+impl Fast {
+    /// [`Lane::step`].
+    #[inline(always)]
+    fn step(&mut self, models: &[Model; MODELS]) {
+        if self.phase != 3 {
+            if self.latch == NONE {
+                return;
+            }
+            let b = self.latch as u8;
+            self.latch = NONE;
+            self.need = true;
+            match self.phase {
+                0 => {
+                    let group = self.width - (b >> 6);
+                    self.model = group * 16 + (b & 15);
+                    self.reset = b & 0x10 != 0;
+                    self.long = b & 0x20 != 0;
+                    self.left = 0;
+                    self.phase = 1;
+                }
+                1 if self.long => {
+                    self.left = b.into();
+                    self.phase = 2;
+                }
+                1 => {
+                    self.left = u32::from(b) + 1;
+                    self.phase = 3;
+                }
+                _ => {
+                    self.left = (u32::from(b) << 8 | self.left) + 257;
+                    self.phase = 3;
+                }
+            }
+            return;
+        }
+        let mut x = self.x;
+        if x < LOW && self.latch != NONE {
+            self.left = self.left.wrapping_sub(1);
+            x = x << 8 | u32::from(self.latch);
+            self.latch = NONE;
+        }
+        self.need = self.left != 0 && self.latch == NONE;
+        if x > LOW {
+            let m = &models[usize::from(self.model & 127)];
+            let slot = x & 0xffff;
+            let mut b = usize::from(m.window[(slot >> 8) as usize]);
+            while b < BUCKETS && m.next[b + 1] <= slot {
+                b += 1;
+            }
+            let bucket = m.buckets[b.min(BUCKETS - 1)];
+            let offset = slot.wrapping_sub(bucket.first);
+            let q = ((u64::from(offset) * bucket.recip) >> 32) as u32;
+            let q = if b == 0 { 0 } else { q };
+            let sym = ((1u32 << b) >> 1) + q;
+            self.x = (x >> 16).wrapping_mul(bucket.freq).wrapping_add(offset.wrapping_sub(q * bucket.freq));
+            self.out = u16::from(sym as u8);
+        } else if self.left != 0 {
+            self.x = x;
+        } else {
+            self.phase = 0;
+            self.need = self.latch == NONE;
+            if self.reset {
+                self.x = 0;
+            }
+        }
+    }
+}
+
+/// [`lanes`] for `N` lanes, input from `src` in order.
+fn lanes_fast<const N: usize>(
+    t: &Tables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    src: &[u8],
+    records: &mut [u8],
+) -> Result<(), Error> {
+    let models = &*t.models;
+    let mut lanes = [Fast {
+        x: 0,
+        left: 0,
+        latch: NONE,
+        out: NONE,
+        model: 0,
+        width: 0,
+        phase: 0,
+        long: false,
+        reset: false,
+        need: true,
+        stalled: false,
+    }; N];
+    for (lane, &width) in lanes.iter_mut().zip(widths) {
+        lane.width = width;
+    }
+    let stride = N * per;
+    let full = ((1u64 << N) - 1) as u32;
+    let total = blocks * per;
+    if records.len() < blocks * stride {
+        return Err(Error("records too short"));
+    }
+    let (mut pos, mut done, mut idle) = (0usize, 0u32, 0u32);
+    let mut input = 0usize;
+    let mut at = 0usize;
+    while pos < total {
+        let (mut taken, mut moved) = (0usize, false);
+        // The block's records: lane j's symbol goes to `row[j * per]`.
+        let row = &mut records[at..at + (N - 1) * per + 1];
+        for j in 0..N {
+            let lane = &mut lanes[j];
+            let bit = 1u32 << j;
+            let before = taken;
+            if !lane.stalled {
+                lane.step(models);
+            }
+            let waiting = lane.out != NONE && done & bit != 0;
+            if lane.need && !waiting && taken < ROUND_BYTES {
+                if let Some(&b) = src.get(input) {
+                    input += 1;
+                    lane.latch = u16::from(b);
+                    taken += 1;
+                }
+            }
+            lane.stalled = (lane.need && before >= ROUND_BYTES) || waiting;
+            if !lane.stalled && lane.out != NONE {
+                row[j * per] = lane.out as u8;
+                lane.out = NONE;
+                done |= bit;
+                moved = true;
+            }
+        }
+        if done == full {
+            pos += 1;
+            at += if pos.is_multiple_of(per) { stride - per + 1 } else { 1 };
+            done = 0;
+            moved = true;
+        }
+        idle = if taken > 0 || moved { 0 } else { idle + 1 };
+        if idle > 3 {
+            return Err(Error("the stream ends early or is corrupt"));
+        }
+    }
+    Ok(())
+}
+
+/// [`decode`], faster: the same bytes and the same errors (checked against
+/// it on the title's own streams, `re_notes/storage.md`).
+pub fn decode_fast(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    let block = match bc {
+        1 | 4 => 8,
+        3 | 5 | 6 | 7 => 16,
+        _ => return Err(Error("unsupported BC format")),
+    };
+    if dst.is_empty() || !dst.len().is_multiple_of(block) {
+        return Err(Error("destination is not a whole number of blocks"));
+    }
+    let blocks = dst.len() / block;
+    let (widths, per) = schedule(bc);
+    let stride = widths.len() * per;
+    thread_local! {
+        static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut records = RECORDS.with(|r| r.take());
+    // Every record byte is written before it is read (a lane's symbols fill
+    // their slots in order), so what the buffer held before stays unread.
+    if records.len() < blocks * stride {
+        records.resize(blocks * stride, 0);
+    }
+    let done = (|| {
+        let records = &mut records[..blocks * stride];
+        match widths.len() {
+            12 => lanes_fast::<12>(tables, widths, per, blocks, src, records)?,
+            _ => lanes_fast::<16>(tables, widths, per, blocks, src, records)?,
+        }
+        let records = records.chunks_exact(stride);
+        let out = dst.chunks_exact_mut(block);
+        let t = tables;
+        match bc {
+            1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+            3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+            4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+            5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+            6 => bc6(records, out, &t.bc6),
+            _ => bc7(records, out, t),
+        }
+    })();
+    // Kept up to 4 MiB (a 256 KiB BC7 request needs 512 KiB of records).
+    if records.len() <= 4 << 20 {
+        RECORDS.with(|r| *r.borrow_mut() = records);
+    }
+    done
 }
 
 /// Decodes `per` symbols per block on every lane into `records` (one record
@@ -1531,6 +1834,78 @@ mod tests {
                 let mut next = src.iter().copied();
                 lanes(&t, widths, per, blocks, |_| next.next(), &mut got).unwrap();
                 assert_eq!(got, records.concat(), "{widths:?} x{per}, {blocks} blocks");
+            }
+        }
+    }
+
+    /// The new decoder's lanes give the old one's records, and fail where
+    /// they fail, on every layout: whole streams, cut ones, noise.
+    #[test]
+    fn fast_lanes_match_the_lanes() {
+        for t in [Tables::parse(&tables()).unwrap(), Tables::builtin().unwrap()] {
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+            for bc in [1u8, 3, 4, 5, 6, 7] {
+                let (widths, per) = schedule(bc);
+                for blocks in [1, 2, 17, 300, 1000] {
+                    let records = random_records(widths, per, blocks, bc == 7);
+                    let whole = stream(&t, widths, per, &records);
+                    let noise: Vec<u8> = (0..whole.len())
+                        .map(|_| {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                            seed as u8
+                        })
+                        .collect();
+                    for src in [&whole[..], &whole[..whole.len() / 2], &whole[..whole.len().saturating_sub(1)], &noise[..]] {
+                        let mut want = vec![0u8; records.concat().len()];
+                        let mut next = src.iter().copied();
+                        let a = lanes(&t, widths, per, blocks, |_| next.next(), &mut want);
+                        let mut got = vec![0u8; want.len()];
+                        let b = match widths.len() {
+                            12 => lanes_fast::<12>(&t, widths, per, blocks, src, &mut got),
+                            _ => lanes_fast::<16>(&t, widths, per, blocks, src, &mut got),
+                        };
+                        assert_eq!(a, b, "BC{bc}, {blocks} blocks, {} bytes", src.len());
+                        if a.is_ok() {
+                            assert_eq!(got, want, "BC{bc}, {blocks} blocks");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `decode_fast` gives `decode`'s bytes and errors, on streams the
+    /// lanes make and on noise, with a records buffer left over from a
+    /// larger request.
+    #[test]
+    fn decode_fast_matches_decode() {
+        let t = Tables::parse(&tables()).unwrap();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for round in 0..200 {
+            for bc in [1u8, 3, 4, 5, 6, 7] {
+                let (widths, per) = schedule(bc);
+                let block = if matches!(bc, 1 | 4) { 8 } else { 16 };
+                let blocks = 1 + (round * 37) % 700;
+                let src = if round % 2 == 0 {
+                    stream(&t, widths, per, &random_records(widths, per, blocks, bc == 7))
+                } else {
+                    (0..round * 11 % 2000)
+                        .map(|_| {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                            seed as u8
+                        })
+                        .collect()
+                };
+                let mut want = vec![0x5au8; blocks * block];
+                let mut got = vec![0x5au8; blocks * block];
+                let a = decode(bc, &src, &mut want, &t);
+                let b = decode_fast(bc, &src, &mut got, &t);
+                assert_eq!(a, b, "BC{bc} round {round}");
+                assert!(got == want, "BC{bc} round {round}");
             }
         }
     }
