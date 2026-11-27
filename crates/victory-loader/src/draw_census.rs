@@ -56,7 +56,9 @@ pub mod site {
     pub const INDIRECT: u32 = 4;
     pub const CONSTANT_COPY: u32 = 12;
     pub const VIEW_MADE: u32 = 13;
-    pub const COUNT: u32 = 14;
+    /// A table given from outside the fill (+0x4fa8620).
+    pub const GIVEN: u32 = 14;
+    pub const COUNT: u32 = 15;
 }
 
 const PUSH_4: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57]; // r15 r14 r13 r12 rsi rdi
@@ -79,6 +81,16 @@ pub const ENTRIES: [Entry; 14] = [
     Entry { at: 0x4d9f200, bytes: PUSH_3, moved: 6, site: site::CONSTANT_COPY, what: "constant buffer made from bytes (+0x4d9f200)" },
     Entry { at: 0x4d9f510, bytes: PUSH_3, moved: 6, site: site::VIEW_MADE, what: "buffer view made from bytes (+0x4d9f510)" },
 ];
+
+/// A table given to the context from outside the fill (+0x4fa8620, 46
+/// bytes: `test r8,r8 / je +0x4fa8632 / ...`, then the table's card address
+/// into `[ctx+0x32160+k*8]` and the class's dirty bits; read; callers
+/// +0x4d5880 and +0x4fa7ad0). Its first five bytes hold a short branch: the
+/// stub runs `test r8,r8` and the branch as `je rel32` to the same target.
+pub const GIVEN: usize = 0x4fa8620;
+pub const GIVEN_BYTES: &[u8] = &[0x4d, 0x85, 0xc0, 0x74, 0x0d, 0x48, 0x8b, 0x05];
+/// Where its branch goes.
+pub const GIVEN_TAKEN: usize = 0x4fa8632;
 
 /// The pass dispatcher, whole.
 pub const DISPATCHER: usize = 0x43c3890;
@@ -120,7 +132,7 @@ fn mov_rax(code: &mut Vec<u8>, value: usize) {
 
 /// The stub of an entry placed at `stub`: tell `hook`, then the moved bytes,
 /// then back to `back`.
-fn entry_stub(stub: usize, site: u32, hook: usize, moved: &[u8], back: usize) -> Option<Vec<u8>> {
+fn entry_stub(stub: usize, site: u32, hook: usize, moved: &[u8], je_to: Option<usize>, back: usize) -> Option<Vec<u8>> {
     // At the stub the stack is 8 past a multiple of 16 (the caller's call).
     let mut code = vec![
         0x51, // push rcx
@@ -151,6 +163,11 @@ fn entry_stub(stub: usize, site: u32, hook: usize, moved: &[u8], back: usize) ->
         0x41, 0x5b, 0x41, 0x5a, 0x58, 0x41, 0x59, 0x41, 0x58, 0x5a, 0x59, // pop r11 r10 rax r9 r8 rdx rcx
     ]);
     code.extend_from_slice(moved);
+    if let Some(taken) = je_to {
+        code.extend([0x0f, 0x84]); // je rel32
+        let end = stub + code.len() + 4;
+        code.extend(rel32(end, taken)?);
+    }
     code.push(0xe9);
     let end = stub + code.len() + 4;
     code.extend(rel32(end, back)?);
@@ -241,6 +258,9 @@ pub unsafe fn apply(base: usize, size: usize, hooks: Hooks) -> Applied {
             differs.push(e.at);
         }
     }
+    if read(GIVEN, GIVEN_BYTES.len()) != Some(GIVEN_BYTES) {
+        differs.push(GIVEN);
+    }
     if read(DISPATCHER, DISPATCHER_BYTES.len()) != Some(DISPATCHER_BYTES) {
         differs.push(DISPATCHER);
     }
@@ -277,11 +297,21 @@ pub unsafe fn apply(base: usize, size: usize, hooks: Hooks) -> Applied {
     };
     for e in &ENTRIES {
         let at = base + e.at;
-        let built = place(&mut stubs, &|s| entry_stub(s, e.site, hooks.entry, &e.bytes[..e.moved], at + e.moved));
+        let built = place(&mut stubs, &|s| entry_stub(s, e.site, hooks.entry, &e.bytes[..e.moved], None, at + e.moved));
         let Some(stub) = built else {
             return fail(differs, "out of reach");
         };
         let Some(j) = jump(at, stub, e.moved) else {
+            return fail(differs, "out of reach");
+        };
+        jumps.push((at, j));
+    }
+    {
+        let at = base + GIVEN;
+        let Some(stub) = place(&mut stubs, &|s| entry_stub(s, site::GIVEN, hooks.entry, &GIVEN_BYTES[..3], Some(base + GIVEN_TAKEN), at + 5)) else {
+            return fail(differs, "out of reach");
+        };
+        let Some(j) = jump(at, stub, 5) else {
             return fail(differs, "out of reach");
         };
         jumps.push((at, j));
@@ -398,6 +428,7 @@ mod tests {
                 put(e.at, e.bytes);
             }
             put(DISPATCHER, DISPATCHER_BYTES);
+            put(GIVEN, GIVEN_BYTES);
             put(DISPATCH_WINDOW, DISPATCH_BYTES);
             let hooks = Hooks {
                 entry: entry as *const () as usize,
@@ -433,6 +464,19 @@ mod tests {
                 let g: G = std::mem::transmute(base + e.at);
                 assert_eq!(g(1.5, 2.0, 3, 4), 3.5, "xmm arguments kept: {}", e.what);
             }
+            // The given table: behind the moved part `mov eax, 1 ; ret`, at
+            // the branch's target `xor eax, eax ; ret`.
+            put(GIVEN + 5, &[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+            put(GIVEN_TAKEN, &[0x31, 0xc0, 0xc3]);
+            type T3 = unsafe extern "system" fn(u64, u64, u64) -> u64;
+            let given: T3 = std::mem::transmute(base + GIVEN);
+            SEEN.lock().unwrap().clear();
+            assert_eq!(given(1, 2, 0x1000), 1);
+            assert_eq!(given(1, 2, 0), 0, "the branch is taken through the stub");
+            let seen = SEEN.lock().unwrap().clone();
+            assert_eq!(seen.len(), 2);
+            assert!(seen.iter().all(|s| s.0 == site::GIVEN));
+            assert_eq!(&seen[0].2[1..], &[0x1000, 2, 1]);
             // The dispatcher: a pass whose function returns 4 * arg + param.
             put(0x100, &[0x48, 0x8d, 0x04, 0x49, 0x48, 0x01, 0xc8, 0x48, 0x01, 0xd0, 0xc3]);
             let record: [u64; 4] = [0, (base + 0x100) as u64, 10, 7 | 0x55 << 32];

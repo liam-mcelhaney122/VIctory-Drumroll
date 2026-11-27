@@ -85,6 +85,7 @@ const SITE_DRAW_LAST: u32 = 3;
 const SITE_INDIRECT_LAST: u32 = 11;
 const SITE_CONSTANT: u32 = 12;
 const SITE_VIEW: u32 = 13;
+const SITE_GIVEN: u32 = 14;
 
 // --- totals a thread counts ---
 macro_rules! totals {
@@ -117,6 +118,13 @@ totals!(
     // the constant copy and the view made from bytes
     constant_calls, constant_bytes, constant_same, constant_same_bytes, constant_new, constant_changed, constant_big,
     view_calls, view_bytes, view_same, view_same_bytes, view_new, view_changed, view_big,
+    // tables given from outside the fill (+0x4fa8620), and given as none
+    given, given_none,
+    // slots of the context's own holders: record as at that holder's last
+    // fill (a view made before, used again), changed (made anew since), first seen
+    own_same, own_changed, own_new,
+    // slots of outside holders that are objects in the title's image
+    static_slots,
     hook_cycles, fill_cycles, threads_full,
 );
 
@@ -143,9 +151,10 @@ enum P {
     Tables,
     Slots,
     Constants,
+    Given,
 }
-const PM: usize = 12;
-const P_NAMES: [&str; PM] = ["runs", "cycles", "draws", "indirect", "draws_outside", "indirect_outside", "loops", "entries", "handled", "tables", "slots", "constants"];
+const PM: usize = 13;
+const P_NAMES: [&str; PM] = ["runs", "cycles", "draws", "indirect", "draws_outside", "indirect_outside", "loops", "entries", "handled", "tables", "slots", "constants", "given"];
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -217,6 +226,8 @@ struct Source {
 }
 
 const HOLDERS: usize = 1 << 19;
+/// In a holder's `info`: one of the context's own (bit 61; the run in bits 62-63).
+const OWN_BIT: u64 = 1 << 61;
 const SOURCES: usize = 1 << 18;
 
 fn atomics(n: usize) -> Box<[AtomicU64]> {
@@ -405,6 +416,14 @@ extern "system" fn entry(site: u32, ret: u64, regs: *const [u64; 4]) {
                 copied(t, c, site == SITE_CONSTANT, r8, r9);
                 if site == SITE_CONSTANT {
                     per_pass(c, pass, P::Constants, 1);
+                }
+            }
+            SITE_GIVEN => {
+                if r8 == 0 {
+                    total(c, T::given_none, 1);
+                } else {
+                    total(c, T::given, 1);
+                    per_pass(c, pass, P::Given, 1);
                 }
             }
             _ => {}
@@ -674,15 +693,36 @@ fn slot_outcome(t: &Tables, c: &Counters, _here: &Here, holder: u64, context: u6
     if holder == 0 {
         return Outcome::Default;
     }
-    if holder >= context && holder < context + CONTEXT_SPAN {
-        return Outcome::Own;
-    }
-    if !plausible(holder, 8) {
+    let own = holder >= context && holder < context + CONTEXT_SPAN;
+    if !own && !plausible(holder, 8) {
         return Outcome::Full;
     }
     // SAFETY: the holder's field the filler has just read.
     let at = unsafe { ((holder + field) as *const u64).read() };
     let hash = hash32(record);
+    if own {
+        match index_of_in(&t.holders, &t.holders_used, holder, |h| &h.key) {
+            Some((i, true)) => {
+                let h = &t.holders[i];
+                h.info.store(OWN_BIT | (run as u64 + 1) << 62, Relaxed);
+                h.record.store(at, Relaxed);
+                h.hash.store(hash, Relaxed);
+                total(c, T::own_new, 1);
+            }
+            Some((i, false)) => {
+                let h = &t.holders[i];
+                let (old_at, old_hash) = (h.record.swap(at, Relaxed), h.hash.swap(hash, Relaxed));
+                let same = old_at == at && old_hash == hash;
+                total(c, if same { T::own_same } else { T::own_changed }, 1);
+            }
+            None => {}
+        }
+        return Outcome::Own;
+    }
+    let base = IMAGE.load(Relaxed) as u64;
+    if holder >= base && holder < base + IMAGE_SIZE.load(Relaxed) as u64 {
+        total(c, T::static_slots, 1);
+    }
     let Some((i, new)) = index_of_in(&t.holders, &t.holders_used, holder, |h| &h.key) else {
         return Outcome::Full;
     };
@@ -691,7 +731,7 @@ fn slot_outcome(t: &Tables, c: &Counters, _here: &Here, holder: u64, context: u6
     if new {
         // SAFETY: the holder the filler has just read.
         let first = unsafe { (holder as *const u64).read() };
-        h.info.store((run as u64 + 1) << 62 | first & ((1 << 62) - 1), Relaxed);
+        h.info.store((run as u64 + 1) << 62 | first & (OWN_BIT - 1), Relaxed);
         h.record.store(at, Relaxed);
         h.hash.store(hash, Relaxed);
         h.words.store(word, Relaxed);
@@ -856,7 +896,8 @@ fn scan(t: &Tables) {
     let base = IMAGE.load(Relaxed) as u64;
     let size = IMAGE_SIZE.load(Relaxed) as u64;
     let heap = crate::port_descriptors::marked_heap();
-    let mut by_run = [[0u64; 6]; 3]; // kept, live, index buffer, index texture, index unknown, record in the view heap
+    let mut by_run = [[0u64; 7]; 3]; // kept, live, index buffer, index texture, index unknown, record in the view heap, in the image
+    let mut own_kept = [0u64; 3];
     let mut kinds = [[0u64; 4]; 3];
     let mut firsts: [HashMap<u64, u64>; 3] = Default::default();
     let mut deltas: [HashMap<i64, u64>; 3] = Default::default();
@@ -869,13 +910,20 @@ fn scan(t: &Tables) {
         }
         let info = h.info.load(Relaxed);
         let run = ((info >> 62) as usize).saturating_sub(1).min(2);
-        let first_word = info & ((1 << 62) - 1);
+        if info & OWN_BIT != 0 {
+            own_kept[run] += 1;
+            continue;
+        }
+        let first_word = info & (OWN_BIT - 1);
         let frames = h.frames.load(Relaxed);
         let (first, last) = ((frames >> 32) as u32, frames as u32);
         let rec = h.record.load(Relaxed);
         let words = h.words.load(Relaxed);
         let b = &mut by_run[run];
         b[0] += 1;
+        if key >= base && key < base + size {
+            b[6] += 1;
+        }
         if frame.wrapping_sub(last) <= 100 {
             b[1] += 1;
         } else {
@@ -931,9 +979,9 @@ fn scan(t: &Tables) {
         }
         let b = by_run[run];
         tracing::info!(
-            "draw census holders run={run} frame={frame} kept={} live_100={} index_buffer={} index_texture={} index_unknown={} record_in_view_heap={} \
+            "draw census holders run={run} frame={frame} kept={} live_100={} index_buffer={} index_texture={} index_unknown={} record_in_view_heap={} in_image={} own_kept={} \
              kinds={}/{}/{}/{} gone={} life_0={} life_1_9={} life_10_99={} life_100_999={} life_1000={} first_qword={} record_minus_holder={} strides={}",
-            b[0], b[1], b[2], b[3], b[4], b[5],
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], own_kept[run],
             kinds[run][0], kinds[run][1], kinds[run][2], kinds[run][3],
             lifetimes[run][5], lifetimes[run][0], lifetimes[run][1], lifetimes[run][2], lifetimes[run][3], lifetimes[run][4],
             top(&firsts[run]), deltas, top(&strides),

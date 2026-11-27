@@ -92,7 +92,8 @@ def main():
         print(f"  passes {pf('passes'):.1f}  draws {pf('draws'):.0f} (outside the loop {pf('draws_outside'):.0f}, outside a pass {pf('draws_no_pass'):.0f})"
               f"  indirect {pf('indirect'):.0f} (outside {pf('indirect_outside'):.0f})")
         print(f"  loops {pf('loops'):.0f}  entries {pf('entries'):.0f}  handled {pf('handled'):.0f}")
-        print(f"  tables {pf('tables_graphics'):.0f} graphics + {pf('tables_compute'):.0f} compute, slots {pf('slots'):.0f}")
+        print(f"  tables {pf('tables_graphics'):.0f} graphics + {pf('tables_compute'):.0f} compute, slots {pf('slots'):.0f};"
+              f" tables given from outside the fill {pf('given'):.0f} (and {pf('given_none'):.0f} given as none)")
         outcomes = ["default", "own", "new", "same_now", "same_before", "moved", "rewritten", "full"]
         for r in range(3):
             cells = [pf(f"r{r}_{o}") for o in outcomes]
@@ -102,6 +103,8 @@ def main():
         before = sum(pf(f"r{r}_same_before") for r in range(3))
         print(f"  slots from outside holders {outside:.0f}: record unchanged {same:.0f} ({100 * same / max(outside, 1):.1f} %),"
               f" of them first bound this frame {before:.0f}")
+        print(f"  of the outside holders' slots, holders in the image {pf('static_slots'):.0f};"
+              f" own holders' slots: record as at its last fill {pf('own_same'):.0f}, changed {pf('own_changed'):.0f}, first {pf('own_new'):.0f}")
         for k in ("index", "constant", "placed", "other"):
             print(f"    kind {k}: {pf('kind_' + k):.0f} slots, {pf('same_' + k):.0f} unchanged")
         print(f"  distinct holders {pf('distinct'):.0f} (new {pf('distinct_new'):.0f}); last seen 1 frame before {pf('gap_1'):.0f}, 2-10 {pf('gap_10'):.0f},"
