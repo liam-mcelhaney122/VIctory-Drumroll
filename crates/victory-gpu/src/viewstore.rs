@@ -80,13 +80,14 @@ pub(crate) struct Key {
     pub flags: i32,
     /// Unordered access only (0 for shader resource views).
     pub counter: u64,
-    /// A raw twin was made beside it.
-    pub twin: bool,
+    /// Its raw twin: none (0), made in the thread's staged place, where a
+    /// twin off 16 bytes is moved (1), or made elsewhere, where it is not (2).
+    pub twin: u8,
 }
 
 impl Key {
     /// The key of a buffer shader resource view; `None` for another dimension.
-    pub(crate) fn srv(owner: usize, resource: usize, width: u64, desc: &D3D12_SHADER_RESOURCE_VIEW_DESC, twin: bool) -> Option<Key> {
+    pub(crate) fn srv(owner: usize, resource: usize, width: u64, desc: &D3D12_SHADER_RESOURCE_VIEW_DESC, twin: u8) -> Option<Key> {
         if desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER {
             return None;
         }
@@ -110,7 +111,7 @@ impl Key {
 
     /// The key of a buffer unordered access view without a counter resource;
     /// `None` for another dimension.
-    pub(crate) fn uav(owner: usize, resource: usize, width: u64, desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC, twin: bool) -> Option<Key> {
+    pub(crate) fn uav(owner: usize, resource: usize, width: u64, desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC, twin: u8) -> Option<Key> {
         if desc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER {
             return None;
         }
@@ -272,7 +273,7 @@ impl<O> Store<O> {
         };
         // (The key names the owner by address, and the entry's `Weak` keeps
         // that address its own: the same owner, alive since the ask holds it.)
-        if !std::ptr::eq(entry.owner.as_ptr(), Arc::as_ptr(owner)) || key.twin != twin.is_some() {
+        if !std::ptr::eq(entry.owner.as_ptr(), Arc::as_ptr(owner)) || (key.twin != 0) != twin.is_some() {
             return Found::Missed;
         }
         let this_frame = entry.made == frame;
@@ -289,7 +290,7 @@ impl<O> Store<O> {
     /// for `key`; the oldest entry of the stripe gives its place. Returns
     /// whether a live entry (its owner not let go) was put out for it.
     pub(crate) fn keep(&self, key: &Key, owner: &Arc<O>, at: D3D12_CPU_DESCRIPTOR_HANDLE, twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>, frame: u64) -> Put {
-        if key.twin != twin.is_some() {
+        if (key.twin != 0) != twin.is_some() {
             return Put::No;
         }
         let (s, mut stripe) = self.stripe(key);
@@ -318,7 +319,7 @@ impl<O> Store<O> {
         let (s, mut stripe) = self.stripe(key);
         let &local = stripe.map.get(key)?;
         let entry = stripe.places[local as usize].as_mut()?;
-        if !std::ptr::eq(entry.owner.as_ptr(), Arc::as_ptr(owner)) || key.twin != twin.is_some() {
+        if !std::ptr::eq(entry.owner.as_ptr(), Arc::as_ptr(owner)) || (key.twin != 0) != twin.is_some() {
             return None;
         }
         let this_frame = entry.made == frame;
@@ -360,7 +361,7 @@ pub(crate) fn store() -> Option<&'static Store<crate::shadow::Shadow>> {
     static STORE: OnceLock<Option<Store<crate::shadow::Shadow>>> = OnceLock::new();
     STORE
         .get_or_init(|| {
-            let places = std::env::var("VICTORY_VIEW_STORE_PLACES").ok().and_then(|v| v.parse().ok()).unwrap_or(65_536u32).clamp(64, 1 << 20);
+            let places = std::env::var("VICTORY_VIEW_STORE_PLACES").ok().and_then(|v| v.parse().ok()).unwrap_or(131_072u32).clamp(64, 1 << 20);
             let store = Store::new(&crate::host::host()?.device, places);
             tracing::info!(places, made = store.is_some(), "store of buffer views (VICTORY_VIEW_STORE)");
             store
@@ -402,6 +403,58 @@ pub(crate) fn count(what: Count, n: u64) {
     COUNTED[what as usize].fetch_add(n, Relaxed);
 }
 
+/// Where a buffer view's slot making goes (`VICTORY_VIEW_STORE_PARTS=1`,
+/// both phases alike): `HostHeap::mirror`'s steps for a draw's buffer view
+/// whose slot is made from a new record, and inside the making, what comes
+/// before the driver (the copy found, the view's own bytes, the description).
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(crate) enum Part {
+    /// The slot's lock taken, the record's view looked up.
+    Look,
+    /// `note_buffer`: the queue, spans, the table of strides, the sets.
+    Note,
+    /// `make_twinned` whole (with `Find` and the driver or the store).
+    Make,
+    /// The slot's descriptor and twin copied in (`put`, `twin_made`).
+    Put,
+    /// The slot's hold (`keep`).
+    Keep,
+    /// The quick key, the lock let go, stale slots unmade.
+    After,
+    /// Inside any buffer view's making: everything before the driver's call
+    /// or the store.
+    Find,
+}
+
+const PARTS: usize = 7;
+const PART_NAMES: [&str; PARTS] = ["look", "note", "make", "put", "keep", "after", "(any making) before the driver"];
+static PART_SUMS: [[AtomicU64; 2]; PARTS] = [const { [const { AtomicU64::new(0) }; 2] }; PARTS];
+
+/// Whether the parts are timed.
+pub(crate) fn parts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_VIEW_STORE_PARTS"))
+}
+
+/// A clock read at the seams of one slot's making.
+pub(crate) struct Clock(Option<u64>);
+
+impl Clock {
+    pub(crate) fn start(on: bool) -> Clock {
+        Clock((on && parts()).then(cycles))
+    }
+    #[inline]
+    pub(crate) fn lap(&mut self, part: Part) {
+        if let Some(last) = self.0 {
+            let now = cycles();
+            PART_SUMS[part as usize][0].fetch_add(now.wrapping_sub(last), Relaxed);
+            PART_SUMS[part as usize][1].fetch_add(1, Relaxed);
+            self.0 = Some(now);
+        }
+    }
+}
+
 /// The processor's counter (as `crate::tablecosts` reads it).
 pub(crate) fn cycles() -> u64 {
     // SAFETY: every x86-64 processor has both.
@@ -425,6 +478,9 @@ fn per_ns() -> f64 {
 /// With the frame line.
 pub(crate) fn line(frames: f64) {
     if !wanted() {
+        if parts() {
+            parts_line(frames, per_ns());
+        }
         return;
     }
     let c: [u64; COUNTS] = COUNTED.each_ref().map(|c| c.swap(0, Relaxed));
@@ -433,6 +489,7 @@ pub(crate) fn line(frames: f64) {
     let made_ns = c[Count::MadeCycles as usize] as f64 / rate;
     let served = c[Count::ServedSameFrame as usize] + c[Count::ServedEarlier as usize];
     let served_ns = c[Count::ServedCycles as usize] as f64 / rate;
+    parts_line(frames, rate);
     tracing::info!(
         "store of buffer views per frame (VICTORY_VIEW_STORE now {}): {:.0} asked, {:.0} served ({:.0} made in the same frame, {:.0} \
          earlier), {:.0} missed; kept {:.0} in free places, {:.0} over live entries, {:.0} over dead ones; {} held; made by the driver \
@@ -459,6 +516,24 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
+fn parts_line(frames: f64, rate: f64) {
+    if !parts() {
+        return;
+    }
+    let mut out = String::new();
+    for (name, sums) in PART_NAMES.iter().zip(&PART_SUMS) {
+        let (c, n) = (sums[0].swap(0, Relaxed) as f64 / rate, sums[1].swap(0, Relaxed));
+        if n > 0 {
+            use std::fmt::Write;
+            let _ = write!(out, "{name} {:.2} ms ({:.0} times, {:.0} ns each); ", c / 1e6 / frames, n as f64 / frames, c / n as f64);
+        }
+    }
+    tracing::info!(
+        "buffer view slots made by draws, by part, per frame (VICTORY_VIEW_STORE_PARTS=1, store now {}): {out}",
+        if on() { "on" } else { "off" }
+    );
+}
+
 /// Entries the store holds (free places taken; a place once taken stays taken).
 static STORE_HELD: AtomicU64 = AtomicU64::new(0);
 
@@ -479,7 +554,7 @@ pub(crate) fn kept(put: Put) {
 mod tests {
     use super::*;
 
-    fn srv(first: u64, count: u32, stride: u32, format: i32, raw: bool) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    fn srv(first: u64, count: u32, stride: u32, format: i32, raw: u8) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
         D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format),
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -489,7 +564,7 @@ mod tests {
                     FirstElement: first,
                     NumElements: count,
                     StructureByteStride: stride,
-                    Flags: if raw { D3D12_BUFFER_SRV_FLAG_RAW } else { D3D12_BUFFER_SRV_FLAG_NONE },
+                    Flags: if raw != 0 { D3D12_BUFFER_SRV_FLAG_RAW } else { D3D12_BUFFER_SRV_FLAG_NONE },
                 },
             },
         }
@@ -498,24 +573,25 @@ mod tests {
     /// Every field the driver is given tells two keys apart; the same input is the same key.
     #[test]
     fn every_field_the_driver_is_given_is_in_the_key() {
-        let base = Key::srv(1, 2, 4096, &srv(4, 10, 0, 42, false), true).unwrap();
-        assert_eq!(Some(base), Key::srv(1, 2, 4096, &srv(4, 10, 0, 42, false), true));
-        assert_eq!(base.spread(), Key::srv(1, 2, 4096, &srv(4, 10, 0, 42, false), true).unwrap().spread());
+        let base = Key::srv(1, 2, 4096, &srv(4, 10, 0, 42, 0), 1).unwrap();
+        assert_eq!(Some(base), Key::srv(1, 2, 4096, &srv(4, 10, 0, 42, 0), 1));
+        assert_eq!(base.spread(), Key::srv(1, 2, 4096, &srv(4, 10, 0, 42, 0), 1).unwrap().spread());
         let others = [
-            Key::srv(3, 2, 4096, &srv(4, 10, 0, 42, false), true),
-            Key::srv(1, 3, 4096, &srv(4, 10, 0, 42, false), true),
-            Key::srv(1, 2, 8192, &srv(4, 10, 0, 42, false), true),
-            Key::srv(1, 2, 4096, &srv(5, 10, 0, 42, false), true),
-            Key::srv(1, 2, 4096, &srv(4, 11, 0, 42, false), true),
-            Key::srv(1, 2, 4096, &srv(4, 10, 16, 0, false), true),
-            Key::srv(1, 2, 4096, &srv(4, 10, 0, 41, false), true),
-            Key::srv(1, 2, 4096, &srv(4, 10, 0, 1, true), true),
-            Key::srv(1, 2, 4096, &srv(4, 10, 0, 42, false), false),
+            Key::srv(3, 2, 4096, &srv(4, 10, 0, 42, 0), 1),
+            Key::srv(1, 3, 4096, &srv(4, 10, 0, 42, 0), 1),
+            Key::srv(1, 2, 8192, &srv(4, 10, 0, 42, 0), 1),
+            Key::srv(1, 2, 4096, &srv(5, 10, 0, 42, 0), 1),
+            Key::srv(1, 2, 4096, &srv(4, 11, 0, 42, 0), 1),
+            Key::srv(1, 2, 4096, &srv(4, 10, 16, 0, 0), 1),
+            Key::srv(1, 2, 4096, &srv(4, 10, 0, 41, 0), 1),
+            Key::srv(1, 2, 4096, &srv(4, 10, 0, 1, 1), 1),
+            Key::srv(1, 2, 4096, &srv(4, 10, 0, 42, 0), 0),
             Key::srv(1, 2, 4096, &{
-                let mut d = srv(4, 10, 0, 42, false);
+                let mut d = srv(4, 10, 0, 42, 0);
                 d.Shader4ComponentMapping = 0;
                 d
-            }, true),
+            }, 1),
+            Key::srv(1, 2, 4096, &srv(4, 10, 0, 42, 0), 2),
         ];
         for other in others {
             assert_ne!(Some(base), other);
@@ -527,17 +603,17 @@ mod tests {
                 Buffer: D3D12_BUFFER_UAV { FirstElement: 4, NumElements: 10, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_NONE },
             },
         };
-        let u = Key::uav(1, 2, 4096, &uav, true).unwrap();
+        let u = Key::uav(1, 2, 4096, &uav, 1).unwrap();
         assert_ne!(u, Key { mapping: 0, unordered: false, ..u });
         assert_ne!(Some(u), Key::uav(1, 2, 4096, &{
             let mut d = uav;
             d.Anonymous.Buffer.CounterOffsetInBytes = 4096;
             d
-        }, true));
+        }, 1));
         // Not a buffer's view: no key.
-        let mut texture = srv(0, 0, 0, 28, false);
+        let mut texture = srv(0, 0, 0, 28, 0);
         texture.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        assert!(Key::srv(1, 2, 4096, &texture, false).is_none());
+        assert!(Key::srv(1, 2, 4096, &texture, 0).is_none());
     }
 
     /// On the host device: a view served from the store is byte for byte the
@@ -580,11 +656,11 @@ mod tests {
             // SAFETY: a live buffer and a place of our heap.
             unsafe { device.CreateShaderResourceView(&**owner, Some(desc), to) };
         };
-        let key_of = |owner: &Arc<ID3D12Resource>, desc: &D3D12_SHADER_RESOURCE_VIEW_DESC, twin: bool| {
+        let key_of = |owner: &Arc<ID3D12Resource>, desc: &D3D12_SHADER_RESOURCE_VIEW_DESC, twin: u8| {
             Key::srv(Arc::as_ptr(owner) as usize, owner.as_raw() as usize, 1 << 16, desc, twin).unwrap()
         };
-        let (view, twin) = (srv(16, 64, 0, 42, false), srv(16, 64, 0, 39, true));
-        let key = key_of(&a, &view, true);
+        let (view, twin) = (srv(16, 64, 0, 42, 0), srv(16, 64, 0, 39, 1));
+        let key = key_of(&a, &view, 1);
         // Made, kept, served into other places: the same bytes.
         make(&a, &view, at(0));
         make(&a, &twin, at(1));
@@ -597,7 +673,7 @@ mod tests {
         assert_eq!(store.serve(&key, &a, at(4), Some(at(5)), 8), Found::Served { this_frame: false });
         assert_eq!(bytes(at(4)), bytes(at(0)));
         // Another buffer's view of the same window is another key and other bytes.
-        let other = key_of(&b, &view, true);
+        let other = key_of(&b, &view, 1);
         assert_ne!(other, key);
         assert_eq!(store.serve(&other, &b, at(2), Some(at(3)), 8), Found::Missed);
         make(&b, &view, at(6));
@@ -613,7 +689,7 @@ mod tests {
         let mut same_stripe = Vec::new();
         let mut first = 17;
         while same_stripe.len() < 2 {
-            let k = key_of(&a, &srv(first, 64, 0, 42, false), true);
+            let k = key_of(&a, &srv(first, 64, 0, 42, 0), 1);
             if (k.spread() >> 58) as usize % STRIPES == s {
                 same_stripe.push(k);
             }
@@ -628,7 +704,7 @@ mod tests {
         let mut ck = None;
         let mut first = 0;
         while ck.is_none() {
-            let k = key_of(&c, &srv(first, 64, 0, 42, false), false);
+            let k = key_of(&c, &srv(first, 64, 0, 42, 0), 0);
             if (k.spread() >> 58) as usize % STRIPES == s {
                 ck = Some(k);
             }

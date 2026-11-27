@@ -3837,6 +3837,7 @@ impl HostHeap {
         {
             return Some(view);
         }
+        let mut clock = crate::viewstore::Clock::start(for_draw && !self.sampler);
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
@@ -3868,7 +3869,13 @@ impl HostHeap {
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
             // (When this slot's lock is let go: a lock at a time.)
+            // (Timed for buffer views only: `crate::viewstore::Part`.)
+            if view_elements(&view).is_none() {
+                clock = crate::viewstore::Clock::start(false);
+            }
+            clock.lap(crate::viewstore::Part::Look);
             let stale = self.note_buffer(index, Some(&view), for_draw);
+            clock.lap(crate::viewstore::Part::Note);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
@@ -3977,6 +3984,7 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
+            clock.lap(crate::viewstore::Part::Make);
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
@@ -3984,10 +3992,13 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
+            clock.lap(crate::viewstore::Part::Put);
             self.keep(index, kept.flatten());
+            clock.lap(crate::viewstore::Part::Keep);
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
+            clock.lap(crate::viewstore::Part::After);
         }
         Some(view)
     }
@@ -4570,6 +4581,29 @@ fn interface_address(resource: &ID3D12Resource) -> usize {
     resource.as_raw() as usize
 }
 
+/// The store key's word for where a view's raw twin is made
+/// ([`crate::viewstore::Key::twin`]): none, the thread's staged place (where
+/// [`move_raw`] moves a twin off 16 bytes), elsewhere (where it does not).
+fn twin_place(twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>) -> u8 {
+    match twin {
+        None => 0,
+        Some(t) if staged(false, 1).is_some_and(|s| s.ptr == t.ptr) => 1,
+        Some(_) => 2,
+    }
+}
+
+thread_local! {
+    /// The places of this thread's [`ListViews`] heap (first byte, end), a
+    /// heap the card does not see: views made there can be served from the
+    /// store too.
+    static LIST_PLACES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn in_list_views(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    let (start, end) = LIST_PLACES.with(std::cell::Cell::get);
+    at.ptr >= start && at.ptr < end
+}
+
 /// What [`stored`] leaves to the making: the view's key, timed, and the
 /// store to keep it in (none while the store is off).
 type ToStore = Option<(crate::viewstore::Key, Option<&'static crate::viewstore::Store<crate::shadow::Shadow>>)>;
@@ -4597,7 +4631,7 @@ fn stored(
         // (Off: the driver's making is timed all the same.)
         return Some(Some((key, None)));
     }
-    let beside = staged(false, 0).is_some_and(|s| s.ptr == at.ptr) && twin.is_none_or(|t| staged(false, 1).is_some_and(|s| s.ptr == t.ptr));
+    let beside = (staged(false, 0).is_some_and(|s| s.ptr == at.ptr) || in_list_views(at)) && twin.is_none_or(|t| twin_place(Some(t)) == 1 || in_list_views(t));
     let Some(store) = crate::viewstore::store().filter(|_| beside) else {
         count(Count::NotStaged, 1);
         return Some(Some((key, None)));
@@ -4669,6 +4703,7 @@ fn buffer_srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    let mut clock = crate::viewstore::Clock::start(true);
     let mut shadow = crate::shadow::find(address, len)?;
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
@@ -4732,8 +4767,9 @@ fn buffer_srv(
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
     let host = host()?;
+    clock.lap(crate::viewstore::Part::Find);
     // Served from the store (`VICTORY_VIEW_STORE`): the view and its twin are there.
-    let Some(stored) = stored(crate::viewstore::Key::srv(std::sync::Arc::as_ptr(&shadow) as usize, interface_address(&shadow.buffer), width, &desc, twin.is_some()), &shadow, at, twin) else {
+    let Some(stored) = stored(crate::viewstore::Key::srv(std::sync::Arc::as_ptr(&shadow) as usize, interface_address(&shadow.buffer), width, &desc, twin_place(twin)), &shadow, at, twin) else {
         return Some(Some(shadow.buffer.clone()));
     };
     let began = stored.map(|_| crate::viewstore::cycles());
@@ -4782,6 +4818,7 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    let mut clock = crate::viewstore::Clock::start(true);
     let mut shadow = crate::shadow::find(address, len)?;
     let unit = {
         // SAFETY: a buffer view's union member.
@@ -4861,8 +4898,9 @@ fn buffer_uav(
         return None;
     }
     let host = host()?;
+    clock.lap(crate::viewstore::Part::Find);
     // Served from the store (`VICTORY_VIEW_STORE`): the view and its twin are there.
-    let Some(stored) = stored(crate::viewstore::Key::uav(std::sync::Arc::as_ptr(&shadow) as usize, interface_address(&shadow.buffer), width, &desc, twin.is_some()), &shadow, at, twin) else {
+    let Some(stored) = stored(crate::viewstore::Key::uav(std::sync::Arc::as_ptr(&shadow) as usize, interface_address(&shadow.buffer), width, &desc, twin_place(twin)), &shadow, at, twin) else {
         return Some(Some(shadow.buffer.clone()));
     };
     let began = stored.map(|_| crate::viewstore::cycles());
@@ -8021,6 +8059,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            LIST_PLACES.with(|p| p.set((start, start + Self::SLOTS as usize * step)));
             Some(ListViews { recording: 0, since: (u64::MAX, 0), heap, step, start, made: Default::default() })
         }
     }
