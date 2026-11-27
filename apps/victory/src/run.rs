@@ -254,8 +254,9 @@ pub fn run(
     }
     // The buffer classes (VICTORY_PORT_CLASSES): the title's buffer creation
     // and destructor tell the layer of every buffer object.
+    // (The owned resources hear of buffers through them too.)
     #[cfg(windows)]
-    if execute && victory_hle::port_classes::wanted() {
+    if execute && (victory_hle::port_classes::wanted() || victory_hle::ownres::wanted()) {
         use victory_hle::port_classes::{Class, Row, Told, adopt, gone_hook, hooked, made_hook, making_hook};
         use victory_loader::buffer_hook::{GONE, Hooked, MADE, MAKING, apply};
         let size = image.info().size_of_image as usize;
@@ -289,7 +290,7 @@ pub fn run(
     // buffer lock and unlock tell the layer first. The buffer classes want
     // the lock too: a buffer the title locks is one it writes.
     #[cfg(windows)]
-    if execute && (victory_hle::port_locks::wanted() || victory_hle::port_classes::wanted()) {
+    if execute && (victory_hle::port_locks::wanted() || victory_hle::port_classes::wanted() || victory_hle::ownres::wanted()) {
         use victory_loader::port_locks::{Hooked, LOCK, UNLOCK, apply};
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, nothing of it has run yet, and the
@@ -302,6 +303,24 @@ pub fn run(
         };
         println!("lock census: the title's lock {}, its unlock {}", if lock { "patched" } else { "not patched" }, if unlock { "patched" } else { "not patched" });
         victory_hle::port_locks::hooked(lock, unlock);
+    }
+    // The owned resources (VICTORY_OWN_RESOURCES=census or 1): the title's
+    // texture creation and release, its loaded resources' chunks and their
+    // write-back, and its streamed pages tell the layer; all of them or none.
+    #[cfg(windows)]
+    if execute && victory_hle::ownres::wanted() {
+        use victory_loader::own_resources::{Hooks, TABLE, apply};
+        let size = image.info().size_of_image as usize;
+        let [texture_making, texture_made, texture_given, texture_gone, chunks, chunks_free, pages, video, done] = victory_hle::ownres::hook_addresses();
+        let hooks = Hooks { texture_making, texture_made, texture_given, texture_gone, chunks, chunks_free, pages, video, done };
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // hooks are the layer's.
+        let applied = unsafe { apply(image.base(), size, &hooks, &TABLE) };
+        match &applied {
+            Ok(a) => println!("own resources: the title's resource places patched ({} calls of its write-back)", a.done_calls),
+            Err(why) => println!("own resources: nothing patched: {why}"),
+        }
+        victory_hle::ownres::hooked(applied.is_ok(), victory_hle::ownres::TILED_HEAP);
     }
     // The allocator census (VICTORY_ALLOC_CENSUS=1, diagnostics): where the
     // title's pool of frame blocks is described. Nothing is patched.

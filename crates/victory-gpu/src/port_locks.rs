@@ -84,6 +84,11 @@ pub fn hooked(lock: bool, unlock: bool) {
 
 /// The title's lock returns, with its record filled; `ok`: it succeeded.
 pub extern "system" fn locked(record: *const Record, ok: u8) {
+    // An owned buffer or texture is taken back until its unlock (`crate::ownres`).
+    if ok != 0 && !record.is_null() && crate::ownres::wanted() {
+        // SAFETY: as below.
+        crate::ownres::locked(unsafe { record.read_unaligned() }.description);
+    }
     // A buffer the title locks is one it writes (`crate::port_classes`).
     if ok != 0 && !record.is_null() && crate::port_classes::any() {
         // SAFETY: the title's lock returns with its record, which lies on
@@ -100,6 +105,10 @@ pub extern "system" fn locked(record: *const Record, ok: u8) {
 /// The title's unlock begins, with its record; `caller` is where the unlock
 /// returns to.
 pub extern "system" fn unlocked(record: *const Record, caller: usize) {
+    if !record.is_null() && crate::ownres::wanted() {
+        // SAFETY: the title's unlock begins with its record, on its caller's stack.
+        crate::ownres::unlocked(unsafe { record.read_unaligned() }.description);
+    }
     #[cfg(feature = "diagnostics")]
     census::unlocked(record, caller);
     #[cfg(not(feature = "diagnostics"))]

@@ -755,6 +755,18 @@ pub(crate) fn retire<T: 'static>(object: T) {
     retired().push_back((started, Retired::Any(Box::new(object))));
 }
 
+/// [`retire`] for what is no host copy: dropped as late, and nothing of
+/// the copies' caches is told (`crate::ownres`'s burials).
+pub(crate) fn retire_after_submissions<T: 'static>(object: T) {
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        drop(object);
+        return;
+    }
+    retired().push_back((started, Retired::Any(Box::new(object))));
+}
+
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
     let queued = crate::queue::queued();

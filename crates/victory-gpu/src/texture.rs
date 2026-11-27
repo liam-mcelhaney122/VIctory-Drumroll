@@ -107,6 +107,9 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// The generation of its memory's owned units it was last detiled at
+    /// (`crate::ownres`).
+    owned: Option<u64>,
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -1484,6 +1487,30 @@ impl Staging {
         if alone && last.hash.is_some() {
             return 0;
         }
+        // Memory the title said final (`crate::ownres`,
+        // VICTORY_OWN_RESOURCES=1): detiled once a generation, and not
+        // watched or hashed in between.
+        if let Some(generation) = crate::ownres::texture_generation(start, size) {
+            if last.owned == Some(generation) {
+                #[cfg(feature = "diagnostics")]
+                if crate::ownres::texture_turn() {
+                    let differing = with_read(size, |read| {
+                        crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                        Some(digest(read)) != last.hash
+                    });
+                    crate::ownres::texture_checked(differing);
+                }
+                return 0;
+            }
+            with_read(size, |read| {
+                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                last.hash = Some(digest(read));
+                self.detile(read);
+            });
+            last.owned = Some(generation);
+            return size;
+        }
+        last.owned = None;
         if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
                 return 0;

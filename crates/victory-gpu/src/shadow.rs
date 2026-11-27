@@ -4339,6 +4339,49 @@ impl Shadow {
         Answer::Held
     }
 
+    /// [`Shadow::refresh`] by the units of `crate::ownres`: whether they
+    /// answered (held: the list keeps the copy and gets no step; to take: the
+    /// list refreshes their range whole and the copy holds it from then on).
+    /// With the proof on (diagnostics), one answer in sixteen is compared with
+    /// title memory first.
+    fn owned(self: &Arc<Self>, list: &HostList, address: usize, len: usize) -> bool {
+        use crate::ownres::Own;
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.clamp(start, end), address.saturating_add(len).clamp(start, end));
+        if from >= to {
+            return false;
+        }
+        let own = crate::ownres::answer(self.id, (start, end), from, to - from);
+        if own == Own::No {
+            return false;
+        }
+        if !list.refresh_new(self, address, len) {
+            return true;
+        }
+        match own {
+            Own::Held => {
+                #[cfg(feature = "diagnostics")]
+                if let Some((a, b)) = crate::ownres::check_now(from, to) {
+                    let differing = self.count_differing(a, b);
+                    crate::ownres::checked(a, b, differing);
+                    if differing != 0 {
+                        self.retake_all();
+                        list.push_refresh(self, address, len);
+                        return true;
+                    }
+                }
+                list.keep_copy(self);
+            }
+            Own::Take(taking) => {
+                list.push_refresh(self, taking.from, taking.to - taking.from);
+                let id = self.id;
+                list.defer_host(move || crate::ownres::took(id, &taking));
+            }
+            Own::No => {}
+        }
+        true
+    }
+
     /// Whether a byte of title memory `[from, to)` (inside the copy) is not
     /// what the copy holds of it. Memory that cannot be read now says
     /// nothing (no).
@@ -4563,6 +4606,7 @@ impl Shadow {
                         let d = a.iter().zip(b).filter(|(x, y)| x != y).count() as u64;
                         if d != 0 {
                             crate::port_classes::census_differed(at + k * 64, d);
+                            crate::ownres::differed(at + k * 64, d);
                         }
                     }
                 }
@@ -4633,6 +4677,11 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         crate::bufmap::read(address as usize, len as usize);
         crate::pool_cpu::read((self.start, self.len), address as usize, len as usize);
+        // Resources the title said final (`crate::ownres`,
+        // VICTORY_OWN_RESOURCES=1): taken once a generation, then held.
+        if crate::ownres::acting() && self.place.is_none() && self.owned(list, address as usize, len as usize) {
+            return;
+        }
         // Title buffers classed written once (`crate::port_classes`): what
         // this copy took of them needs no refresh, and the list gets no
         // step for it (the copy's buffer is kept for the list all the
