@@ -492,28 +492,42 @@ fn free_bytes(dir: &Path) -> Option<u64> {
 /// file changed or is missing, bytes stored, failed).
 pub fn condition(store_dir: &Path, game_dir: &Path, threads: usize) -> std::io::Result<(u64, u64, u64, u64)> {
     let store = Store::open(store_dir.to_path_buf(), true)?;
-    let keys: Vec<Key> = std::io::BufReader::new(std::fs::File::open(store_dir.join("wanted.txt"))?)
+    let mut keys: Vec<Key> = std::io::BufReader::new(std::fs::File::open(store_dir.join("wanted.txt"))?)
         .lines()
         .map_while(Result::ok)
         .filter_map(|l| Key::parse(&l))
         .filter(|k| !store.has(&k.hash()))
         .collect();
+    // In file order, handed out in runs: reads that follow one another on
+    // the drive. (A handle the threads share reads one at a time.)
+    keys.sort_by(|a, b| (&a.path, a.offset).cmp(&(&b.path, b.offset)));
+    const RUN: usize = 32;
     let tables = Tables::builtin().map_err(std::io::Error::other)?;
     let next = std::sync::atomic::AtomicUsize::new(0);
     let (stored, skipped, bytes, failed) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
-    let files: Mutex<HashMap<String, Option<Arc<std::fs::File>>>> = Mutex::new(HashMap::new());
     std::thread::scope(|scope| {
         for _ in 0..threads.max(1) {
             scope.spawn(|| {
                 let mut packed = Vec::new();
+                // This thread's own handles.
+                let mut files: HashMap<String, Option<Arc<std::fs::File>>> = HashMap::new();
+                let mut mine = 0..0;
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let i = match mine.next() {
+                        Some(i) => i,
+                        None => {
+                            let first = next.fetch_add(RUN, Ordering::Relaxed);
+                            mine = first..(first + RUN).min(keys.len());
+                            match mine.next() {
+                                Some(i) => i,
+                                None => break,
+                            }
+                        }
+                    };
                     let Some(key) = keys.get(i) else {
                         break;
                     };
                     let file = files
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .entry(key.path.clone())
                         .or_insert_with(|| {
                             let rest = key.path.split_once(":\\").map_or(key.path.as_str(), |(_, r)| r);
@@ -550,6 +564,11 @@ pub fn condition(store_dir: &Path, game_dir: &Path, threads: usize) -> std::io::
         }
     });
     store.drain();
+    tracing::info!(
+        writer_s = format_args!("{:.1}", store.counts.write_ns.load(Ordering::Relaxed) as f64 / 1e9),
+        written = store.counts.written.load(Ordering::Relaxed),
+        "dstorage store: conditioning written"
+    );
     Ok((stored.into_inner(), skipped.into_inner(), bytes.into_inner(), failed.into_inner()))
 }
 
@@ -642,4 +661,56 @@ mod tests {
         let keys: Vec<Key> = lines.lines().filter_map(Key::parse).collect();
         assert_eq!(keys, vec![key(1, 2), key(2, 2)]);
     }
+}
+
+/// What a hit costs: every stored piece read back and checked, by
+/// `VICTORY_STORE_BENCH_THREADS` threads (default 1), from the store in
+/// `VICTORY_STORE_BENCH` (read only).
+/// `cargo test --profile diag -p victory-hle --lib store_read_bench -- --ignored --nocapture`
+#[cfg(test)]
+#[test]
+#[ignore = "needs a store"]
+fn store_read_bench() {
+    let dir = PathBuf::from(std::env::var("VICTORY_STORE_BENCH").expect("VICTORY_STORE_BENCH"));
+    let threads: usize = std::env::var("VICTORY_STORE_BENCH_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let store = Store::open(dir, true).expect("the store");
+    let pieces: Vec<(Hash, Entry)> = store.index.lock().unwrap().iter().map(|(k, e)| (*k, *e)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (bytes, read_ns, sum_ns) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let started = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                let mut out = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((hash, entry)) = pieces.get(i) else {
+                        break;
+                    };
+                    let segment = store.segments.lock().unwrap().get(&entry.segment).cloned().unwrap();
+                    out.resize(entry.len as usize, 0);
+                    let t = std::time::Instant::now();
+                    let mut done = 0;
+                    while done < out.len() {
+                        done += segment.file.seek_read(&mut out[done..], entry.offset + done as u64).unwrap();
+                    }
+                    let r = t.elapsed().as_nanos() as u64;
+                    let t = std::time::Instant::now();
+                    assert_eq!(sum(&out), entry.sum, "{hash:?}");
+                    sum_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    read_ns.fetch_add(r, Ordering::Relaxed);
+                    bytes.fetch_add(out.len() as u64, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    let wall = started.elapsed().as_secs_f64();
+    let mb = bytes.load(Ordering::Relaxed) as f64 / 1e6;
+    println!(
+        "{} pieces, {mb:.0} MB, {threads} threads: {wall:.1} s wall ({:.0} MB/s); per thread: read {:.0} MB/s, check {:.0} MB/s",
+        pieces.len(),
+        mb / wall,
+        mb / (read_ns.load(Ordering::Relaxed) as f64 / 1e9) * threads as f64 / threads as f64,
+        mb / (sum_ns.load(Ordering::Relaxed) as f64 / 1e9)
+    );
 }
