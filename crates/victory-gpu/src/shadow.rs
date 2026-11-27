@@ -8335,4 +8335,61 @@ mod card_only_tests {
         assert!(!cardonly::may_share_as(false, true, 3), "refused or demoted");
         assert!(!cardonly::may_share_as(false, false, 0), "not the port's");
     }
+
+    /// A question whether title memory is there, asked of a closed page,
+    /// is answered "there" without reading it: the copy stays card-only (run
+    /// portbuf2-s-1: two such one-byte reads demoted the transient row).
+    #[test]
+    fn a_probe_of_a_closed_page_does_not_demote() {
+        let title = Title::new(2);
+        let (start, len) = (title.base, 2 * BLOCK);
+        let (copy, _side) = copy_of(start, len, Arc::new(card_bytes(len)));
+        cardonly::promote(&copy, None).expect("card-only");
+        assert!(cardonly::closed(start + 100) && !cardonly::closed(start + len));
+        assert!(crate::texture::committed(start as *const u8, len));
+        assert!(copy.only().now(), "still card-only");
+        assert_eq!(protection(start), PAGE_NOACCESS);
+        cardonly::demote_copy(&copy, "the test's end");
+    }
+
+    /// The transient row: card-only with its pages open. Its own paths leave
+    /// it alone; a landing of ours on its pages (the journal) is not the
+    /// title's; a change nothing of ours made, found by the rotating look,
+    /// ends the row, and what shaders wrote goes back with the other writer's
+    /// bytes kept. The runtime's write of its pages ends it too.
+    #[test]
+    fn the_transient_row_ends_on_a_write_that_is_not_ours() {
+        let title = Title::new(2);
+        let (start, len) = (title.base, 2 * BLOCK);
+        let mut card = vec![1u8; len];
+        card[300] = 0x77;
+        let (copy, side) = copy_of(start, len, Arc::new(card));
+        cardonly::row_add_for_test(&copy);
+        assert!(cardonly::row_has(&copy) && copy.only().now());
+        assert_eq!(protection(start), PAGE_READWRITE, "open");
+        assert_eq!(copy.update(start, len), 0, "its refresh leaves it alone");
+        cardonly::row_frame_for_test(&[]);
+        // A landing of ours on its second block: not known any more, no end.
+        // SAFETY: the test's open memory.
+        unsafe { std::ptr::write_volatile((start + BLOCK + 9) as *mut u8, 0x44) };
+        cardonly::ours(start + BLOCK, 64, "a landing of the layer's (merged)");
+        cardonly::row_frame_for_test(&[(start + BLOCK, 64, "a landing of the layer's (merged)")]);
+        assert!(cardonly::row_has(&copy), "ours: the row stays");
+        cardonly::row_frame_for_test(&[]);
+        assert!(cardonly::row_has(&copy));
+        // Something else writes its first block.
+        title_writes(start + 5000, 0x55);
+        cardonly::row_frame_for_test(&[]);
+        assert!(!cardonly::row_has(&copy) && !copy.only().now(), "ended");
+        let now = title.bytes(start, len);
+        assert_eq!((now[300], now[5000]), (0x77, 0x55), "the shader's byte back, the other writer's kept");
+        assert_eq!(side[300], 0x77);
+
+        let title = Title::new(2);
+        let (start, len) = (title.base, 2 * BLOCK);
+        let (copy, _side) = copy_of(start, len, Arc::new(card_bytes(len)));
+        cardonly::row_add_for_test(&copy);
+        crate::watch::writing(start + 10, 100);
+        assert!(!cardonly::row_has(&copy) && !copy.only().now(), "a kernel write ends it");
+    }
 }

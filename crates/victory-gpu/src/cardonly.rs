@@ -67,7 +67,7 @@
 //! runtime does not tell of, and the title's `VirtualQuery` of the pages
 //! (they read as `PAGE_NOACCESS`).
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use crate::shadow::Shadow;
@@ -200,6 +200,11 @@ const DEMOTED: u8 = 3;
 /// (it would otherwise read and land pages a closed neighbour shares), and it
 /// is closed at the next frame's end after shaders wrote it ([`frame`]).
 const PENDING: u8 = 4;
+/// Card-only with its pages open: a buffer of the transient placer, in the
+/// row ([`ROW`]); nothing of it is fetched, landed or sent up, and a rotating
+/// look at its pages ([`row_frame`]) ends the row if something we did not
+/// do writes them.
+const OPEN: u8 = 5;
 
 /// What a copy (`Shadow`) holds of this.
 #[derive(Default)]
@@ -235,7 +240,7 @@ impl Only {
     /// Whether the copy is card-only (or being demoted): its interior is not
     /// to be touched through the title's addresses.
     pub(crate) fn now(&self) -> bool {
-        matches!(self.state.load(Acquire), ON | DEMOTING | PENDING)
+        matches!(self.state.load(Acquire), ON | DEMOTING | PENDING | OPEN)
     }
 
     /// The buffer port names the copy shaders-only as it is made
@@ -271,6 +276,7 @@ pub(crate) fn state_of(copy: &Shadow) -> &'static str {
         DEMOTING => "being demoted",
         DEMOTED => "ordinary for good",
         PENDING => "pending",
+        OPEN => "card-only, open (the transient row)",
         _ if by_place(copy).is_some() => "ordinary, the buffer port's",
         _ => "ordinary",
     }
@@ -444,33 +450,70 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static EVER: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 static EVER_ANY: AtomicBool = AtomicBool::new(false);
 
-/// A bit per MiB of the address space (hashed into 4,096): a range that
-/// meets no set bit meets no card-only copy nor another view of one.
-static FILTER: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+/// Sorted, joined ranges of title memory: what [`CLOSED`] and [`ROW_RUNS`]
+/// publish.
+struct Runs(Vec<(usize, usize)>);
 
-fn chunks(at: usize, len: usize) -> impl Iterator<Item = usize> {
-    let first = at >> 20;
-    let last = at.saturating_add(len.max(1) - 1) >> 20;
-    // (More than 4,096 MiB: every bit is looked at anyway.)
-    (first..=last.min(first + 4096)).map(|c| (c ^ (c >> 12) ^ (c >> 24)) & 4095)
+/// Every closed block (card-only copies' regions and every other view of
+/// them), published for the paths that run thousands of times a frame (each
+/// copy of the layer's, each copy given to a list): one load and a binary
+/// search, no lock and no allocation. The ones replaced are kept for good in
+/// [`GRAVE`] (a reader may still hold one; they change only when a copy is
+/// closed or demoted).
+static CLOSED: AtomicPtr<Runs> = AtomicPtr::new(std::ptr::null_mut());
+static GRAVE: Mutex<Vec<Box<Runs>>> = Mutex::new(Vec::new());
+
+/// `ranges` sorted and joined, published at `to`.
+fn publish(to: &AtomicPtr<Runs>, mut ranges: Vec<(usize, usize)>) {
+    ranges.sort_unstable();
+    let mut joined: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        match joined.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => joined.push((a, b)),
+        }
+    }
+    let new = Box::into_raw(Box::new(Runs(joined)));
+    let old = to.swap(new, AcqRel);
+    if !old.is_null() {
+        // SAFETY: made by `Box::into_raw` above, and no longer published.
+        GRAVE.lock().unwrap_or_else(|e| e.into_inner()).push(unsafe { Box::from_raw(old) });
+    }
+}
+
+/// Whether `[at, at + len)` meets what `from` publishes.
+#[inline]
+fn meets_runs(from: &AtomicPtr<Runs>, at: usize, len: usize) -> bool {
+    let runs = from.load(Acquire);
+    if runs.is_null() {
+        return false;
+    }
+    // SAFETY: published by `publish` and never freed (`GRAVE`).
+    let runs = unsafe { &(*runs).0 };
+    let end = at.saturating_add(len.max(1));
+    let i = runs.partition_point(|r| r.1 <= at);
+    i < runs.len() && runs[i].0 < end
 }
 
 fn refilter(live: &[Live]) {
-    let mut bits = [0u64; 64];
-    for l in live {
-        for (a, b) in l.ranges() {
-            for c in chunks(a, b - a) {
-                bits[c / 64] |= 1 << (c % 64);
-            }
-        }
-    }
-    for (word, bits) in FILTER.iter().zip(bits) {
-        word.store(bits, Release);
-    }
+    publish(&CLOSED, live.iter().flat_map(|l| l.ranges().collect::<Vec<_>>()).collect());
 }
 
+/// Whether `[at, at + len)` meets a closed block.
+#[inline]
 fn filtered(at: usize, len: usize) -> bool {
-    chunks(at, len).any(|c| FILTER[c / 64].load(Acquire) & (1 << (c % 64)) != 0)
+    meets_runs(&CLOSED, at, len)
+}
+
+/// Whether the page at `at` is closed by a card-only copy: what a question
+/// about title memory that does not want its bytes is answered (it is
+/// committed, and the card holds its bytes), instead of reading it and
+/// demoting the copy (run portbuf2-s-1: two one-byte reads of
+/// `texture::readable`, asking whether a texture's pages are there, demoted
+/// the transient row, 72 copies).
+#[inline]
+pub(crate) fn closed(at: usize) -> bool {
+    ACTIVE.load(Relaxed) != 0 && filtered(at, 1)
 }
 
 /// Whether any copy is card-only now.
@@ -482,7 +525,7 @@ pub(crate) fn any() -> bool {
 /// `[at, at + len)` (its own `VirtualProtect`): a card-only copy there gives
 /// its bytes back first, and is opened.
 pub fn title_memory_protecting(at: usize, len: usize) {
-    touch(at, len, "the title changes the protection of its memory");
+    runtime(at, len, "the title changes the protection of its memory");
 }
 
 /// Whether any 64 KiB block of `[from, to)` (block numbers) is card-only:
@@ -492,10 +535,7 @@ pub(crate) fn holds_blocks(from: usize, to: usize) -> bool {
         return false;
     }
     let (at, end) = (from.saturating_mul(BLOCK), to.saturating_mul(BLOCK));
-    if !filtered(at, end - at) {
-        return false;
-    }
-    LIVE.read().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l.meets(at, end))
+    filtered(at, end - at)
 }
 
 /// Block numbers `[from, to)` without the card-only ones, in runs; `None` if
@@ -504,14 +544,12 @@ pub(crate) fn outside_blocks(from: usize, to: usize) -> Option<Vec<(usize, usize
     if !holds_blocks(from, to) {
         return None;
     }
-    let inner: Vec<(usize, usize)> = LIVE
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .flat_map(|l| l.ranges().map(|(a, b)| (a / BLOCK, b / BLOCK)).collect::<Vec<_>>())
-        .collect();
-    let mut inner = inner;
-    inner.sort_unstable();
+    let runs = CLOSED.load(Acquire);
+    if runs.is_null() {
+        return None;
+    }
+    // SAFETY: as in `meets_runs`.
+    let inner: Vec<(usize, usize)> = unsafe { &(*runs).0 }.iter().map(|&(a, b)| (a / BLOCK, b.div_ceil(BLOCK))).collect();
     Some(outside_of(&inner, from, to))
 }
 
@@ -546,10 +584,16 @@ pub(crate) fn touch2(a: usize, b: usize, len: usize) {
 /// `[at, at + len)`: a card-only copy there is demoted with the card's bytes
 /// everywhere but there.
 pub(crate) fn kernel_write(at: usize, len: usize) {
-    if ACTIVE.load(Relaxed) == 0 || len == 0 {
+    if len == 0 {
         return;
     }
-    touch_slow(at, len, Who::Asked("a write of the kernel's"), Some((at, at.saturating_add(len))));
+    if ACTIVE.load(Relaxed) != 0 {
+        touch_slow(at, len, Who::Asked("a write of the kernel's"), Some((at, at.saturating_add(len))));
+    }
+    // (What the kernel puts on the row's pages would never go up.)
+    if ROW_ON.load(Acquire) && meets_runs(&ROW_RUNS, at, len) {
+        end_row("a write of the kernel's on its pages");
+    }
 }
 
 fn touch_slow(at: usize, len: usize, who: Who, keep: Option<(usize, usize)>) {
@@ -595,7 +639,7 @@ fn touch_but(but: Option<&Shadow>, at: usize, len: usize, who: Who, keep: Option
 /// the card-only copy itself.
 #[inline]
 pub(crate) fn asked(copy: &Shadow, at: usize, len: usize) {
-    if ACTIVE.load(Relaxed) == 0 || len == 0 {
+    if ACTIVE.load(Relaxed) == 0 || len == 0 || !filtered(at, len) {
         return;
     }
     // (Not what the copy itself holds card-only or pending: its refresh
@@ -803,8 +847,8 @@ fn demote_now(d: Demotion) {
         land_ms = format_args!("{:.2}", landing.elapsed().as_secs_f64() * 1e3),
         waited_ms = format_args!("{:.2}", waited.as_secs_f64() * 1e3),
         "VICTORY_CARD_ONLY: tripwire: a card-only copy was touched; it and the card-only copies that share pages with it got their card's bytes \
-         back into title memory and are ordinary copies for the rest of the run (fetched=false: a card could not be read, the title sees what its \
-         memory held)"
+         back into title memory and are ordinary copies for the rest of the run (fetched: whether every card could be read; where one could not,\
+         the title sees what its memory held)"
     );
 }
 
@@ -1100,6 +1144,10 @@ pub(crate) fn demote_copy(copy: &Shadow, why: &'static str) {
     if copy.only().state.compare_exchange(PENDING, DEMOTED, AcqRel, Acquire).is_ok() || !copy.only().now() {
         return;
     }
+    if copy.only().state.load(Acquire) == OPEN {
+        row_remove(copy, why);
+        return;
+    }
     let met: Vec<(Arc<Job>, Arc<Shadow>, usize, usize)> = LIVE
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -1174,7 +1222,7 @@ const JOURNAL_MOST: usize = 1 << 16;
 /// do not see. One atomic load otherwise.
 #[inline]
 pub(crate) fn ours(at: usize, len: usize, path: &'static str) {
-    if !JOURNAL_ON.load(Relaxed) || len == 0 {
+    if len == 0 || !(JOURNAL_ON.load(Relaxed) || ROW_ON.load(Relaxed) && meets_runs(&ROW_RUNS, at, len)) {
         return;
     }
     let mut journal = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1264,12 +1312,15 @@ pub(crate) fn give_back(copy: &Arc<Shadow>, why: &str) {
             if holds_blocks(at / BLOCK, at / BLOCK + 1) || !crate::host::read_into(at as *const u8, &mut title) {
                 continue;
             }
+            // (A region of whole pages reaches past the copy's end: only the
+            // copy's bytes.)
             let side = copy.side(at - start, BLOCK);
-            let gpu = &card[at - lo..at - lo + BLOCK];
-            let merged: Vec<u8> = title.iter().zip(&side).zip(gpu).map(|((&t, &s), &g)| if g != s { g } else { t }).collect();
+            let n = side.len();
+            let gpu = &card[at - lo..at - lo + n];
+            let merged: Vec<u8> = title[..n].iter().zip(&side).zip(gpu).map(|((&t, &s), &g)| if g != s { g } else { t }).collect();
             // SAFETY: open title memory of the copy's; a page that went
             // meanwhile fails the write.
-            unsafe { crate::safecopy::put_changed(at as *mut u8, &title, &merged) };
+            unsafe { crate::safecopy::put_changed(at as *mut u8, &title[..n], &merged) };
             copy.put_side(at - start, gpu);
         }
     }
@@ -1333,8 +1384,17 @@ pub(crate) fn frame() {
                 continue;
             }
             looking = true;
+            let transient = place == crate::port_buffers::Place::At(TRANSIENT_PLACER);
             match look(&copy, &journal, lost) {
                 Look::Unknown(why) => back.push((copy, format!("its title memory changed with nothing of ours writing it: {why}"))),
+                // A transient: the bytes a landing of ours put on its pages
+                // are dead for it (the next pass that has the page writes
+                // them anew), and its pages stay open: no reason to wait.
+                Look::Ours(_) | Look::Same if transient => {
+                    if only.looks.fetch_add(1, Relaxed) + 1 >= look_frames() {
+                        row_add(&copy, &journal);
+                    }
+                }
                 Look::Ours(why) => {
                     let n = only.ours.fetch_add(1, Relaxed) + 1;
                     if n == 1 {
@@ -1359,6 +1419,7 @@ pub(crate) fn frame() {
         }
     }
     JOURNAL_ON.store(looking, Relaxed);
+    row_frame(&journal, lost);
     for (copy, why) in back {
         give_back(&copy, &why);
     }
@@ -1461,10 +1522,14 @@ pub(crate) fn log(frames: f64) {
     let (promoted, demoted) = (PROMOTED_NOW.swap(0, Relaxed), DEMOTED_NOW.swap(0, Relaxed));
     let live = |i: usize| (LIVE_COUNT[i].load(Relaxed), LIVE_BYTES[i].load(Relaxed) as f64 / 1e6);
     let (observed, placed) = (live(0), live(1));
+    let (row_looked, row_ended) = {
+        let row = ROW.lock().unwrap_or_else(|e| e.into_inner());
+        (row.looked, row.ended)
+    };
     tracing::info!(
         "VICTORY_CARD_ONLY per frame: {} copies card-only ({:.1} MB of title memory closed): {} by observation ({:.1} MB), {} by place of creation \
          ({:.1} MB); {:.2} promoted and {:.2} demoted per frame ({promoted} and {demoted} since the last line); {:.2} MB of declared shader writes \
-         left on the card, {:.2} MB of the CPU's side not sent up over them; tripwire hits: {}; per place since the start: {}",
+         left on the card, {:.2} MB of the CPU's side not sent up over them; the transient row: {} copies ({:.1} MB) card-only with open pages, {} blocks          looked at in turn since the start, ended {} times; tripwire hits: {}; per place since the start: {}",
         ACTIVE.load(Relaxed),
         observed.1 + placed.1,
         observed.0,
@@ -1475,9 +1540,224 @@ pub(crate) fn log(frames: f64) {
         per(demoted),
         mb(0),
         mb(1),
+        ROW_COUNT[0].load(Relaxed),
+        ROW_COUNT[1].load(Relaxed) as f64 / 1e6,
+        row_looked,
+        row_ended,
         if hits.is_empty() { "none".to_owned() } else { hits.join("; ") },
         if places.is_empty() { "none".to_owned() } else { places.join("; ") }
     );
+}
+
+// ---------------------------------------------------------------------------
+// The transient row: card-only with open pages.
+//
+// The frame's transient resources share pool pages with one another, so a
+// tripwire over them demotes dozens of copies at one touch (run
+// portbuf2-s-1: one probe of a page demoted 44, another 28). Their bytes are
+// dead between passes (`re_notes/creators.md` section 5) and nothing of the
+// title's reads them (`re_notes/readers.md`: no read at any view in 400
+// guarded frames; the title never maps them). So for the buffers of the
+// transient placer only: after their look frames they are card-only with
+// their pages left open (nothing of them is fetched, landed or sent up; a
+// landing of another copy on their pages is not taken for the title's), and
+// what could make that wrong is looked for instead: a rotating look at a few
+// of their pages each frame ([`row_frame`]; a change with no write of ours
+// on the page ends the row, every copy of it, which gives what shaders wrote
+// back to title memory), and the runtime's calls that write, free, unmap or
+// protect their pages ([`runtime`]: they end the row too). What it does not
+// see: a title read of them (none was ever seen).
+
+/// The copies of the row, the 64 KiB blocks of their regions with what each
+/// held when last looked at (0: not known), and every address that shows
+/// each block's page, with the blocks it shows.
+#[derive(Default)]
+struct Row {
+    copies: Vec<Arc<Shadow>>,
+    blocks: Vec<(usize, u128)>,
+    views: std::collections::BTreeMap<usize, Vec<usize>>,
+    next: usize,
+    /// Since the start: blocks looked at, rows ended.
+    looked: u64,
+    ended: u64,
+}
+
+static ROW: Mutex<Row> = Mutex::new(Row {
+    copies: Vec::new(),
+    blocks: Vec::new(),
+    views: std::collections::BTreeMap::new(),
+    next: 0,
+    looked: 0,
+    ended: 0,
+});
+
+/// Whether the row holds a copy (one load on the landing paths), and every
+/// address of its pages, published ([`publish`]).
+static ROW_ON: AtomicBool = AtomicBool::new(false);
+static ROW_RUNS: AtomicPtr<Runs> = AtomicPtr::new(std::ptr::null_mut());
+/// The row's copies and bytes now.
+static ROW_COUNT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Blocks of the row looked at each frame (`VICTORY_PORT_BUFFERS_ROTATE`, 32:
+/// 2 MiB a frame, the 361 MB of the transients every six seconds or so at
+/// 30 frames a second).
+fn rotate() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_PORT_BUFFERS_ROTATE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(32usize).max(1))
+}
+
+fn row_publish(row: &Row) {
+    publish(&ROW_RUNS, row.views.keys().map(|&v| (v, v + BLOCK)).collect());
+    ROW_ON.store(!row.copies.is_empty(), Release);
+    ROW_COUNT[0].store(row.copies.len() as u64, Relaxed);
+}
+
+/// `copy` (pending, its look frames over) joins the row.
+fn row_add(copy: &Arc<Shadow>, journal: &[(usize, usize, &'static str)]) {
+    let Some((lo, hi)) = region(copy) else {
+        return;
+    };
+    if copy.only().state.compare_exchange(PENDING, OPEN, AcqRel, Acquire).is_err() {
+        return;
+    }
+    let aliases = crate::inplace::aliases_of(lo, hi).unwrap_or_default();
+    let mut row = ROW.lock().unwrap_or_else(|e| e.into_inner());
+    for at in (lo..hi).step_by(BLOCK) {
+        let i = row.blocks.len();
+        row.blocks.push((at, 0));
+        for view in std::iter::once(at).chain(aliases.iter().filter(|a| a.0 == at).map(|a| a.1)) {
+            row.views.entry(view).or_default().push(i);
+        }
+    }
+    row.copies.push(copy.clone());
+    ROW_COUNT[1].fetch_add((hi - lo) as u64, Relaxed);
+    row_publish(&row);
+    drop(row);
+    let _ = journal;
+    let (s, l) = copy.span();
+    tracing::info!(
+        copy = format_args!("{s:#x}+{l:#x}"),
+        by = %format!("its place of creation, title+{TRANSIENT_PLACER:#x}"),
+        "VICTORY_CARD_ONLY: a copy is card-only in the transient row (its pages open, looked at in turn)"
+    );
+}
+
+/// The frame's end, for the row: the blocks the layer wrote since (`journal`,
+/// at any view of their pages) are not known any more; the next blocks in
+/// turn are looked at, and one that changed though it was known ends the row.
+fn row_frame(journal: &[(usize, usize, &'static str)], lost: bool) {
+    if !ROW_ON.load(Acquire) {
+        return;
+    }
+    let mut row = ROW.lock().unwrap_or_else(|e| e.into_inner());
+    if lost {
+        row.blocks.iter_mut().for_each(|b| b.1 = 0);
+    }
+    for &(x, n, _) in journal {
+        let first = x / BLOCK * BLOCK;
+        let mut v = first;
+        while v < x + n {
+            if let Some(blocks) = row.views.get(&v).cloned() {
+                for i in blocks {
+                    row.blocks[i].1 = 0;
+                }
+            }
+            v += BLOCK;
+        }
+    }
+    let mut block = vec![0u8; BLOCK];
+    let mut ended = None;
+    for _ in 0..rotate().min(row.blocks.len()) {
+        let i = row.next % row.blocks.len();
+        row.next = i + 1;
+        let (at, was) = row.blocks[i];
+        if !crate::host::read_into(at as *const u8, &mut block) {
+            continue;
+        }
+        row.looked += 1;
+        let now = crate::texture::digest(&block).0 | 1;
+        if was != 0 && was != now {
+            ended = Some(format!("its page {at:#x} changed with no write of ours there"));
+            break;
+        }
+        row.blocks[i].1 = now;
+    }
+    drop(row);
+    if let Some(why) = ended {
+        end_row(&why);
+    }
+}
+
+/// The row ends: every copy of it gives what shaders wrote back to title
+/// memory (`give_back`, the copies whose shader writes were declared last
+/// last: on a shared page theirs is what stays) and is ordinary for good.
+fn end_row(why: &str) {
+    let copies = {
+        let mut row = ROW.lock().unwrap_or_else(|e| e.into_inner());
+        if row.copies.is_empty() {
+            return;
+        }
+        row.ended += 1;
+        let copies = std::mem::take(&mut row.copies);
+        row.blocks.clear();
+        row.views.clear();
+        ROW_COUNT[1].store(0, Relaxed);
+        row_publish(&row);
+        copies
+    };
+    tracing::warn!(copies = copies.len(), why, "VICTORY_CARD_ONLY: the transient row ends: its copies give what shaders wrote back to title memory and are ordinary for good");
+    let mut copies = copies;
+    copies.sort_by_key(|c| c.only().last.load(Relaxed));
+    for copy in copies {
+        give_back(&copy, "the transient row ended");
+    }
+}
+
+/// `copy`, of the row, is let go (its title buffer released): out of the row,
+/// with what shaders wrote given back.
+fn row_remove(copy: &Shadow, why: &'static str) {
+    let found = {
+        let mut row = ROW.lock().unwrap_or_else(|e| e.into_inner());
+        let found = row.copies.iter().position(|c| std::ptr::eq(Arc::as_ptr(c), copy)).map(|i| row.copies.swap_remove(i));
+        if let Some(c) = &found
+            && let Some((lo, hi)) = region(c)
+        {
+            row.blocks.iter_mut().filter(|b| lo <= b.0 && b.0 < hi).for_each(|b| b.1 = 0);
+            ROW_COUNT[1].fetch_sub((hi - lo) as u64, Relaxed);
+        }
+        row_publish(&row);
+        found
+    };
+    if let Some(copy) = found {
+        give_back(&copy, why);
+    }
+}
+
+/// The runtime writes, frees, unmaps or protects title memory
+/// `[at, at + len)` on the title's behalf: a card-only copy there gives its
+/// bytes back first ([`touch`]), and if the row's pages lie there the row
+/// ends (what the kernel puts there would never go up).
+pub(crate) fn runtime(at: usize, len: usize, why: &'static str) {
+    touch(at, len, why);
+    if ROW_ON.load(Acquire) && meets_runs(&ROW_RUNS, at, len) {
+        end_row(why);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn row_has(copy: &Shadow) -> bool {
+    ROW.lock().unwrap_or_else(|e| e.into_inner()).copies.iter().any(|c| std::ptr::eq(Arc::as_ptr(c), copy))
+}
+
+#[cfg(test)]
+pub(crate) fn row_add_for_test(copy: &Arc<Shadow>) {
+    copy.only().pend();
+    row_add(copy, &[]);
+}
+
+#[cfg(test)]
+pub(crate) fn row_frame_for_test(journal: &[(usize, usize, &'static str)]) {
+    row_frame(journal, false);
 }
 
 #[cfg(test)]
@@ -1527,16 +1807,27 @@ pub(crate) mod tests {
         assert_eq!(cut_sends_of(&[(0x1100, 0x1300)], 0x1000, vec![(0, 0x80), (0xf0, 0x400)]), [(0, 0x80), (0xf0, 0x100), (0x300, 0x400)]);
     }
 
+    /// The published runs answer whether a range meets them with one
+    /// binary search; what they cost per ask is measured (printed).
     #[test]
-    fn the_filter_finds_what_meets_a_range() {
-        // A MiB a bit: a range across a MiB line takes two, one inside one;
-        // a range of more than 4,096 MiB looks at every bit.
-        assert_eq!(chunks(0x40_0000 - 1, 2).count(), 2);
-        assert_eq!(chunks(0x1_0000_0000, 1).count(), 1);
-        assert_eq!(chunks(0, 1 << 40).count(), 4097);
-        // Neighbouring MiBs, and the same MiB of 4 GiB further, are told apart.
-        let bit = |at: usize| chunks(at, 1).next().unwrap();
-        assert_ne!(bit(0x9_6071_0000), bit(0x9_6081_0000));
-        assert_ne!(bit(0x9_6071_0000), bit(0xa_6071_0000));
+    fn published_runs_are_asked_in_a_few_nanoseconds() {
+        let runs: AtomicPtr<Runs> = AtomicPtr::new(std::ptr::null_mut());
+        assert!(!meets_runs(&runs, 0x1000, 1));
+        // 6,000 blocks of other views, as the transient pool has.
+        let ranges: Vec<(usize, usize)> = (0..6000usize).map(|i| (0xac0_0000_0000 + i * 2 * BLOCK, 0xac0_0000_0000 + i * 2 * BLOCK + BLOCK)).collect();
+        publish(&runs, ranges);
+        assert!(meets_runs(&runs, 0xac0_0000_0000 + 10, 1));
+        assert!(!meets_runs(&runs, 0xac0_0000_0000 + BLOCK, BLOCK), "the gap between two");
+        assert!(meets_runs(&runs, 0xac0_0000_0000 + BLOCK + 5, BLOCK), "reaches the next");
+        assert!(!meets_runs(&runs, 0x9_0000_0000, 1 << 20));
+        let began = std::time::Instant::now();
+        let mut met = 0usize;
+        for i in 0..1_000_000usize {
+            met += usize::from(meets_runs(&runs, 0xa00_0000_0000 + i * 4096, 256));
+        }
+        let ns = began.elapsed().as_nanos() as f64 / 1e6;
+        println!("published runs of 6,000: {ns:.1} ns an ask");
+        assert_eq!(met, 0);
+        assert!(ns < 1000.0, "{ns} ns an ask");
     }
 }

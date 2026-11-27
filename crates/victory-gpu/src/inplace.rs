@@ -139,7 +139,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     }
     // Shaders would read the title's bytes themselves: a card-only copy there
     // gives its bytes back first (`crate::cardonly`).
-    crate::cardonly::touch(start as usize, len as usize, "title memory opened in place");
+    crate::cardonly::runtime(start as usize, len as usize, "title memory opened in place");
     // View memory: known from the runtime without asking Windows.
     if cover(start as usize, len as usize) != Cover::None {
         STATS[4].fetch_add(1, Ordering::Relaxed);

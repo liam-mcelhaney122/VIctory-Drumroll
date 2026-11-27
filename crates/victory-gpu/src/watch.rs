@@ -3774,7 +3774,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 pub fn title_memory_splitting(at: usize, len: usize) {
     // A card-only copy there gives its bytes back first (`crate::cardonly`):
     // what is mapped again is open.
-    crate::cardonly::touch(at, len, "the runtime unmaps title memory");
+    crate::cardonly::runtime(at, len, "the runtime unmaps title memory");
     let others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
     if others.is_empty() {
         return;
@@ -4024,7 +4024,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 pub fn title_memory_unmapping(at: usize, len: usize) {
     // A card-only copy there gives its bytes back first (`crate::cardonly`):
     // its pages may be mapped again elsewhere.
-    crate::cardonly::touch(at, len, "the runtime unmaps title memory");
+    crate::cardonly::runtime(at, len, "the runtime unmaps title memory");
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
@@ -4054,7 +4054,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     // (`crate::cardonly`); a free of the whole allocation names no length.
     if crate::cardonly::any() {
         let n = if len == 0 { allocation_end(at, at).saturating_sub(at).max(1) } else { len };
-        crate::cardonly::touch(at, n, "the title frees its memory");
+        crate::cardonly::runtime(at, n, "the title frees its memory");
     }
     crate::seal::forget(at, len);
     let first = at / BLOCK;
