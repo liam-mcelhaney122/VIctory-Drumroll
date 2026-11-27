@@ -3977,6 +3977,17 @@ impl HostHeap {
         Some(view)
     }
 
+    /// Whether [`HostHeap::mirror`] of title slot `index` with the record
+    /// `key` would find the slot made from it and change nothing (its quick
+    /// way, without the slot's lock): `key` is not 0, and nothing made the
+    /// slot otherwise, null or held back since it was made from it.
+    pub(crate) fn quick_shows(&self, index: u32, key: u64) -> bool {
+        key != 0
+            && index < self.count
+            && quick_mirror()
+            && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+    }
+
     /// Whether title slot `index` is made from the record `key` (its two
     /// words, as [`HostHeap::mirror`] keeps them; not 0).
     pub(crate) fn shows_record(&self, index: u32, key: u64) -> bool {

@@ -1463,6 +1463,7 @@ mod tests {
         assert_eq!(fills(&list).len(), 3);
         // The list wrote title memory: what a later draw reads is copied anew.
         list.deferred().title_written();
+        list.wrote_title();
         let again = list.root_constants(src, 480, 480).unwrap();
         assert!(again != a && fills(&list).len() == 4);
     }
@@ -1657,6 +1658,9 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Another number each time the list writes title memory or is reset
+    /// ([`HostList::writes`]); no two lists have the same.
+    writes: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// Its `Close` was refused for lack of memory: it is not sent, and is
@@ -4833,6 +4837,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                writes: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
                 broken: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "diagnostics")]
@@ -7355,6 +7360,7 @@ impl HostList {
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
+        self.wrote_title();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7420,6 +7426,21 @@ impl HostList {
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// The list forgot which ranges of host copies it refreshed and which its
+    /// shaders write (`Deferred::title_written`: it wrote title memory, or
+    /// was reset).
+    fn wrote_title(&self) {
+        self.writes.store(next_epoch(), Ordering::Relaxed);
+    }
+
+    /// Another number each time the list forgets which ranges of host copies
+    /// it refreshed and which its shaders write ([`HostList::wrote_title`]):
+    /// what a buffer view a draw reads asks of the list again
+    /// (`crate::listcost`).
+    pub(crate) fn writes(&self) -> u64 {
+        self.writes.load(Ordering::Relaxed)
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
@@ -7902,6 +7923,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.title_written();
+        self.wrote_title();
         self.changed_something();
     }
 
@@ -8448,6 +8470,7 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.title_written();
+        self.wrote_title();
         drop(deferred);
         self.changed_something();
     }

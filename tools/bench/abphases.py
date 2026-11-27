@@ -65,6 +65,12 @@ LINES = [
         ("root_rest", r", ([\d.]+) through a table of views"),
         ("elsewhere", r"; (\d+) tables found by their views"),
     ]),
+    ("reads", "views of tables gone through by draws per frame", [
+        ("buffer_views", r"\): (\d+) buffer views"),
+        ("buffer_skipped", r"buffer views, (\d+) of them skipped"),
+        ("texture_views", r"; (\d+) texture views"),
+        ("texture_skipped", r"texture views, (\d+) of them skipped"),
+    ]),
     ("cardsteps", "steps done on the card instead of waiting for flights", [
         ("card_fills", r"\): ([\d.]+) fills"),
         ("refused", r"; ([\d.]+) submissions refused and waited"),
@@ -145,7 +151,7 @@ def main() -> int:
             row["made_per_1000_calls"] = row["made"] * 1000.0 / row["calls"]
             row["fills_per_1000_calls"] = row.get("fills", 0.0) * 1000.0 / row["calls"]
         rows.append(row)
-    keys = ["median_ms", "draws", "calls", "translate_ms", "us_per_call", "asked", "again", "made", "made_cbv", "slots", "own_read", "own_left",
+    keys = ["median_ms", "draws", "calls", "translate_ms", "us_per_call", "buffer_views", "buffer_skipped", "texture_views", "texture_skipped", "asked", "again", "made", "made_cbv", "slots", "own_read", "own_left",
             "fills", "fill_kb", "copies_fills_ms", "steps_ms", "root_bound", "root_again", "root_copies", "root_kb", "root_early", "root_missing", "root_short",
             "root_rest", "elsewhere", "card_fills", "refused", "views_same_frame", "views_1", "views_2", "views_3", "views_4", "views_never", "made_per_1000_calls", "fills_per_1000_calls"]
     keys = [k for k in keys if any(k in r for r in rows)]
