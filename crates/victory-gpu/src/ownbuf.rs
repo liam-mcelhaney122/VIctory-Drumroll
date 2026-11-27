@@ -352,6 +352,8 @@ static OWNED: OnceLock<Owned> = OnceLock::new();
 /// `B`'s span (both 0 until made), and its copy's number: the quick look of
 /// [`lookup`] and [`is_owned`].
 static SPAN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Where the pool ends in it (the fourth placeholder's start).
+static POOL_END: AtomicU64 = AtomicU64::new(0);
 static OWNED_ID: AtomicU64 = AtomicU64::new(0);
 /// Not to be tried again: the host refused.
 static REFUSED: AtomicBool = AtomicBool::new(false);
@@ -415,6 +417,7 @@ fn owned() -> Option<&'static Owned> {
         ms = began.elapsed().as_millis() as u64,
         "own buffer: the title's graphics buffer is a buffer of ours on the card from now on (its first bytes go up with the next submission)"
     );
+    POOL_END.store(extent.p4, Relaxed);
     SPAN[0].store(extent.start, Relaxed);
     SPAN[1].store(extent.end, Relaxed);
     Some(o)
@@ -564,6 +567,48 @@ pub(crate) fn from_owned(copy: &Arc<Shadow>, list: &crate::host::HostList, addre
     true
 }
 
+/// Since the last line: fills of ours out of the buffer past its pool done on
+/// the card from `B`, their bytes; such fills left to the CPU (no destination
+/// the card can write: they read the title's memory, which lacks what
+/// shaders wrote); fills out of the pool (the CPU's, as before).
+static FILLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether a fill of `len` bytes at `src` with a destination the card can
+/// write (`shared`) is to be done on the card ([`card_fill`]): it reads the
+/// buffer past its pool, which shaders write and the title's memory does not
+/// show.
+pub(crate) fn card_fill_wanted(src: usize, len: usize, shared: bool) -> bool {
+    shared && touches(src as u64, len as u64) && src as u64 >= POOL_END.load(Relaxed)
+}
+
+/// A fill of upload memory of ours from `[src, src + len)` at a submission
+/// (root constants, a table's constant buffer): if it reads the buffer past
+/// its pool (memory shaders write, which lives in `B` alone) and the
+/// destination `to` (buffer, offset) is one the card can write, the bytes
+/// are copied from `B` on the card in the batch ahead of the submission's
+/// lists, after its uploads. True if so (the CPU's copy is left out).
+pub(crate) fn card_fill(src: usize, len: usize, to: Option<(&ID3D12Resource, u64)>) -> bool {
+    if !touches(src as u64, len as u64) {
+        return false;
+    }
+    if (src as u64) < POOL_END.load(Relaxed) {
+        FILLS[3].fetch_add(1, Relaxed);
+        return false;
+    }
+    let (Some((buffer, at)), Some(o)) = (to, OWNED.get()) else {
+        FILLS[2].fetch_add(1, Relaxed);
+        return false;
+    };
+    let from = src as u64 - o.extent.start;
+    let n = (len as u64).min(o.extent.end - src as u64);
+    let mut guard = state();
+    let Some(st) = guard.as_mut() else { return false };
+    st.fills.push((buffer.clone(), at, from, n));
+    FILLS[0].fetch_add(1, Relaxed);
+    FILLS[1].fetch_add(n, Relaxed);
+    true
+}
+
 /// Whether the copy numbered `id` is `B`'s: its refresh is left out.
 #[inline]
 pub(crate) fn is_owned(id: u64) -> bool {
@@ -694,6 +739,8 @@ struct Flying {
     fence: u64,
     chunks: Vec<Chunk>,
     list: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
+    #[allow(dead_code)]
+    kept: Vec<ID3D12Resource>,
 }
 
 struct State {
@@ -707,6 +754,9 @@ struct State {
     scratch: Vec<u8>,
     /// Chunks made since the start.
     made: u64,
+    /// Fills to do on the card from `B` ahead of the next submission's lists:
+    /// the destination buffer, the offset in it, the offset in `B`, bytes.
+    fills: Vec<(ID3D12Resource, u64, u64, u64)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the chunks' memory is ours and
@@ -723,6 +773,7 @@ impl State {
             lists: Vec::new(),
             scratch: vec![0; STEP],
             made: 0,
+            fills: Vec::new(),
         }
     }
 
@@ -940,6 +991,8 @@ pub(crate) struct Batch {
     pub(crate) list: ID3D12GraphicsCommandList,
     allocator: ID3D12CommandAllocator,
     chunks: Vec<Chunk>,
+    /// The fills' destinations, alive until the card has run the batch.
+    kept: Vec<ID3D12Resource>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the chunks are ours.
@@ -982,10 +1035,11 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
             }
         }
     }
-    if st.pending.pieces.is_empty() {
+    if st.pending.pieces.is_empty() && st.fills.is_empty() {
         return None;
     }
     let pending = std::mem::take(&mut st.pending);
+    let fills = std::mem::take(&mut st.fills);
     let pieces = last_told(&pending.pieces);
     let (allocator, list) = match st.lists.pop() {
         Some(l) => l,
@@ -1016,6 +1070,15 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
             for p in &pieces {
                 list.CopyBufferRegion(&o.buffer, p.to, &pending.chunks[p.chunk].buffer, p.at as u64, p.len as u64);
             }
+            if !fills.is_empty() {
+                // `B` is read from here on: what was copied in is done first.
+                if !pieces.is_empty() {
+                    list.ResourceBarrier(&[crate::host::transition(&o.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                }
+                for (buffer, at, from, n) in &fills {
+                    list.CopyBufferRegion(buffer, *at, &o.buffer, *from, *n);
+                }
+            }
             list.Close()
         })()
     };
@@ -1027,7 +1090,7 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
     BATCHES[2].fetch_add(pieces.iter().map(|p| p.len as u64).sum(), Relaxed);
     BATCHES[3].fetch_add(pending.bytes.saturating_sub(pieces.iter().map(|p| p.len as u64).sum()), Relaxed);
     BATCHES[4].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
-    Some(Batch { list, allocator, chunks: pending.chunks })
+    Some(Batch { list, allocator, chunks: pending.chunks, kept: fills.into_iter().map(|f| f.0).collect() })
 }
 
 /// The batch went to the host queue; the card has run it when the host
@@ -1035,7 +1098,7 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
 pub(crate) fn sent(batch: Batch, fence: u64) {
     let mut guard = state();
     if let Some(st) = guard.as_mut() {
-        st.flying.push_back(Flying { fence, chunks: batch.chunks, list: (batch.allocator, batch.list) });
+        st.flying.push_back(Flying { fence, chunks: batch.chunks, list: (batch.allocator, batch.list), kept: batch.kept });
     }
 }
 
@@ -1594,6 +1657,16 @@ pub(crate) fn log(frames: f64) {
         unread as f64 / 1024.0 / f,
         no_memory as f64 / 1024.0 / f,
     );
+    let fills: Vec<u64> = FILLS.iter().map(|c| c.swap(0, Relaxed)).collect();
+    if fills.iter().any(|&v| v != 0) {
+        tracing::info!(
+            "own buffer: fills out of the buffer past its pool done on the card from B per frame: {:.1} ({:.1} KB); left to the CPU (no destination the card writes): {:.1}; fills out of the pool (the CPU's): {:.1}",
+            fills[0] as f64 / f,
+            fills[1] as f64 / 1024.0 / f,
+            fills[2] as f64 / f,
+            fills[3] as f64 / f,
+        );
+    }
     if order[0] != 0 {
         tracing::info!(
             "own buffer: the bulk write-back came in {} of {} frames, before any submission of the frame in {}, after {:.1} of the frame's {:.1} submissions on average",

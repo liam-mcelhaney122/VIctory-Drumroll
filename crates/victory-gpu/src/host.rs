@@ -8173,7 +8173,10 @@ impl HostList {
         // Constants out of the title's pool of frame blocks are final when
         // the draw is recorded (`VICTORY_POOL_EARLY`, `crate::pool_cpu`).
         let pooled = size > 0 && crate::pool_cpu::early(src as usize, size as usize);
-        if size > 0 && (pooled || crate::rootcb::early_on()) {
+        // (Out of the owned buffer's memory that shaders write: on the card
+        // at the submission, `crate::ownbuf::card_fill`.)
+        let owned = crate::ownbuf::card_fill_wanted(src as usize, size as usize, shared);
+        if size > 0 && !owned && (pooled || crate::rootcb::early_on()) {
             // Now, on the thread that records the list, and no step at the
             // submission (`crate::rootcb::early_on` says what that leans on).
             copy_mapped(data, src, size as usize, false);
@@ -8727,10 +8730,19 @@ impl HostList {
                     }
                     (started, len)
                 }
-                &Step::Fill(dst, src, len, _) => {
+                &Step::Fill(dst, src, len, ref to) => {
                     #[cfg(feature = "diagnostics")]
                     {
                         copies += 1;
+                    }
+                    // Out of the owned buffer past its pool (memory shaders
+                    // write): on the card, from `B`, ahead of the lists.
+                    let card = match to {
+                        Some(card_steps::FillTo::Buffer(buffer, at)) => Some((buffer, *at)),
+                        _ => None,
+                    };
+                    if crate::ownbuf::card_fill(src, len, card) {
+                        continue;
                     }
                     crate::port::filled(src, len);
                     #[cfg(feature = "diagnostics")]
