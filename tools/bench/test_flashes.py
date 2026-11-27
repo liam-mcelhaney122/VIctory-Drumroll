@@ -207,6 +207,58 @@ class Flashes(unittest.TestCase):
             self.assertTrue(any("broken on purpose" in line for line in said))
             stream.close()
 
+    def test_a_picture_of_another_moment_is_found_at_a_change_and_counted_against_the_changes(self):
+        # Six cards of 40 frames, each drifting. After the change at 80 the old card comes back for two frames (as at
+        # the credits of run flash-ab-s-1); at 155 the next card shows one frame early; the changes at 40, 120 and 200
+        # are clean. A white frame at 190 (a flash of light: no other moment looks like it), and card 5 fades in.
+        def card(k: int, n: int) -> np.ndarray:
+            return shot(n, 100 + k)
+        frames = []
+        for n in range(240):
+            k = n // 40
+            picture = card(k, n)
+            if n in (81, 82):
+                picture = card(1, n)
+            if n == 155:
+                picture = card(4, n)
+            if n == 190:
+                picture = np.full_like(picture, 250)
+            if 200 <= n < 210:
+                picture = (picture.astype(np.float32) * (n - 199) / 10).astype(np.uint8)
+            frames.append(picture)
+        feat = np.stack([flashes.tile_features(p, TILE) for p in frames])
+        numbers = np.arange(1000, 1240)
+        moments = flashes.out_of_place(feat, numbers)
+        self.assertEqual([(m.i, m.d) for m in moments], [(80, 1), (81, 2), (155, 1)])
+        self.assertTrue(all(m.near < 0.25 * m.apart for m in moments))
+        # The new card at 80 is like the new card after the old came back; the old at 81 like the old before 80.
+        self.assertGreater(moments[0].other, 2)
+        self.assertLess(moments[1].other, 0)
+        self.assertGreater(moments[2].other, 4)
+        # The changes: one each, the old card coming back not counted again, the early frame and the white one not at
+        # all, and the fade (it begins in black: a change) once.
+        self.assertEqual(flashes.changes_of(feat), [40, 80, 120, 160, 200])
+        # A frame missing between is not bridged.
+        gap = numbers.copy()
+        gap[156:] += 1
+        self.assertEqual([(m.i, m.d) for m in flashes.out_of_place(feat, gap)], [(80, 1), (81, 2)])
+        # Counted per switch against the changes each side had: on in frames 60-99 and 140-179.
+        with tempfile.TemporaryDirectory() as folder:
+            folder = pathlib.Path(folder)
+            bits = [1 if 60 <= n < 100 or 140 <= n < 180 else 0 for n in range(240)]
+            write_stream(folder, frames, bits=bits, phases=[n // 40 for n in range(240)], switches=["VICTORY_X"])
+            stream = flashes.Stream(folder)
+            try:
+                lines = []
+                result = flashes.moments_report(stream, feat, np.ones(240, dtype=bool), near=20, lines=lines.append)
+            finally:
+                stream.close()
+        row = result["switches"][0]
+        self.assertEqual((row["changes_on"], row["changes_off"], row["events_on"], row["events_off"]), (2, 3, 2, 0))
+        self.assertAlmostEqual(row["chance"], 0.16, places=4)
+        self.assertEqual(result["changes"], [1040, 1080, 1120, 1160, 1200])
+        self.assertEqual([m["frame"] for m in result["moments"]], [1080, 1081, 1155])
+
     def test_chances_are_binomial_tails(self):
         self.assertAlmostEqual(flashes.binomial_tail(3, 3, 0.5), 0.125)
         self.assertAlmostEqual(flashes.binomial_tail(0, 5, 0.3), 1.0)

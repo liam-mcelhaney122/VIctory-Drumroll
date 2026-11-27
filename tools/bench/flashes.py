@@ -39,6 +39,12 @@ lights the picture softly, a tile of screen-space data has edges), and all. The 
 of the `--top` strongest, and of the `--top` strongest square ones, are saved side by side: before,
 the flash, after, and the change four times as strong.
 
+- **A frame of another moment** (`out_of_place`): a run of 1 to 3 whole frames unlike the frame before and
+  the frame after, which agree, while the run's picture is close to a frame up to 600 frames away: the
+  old picture back for a frame or two after a change of the film, or the next one shown early. (Run
+  `flash-ab-s-1`: the credits' old card came back after the new one.) It shows only where the film
+  changes its picture, so it is counted per switch against the changes each side had.
+
 What it does not see: anything smaller than about a third of a tile, a change that stays (a texture
 that arrives: that is a step, not a flash), a flash while the tile's picture moves fast, and whether a
 flash is the title's own (a lamp, a camera's flash): that is what the phases and the pictures are for.
@@ -392,6 +398,121 @@ def bits_text(bits: int, switches: list[str]) -> str:
     return " | ".join(on) if on else "(all off)"
 
 
+def picture_apart(a: np.ndarray, b: np.ndarray) -> float:
+    """How far two frames' tile features lie apart, over the whole picture: the mean of the differences."""
+    return float(np.abs(a - b).mean())
+
+
+@dataclass
+class Moment:
+    """A run of `d` frames from stream index `i` that shows a picture of another moment: unlike the frame before
+    and the frame after (which agree), and close to a frame `other` stream indexes away."""
+    i: int
+    d: int
+    apart: float
+    other: int
+    near: float
+
+
+def changes_of(feat: np.ndarray, step: float = 6.0, still: float = 3.0, stays: int = 4) -> list[int]:
+    """Stream indexes where the film changes its picture and keeps the new one (a cut, a card that follows another):
+    a step of `step` or more over the whole picture, after two frames that agree, and still as far `stays` frames
+    later. A change and the frames out of place right after it count once."""
+    out: list[int] = []
+    for i in range(2, len(feat) - stays):
+        if (picture_apart(feat[i], feat[i - 1]) >= step and picture_apart(feat[i - 1], feat[i - 2]) < still
+                and picture_apart(feat[i + stays], feat[i - 1]) >= step and not (out and i - out[-1] <= 2 * stays)):
+            out.append(i)
+    return out
+
+
+def out_of_place(feat: np.ndarray, frames: np.ndarray, step: float = 6.0, longest: int = 3, reach: int = 600,
+                 ratio: float = 0.25) -> list[Moment]:
+    """Runs of 1 to `longest` frames that show a picture of another moment: each lies `step` or more from the frame
+    before and the frame after, which agree with each other (within a third of that), and the run's first frame lies
+    within `ratio` of that from some frame up to `reach` frames away. A frame of another moment, not a flash of
+    light: the old picture coming back after a change of the film, or the next one shown early. Frames that are
+    missing in between are not bridged."""
+    found: list[Moment] = []
+    taken = np.zeros(len(feat), dtype=bool)
+    for d in range(1, longest + 1):
+        for i in range(1, len(feat) - d):
+            if taken[i:i + d].any() or frames[i + d] - frames[i - 1] != d + 1:
+                continue
+            before, after = feat[i - 1], feat[i + d]
+            apart = min(min(picture_apart(feat[k], before), picture_apart(feat[k], after)) for k in range(i, i + d))
+            if apart < step or picture_apart(before, after) > apart / 3:
+                continue
+            lo, hi = max(0, i - reach), min(len(feat), i + d + reach)
+            candidates = [j for j in range(lo, hi) if not i - 1 <= j <= i + d]
+            if not candidates:
+                continue
+            near, j = min((picture_apart(feat[i], feat[j]), j) for j in candidates)
+            if near > ratio * apart:
+                continue
+            taken[i:i + d] = True
+            found.append(Moment(i, d, apart, j - i, near))
+    found.sort(key=lambda m: m.i)
+    return found
+
+
+def moments_report(stream: Stream, feat: np.ndarray, counts: np.ndarray, near: int, lines=print) -> dict:
+    """The frames of another moment, and per switch: how many of the film's changes (the only place they show) fell in
+    its on-phases and how many of the moments, with the binomial chance of so many on if the switch had nothing to do
+    with them."""
+    frames = stream.frames
+    numbers = np.array([f.frame for f in frames], dtype=np.int64)
+    moments = out_of_place(feat, numbers)
+    changes = changes_of(feat)
+    # One event: moments within `near` frames of each other (a change, the old picture back, the new again).
+    events: list[list[Moment]] = []
+    for m in moments:
+        if events and m.i - events[-1][-1].i <= near:
+            events[-1].append(m)
+        else:
+            events.append([m])
+    lines("")
+    lines(f"frames of another moment (out of place): {len(moments)} runs in {len(events)} events; {len(changes)} changes of the film")
+    for m in moments:
+        f = frames[m.i]
+        mark = "" if counts[m.i] else "  [phase settling or after a broken stretch]"
+        lines(f"  frame {f.frame:>6} ({seconds_of(f):7.2f} s) x{m.d}: {m.apart:5.1f} from both neighbours, {m.near:4.1f} from frame "
+              f"{frames[m.i + m.other].frame} ({m.other:+d}); phase {'' if f.bits == NO_AB else f.phase}  {bits_text(f.bits, stream.switches)}{mark}")
+    result = {"moments": [{"frame": frames[m.i].frame, "frames": m.d, "apart": round(m.apart, 1), "other": frames[m.i + m.other].frame,
+                           "near": round(m.near, 2), "bits": None if frames[m.i].bits == NO_AB else frames[m.i].bits,
+                           "counts": bool(counts[m.i])} for m in moments],
+              "changes": [frames[i].frame for i in changes]}
+    if stream.switches and frames and frames[0].bits != NO_AB:
+        counted_changes = [i for i in changes if counts[i]]
+        counted_events = [e[0].i for e in events if counts[e[0].i]]
+        lines("")
+        lines(f"{'switch':45} | changes: {'on':>4} {'off':>4} | events: {'on':>4} {'off':>4} | {'per change on':>13} {'off':>5} | chance")
+        table = []
+        for n, switch in enumerate(stream.switches):
+            c_on = sum(1 for i in counted_changes if frames[i].bits >> n & 1)
+            c_off = len(counted_changes) - c_on
+            e_on = sum(1 for i in counted_events if frames[i].bits >> n & 1)
+            e_off = len(counted_events) - e_on
+            share = c_on / max(1, c_on + c_off)
+            chance = binomial_tail(e_on, e_on + e_off, share) if e_on + e_off else 1.0
+            lines(f"{switch.replace('VICTORY_', '')[:45]:45} |          {c_on:>4} {c_off:>4} |         {e_on:>4} {e_off:>4} | "
+                  f"{e_on / max(1, c_on):>13.2f} {e_off / max(1, c_off):>5.2f} | {chance:.4f}")
+            table.append({"switch": switch, "changes_on": c_on, "changes_off": c_off, "events_on": e_on, "events_off": e_off,
+                          "chance": round(chance, 5)})
+        by: dict[int, list[int]] = {}
+        for i in counted_changes:
+            by.setdefault(frames[i].bits, [0, 0])[0] += 1
+        for i in counted_events:
+            by.setdefault(frames[i].bits, [0, 0])[1] += 1
+        lines("by set of switches on: changes, events")
+        for b, (c, e) in sorted(by.items()):
+            lines(f"  {b:>3} {c:>4} {e:>4}  {bits_text(b, stream.switches)}")
+        lines("(chance: of so many events or more falling in the switch's on-phases if the switch had nothing to do with them, "
+              "given the changes each side had)")
+        result["switches"] = table
+    return result
+
+
 def binomial_tail(k: int, n: int, p: float) -> float:
     """The chance of k or more of n falling where each falls with chance p."""
     return sum(math.comb(n, j) * p ** j * (1 - p) ** (n - j) for j in range(k, n + 1))
@@ -635,9 +756,12 @@ def main() -> int:
     if args.sheet:
         save_sheet(stream, args.sheet, out)
         return 0
-    _, events, counts = analyse(stream, args.tile, args.settle, args.near, jump=args.jump, back=args.back, steady=args.steady,
-                                longest=args.longest)
-    report(stream, events, counts, args.tile, out, args.top, args.near, args.min_tiles, square=args.square)
+    feat, events, counts = analyse(stream, args.tile, args.settle, args.near, jump=args.jump, back=args.back, steady=args.steady,
+                                   longest=args.longest)
+    result = report(stream, events, counts, args.tile, out, args.top, args.near, args.min_tiles, square=args.square)
+    if stream.frames:
+        result["out_of_place"] = moments_report(stream, feat, counts, args.near)
+        (out / "flashes.json").write_text(json.dumps(result, indent=1), encoding="utf-8")
     return 0
 
 
