@@ -55,6 +55,8 @@ pub(crate) struct Lowered {
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
+    /// Tables' constant buffers as root views ([`super::table_constants_root`]).
+    pub table_cbvs: super::TableCbvs,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -2908,7 +2910,12 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        let table_cbvs = super::TableCbvs {
+            root: self.s.table_cbvs.iter().map(|c| c.0).collect(),
+            heap: self.s.heap_cbv_tables.clone(),
+        };
         Ok(Lowered {
+            table_cbvs,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -6960,7 +6967,6 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        let h = self.handle(site, src, false, (13, 0x1_0000))?;
         let constant = match addr {
             V::Const(_)
                 if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
@@ -6968,6 +6974,34 @@ impl<'a> Lower<'a> {
                 Some(*offset as u32)
             }
             _ => None,
+        };
+        // (Constants as root views: a register of its own where every byte read is named.)
+        let end = constant.and_then(|base| base.checked_add(4 * count));
+        let rooted = self.table_constant_root(src, end);
+        if let Some(h) = rooted
+            && super::shader::table_constants_raw()
+        {
+            if constant.is_some() {
+                // (As raw bytes: the dwords of this one console load, as port 5 reads them.)
+                for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+            } else {
+                for k in 0..count {
+                    let off = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(c, Bin::Add, addr, off);
+                    let x = self.table_constant_raw_dword(h, a);
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+            }
+            return Ok(());
+        }
+        let h = match rooted {
+            Some(h) => h,
+            None => {
+                self.heap_constant(src);
+                self.handle(site, src, false, (13, 0x1_0000))?
+            }
         };
         let mut rows: HashMap<u32, V> = HashMap::new();
         for k in 0..count {
@@ -7449,6 +7483,71 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
+    }
+
+    /// Constants as root views (`VICTORY_ROOT_CONSTANTS=1`,
+    /// [`super::shader::table_constants_root`]): the handle of the register the constant buffer
+    /// `src` is read through, or `None` to read it through the view heap, as before.
+    ///
+    /// Taken when the descriptor is the one loaded from a fixed place of one table (no
+    /// descriptor chosen by control flow, by a condition or by lane; not a waterfall's load; no
+    /// offset register on the load) and the table's list of what the program reads says a
+    /// constant buffer lies there. The read ends at byte `end` of the buffer; `None`: at an
+    /// offset the program computes, for which the register is one the host gives a view with
+    /// an end ([`super::TableCbv::dynamic`]).
+    fn table_constant_root(&mut self, src: &Source, end: Option<u32>) -> Option<V> {
+        if !super::shader::table_constants_root() || super::shader::constants_raw() {
+            return None;
+        }
+        let Source::Loaded { load, first } = src else {
+            return None;
+        };
+        if self.x.res.waterfall.loads.contains(load) {
+            return None;
+        }
+        let a = *self.scalar.get(load)?;
+        let rp = *self.x.native.layout.get(a.param)?;
+        if rp.root != RootType::Table || a.dynamic.is_some() {
+            return None;
+        }
+        let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
+        if !matches!(&li.fields, Fields::Smem { soffset: Operand::Scalar { code: NULL, .. }, .. }) {
+            return None;
+        }
+        if self.used_kind(src).is_none_or(|u| u.kind != ResourceType::Cbv) {
+            return None;
+        }
+        // (As `heap_index` has it: the table's base is a multiple of 32.)
+        let byte = a.offset.checked_add(4 * u32::from(*first))?;
+        self.s.table_cbv_handle(rp.slot, byte >> 5, end.unwrap_or(0), end.is_none())
+    }
+
+    /// The dword at the byte `a` the program computed of a table's constant buffer read as raw
+    /// bytes through its register `h` ([`super::shader::table_constants_raw`]): from the 4 bytes
+    /// it lies in, as a constant buffer's read is.
+    fn table_constant_raw_dword(&mut self, h: V, a: V) -> V {
+        let whole = self.s.m.i32(!3);
+        let at = self.s.m.bin(self.cur, Bin::And, a, whole);
+        self.raw_dwords(h, at, 1)[0]
+    }
+
+    /// Notes the tables whose constant buffer `src` is read through the view heap
+    /// ([`super::TableCbvs::heap`]): the host keeps a view of it in such a table.
+    fn heap_constant(&mut self, src: &Source) {
+        if !super::shader::table_constants_root() {
+            return;
+        }
+        for leaf in src.leaves() {
+            let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
+                continue;
+            };
+            let Some(rp) = self.scalar.get(load).and_then(|a| self.x.native.layout.get(a.param)) else {
+                continue;
+            };
+            if rp.root == RootType::Table && !self.s.heap_cbv_tables.contains(&rp.slot) {
+                self.s.heap_cbv_tables.push(rp.slot);
+            }
+        }
     }
 
     /// Renderer port 5 (`VICTORY_PORT_CBV=1`, [`super::shader::constants_raw`]):
@@ -12458,9 +12557,15 @@ impl<'a> Lower<'a> {
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
             // stride, as the vector loads of whole rows suggest.
             let raw = self.constants_raw(site, src)?;
-            let h = match raw {
+            // (Constants as root views: an offset the program computes, through the register.)
+            let rooted = if raw.is_none() { self.table_constant_root(src, None) } else { None };
+            let rooted_raw = rooted.is_some() && super::shader::table_constants_raw();
+            let h = match raw.or(rooted) {
                 Some(h) => h,
-                None => self.handle(site, src, false, (13, 0x1_0000))?,
+                None => {
+                    self.heap_constant(src);
+                    self.handle(site, src, false, (13, 0x1_0000))?
+                }
             };
             let byte = match index {
                 Some(i) => {
@@ -12478,6 +12583,7 @@ impl<'a> Lower<'a> {
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
                 let x = match raw {
                     Some(_) => self.raw_dwords(h, a, 1)[0],
+                    None if rooted_raw => self.table_constant_raw_dword(h, a),
                     None => self.cbuffer_dword(h, a),
                 };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);

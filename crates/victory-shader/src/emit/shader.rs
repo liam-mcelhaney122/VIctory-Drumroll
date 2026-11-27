@@ -12,6 +12,10 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// Where the constant buffers of descriptor tables are bound when the host gives them as root
+/// views ([`table_constants_root`]): `b<n>` in this space (`t<n>` where they are read as raw
+/// bytes, [`table_constants_raw`]), `n` the position in [`super::TableCbvs::root`].
+pub const TABLE_CBV_SPACE: u32 = 2;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -229,6 +233,51 @@ pub fn constants_in_slot() -> bool {
     constants_raw() && raw_views() == 0
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`table_constants_form`].
+    pub(crate) static TABLE_CONSTANTS_ROOT_HERE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_ROOT_CONSTANTS`: 0 (unset, or anything else) off; `1` a table's constant buffer as
+/// a root constant buffer (`b<n>`: the host's address must lie on 256 bytes, so it is a copy of
+/// the title's bytes); `2` as raw bytes through a root view of a buffer (`t<n>`: any address on
+/// 4 bytes, so it may be the title's bytes wherever the card has them).
+pub fn table_constants_form() -> u8 {
+    #[cfg(test)]
+    if let Some(form) = TABLE_CONSTANTS_ROOT_HERE.get() {
+        return form;
+    }
+    static FORM: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *FORM.get_or_init(|| match std::env::var("VICTORY_ROOT_CONSTANTS").ok().as_deref().map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
+}
+
+/// Whether tables' constant buffers bound as root views are read as raw bytes
+/// ([`table_constants_form`] 2).
+pub fn table_constants_raw() -> bool {
+    table_constants_form() == 2
+}
+
+/// Constants as root views (`VICTORY_ROOT_CONSTANTS=1` or `2`, [`table_constants_form`]; off by
+/// default): a constant buffer a
+/// program reads out of a descriptor table at a fixed place of the table, at offsets the code
+/// names, is read through a register of its own (`b<n>` in [`TABLE_CBV_SPACE`]) instead of the
+/// view heap at the table's base plus that place. The host binds an address there
+/// ([`super::TableCbvs`]), so the table no longer has to hold a view of the constants' bytes,
+/// which differ from draw to draw where the table's other views do not. Everything else that
+/// reads a constant buffer (a descriptor chosen by control flow or by lane, one picked from the
+/// heap, an offset the program computes) goes through the heap as before, and the host is told
+/// which tables that leaves ([`super::TableCbvs::heap`]). Not together with renderer port 5
+/// ([`constants_raw`]), which reads the same buffers another way. Part of the translation: the
+/// shader cache keys on the switch.
+pub fn table_constants_root() -> bool {
+    table_constants_form() != 0
+}
+
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
 pub fn raw_views() -> u32 {
     #[cfg(test)]
@@ -262,6 +311,11 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// Tables' constant buffers read through registers of their own
+    /// ([`table_constants_root`]), with their handles; the register is the position.
+    pub table_cbvs: Vec<(super::TableCbv, V)>,
+    /// Root parameters of tables a constant buffer of which is read through the heap.
+    pub heap_cbv_tables: Vec<u8>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -319,6 +373,8 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            table_cbvs: Vec::new(),
+            heap_cbv_tables: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
@@ -409,6 +465,46 @@ impl Shader {
         let h = self.annotate(block, h, 13, 65536);
         self.root_cbvs.push((slot, h));
         h
+    }
+
+    /// The handle of the constant buffer at descriptor `descriptor` of the table of root
+    /// parameter `slot`, read up to byte `bytes` (`dynamic`: at an offset the program
+    /// computes), as a register of its own ([`table_constants_root`]), made in the entry
+    /// block. `None`: no register is left ([`super::TABLE_CBV_MOST`]); the caller reads it
+    /// through the heap.
+    pub fn table_cbv_handle(&mut self, slot: u8, descriptor: u32, bytes: u32, dynamic: bool) -> Option<V> {
+        if let Some((known, h)) = self.table_cbvs.iter_mut().find(|(c, _)| c.slot == slot && c.descriptor == descriptor) {
+            known.bytes = known.bytes.max(bytes);
+            known.dynamic |= dynamic;
+            return Some(*h);
+        }
+        if self.table_cbvs.len() >= super::TABLE_CBV_MOST {
+            return None;
+        }
+        let register = self.table_cbvs.len() as u8;
+        let raw = table_constants_raw();
+        let r = self.m.i32(u32::from(register));
+        // (Resource class: 2 a constant buffer, 0 a view of a buffer.)
+        let bind = [r, r, self.m.i32(TABLE_CBV_SPACE), self.m.i8(if raw { 0 } else { 2 })];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = if raw {
+            self.flags |= flags::RAW_BUFFERS;
+            self.annotate(block, h, 11, 0)
+        } else {
+            self.annotate(block, h, 13, 65536)
+        };
+        self.table_cbvs.push((super::TableCbv { register, slot, descriptor, bytes, dynamic }, h));
+        Some(h)
     }
 
     /// The handle of the root SRV (a raw buffer) of root parameter `slot`.
@@ -628,6 +724,7 @@ impl Shader {
         if self.user_data > 0
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
+            || !self.table_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
         {
@@ -680,11 +777,35 @@ impl Shader {
                     dxil_kind: 13,
                 });
             }
+            // Tables' constant buffers bound as root views ([`table_constants_root`]); read
+            // as raw bytes they are among the views below.
+            let raw_tables = table_constants_raw();
+            for (c, _) in self.table_cbvs.clone().into_iter().filter(|_| !raw_tables) {
+                let ops = vec![
+                    Some(i32c(&mut self, cbv_list.len() as u32)),
+                    Some(self.m.md_value(u)),
+                    Some(empty),
+                    Some(i32c(&mut self, TABLE_CBV_SPACE)),
+                    Some(i32c(&mut self, u32::from(c.register))),
+                    Some(i32c(&mut self, 1)),
+                    Some(i32c(&mut self, 65536)),
+                    None,
+                ];
+                cbv_list.push(Some(self.m.md_node(ops)));
+                bindings.push(Binding {
+                    kind: 2,
+                    space: TABLE_CBV_SPACE,
+                    register: u32::from(c.register),
+                    dxil_kind: 13,
+                });
+            }
             if !cbv_list.is_empty() {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            if !self.root_srvs.is_empty() {
+            let table_srvs: Vec<u8> =
+                if raw_tables { self.table_cbvs.iter().map(|c| c.0.register).collect() } else { Vec::new() };
+            if !self.root_srvs.is_empty() || !table_srvs.is_empty() {
                 let ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
@@ -708,6 +829,26 @@ impl Shader {
                         kind: 4,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
+                        dxil_kind: 11,
+                    });
+                }
+                for register in table_srvs {
+                    let ops = vec![
+                        Some(i32c(&mut self, list.len() as u32)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, TABLE_CBV_SPACE)),
+                        Some(i32c(&mut self, u32::from(register))),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, 0)),
+                        None,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 4,
+                        space: TABLE_CBV_SPACE,
+                        register: u32::from(register),
                         dxil_kind: 11,
                     });
                 }

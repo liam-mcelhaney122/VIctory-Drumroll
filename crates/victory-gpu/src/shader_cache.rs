@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const FORMAT: u32 = 2;
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, StaticSampler, TableCbv, TableCbvs, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -150,6 +150,16 @@ fn build() -> [u8; 32] {
         // ask for their view's format kind. Only when on, as above.
         if victory_shader::emit::table_slot_words() {
             bytes.extend_from_slice(b"VICTORY_TABLE_SLOT_WORDS=1");
+        }
+        // Constants as root views (`VICTORY_ROOT_CONSTANTS=1`): tables' constant
+        // buffers read through registers of their own. Only when on, so the
+        // translations cached without it keep their key; an entry made with it
+        // carries one more list ([`encode`]), which this key says.
+        match victory_shader::emit::table_constants_form() {
+            1 => bytes.extend_from_slice(b"VICTORY_ROOT_CONSTANTS=1"),
+            // (As raw bytes through a root view of a buffer: another translation.)
+            2 => bytes.extend_from_slice(b"VICTORY_ROOT_CONSTANTS=2"),
+            _ => {}
         }
         bytes
     });
@@ -457,7 +467,56 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // Constants as root views: one more list, only in entries whose key says
+    // the switch was on (so the others keep their form, and `FORMAT`).
+    if victory_shader::emit::table_constants_root() {
+        encode_table_cbvs(&mut out, &s.table_cbvs);
+    }
     out
+}
+
+/// The tables' constant buffers bound as root views: the registers (register,
+/// root parameter, descriptor, bytes read, whether also read at a computed
+/// offset), then the tables still read through the heap.
+fn encode_table_cbvs(out: &mut Vec<u8>, t: &TableCbvs) {
+    out.extend((t.root.len() as u32).to_le_bytes());
+    for c in &t.root {
+        for v in [u32::from(c.register), u32::from(c.slot), c.descriptor, c.bytes, u32::from(c.dynamic)] {
+            out.extend(v.to_le_bytes());
+        }
+    }
+    out.extend((t.heap.len() as u32).to_le_bytes());
+    out.extend(&t.heap);
+}
+
+/// [`encode_table_cbvs`] read back, and what is left of `bytes`.
+fn decode_table_cbvs(bytes: &[u8]) -> Option<(TableCbvs, &[u8])> {
+    let word = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let n = word(0)? as usize;
+    let mut root = Vec::with_capacity(n.min(victory_shader::emit::TABLE_CBV_MOST));
+    let mut at = 4;
+    for i in 0..n {
+        let c = TableCbv {
+            register: u8::try_from(word(at)?).ok()?,
+            slot: u8::try_from(word(at + 4)?).ok()?,
+            descriptor: word(at + 8)?,
+            bytes: word(at + 12)?,
+            dynamic: match word(at + 16)? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+        };
+        // (The register is the position: what the host's lists go by.)
+        if usize::from(c.register) != i {
+            return None;
+        }
+        root.push(c);
+        at += 20;
+    }
+    let n = word(at)? as usize;
+    let heap = bytes.get(at + 4..at + 4 + n)?.to_vec();
+    Some((TableCbvs { root, heap }, &bytes[at + 4 + n..]))
 }
 
 /// The shader and the build of the translator that made it.
@@ -527,6 +586,13 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let table_cbvs = if victory_shader::emit::table_constants_root() {
+        let (table_cbvs, rest) = decode_table_cbvs(r.0)?;
+        r.0 = rest;
+        table_cbvs
+    } else {
+        TableCbvs::default()
+    };
     r.0.is_empty().then_some((
         HostShader {
         stage,
@@ -538,6 +604,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        table_cbvs,
         },
         made_by,
     ))
@@ -589,7 +656,39 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            table_cbvs: TableCbvs::default(),
         }
+    }
+
+    /// The list an entry carries with constants as root views comes back as
+    /// it went in, and a cut one or one whose registers are out of order does
+    /// not come back at all.
+    #[test]
+    fn table_constants_come_back_as_they_went_in() {
+        let lists = TableCbvs {
+            root: vec![
+                TableCbv { register: 0, slot: 3, descriptor: 0, bytes: 480, dynamic: false },
+                TableCbv { register: 1, slot: 5, descriptor: 17, bytes: 16, dynamic: true },
+            ],
+            heap: vec![5, 9],
+        };
+        let mut bytes = Vec::new();
+        encode_table_cbvs(&mut bytes, &lists);
+        bytes.extend(b"rest");
+        let (back, rest) = decode_table_cbvs(&bytes).unwrap();
+        assert_eq!(back, lists);
+        assert_eq!(rest, b"rest");
+        for cut in 0..bytes.len() - 4 {
+            assert!(decode_table_cbvs(&bytes[..cut]).is_none(), "cut at {cut}");
+        }
+        let mut swapped = lists.clone();
+        swapped.root[1].register = 0;
+        let mut bytes = Vec::new();
+        encode_table_cbvs(&mut bytes, &swapped);
+        assert!(decode_table_cbvs(&bytes).is_none());
+        let mut none = Vec::new();
+        encode_table_cbvs(&mut none, &TableCbvs::default());
+        assert_eq!(decode_table_cbvs(&none).unwrap().0, TableCbvs::default());
     }
 
     #[test]

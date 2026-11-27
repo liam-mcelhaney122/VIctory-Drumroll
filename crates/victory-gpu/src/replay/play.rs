@@ -34,6 +34,7 @@ pub mod look;
 mod loss;
 mod merge;
 pub mod pixel;
+mod roots;
 mod upcopies;
 
 /// The name of the argument clamp's pipeline, by which its passes are
@@ -581,6 +582,8 @@ pub struct Player {
     /// States as the last run left them (`diverge`).
     at: States,
     notes: Vec<String>,
+    /// Constants as root views, for shaders that read them so ([`roots`]).
+    table_roots: roots::TableRoots,
 }
 
 /// What a command of a list is timed as.
@@ -711,6 +714,7 @@ impl Player {
             commands,
             fresh: true,
             at: States::default(),
+            table_roots: Default::default(),
             notes: frame
                 .notes
                 .iter()
@@ -1065,6 +1069,9 @@ impl Player {
                 .with_context(|| format!("root signature {id}"))?;
             self.roots.insert(*id, root);
         }
+        // Shaders that read their tables' constant buffers through root views: the root
+        // signatures get those views ([`roots`]).
+        self.root_views_for(shaders)?;
         for s in &self.frame.signatures {
             if self.signatures.contains_key(&s.id) {
                 continue;
@@ -1107,6 +1114,8 @@ impl Player {
             .max(1);
         let (frame, roots) = (&self.frame, &self.roots);
         let (swapped, kept) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        // (Pipelines that run the recorded shaders after all.)
+        let as_recorded: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::default();
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 scope.spawn(|| {
@@ -1131,6 +1140,7 @@ impl Player {
                         if taken.get() && m.is_err() {
                             // Not for the root signature or the other stage recorded.
                             kept.fetch_add(1, Ordering::Relaxed);
+                            as_recorded.lock().unwrap_or_else(|e| e.into_inner()).push(p.id);
                             m = super::pso::make(&device, &p.parts, root, recorded);
                         } else if taken.get() {
                             swapped.fetch_add(1, Ordering::Relaxed);
@@ -1142,6 +1152,7 @@ impl Player {
                 });
             }
         });
+        self.root_views_kept(&as_recorded.into_inner().unwrap_or_else(|e| e.into_inner()));
         let mut refused = Vec::new();
         for (id, m) in made.into_inner().unwrap_or_else(|e| e.into_inner()) {
             match m {
@@ -2715,9 +2726,16 @@ impl Player {
         let mut bound = NONE;
         // What the compute side has bound.
         let mut compute: Vec<Cmd> = Vec::new();
+        // What the root views of tables' constant buffers go by ([`roots`]).
+        let mut rooted = roots::RootState::default();
         for c in cmds {
             if let Cmd::Pipeline { pso } = c {
                 bound = *pso;
+            }
+            rooted.see(c);
+            if c.runs_shaders() {
+                // SAFETY: an open list with the pipeline's root signature set.
+                unsafe { self.bind_table_roots(list, &rooted, submit) };
             }
             let merged = self.merged_copy(c);
             if let Some((from, what)) = merged {

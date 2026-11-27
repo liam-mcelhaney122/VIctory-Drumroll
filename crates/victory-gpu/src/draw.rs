@@ -26,6 +26,9 @@ use crate::pipeline::host::HostPipeline;
 
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
+    /// Without the constant buffers the translation reads through root views
+    /// ([`TablePlan::rooted`]): a table of it is its views.
+    rooted: bool,
     groups: Vec<TableGroup>,
     // Direct entries can interleave slots. Preserve their declaration order
     // when recording resource reads, writes, and transitions.
@@ -83,7 +86,21 @@ impl TablePlan {
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
         }
-        Self { groups, direct }
+        Self { rooted: false, groups, direct }
+    }
+
+    /// [`TablePlan::new`] for a translation with tables' constant buffers as
+    /// root views (`crate::rootcb`): without the constant buffers of every
+    /// table but those in `heap` (root parameters of tables with a constant
+    /// buffer the shader still reads through the view heap, which are gone
+    /// through as before, constant buffers and all).
+    pub(crate) fn rooted(used: &[UsedResource], indexed: &[RootIndexedView], heap: &[u8]) -> Self {
+        let views: Vec<UsedResource> = used
+            .iter()
+            .filter(|u| !(u.root == RootType::Table && u.kind == ResourceType::Cbv && !heap.contains(&u.slot)))
+            .copied()
+            .collect();
+        Self { rooted: true, ..Self::new(&views, indexed) }
     }
 }
 
@@ -498,6 +515,10 @@ pub(crate) struct State {
     batched: Vec<(usize, u32, u32)>,
     /// What the views in those slots show, held for the list until then.
     held: Vec<ID3D12Resource>,
+    /// The tables of views of constant buffers made in this list
+    /// ([`State::table_constants_rest`]): by which registers and what they
+    /// show at which epoch of the list, the first dynamic slot.
+    rest_tables: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl Drop for State {
@@ -563,6 +584,7 @@ impl State {
         }
         self.release_dynamic_slots();
         self.fresh_tables.clear();
+        self.rest_tables.clear();
         self.ready_views.clear();
         self.own_tables.0.clear();
         self.recording = 0;
@@ -1734,7 +1756,12 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, compute);
+            // (Tables for their views alone, while that is on: `crate::rootcb`.)
+            let plan = match &t.rooted {
+                Some(rooted) if crate::rootcb::tables_on() => rooted,
+                _ => &t.tables,
+            };
+            let made = self.tables(list, plan, compute);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -1803,6 +1830,31 @@ impl State {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     }
                 }
+            }
+            // Tables' constant buffers as root views (`crate::rootcb`).
+            if !stage.table_cbvs.is_empty() {
+                let raw = victory_shader::emit::table_constants_raw();
+                for (c, param) in &stage.table_cbvs {
+                    let Some(gpu) = self.table_constant(list, compute, c, raw) else {
+                        once!("a draw whose constant buffer found no memory for its copy is dropped");
+                        return false;
+                    };
+                    // SAFETY: an open list; the address is in memory the list holds.
+                    unsafe {
+                        match (compute, raw) {
+                            (false, false) => l.SetGraphicsRootConstantBufferView(*param, gpu),
+                            (false, true) => l.SetGraphicsRootShaderResourceView(*param, gpu),
+                            (true, false) => l.SetComputeRootConstantBufferView(*param, gpu),
+                            (true, true) => l.SetComputeRootShaderResourceView(*param, gpu),
+                        }
+                    }
+                }
+            }
+            if let Some((param, rest)) = &stage.table_cbv_rest
+                && !self.table_constants_rest(list, compute, *param, rest)
+            {
+                once!("a draw whose constant buffers' table found no slots is dropped");
+                return false;
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
@@ -1914,6 +1966,119 @@ impl State {
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
+        true
+    }
+
+    /// The constant buffer a shader reads through the register `c`
+    /// (`crate::rootcb`): where the title's table has it now, and its size
+    /// (nothing: no constant buffer lies there).
+    fn table_constant_at(&self, compute: bool, c: &victory_shader::emit::TableCbv) -> (u64, u32) {
+        use crate::rootcb::{Count, count};
+        count(Count::Bound);
+        let view = match self.roots_ref(compute).get(usize::from(c.slot)) {
+            Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(c.descriptor) * 32),
+            _ => None,
+        };
+        let (address, size) = match view {
+            Some(View::Constant(address, size)) => (address, size),
+            _ => {
+                count(Count::Missing);
+                (0, 0)
+            }
+        };
+        if c.bytes > size && size > 0 {
+            count(Count::Short);
+        }
+        (address, size)
+    }
+
+    /// The host address a root view of the constant buffer `c` is bound to:
+    /// where the card has the title's bytes, if someone told of such a place
+    /// (`crate::rootcb::placed`: with `raw` any address on 4 bytes will do),
+    /// else a copy of them in the list's memory, filled when it is submitted.
+    fn table_constant(&self, list: &HostList, compute: bool, c: &victory_shader::emit::TableCbv, raw: bool) -> Option<u64> {
+        let (address, size) = self.table_constant_at(compute, c);
+        if size > 0
+            && c.bytes <= size
+            && let Some((buffer, gpu)) = crate::rootcb::placed(address, size.max(c.bytes), raw, crate::frame::current())
+        {
+            list.keep(&buffer);
+            crate::rootcb::count(crate::rootcb::Count::Placed);
+            return Some(gpu);
+        }
+        list.root_constants(address as *const u8, size, c.bytes)
+    }
+
+    /// Binds the constant buffers `rest` (those read at offsets the program
+    /// computes, and those that found no room as root views) as one table of
+    /// views in dynamic slots of the bound view heap, each of a copy as
+    /// [`State::table_constant`] makes it and as long as the title's view says
+    /// the buffer is. Made once for the list while they show the same buffers
+    /// and the list has not written title memory since. False: no heap or no
+    /// slots.
+    fn table_constants_rest(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        param: u32,
+        rest: &[victory_shader::emit::TableCbv],
+    ) -> bool {
+        use std::hash::Hasher;
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => Some(crate::descriptor::heap(h as This)),
+        };
+        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+            return false;
+        };
+        let mut shown = [(0u64, 0u32); victory_shader::emit::TABLE_CBV_MOST];
+        let mut key = crate::host::AddressHash::default();
+        key.write_usize(rest.as_ptr() as usize);
+        key.write_usize(std::ptr::from_ref(heap) as usize);
+        key.write_u64(list.epoch());
+        for (c, shown) in rest.iter().zip(&mut shown) {
+            crate::rootcb::count(crate::rootcb::Count::Rest);
+            *shown = self.table_constant_at(compute, c);
+            key.write_u64(shown.0);
+            key.write_u32(shown.1);
+        }
+        let first = match self.rest_tables.get(&key.finish()) {
+            Some(&first) => {
+                crate::rootcb::add(crate::rootcb::Count::Again, rest.len() as u64);
+                first
+            }
+            None => {
+                let Some(first) = self.reserve_dynamic(heap, host, rest.len() as u32) else {
+                    return false;
+                };
+                let raw = victory_shader::emit::table_constants_raw();
+                for (k, (c, &(address, size))) in rest.iter().zip(&shown).enumerate() {
+                    let index = first + k as u32;
+                    let Some((buffer, gpu)) = list.root_constants_held(address as *const u8, size, c.bytes) else {
+                        return false;
+                    };
+                    let bytes = size.max(c.bytes).max(1);
+                    if raw {
+                        // SAFETY: a live buffer.
+                        let base = unsafe { buffer.GetGPUVirtualAddress() };
+                        host.raw_at(index, &buffer, gpu - base, u64::from(bytes.next_multiple_of(256)));
+                    } else {
+                        host.constant_at(index, &buffer, gpu, bytes);
+                    }
+                }
+                self.rest_tables.insert(key.finish(), first);
+                first
+            }
+        };
+        let handle = host.gpu_handle(first);
+        // SAFETY: an open list; the slots are in the bound view heap.
+        unsafe {
+            if compute {
+                list.list.SetComputeRootDescriptorTable(param, handle);
+            } else {
+                list.list.SetGraphicsRootDescriptorTable(param, handle);
+            }
+        }
         true
     }
 
@@ -3718,7 +3883,10 @@ impl State {
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
+            // (With constants as root views, and asked for: every table by
+            // what its views are, `crate::rootcb::fresh_on`.)
             let needs_snapshot = group.has_cbv
+                || (plan.rooted && crate::rootcb::fresh_on())
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
@@ -3835,20 +4003,39 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
+            // With constants as root views (`crate::rootcb`) a table is its
+            // views: a constant buffer's record does not tell two tables
+            // apart, and its slot is made to read nothing below. And past
+            // the host's own slots of the title's heap nothing of a table is
+            // the list's concern but those views, so one with the same views
+            // is the same table wherever the title wrote it.
+            // (A table with a constant buffer the shader still reads through
+            // the heap is made with it, as before.)
+            let rooted = plan.rooted && !group.has_cbv;
+            let anywhere =
+                rooted && (crate::rootcb::fresh_on() || heap.index(table).is_none_or(|first| first + n > host.count()));
             // The table and what its entries hold (record words).
             let key = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
-                    h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                    let words = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                    if rooted && crate::descriptor::constant_record(words).is_some() {
+                        h.add([k, u32::MAX, 0]);
+                    } else {
+                        h.add(words);
+                    }
                 }
-                (table, n, h.0)
+                (if anywhere { 0 } else { table }, n, h.0)
             };
             table_count(TableCount::Asked, 1);
             let mut known = self.fresh_tables.get(&key).map(|known| known.first);
             clock.lap(Part::Key);
             if known.is_some() {
+                if anywhere {
+                    crate::rootcb::count(crate::rootcb::Count::Elsewhere);
+                }
                 table_count(TableCount::Again, 1);
                 if census.is_some() {
                     crate::tablecensus::again();
@@ -3861,6 +4048,7 @@ impl State {
             let mut placed = None;
             if known.is_none()
                 && tables_in_place()
+                && !rooted
                 && let Some(title) = heap.index(table).filter(|first| first + n <= host.count())
             {
                 match self.table_in_place(list, heap, host, group, &selected, table, title, n) {
@@ -3990,6 +4178,10 @@ impl State {
                 for (k, record) in records.iter_mut().enumerate().take(n as usize) {
                     // SAFETY: a descriptor slot in title memory.
                     *record = unsafe { ((table + k as u64 * 32) as *const [u32; 3]).read_unaligned() };
+                    // (Bound as a root view: the slot reads nothing.)
+                    if rooted && crate::descriptor::constant_record(*record).is_some() {
+                        *record = [0; 3];
+                    }
                 }
                 // A constant buffer's copy, as below: upload memory of the
                 // list's, filled when it is submitted. (Constant buffers given
@@ -4076,6 +4268,12 @@ impl State {
                 clock.skip();
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
+                    Some(View::Constant(..)) if rooted => {
+                        // Bound as a root view: the slot reads nothing.
+                        host.null_constant(index);
+                        clock.lap(Part::Constant);
+                        continue;
+                    }
                     Some(View::Constant(address, size)) => {
                         constants = true;
                         // Renderer port 5: title memory in place is the
@@ -4984,6 +5182,7 @@ fn table_count(what: TableCount, n: u64) {
 /// With the frame line: descriptor tables per frame over `frames`. Nothing
 /// while there are none.
 pub(crate) fn table_line(frames: f64) {
+    crate::rootcb::line(frames);
     let c = TABLE_COUNTED.each_ref().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames);
     let at = |what: TableCount| c[what as usize];
     if at(TableCount::Asked) + at(TableCount::RootAsked) == 0.0 {
@@ -5908,5 +6107,60 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+#[cfg(test)]
+mod rooted_plan_tests {
+    use super::*;
+
+    fn used(kind: ResourceType, slot: u8, dword: u32) -> UsedResource {
+        UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: dword,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: slot,
+            slot,
+        }
+    }
+
+    /// With constants as root views a table is gone through for its views
+    /// alone: its constant buffers are not among its entries, it does not
+    /// count as holding one, and it ends at its last view. A table of constant
+    /// buffers only is no table at all. A table the shader still reads a
+    /// constant buffer of through the heap stays as it was.
+    #[test]
+    fn a_rooted_plan_has_the_views_and_no_constant_buffer() {
+        let all = [
+            used(ResourceType::Srv, 3, 0),
+            used(ResourceType::Cbv, 3, 8),
+            used(ResourceType::Srv, 3, 16),
+            used(ResourceType::Cbv, 3, 40),
+            used(ResourceType::Cbv, 5, 0),
+            used(ResourceType::Cbv, 7, 0),
+            used(ResourceType::Uav, 7, 8),
+        ];
+        let plain = TablePlan::new(&all, &[]);
+        assert!(!plain.rooted);
+        assert_eq!(plain.groups.iter().map(|g| (g.slot, g.has_cbv, g.max_dword, g.entries.len())).collect::<Vec<_>>(), [
+            (3, true, 40, 4),
+            (5, true, 0, 1),
+            (7, true, 8, 2),
+        ]);
+        let rooted = TablePlan::rooted(&all, &[], &[7]);
+        assert!(rooted.rooted);
+        assert_eq!(rooted.groups.iter().map(|g| (g.slot, g.has_cbv, g.max_dword, g.entries.len())).collect::<Vec<_>>(), [
+            (3, false, 16, 2),
+            (7, true, 8, 2),
+        ]);
+        assert!(rooted.groups[0].entries.iter().all(|u| u.kind == ResourceType::Srv));
+        assert!(rooted.groups[0].entry(1).is_none() && rooted.groups[0].entry(2).is_some());
+        assert_eq!(rooted.direct, [(0, 0), (0, 1), (1, 0), (1, 1)]);
+        // Nothing read through the heap anywhere: no constant buffer in any table.
+        let none = TablePlan::rooted(&all, &[], &[]);
+        assert_eq!(none.groups.iter().map(|g| (g.slot, g.has_cbv, g.has_uav)).collect::<Vec<_>>(), [(3, false, false), (7, false, true)]);
     }
 }

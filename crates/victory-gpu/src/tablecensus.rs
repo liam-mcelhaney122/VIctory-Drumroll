@@ -52,6 +52,9 @@ struct Census {
     last: HashMap<u64, (u64, u64, u64)>,
     /// Lists that made tables and have not given their slots back.
     live: HashSet<u64>,
+    /// The frame a set of views (a table's records without its constant
+    /// buffers) was last made a table of.
+    views_last: HashMap<u64, u64>,
 }
 
 #[derive(Default)]
@@ -83,6 +86,10 @@ struct Sums {
     other_after_live: u64,
     /// The same table again: frames since (1 to 4 and more; index 0 unused).
     same_after: [u64; 5],
+    /// A table whose set of views a table was made of before: in the same
+    /// frame, 1, 2, 3, 4 and more frames before; index 5: never (in the 64
+    /// frames kept).
+    views_after: [u64; 6],
 }
 
 static CENSUS: Mutex<Option<Census>> = Mutex::new(None);
@@ -108,6 +115,9 @@ impl Census {
         // (Addresses not used for a while: the title's tables move on.)
         if self.last.len() > 1 << 18 {
             self.last.retain(|_, l| l.0 + 8 >= frame);
+        }
+        if self.views_last.len() > 1 << 18 {
+            self.views_last.retain(|_, before| *before + 64 >= frame);
         }
     }
 }
@@ -182,6 +192,11 @@ impl Census {
         c.last.insert(t.address, (frame, t.hash, t.list));
         c.views.insert(t.views);
         c.views_by_list.insert((t.list, t.views));
+        let seen = match c.views_last.insert(t.views, frame) {
+            Some(before) if before + 64 >= frame => frame.saturating_sub(before).min(4) as usize,
+            _ => 5,
+        };
+        c.sums.views_after[seen] += 1;
         c.sums.per_table[t.constants.len().min(3)] += 1;
         for &(address, size) in &t.constants {
             c.constants.insert((address, size));
@@ -317,6 +332,15 @@ pub(crate) fn line() {
         per(sums.unshown[0]),
         per(sums.unshown[1]),
         per(sums.unshown[2]),
+    );
+    tracing::info!(
+        "table census per frame, sets of views over frames: of the tables made afresh, a table of the same views (constant buffers left          out) was made earlier in the same frame {:.0}, 1/2/3/4+ frames before {:.0}/{:.0}/{:.0}/{:.0}, never in the last 64 frames {:.0}",
+        per(sums.views_after[0]),
+        per(sums.views_after[1]),
+        per(sums.views_after[2]),
+        per(sums.views_after[3]),
+        per(sums.views_after[4]),
+        per(sums.views_after[5]),
     );
 }
 

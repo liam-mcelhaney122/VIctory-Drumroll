@@ -125,6 +125,43 @@ pub use shader::{
     SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_GROUP_BASE, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_in_slot, constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
+pub use shader::{TABLE_CBV_SPACE, table_constants_form, table_constants_raw, table_constants_root};
+
+/// The most constant buffers of tables one program reads through registers of their own
+/// ([`table_constants_root`]); a further one is read through the heap. (A register is a byte in
+/// the host's lists, and no program of the title's comes near: see `re_notes/rootcb.md`.)
+pub const TABLE_CBV_MOST: usize = 32;
+
+/// A constant buffer of a descriptor table that the program reads through a register of its own
+/// ([`table_constants_root`]): `b<register>` in [`TABLE_CBV_SPACE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableCbv {
+    /// The register; also the position in [`TableCbvs::root`].
+    pub register: u8,
+    /// The table's root parameter in the title's root signature.
+    pub slot: u8,
+    /// The descriptor within the table (32 bytes each).
+    pub descriptor: u32,
+    /// The bytes the program reads of it at most, from its start, by the reads at offsets the
+    /// code names. The host's address must be good for that many, whatever the title's view
+    /// says its size is.
+    pub bytes: u32,
+    /// It is also read at an offset the program computes (an array picked by an index): no
+    /// count of bytes bounds that, so the host gives this register a view with an end (one in
+    /// a table of views of its own) and not a root view, which has none.
+    pub dynamic: bool,
+}
+
+/// What [`table_constants_root`] made of a program's tables' constant buffers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableCbvs {
+    /// Those read through registers of their own: the host binds an address for each.
+    pub root: Vec<TableCbv>,
+    /// Root parameters of tables with a constant buffer the program (also) reads through the
+    /// view heap, at the table's base plus its place: such a table must still hold a view of
+    /// it, as before. A table not named here is read for its views alone.
+    pub heap: Vec<u8>,
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -375,6 +412,9 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Tables' constant buffers bound as root views ([`table_constants_root`]); empty lists
+    /// when the switch is off.
+    pub table_cbvs: TableCbvs,
 }
 
 impl HostShader {
@@ -951,6 +991,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        table_cbvs: l.table_cbvs,
     };
     Ok((shader, wave_size))
 }
@@ -1821,6 +1862,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            table_cbvs: Default::default(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1833,6 +1875,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                table_cbvs: Default::default(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2442,6 +2485,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            table_cbvs: Default::default(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2581,6 +2625,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                table_cbvs: Default::default(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw && !twins {
@@ -2701,6 +2746,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            table_cbvs: Default::default(),
         };
         let data: Vec<u32> = (0..16u32).map(|i| 0x5100_0000 + i).collect();
         let buffer: Vec<u32> = (0..16u32).map(|i| 0x7700_0000 + i).collect();
@@ -2867,6 +2913,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                table_cbvs: Default::default(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3044,6 +3091,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                table_cbvs: Default::default(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             // Three groups, with the first at 0 and at 65,535: each stores
@@ -3435,6 +3483,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            table_cbvs: Default::default(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

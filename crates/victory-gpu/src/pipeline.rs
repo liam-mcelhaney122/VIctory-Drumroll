@@ -136,6 +136,10 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
     pub(crate) tables: crate::draw::TablePlan,
+    /// The same without the constant buffers the translation reads through
+    /// root views (`crate::rootcb`): what a draw goes by while tables are
+    /// taken for their views alone. `None` without that translation.
+    pub(crate) rooted: Option<crate::draw::TablePlan>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
@@ -232,11 +236,14 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    let rooted = crate::rootcb::on()
+        .then(|| crate::draw::TablePlan::rooted(&used, &host.root_indexed_views, &host.table_cbvs.heap));
     Ok(Translated {
         host,
         threads,
         used,
         tables,
+        rooted,
         stores,
         stores_by_address,
         picks: Default::default(),
