@@ -647,6 +647,8 @@ fn open_range(at: usize, len: usize, why: Why) {
 /// handler, or need not, is about to come (ours, or the kernel's for the
 /// title: `crate::watch::writing`, `kernel_writing`).
 pub(crate) fn writing(at: usize, len: usize) {
+    // Nor is a buffer there answered by its class (`crate::port_classes`).
+    crate::port_classes::writing(at, len);
     open_range(at, len, Why::Ours);
 }
 
@@ -657,7 +659,9 @@ pub(crate) fn forget(at: usize, len: usize) {
     let watched = crate::writers::active();
     #[cfg(not(feature = "diagnostics"))]
     let watched = false;
-    if NOW[0].load(Relaxed) == 0 && !watched {
+    // (The buffers there are forgotten too: `crate::port_classes`.)
+    let classed = crate::port_classes::any();
+    if NOW[0].load(Relaxed) == 0 && !watched && !classed {
         return;
     }
     let len = if len != 0 {
@@ -673,6 +677,9 @@ pub(crate) fn forget(at: usize, len: usize) {
         }
         end - at
     };
+    if classed {
+        crate::port_classes::forget(at, len);
+    }
     open_range(at, len, Why::Memory);
 }
 

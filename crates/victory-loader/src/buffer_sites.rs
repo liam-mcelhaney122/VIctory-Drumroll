@@ -364,9 +364,170 @@ pub const SITES: &[Site] = &[
     },
 ];
 
+/// The constructor of a buffer object that came in a loaded resource
+/// (title+0x4ec5430): it fixes the object's pointers up (title+0x4ec5580),
+/// and hands the creation an initialiser whose memory is the object's own
+/// (`[rsp+0x30] = [rsi+0x18]`), with no bytes to copy in: the buffer's bytes
+/// are the resource's, read from the file. The creation returns to
+/// [`Placed::returns`].
+#[derive(Clone, Copy, Debug)]
+pub struct Placed {
+    pub returns: usize,
+    pub window: Window,
+}
+
+/// mov rcx, rsi ; mov [rsp+38h], rax ; mov dword [rsp+40h], 0 ; mov byte [rsp+44h], 0 ; call +0x4ec54f0
+pub const PLACED: Placed = Placed {
+    returns: 0x4ec5496,
+    window: (
+        0x4ec547c,
+        &[0x48, 0x89, 0xf1, 0x48, 0x89, 0x44, 0x24, 0x38, 0xc7, 0x44, 0x24, 0x40, 0x00, 0x00, 0x00, 0x00, 0xc6, 0x44, 0x24, 0x44, 0x00, 0xe8, 0x5a, 0x00, 0x00, 0x00],
+    ),
+};
+
+/// Where the creation reads the three words it translates addresses with
+/// (memory in `[first, first + second)` is handed to the card at `address -
+/// first + third`): `mov rax, [first]`, `mov rdx, [second]`, `add rdx,
+/// [third]` at title+0x6dd27, +0x6dd33, +0x6dd48, and the image offset of the
+/// first word they name.
+pub const TRANSLATION: (usize, [Window; 3]) = (
+    0x9e1_dac0,
+    [
+        (0x6dd27, &[0x48, 0x8b, 0x05, 0x92, 0xfd, 0xda, 0x09]),
+        (0x6dd33, &[0x48, 0x8b, 0x15, 0x8e, 0xfd, 0xda, 0x09]),
+        (0x6dd48, &[0x48, 0x03, 0x15, 0x81, 0xfd, 0xda, 0x09]),
+    ],
+);
+
+/// A place of the title whose buffers have a class the creation alone does
+/// not say (`victory_gpu::port_classes::Class`, by its number: 1 card-only,
+/// 3 dynamic, 4 read back), with the bytes compared as a [`Site`]'s are.
+#[derive(Clone, Copy, Debug)]
+pub struct ClassSite {
+    pub returns: usize,
+    pub window: Window,
+    /// The bits the usage word must have (0: not asked).
+    pub usage: u16,
+    pub class: u8,
+    pub what: &'static str,
+    pub evidence: &'static str,
+}
+
+/// What [`classes`] found.
+#[derive(Clone, Debug, Default)]
+pub struct Classes {
+    /// Where the creation returns to in the constructor of loaded buffers,
+    /// if that code is as expected.
+    pub placed: Option<usize>,
+    /// The image offset of the translation's three words, if the creation
+    /// reads them where expected.
+    pub translation: Option<usize>,
+    /// The rows that are the image's: place, usage bits, class.
+    pub rows: Vec<(usize, u16, u8)>,
+}
+
+/// [`classes`] over the image's bytes.
+pub fn classes_in(image: &[u8], placed: &Placed, translation: &(usize, [Window; 3]), sites: &[ClassSite]) -> Classes {
+    let ends = placed.window.0.checked_add(placed.window.1.len());
+    let placed_same = ends == Some(placed.returns) && window_in(image, placed.window) == Checked::Same;
+    // Each of the three instructions names the word it is expected to: the
+    // displacement is from the instruction's end.
+    let named = |i: usize, (at, bytes): Window| {
+        let Some(rel) = bytes.get(3..7).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(i32::from_le_bytes) else {
+            return false;
+        };
+        (at + bytes.len()).checked_add_signed(rel as isize) == Some(translation.0 + 8 * i) && window_in(image, (at, bytes)) == Checked::Same
+    };
+    let translated = translation.1.iter().enumerate().all(|(i, &w)| named(i, w)) && translation.0 + 24 <= image.len();
+    let rows = sites
+        .iter()
+        .filter(|s| s.window.0.checked_add(s.window.1.len()) == Some(s.returns) && window_in(image, s.window) == Checked::Same)
+        .map(|s| (s.returns, s.usage, s.class))
+        .collect();
+    Classes { placed: placed_same.then_some(placed.returns), translation: translated.then_some(translation.0), rows }
+}
+
+/// Compares what the buffer classes rest on with the image of `size` bytes
+/// mapped at `base`, and says what became of each.
+///
+/// # Safety
+/// The image is mapped at `base` for `size` bytes, readable.
+pub unsafe fn classes(base: usize, size: usize) -> Classes {
+    // SAFETY: the caller's mapped image.
+    let image = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
+    let found = classes_in(image, &PLACED, &TRANSLATION, CLASS_SITES);
+    match found.placed {
+        Some(at) => tracing::info!(returns = format_args!("{at:#x}"), "buffer classes: the constructor of buffers that come in loaded resources is as expected (VICTORY_PORT_CLASSES)"),
+        None => tracing::warn!("buffer classes: the constructor of buffers that come in loaded resources is not the code expected (another build?): no buffer is taken as loaded"),
+    }
+    if found.translation.is_none() {
+        tracing::warn!("buffer classes: the creation does not read its translation words where expected (another build?): buffers are kept at the processor's addresses");
+    }
+    if found.rows.len() != CLASS_SITES.len() {
+        tracing::warn!(same = found.rows.len(), of = CLASS_SITES.len(), "buffer classes: places of the table left out, the title's bytes there are not the ones expected");
+    }
+    found
+}
+
+/// The places of game_scarlett_master.exe 1.0.2.1 whose buffers have a class
+/// the creation alone does not say. Filled from the census and the reading
+/// in `re_notes/classes.md`.
+pub const CLASS_SITES: &[ClassSite] = &[];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the classes rest on is handed over only where the image holds
+    /// the bytes expected: the loaded buffers' constructor, the three
+    /// instructions that read the translation's words (each naming its
+    /// word), and each row.
+    #[test]
+    fn what_the_classes_rest_on_is_checked() {
+        // An image with the call at 0x100 (returning to 0x105) and the three reads of words at 0x800.
+        let mut image = vec![0x90u8; 0x1000];
+        image[0x100..0x105].copy_from_slice(&[0xe8, 0x5a, 0x00, 0x00, 0x00]);
+        let read = |at: usize, op: [u8; 3], word: usize| {
+            let rel = (word as i64 - (at as i64 + 7)) as i32;
+            let mut bytes = op.to_vec();
+            bytes.extend(rel.to_le_bytes());
+            bytes
+        };
+        let reads = [read(0x200, [0x48, 0x8b, 0x05], 0x800), read(0x210, [0x48, 0x8b, 0x15], 0x808), read(0x220, [0x48, 0x03, 0x15], 0x810)];
+        for (i, bytes) in reads.iter().enumerate() {
+            image[0x200 + 0x10 * i..0x207 + 0x10 * i].copy_from_slice(bytes);
+        }
+        let leaked: Vec<&'static [u8]> = reads.iter().map(|b| &*Box::leak(b.clone().into_boxed_slice())).collect();
+        let placed = Placed { returns: 0x105, window: (0x100, &[0xe8, 0x5a, 0x00, 0x00, 0x00]) };
+        let translation = (0x800, [(0x200, leaked[0]), (0x210, leaked[1]), (0x220, leaked[2])]);
+        let row = ClassSite { returns: 0x105, window: (0x100, &[0xe8, 0x5a, 0x00, 0x00, 0x00]), usage: 0x88, class: 1, what: "a test's", evidence: "none" };
+        let other = ClassSite { returns: 0x305, window: (0x300, &[0xe8, 0x5a, 0x00, 0x00, 0x00]), ..row };
+        let found = classes_in(&image, &placed, &translation, &[row, other]);
+        assert_eq!((found.placed, found.translation), (Some(0x105), Some(0x800)));
+        assert_eq!(found.rows, [(0x105, 0x88, 1)]);
+        // Another build: the call differs, and one of the reads names another word.
+        image[0x101] = 0x5b;
+        image[0x213] ^= 1;
+        let found = classes_in(&image, &placed, &translation, &[row]);
+        assert_eq!((found.placed, found.translation, found.rows.len()), (None, None, 0));
+        // A read that is the image's but names another word than the table says.
+        image[0x213] ^= 1;
+        assert_eq!(classes_in(&image, &placed, &(0x808, translation.1), &[]).translation, None);
+        // The table's own: the window ends where the creation returns, with a call of the creation's thunk.
+        let (at, bytes) = PLACED.window;
+        assert_eq!(at + bytes.len(), PLACED.returns);
+        assert_eq!(bytes[bytes.len() - 5], 0xe8);
+        let rel = i32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+        assert_eq!((PLACED.returns as i64 + i64::from(rel)) as usize, 0x4ec54f0);
+        for (i, (at, bytes)) in TRANSLATION.1.iter().enumerate() {
+            let rel = i32::from_le_bytes(bytes[3..7].try_into().unwrap());
+            assert_eq!((at + 7).wrapping_add_signed(rel as isize), TRANSLATION.0 + 8 * i);
+        }
+        for s in CLASS_SITES {
+            assert_eq!(s.window.0 + s.window.1.len(), s.returns, "{:#x}", s.returns);
+            assert!(matches!(s.class, 1 | 3 | 4) && !s.what.is_empty() && !s.evidence.is_empty(), "{:#x}", s.returns);
+        }
+    }
 
     fn site(returns: usize, window: usize, bytes: &'static [u8]) -> Site {
         Site { returns, window: (window, bytes), len: 0, usage: 0, kind: Kind::ShadersOnly, sure: true, what: "a test's", evidence: "none" }

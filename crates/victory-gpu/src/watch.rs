@@ -4273,6 +4273,7 @@ pub(crate) fn install() {
                     crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
                     crate::writers::guarded(at, r.ExceptionAddress as usize);
                     crate::bufmap::faulted(r.ExceptionAddress as usize, at);
+                    crate::port_classes::census_fault(at);
                 }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }

@@ -159,7 +159,7 @@ fn visit(rec: &mut Rec, frame: u64, from: usize, to: usize) {
 /// A refresh of `[from, to)` of `copy` was answered with nothing asked;
 /// `sealed`: by its seal.
 pub(crate) fn nothing_new(copy: &crate::shadow::Shadow, from: usize, to: usize, sealed: bool, ns: u64) {
-    with(copy, |rec, frame| {
+    let kind = with(copy, |rec, frame| {
         visit(rec, frame, from, to);
         rec.ns += ns;
         if sealed {
@@ -167,7 +167,22 @@ pub(crate) fn nothing_new(copy: &crate::shadow::Shadow, from: usize, to: usize, 
         } else {
             rec.known += 1;
         }
+        rec.kind
     });
+    // By the title buffer the range lies in (`crate::port_classes`).
+    crate::port_classes::census(from, to, kind & WINDOW != 0, crate::port_classes::Seen { known: !sealed, sealed, shaders: kind & SHADERS != 0, ns, ..Default::default() });
+}
+
+/// A refresh of `[from, to)` of `copy` was answered by the class of the
+/// title buffers there (`crate::port_classes`): a visit known to copy
+/// nothing.
+pub(crate) fn classed(copy: &crate::shadow::Shadow, from: usize, to: usize) {
+    let kind = with(copy, |rec, frame| {
+        visit(rec, frame, from, to);
+        rec.known += 1;
+        rec.kind
+    });
+    crate::port_classes::census(from, to, kind & WINDOW != 0, crate::port_classes::Seen { classed: true, shaders: kind & SHADERS != 0, ..Default::default() });
 }
 
 /// What a refresh found, for [`refreshed`].
@@ -192,6 +207,13 @@ pub(crate) struct Found {
 
 /// A refresh of `[from, to)` of `copy` was done.
 pub(crate) fn refreshed(copy: &crate::shadow::Shadow, from: usize, to: usize, found: Found) {
+    let kind = copy.kind_bits();
+    crate::port_classes::census(
+        from,
+        to,
+        kind & WINDOW != 0,
+        crate::port_classes::Seen { shaders: kind & SHADERS != 0, ns: found.ns, written: found.written, differed: found.differed, first: found.first, ..Default::default() },
+    );
     with(copy, |rec, frame| {
         visit(rec, frame, from, to);
         rec.ns += found.ns;
@@ -219,6 +241,7 @@ pub(crate) fn refreshed(copy: &crate::shadow::Shadow, from: usize, to: usize, fo
 /// Submission `submission`'s asking holds `[from, to)` of `copy` (told once
 /// for each refresh the submission's lists name).
 pub(crate) fn asked(copy: &crate::shadow::Shadow, from: usize, to: usize, submission: u64) {
+    crate::port_classes::census_asked(from, to, copy.kind_bits() & WINDOW != 0);
     with(copy, |rec, _| {
         if rec.asking.0 == submission {
             rec.asking = (submission, rec.asking.1.min(from), rec.asking.2.max(to));
@@ -503,6 +526,8 @@ pub(crate) fn frame() {
             write(&format!("{file}.{}.tsv", n - 1), &recs);
         }
         crate::port_locks::say(*frames, file.as_ref().map(|file| format!("{file}.{}", n - 1)).as_deref());
+        // The same by where the title made each buffer (`crate::port_classes`).
+        crate::port_classes::say_census(*frames * n as u64);
         // Who writes the ones that change: `crate::writers`.
         if crate::writers::wanted() {
             crate::writers::begin(hot(&recs));

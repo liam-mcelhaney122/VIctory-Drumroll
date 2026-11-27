@@ -232,10 +232,43 @@ pub fn run(
         println!("renderer port for writes: {patched} of {} flag stores of the title patched", SITES.len());
         victory_hle::port_writes::hooked(patched);
     }
-    // The lock census (VICTORY_LOCK_CENSUS=1, diagnostics): the title's
-    // buffer lock and unlock tell the layer first.
+    // The buffer classes (VICTORY_PORT_CLASSES): the title's buffer creation
+    // and destructor tell the layer of every buffer object.
     #[cfg(windows)]
-    if execute && victory_hle::port_locks::wanted() {
+    if execute && victory_hle::port_classes::wanted() {
+        use victory_hle::port_classes::{Class, Row, Told, adopt, gone_hook, hooked, made_hook, making_hook};
+        use victory_loader::buffer_hook::{GONE, Hooked, MADE, MAKING, apply};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image is mapped and stays so.
+        let found = unsafe { victory_loader::buffer_sites::classes(image.base(), size) };
+        let mut rows: Vec<Row> = found.rows.iter().map(|&(place, usage, class)| Row { place: place as u32, usage, class: Class::of(class) }).collect();
+        // The card-only rows of the buffer port are rows here too (named
+        // here, acted on there).
+        {
+            use victory_loader::buffer_sites::{CREATOR, Kind, SITES, check};
+            // SAFETY: as above.
+            let sites = unsafe { check(image.base(), size, &CREATOR, SITES) };
+            rows.extend(sites.sites.iter().filter(|s| s.kind == Kind::ShadersOnly).map(|s| Row { place: s.returns as u32, usage: s.usage, class: Class::CardOnly }));
+        }
+        adopt(Told { placed: found.placed.map(|p| p as u32), translation: found.translation, rows });
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // hooks are the layer's.
+        let (making, made, gone) = unsafe {
+            (
+                apply(image.base(), size, making_hook(), &MAKING) == Hooked::Done,
+                apply(image.base(), size, made_hook(), &MADE) == Hooked::Done,
+                apply(image.base(), size, gone_hook(), &GONE) == Hooked::Done,
+            )
+        };
+        let said = |done: bool| if done { "patched" } else { "not patched" };
+        println!("buffer classes: the title's buffer creation {} at its beginning and {} at its end, its buffer destructor {}", said(making), said(made), said(gone));
+        hooked(making, made, gone);
+    }
+    // The lock census (VICTORY_LOCK_CENSUS=1, diagnostics): the title's
+    // buffer lock and unlock tell the layer first. The buffer classes want
+    // the lock too: a buffer the title locks is one it writes.
+    #[cfg(windows)]
+    if execute && (victory_hle::port_locks::wanted() || victory_hle::port_classes::wanted()) {
         use victory_loader::port_locks::{Hooked, LOCK, UNLOCK, apply};
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, nothing of it has run yet, and the

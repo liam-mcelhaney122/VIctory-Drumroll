@@ -84,10 +84,17 @@ pub fn hooked(lock: bool, unlock: bool) {
 
 /// The title's lock returns, with its record filled; `ok`: it succeeded.
 pub extern "system" fn locked(record: *const Record, ok: u8) {
+    // A buffer the title locks is one it writes (`crate::port_classes`).
+    if ok != 0 && !record.is_null() && crate::port_classes::any() {
+        // SAFETY: the title's lock returns with its record, which lies on
+        // the caller's stack.
+        let r = unsafe { record.read_unaligned() };
+        if r.at != 0 && r.size != 0 {
+            crate::port_classes::locked(r.at, r.size as usize);
+        }
+    }
     #[cfg(feature = "diagnostics")]
     census::locked(record, ok != 0);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (record, ok);
 }
 
 /// The title's unlock begins, with its record; `caller` is where the unlock
