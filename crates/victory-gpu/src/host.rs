@@ -7799,6 +7799,8 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
+        #[cfg(feature = "diagnostics")]
+        crate::port_alloc::deferred_fill(dst as usize, src as usize, len);
         self.deferred()
             .copies
             .push(Step::Fill(dst as usize, src as usize, len, None));
@@ -7822,6 +7824,8 @@ impl HostList {
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
     /// title heap's address, and the slot) shows.
     pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
+        #[cfg(feature = "diagnostics")]
+        crate::port_alloc::deferred_fill(dst as usize, src as usize, len);
         self.deferred()
             .copies
             .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
@@ -7831,6 +7835,8 @@ impl HostList {
     /// [`HostList::upload`] made.
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
         let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone()));
+        #[cfg(feature = "diagnostics")]
+        crate::port_alloc::deferred_fill(dst as usize, src as usize, len);
         self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
     }
 
@@ -8282,6 +8288,8 @@ impl HostList {
                     crate::port::filled(src, len);
                     #[cfg(feature = "diagnostics")]
                     crate::bufmap::filled(src, len);
+                    #[cfg(feature = "diagnostics")]
+                    crate::port_alloc::filled(dst, src, len);
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
@@ -8312,6 +8320,8 @@ impl HostList {
                         refreshes += 1;
                         refreshed += *len as u64;
                     }
+                    #[cfg(feature = "diagnostics")]
+                    crate::port_alloc::refresh_step(*address, *len, shadow.in_place());
                     // A sealed copy holds what title memory holds.
                     if !shadow.sealed_step(*address, *len) {
                         batch.add(shadow, *address, *len);

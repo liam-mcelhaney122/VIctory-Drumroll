@@ -2968,6 +2968,8 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    #[cfg(feature = "diagnostics")]
+    crate::port_alloc::guard_asked(start, end);
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -4272,6 +4274,7 @@ pub(crate) fn install() {
                     crate::faultbook::note(crate::faultbook::What::Fault, block, opened << 32 | ns, held);
                     crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
                     crate::writers::guarded(at, r.ExceptionAddress as usize);
+                    crate::port_alloc::faulted(at, r.ExceptionAddress as usize);
                     crate::bufmap::faulted(r.ExceptionAddress as usize, at);
                 }
                 return EXCEPTION_CONTINUE_EXECUTION;

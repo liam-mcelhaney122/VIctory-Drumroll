@@ -44,6 +44,9 @@ pub use victory_gpu::port_buffers;
 /// The renderer port for writes: its switch and cell, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_locks;
+/// The census of the title's frame allocator, for the launcher.
+#[cfg(windows)]
+pub use victory_gpu::port_alloc;
 pub use victory_gpu::port_writes;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};

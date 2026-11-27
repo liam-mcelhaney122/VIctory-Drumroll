@@ -1079,6 +1079,7 @@ fn frame_ends() {
     crate::faultbook::frame();
     crate::readsites::frame();
     crate::writers::frame();
+    crate::port_alloc::frame();
     crate::copychanges::frame();
     crate::port_locks::frame();
     crate::bufmap::frame();
