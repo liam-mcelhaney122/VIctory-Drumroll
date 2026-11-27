@@ -1,5 +1,150 @@
 # The title's 174 MB graphics buffer owned by the layer (`VICTORY_OWN_BUFFER=1`)
 
+## HAND-OVER (2026-11-27, 18:20): read this first
+
+**State in one paragraph.** Branch `fast/ownbuffer` (worktree `.worktrees\ownbuffer`, off `fast/next`
+`fbdee31e6`), last commit `ec0b7a04a` (plus this note). Everything compiles; the tests of `victory-gpu`
+and `victory-loader` passed at `2fa0bb15e` (677 + 77, diag + diagnostics) and the `ownbuf`/`own_buffer`/
+`readsites` tests at the later commits (13 + 6). The staged binary `%LOCALAPPDATA%\DexNom Runtime\bench\
+ownbuffer-exe\victory.exe` is built from **`ec0b7a04a`** (diag, diagnostics). **With the switch on,
+the picture is wrong in every run made (seven runs): the lighting is broken.** The cause is **not
+known**. The machinery itself works as measured: the hooks fire, B answers about 25,000 lookups a
+frame, and the tripwire (reads of B by submitted lists compared with what was told) counts 0.4-3.5 KB a
+frame of untold bytes, against 24.5 KB before the second slab was handled. That residue is far too
+small to explain the picture. The fault lies in something the tripwire does not see.
+
+### What the fault looks like (measured: saved frames against a run without the switch)
+
+Reference without the switch: `C:\Users\Liam\AppData\Local\Temp\claude\0a4fa67e713e57f0\
+a055fb1c-8743-46c3-a6da-95cd4e023c2d\scratchpad\cap1` (another agent's run at 15:06; world begins at
+frame 2032). Frames are matched by **seconds after the first world frame** (file times;
+`scratchpad\bytime.py <capA> <worldA> <capB> <worldB> 70,130`, in my scratchpad
+`C:\Users\Liam\AppData\Local\Temp\claude\0a4fa67e713e57f0\809b9480-3481-4d66-a3e4-3f07b61e89fa\scratchpad`).
+
+- **70 s** (the woman at night, pink light): reference `cap1\frame-3064.png` shows her face, skin,
+  shoulders and the house behind her lit. With the switch (runs 1-7, e.g. `cap7\frame-2286.png`,
+  `cap6\frame-2342.png`, `cap4\frame-2698.png`) **skin and background are black**; only the hair
+  (rim light) and the pink straps (emissive or specular) show. Too dark, steadily, not a flicker.
+- **130 s** (the man in the car, red light): reference `cap1\frame-3968.png` has his face lit red.
+  Runs 1-3: face black and the red light gone (`cap1\frame-3592.png`, `cap2\frame-2843.png`). From run
+  4 on (fills done on the card) **the red light on the cap and shirt is back, the face stays dark**
+  (`cap4\frame-3530.png`).
+- Earlier shot (~50-90 s, two characters in the dark, `cap1\frame-2552.png`): faces unlit, only
+  outlines.
+- Not seen: frames of light from an earlier frame, or flicker between frames. Not looked at
+  systematically: shadows, the credits cards (only a few frames compared, by hand).
+- **No run with the switch on had a right picture.** The user, watching run 3, reported "severe
+  lighting issues".
+
+### Runs (all `--console series-s`, installed settings including `VICTORY_PORT_CONSTANTS=1`, staged binary)
+
+Run folders: `%LOCALAPPDATA%\DexNom Runtime\bench\<label>`; frames in my scratchpad `cap<n>`; the log
+lines to read are `own buffer (VICTORY_OWN_BUFFER) per frame`, `own buffer check, the tripwire`, `own
+buffer check (VICTORY_OWN_BUFFER_CHECK) per frame`, `own buffer check: ... untold at submissions`,
+`own buffer: fills out of the buffer`, `own buffer: the bulk write-back came`, `read sites`.
+
+| # | run folder | commit | switches | for | tripwire (untold read bytes a frame) | picture |
+|---|---|---|---|---|---|---|
+| 1 | `20261127-145025-ownbuf-check` | `2fa0bb15e` | `VICTORY_OWN_BUFFER=1`, `_CHECK=1`, `cap1` | first check | broken: 0 reads compared (lists are moved between recording and submission; keyed by address) | wrong (70 s, 130 s) |
+| 2 | `20261127-164656-ownbuf-check2` | `42f33bb7e` | check, `cap2` | tripwire keyed by the list's allocator; arenas 1-3 + tail compared at each submission; exact copies of B ranges taken from B | **24.5 KB**, all at buffer+0x3f00000.. (the second slab, P4) | wrong, as run 1 |
+| 3 | `20261127-171624-ownbuf-check3` | `2d69fd02a` | check, `cap3` | slabs compared at each submission (second slab `[+0x8f237c8]`) | 0-3.5 KB: held pool blocks 1.2-3.5, arena 3 ~2, tail 0.002 | wrong (user: "severe lighting issues") |
+| 4 | `20261127-173359-ownbuf-check4-fills` | `f7095640f` | check, `cap4` | CPU fills (root constants) out of B past the pool done on the card from B | 0.4-2.3 KB (arena 3 ~1, held pool ~1.2, tail 0.02) | red light at 130 s back; skin/background still black |
+| 5 | `20261127-174736-ownbuf-5-readers` | `fc2edf6bd` | switch, `VICTORY_READ_SITES=owned`, `_AT=120,200`, `cap5` | which CPU code reads B past the pool | (no check) | as run 4 |
+| 6 | `20261127-180151-ownbuf-6-dwords` | `97641548f` | switch, `cap6` | dword (not line) uploads in the write-combined parts | (no check) | as run 4 |
+| 7 | `20261127-181102-ownbuf-7-copies` | `ec0b7a04a` | switch, `cap7` | title copies within B on the card | (no check) | as run 4 |
+
+Frame times are not results (check runs are slow by design; runs 6-7 100-109 ms a frame with the
+switch, about 85 ms in run 1's check run; drivers' background threads low in run 7). Costs measured
+in runs 4 and 7 (per frame): give-backs compare 16 MB and send 0.8-1.6 MB, 7-39 ms on the title's
+threads (39 ms with dword pieces: 52,532 pieces, run 7); other write-backs 3,400 tellings, 79-111 ms
+summed over threads (lock contention, one lock for all tellings); arenas at submission 30 MB looked
+at, 6-9 ms; 22-45 ms on the submitting thread. Not tuned.
+
+### The lighting fault: causes considered
+
+| cause | test | result |
+|---|---|---|
+| Arena 1-3 bottoms and slab tail reach B too late (bulk write-back is a job nothing waits for) | measured order: the bulk came after 0.1-2.5 of a frame's 15-19 submissions; compared at each submission from run 2 on | tripwire: arena 1-3 untold reads went to ~0-2 KB; **picture unchanged: ruled out as the main cause** (measured) |
+| The second slab (P4, `[+0x8f237c8]`) never told | tripwire run 2: 24.5 KB/frame read untold there; compared at each submission from run 3 | untold reads there 0.001 KB; **picture unchanged: ruled out** (measured) |
+| CPU fills of root constants (`VICTORY_ROOT_CONSTANTS=1`) read the title's memory, which no longer has what shaders wrote (about 2,500 fills a frame come from B past the pool: shader-written) | run 4: those fills done on the card from B (`ownbuf::card_fill`) | **partly confirmed**: the red light at 130 s came back (measured, picture); skin/background still black. Fills out of the pool (650-730 a frame) stay on the CPU (the processor's bytes, correct by reasoning, not tested) |
+| Exact copies (views off their element size, `shadow::exact`) of B ranges filled from the title's memory | from run 2 on, taken from B on the card at their place in the list (`ownbuf::from_owned`, about 110 a frame of 330-370 asks) | picture unchanged; **left open**: an exact copy that is not refreshed again (tables read once: `VICTORY_READS_ONCE`, `VICTORY_OWN_TABLES_ONCE`) keeps what it was made with (title memory, without shader writes); not tested |
+| The title's CPU reads shader output in B (with port 1 the title's memory had it) | run 5 read sites over B past the pool | the title reads a few pages a frame there: slab allocations (`+0x4f3f960`, `+0x4f3fad0` reading free links: its own data), `+0x3261fd0` (`+0x3263ae9`, `+0x32648e1`, ...: identity matrices and nearby, processor data by `writers-buffer.md`), `+0x21f9b10`, `+0x4eea460`, VCRUNTIME memcpy; whether any of them reads shader output: **open** (not measured which bytes) |
+| Our texture uploads read B's memory | run 5 counter | none (measured): ruled out |
+| Line-granular uploads overwrite shader bytes in write-combined memory | run 6: dwords in the pool and P4 | picture unchanged: **ruled out as the cause** (measured) |
+| Title buffer copies within B done on the CPU | run 7: B to B on the card | 0 such copies a frame (the 6 a frame that read B have their destination **outside** B): ruled out; the 6 CPU copies out of B to elsewhere are **open** (they read the title's memory) |
+| An old host copy of the buffer made before B (descriptors pointing at it) | log: no `large buffer copied`, no port 1 region | ruled out by the log (measured) |
+| Port 1 changed | run 2: port 1 opened 0 regions with the switch | (fact, not a cause) |
+
+### What I would try next, with fresh eyes
+
+1. **Separate "card side" from "processor side" in one run**: land what shaders write in B past the
+   pool back into the title's memory once a frame (readback of B, write only bytes where B differs
+   from the mirror). If the picture becomes right, the fault is a CPU reader of shader output (the
+   title's or ours: the 6 CPU copies out of B, the pool fills, the exact copies made once); if not,
+   it is on the card (B's contents or order). This one run decides which half to search.
+2. If the card side: capture one frame with and without the switch (the layer's replay tooling,
+   `crate::replay`) and diff the lighting pass's inputs: the root constants (now card-filled), the
+   SRVs into B, and the tables read once. Look first at **tables read once with views of B made
+   before the bytes they show were written** (`VICTORY_READS_ONCE`, `VICTORY_OWN_TABLES_ONCE`,
+   `VICTORY_TABLE_BATCH`, `VICTORY_TABLES_IN_PLACE`), and at the descriptors made for views off
+   their element size (exact copies made from title memory and never refreshed).
+3. If the processor side: the 6 copies a frame out of B to elsewhere (`ASKS[4]`, `ownbuf::cpu_copied`):
+   log their source and destination and do them on the card from B; and run the read sites over the
+   pool too (`owned` covers only P4/P5).
+4. Run with `VICTORY_ROOT_CONSTANTS` unset (and the shader cache that goes with it) with the switch,
+   to see whether the fault follows the root-constant path; and with `VICTORY_OWN_BUFFER_AT_SUBMIT=none`
+   to see whether the compares at submission change anything.
+5. Fresh eyes: the fault is "lit only by what is emissive or rim-lit": the deferred lighting's light
+   list or the per-light data are empty or zero on the card. Look for where the lighting pass gets
+   its light list (a buffer in P4/P5 that a compute pass fills, and a count the processor or a
+   copy sets).
+
+### Open points of the reading (with what the tripwire and census counted)
+
+- Writes after a give-back (`writers-open.md` 5.1: narrowed, not excluded): census runs 1-2 counted
+  6.9-33 KB a frame of pool writes in blocks not held, first written by `title+0x2474afc`,
+  `title+0x18849c`, `title+0x4e9b4e2` (the allocator's own nodes) and VCRUNTIME memcpy
+  (`0x7ffb699ab02f`, `...aaf93`); the tripwire saw **no** such byte read by a list (runs 2-4). Run 1's
+  classification was wrong for blocks in the middle of a take (fixed in `42f33bb7e`).
+- Reads while a pool block is still held (not given back yet): 1.2-3.5 KB a frame read untold (runs
+  3-4). Derived: a list reads bytes another context wrote and has not given back; the give-back is not
+  the moment for those. Fix to try: compare held blocks' handed-out range at each submission.
+- Arena 3: ~1-2 KB a frame read untold (runs 3-4), first written by `title+0x534dde1` (census run 1).
+- Arenas 4 and 5: compared at each submission (default); census and tripwire: ~0 untold (arena 5
+  0.000 KB). The processor writes nearly nothing there in the cutscene (measured).
+- The third filler `+0x4fd29e0`'s tables: not looked at.
+- Write-backs of `+0x4e4b670` outside the buffer: none (runs 1-7).
+- Tail: 0.002-0.028 KB a frame read untold since the tail is left to the bulk write-back (run 3 on).
+
+### Design as built (files)
+
+- `crates\victory-loader\src\own_buffer.rs`: byte-checked entry hooks H4 `+0x24749d0`, H4b `+0x1f75eb0`,
+  H6 `+0x4e4b670` (stub of `buffer_hook`), and the checked globals (extent `+0x24730a0`, bulk
+  `+0x2678250`, reset `+0x26784b0`, slabs `+0xcc108a`, `+0xcc1385`); wired in `apps\victory\src\run.rs`.
+- `crates\victory-gpu\src\ownbuf.rs`: `B` (`make`, default heap, placed buffer), `lookup` (called first
+  by `shadow::lookup` and `shadow::peek`), `tell` (compare with the mirror, dwords in pool and P4,
+  lines in P5, copy to upload chunks), hooks `given_back` / `write_back`, `at_submission` (arenas
+  1-5 since the submission before last, slabs, `VICTORY_OWN_BUFFER_AT_SUBMIT`), `take_batch` / `sent`
+  (one list of copies, executed in its own `ExecuteCommandLists` on the one host queue just before
+  each submission's lists in `Host::submit`; uploads, then card fills and B-to-B copies in step order
+  with transitions), `card_fill`, `card_copy`, `from_owned` (exact copies), the check (`checking`:
+  `read_by`/`reads` = the tripwire, `now` = the census), `log`.
+- Shared files touched, small and separate: `shadow.rs` (lookup, peek, refresh, exact, `owned`),
+  `host.rs` (submit, fills, copies, `HostList::key`, root constants' early path, log; `mod place`
+  made `pub(crate)`), `host/place.rs` (`wait_for_all` `pub(crate)`), `queue.rs`, `watch.rs`,
+  `port_alloc.rs`, `readsites.rs`, `texture.rs`, `lib.rs`, `victory-hle\src\lib.rs`,
+  `victory-loader\src\{lib,buffer_hook}.rs`, `apps\victory\src\run.rs`. Not `draw.rs`.
+- Order against the title's five queues: the host has **one** queue (`Host::queue`) for all of
+  them; each submission (in the title's order, with `VICTORY_ASYNC_SUBMIT` too) is preceded by our
+  batch; so everything told before the title's `ExecuteCommandLists*` of a list is in B before that
+  list runs, whatever title queue it was for (derived from `queue.rs`/`host.rs`; the tripwire agrees
+  for the reads it sees).
+
+---
+
+## The design note (written before the runs; section 7 is the run log as kept)
+
+
 Branch `fast/ownbuffer` off `fast/next` (`fbdee31e6`), worktree `.worktrees/ownbuffer`. Written
 2026-11-27. First implementation step of the user's goal (the title on Direct3D 12 directly, no
 unified memory): every byte the card reads of this buffer is uploaded by us, into a resource we own,
@@ -192,3 +337,19 @@ exact copies and CPU copies out of it; tellings dropped before `B`, bytes unread
 - The second slab at `+0x3f00000` (its memory's owner not read): census.
 - `exact` copies and CPU copies out of `B` miss shader writes in `B` (counted).
 - Tellings serialise on one lock (the bulk write-back holds it for its compare).
+
+## 7. Runs (log)
+
+| run | binary (commit) | for | switches |
+|---|---|---|---|
+| 1 `20261127-145025-ownbuf-check` | `2fa0bb15e` | first check | `VICTORY_OWN_BUFFER_CHECK=1`, frames `cap1` |
+| 2 `20261127-164656-ownbuf-check2` | `42f33bb7e` | tripwire keyed by allocator; arenas 1-3 + tail at submission; exact copies from B | check, `cap2` |
+| 3 `20261127-171624-ownbuf-check3` | `2d69fd02a` | slabs (second slab in P4) at submission | check, `cap3` |
+| 4 | `see git log` | is the lighting fault CPU fills (root constants) out of shader-written memory of B? fills now done on the card from B | check, `cap4` |
+| 4 `20261127-173359-ownbuf-check4-fills` | `f7095640f` | fills on the card from B | check, `cap4`: red light back, skin and background still unlit |
+| 5 | (this commit) | does any CPU code (the title's, or our texture uploads) read the buffer past its pool, which no longer shows what shaders wrote? | switch only, `VICTORY_READ_SITES=owned`, `cap5` |
+| 5 `20261127-174736-ownbuf-5-readers` | `fc2edf6bd` | readers | picture as run 4; title reads a few pages past the pool (slab allocs, +0x3261fd0); no texture read from it |
+| 6 | (this commit) | is it whole-line uploads clobbering shader bytes in write-combined memory (pool, P4)? dwords there now | switch only, `cap6` |
+| 6 `20261127-180151-ownbuf-6-dwords` | `97641548f` | dwords in WC parts | picture as run 4: no change |
+| 7 | (this commit) | is it the title copies within the buffer done on the CPU from stale title memory? now B to B on the card | switch only, `cap7` |
+| 7 `20261127-181102-ownbuf-7-copies` | `ec0b7a04a` | B-to-B copies | 0 such copies; picture as run 4 |
