@@ -9381,6 +9381,39 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
 /// each list's part beside the submitting thread (renderer port #6).
 const WIDE_PLAN_STEPS: usize = 4096;
 
+/// A copy refreshed in front of a submission's steps, and the ranges of it
+/// that are ([`Batch::refresh_spans`]).
+type FrontSpan = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
+
+/// With [`crate::refreshcut`] asked for: per span of `spans`, the ranges the
+/// steps of `runs` refresh of its copy, merged and cut to the span (every
+/// refresh of the copy, also those the span leaves out, which only adds to
+/// what is taken). Empty otherwise.
+fn front_unions(runs: &[&HostList], spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) -> Vec<Vec<(usize, usize)>> {
+    if !crate::refreshcut::wanted() || spans.is_empty() {
+        return Vec::new();
+    }
+    let mut at: ByCopy<usize> = ByCopy::default();
+    for (i, (shadow, ..)) in spans.iter().enumerate() {
+        at.insert(std::sync::Arc::as_ptr(shadow) as usize, i);
+    }
+    let mut ranges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); spans.len()];
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Refresh(shadow, from, len) = step
+                && let Some(&i) = at.get(&(std::sync::Arc::as_ptr(shadow) as usize))
+            {
+                ranges[i].push((*from, *from + *len));
+            }
+        }
+    }
+    ranges
+        .into_iter()
+        .zip(spans)
+        .map(|(r, (_, from, to))| crate::refreshcut::union(r, *from, *to, crate::refreshcut::MERGE))
+        .collect()
+}
+
 /// One list's part of [`front_spans`] (renderer port #6, [`list_front`]).
 #[derive(Default)]
 struct ListFront {
@@ -9809,7 +9842,8 @@ impl Batch {
                 }
             }
             let spans = join_fronts(&fronts, parts);
-            self.refresh_spans(spans, due, planning, gathering);
+            let unions = front_unions(runs, &spans);
+            self.refresh_spans(spans, unions, due, planning, gathering);
             return;
         }
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
@@ -9845,7 +9879,8 @@ impl Batch {
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
             .collect();
-        self.refresh_spans(spans, due, planning, gathering);
+        let unions = front_unions(runs, &spans);
+        self.refresh_spans(spans, unions, due, planning, gathering);
     }
 
     /// The rest of [`Batch::refresh_front`]: `spans` brought up to date in
@@ -9853,6 +9888,7 @@ impl Batch {
     fn refresh_spans(
         &mut self,
         spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+        unions: Vec<Vec<(usize, usize)>>,
         due: Vec<std::sync::Arc<crate::texture::Staging>>,
         planning: crate::timeline::Span,
         gathering: std::time::Instant,
@@ -9877,14 +9913,35 @@ impl Batch {
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others.
         const FEW: usize = 256;
-        let mut spans = spans;
+        // Each span with what of it is refreshed: its hull, or with
+        // `VICTORY_FRONT_UNION` the ranges its lists read
+        // (`crate::refreshcut`; `ahead` keeps the hull, which they all lie in).
+        let by_ranges = !unions.is_empty() && crate::refreshcut::union_on();
+        let mut unions = unions.into_iter();
+        let mut spans: Vec<FrontSpan> = spans
+            .into_iter()
+            .map(|(shadow, from, to)| {
+                let union = unions.next();
+                if let Some(union) = &union {
+                    crate::refreshcut::span(to - from, union.len(), union.iter().map(|r| r.1 - r.0).sum(), by_ranges);
+                }
+                let ranges = match union {
+                    Some(union) if by_ranges => union,
+                    _ => vec![(from, to)],
+                };
+                (shadow, ranges)
+            })
+            .collect();
         // (Renderer port #6: on the threads beside, whatever their number.)
         let many = spans.len() > FEW || crate::watch::port_guard_plan() && spans.len() + due.len() >= 4;
         if !many {
             let _known = crate::timeline::span("refreshes in front: those known to copy nothing");
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            spans.retain_mut(|(shadow, ranges)| {
+                ranges.retain(|&(from, to)| !shadow.nothing_new(from, to - from));
+                !ranges.is_empty()
+            });
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
@@ -9894,7 +9951,7 @@ impl Batch {
         FRONT[1].fetch_add((told - started).as_nanos() as u64, Ordering::Relaxed);
         let ahead = spans.len() > 1;
         if ahead {
-            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
+            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).flat_map(|r| r.1.iter().copied()).collect();
             crate::watch::ask_ahead(&ranges);
         }
         let alone = !many && front_alone(spans.len(), due.len());
@@ -9918,13 +9975,28 @@ impl Batch {
                 due[i].refresh();
                 return;
             };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                #[cfg(feature = "diagnostics")]
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
+            let (shadow, ranges) = &spans[i];
+            let mut any = false;
+            for &(from, to) in ranges {
+                if many && shadow.nothing_new(from, to - from) {
+                    continue;
+                }
+                any = true;
+                Self::update(shadow, from, to);
             }
-            Self::update(shadow, *from, *to);
+            #[cfg(feature = "diagnostics")]
+            if !any {
+                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+            }
+            // (The net of `crate::refreshcut`: one refresh in 32 looked at
+            // again right after it, whichever way it was taken.)
+            #[cfg(feature = "diagnostics")]
+            if any && crate::refreshcut::wanted() && crate::refreshcut::check_now() {
+                let (from, to) = ranges[ranges.len() / 2];
+                crate::refreshcut::checked(shadow.count_differing(from, to));
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = any;
         };
         if beside {
             // Left to the kept threads; the rest of this is done by
@@ -11054,6 +11126,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             split_line(frames);
             front_beside_line(frames);
+            crate::refreshcut::line(frames);
             crate::list::closed_ahead_line(frames);
             {
                 let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);

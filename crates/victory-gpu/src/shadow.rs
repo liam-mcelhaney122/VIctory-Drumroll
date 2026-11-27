@@ -4450,6 +4450,9 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        // A root view's refresh runs to the copy's end: cut at its title
+        // buffer object's (`crate::refreshcut`, `VICTORY_CUT_TO_OBJECT`).
+        let len = crate::refreshcut::cut(address, len, self.start + self.len);
         // A card-only copy of this memory (or of another view of its pages)
         // gives its bytes back first (`crate::cardonly`): this copy's refresh
         // would not see what shaders wrote there.

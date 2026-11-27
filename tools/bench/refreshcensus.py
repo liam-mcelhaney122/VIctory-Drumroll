@@ -90,13 +90,13 @@ def main():
     print(f"window {window}, {frames:.0f} frames; per frame: refreshes {total['refreshes'] / frames:.0f} ({total['known'] / frames:.0f} known, {total['sealed'] / frames:.0f} sealed), "
           f"looked at {total['looked'] / frames:.0f} in {total['looked_ns'] / 1e6 / frames:.2f} ms (record's compare {total['comparing_ns'] / 1e6 / frames:.2f}), "
           f"found {total['found'] / frames:.0f}, first takings {total['firsts'] / frames:.0f}, {total['written'] / 1024 / frames:.0f} KB written, {total['differed'] / 1024 / frames:.0f} KB differing")
-    print(f"{'group':90s} {'copies':>6s} {'MB':>7s} {'looked':>7s} {'found':>6s} {'first':>6s} {'ms':>6s} {'%ms':>5s} {'KBwr':>8s} {'KBdif':>8s} {'known':>6s} | bars of looked-at")
+    print(f"{'group':90s} {'copies':>6s} {'MB':>7s} {'looked':>7s} {'found':>6s} {'first':>6s} {"ms":>6s} {"net":>6s} {"%ms":>5s} {'KBwr':>8s} {'KBdif':>8s} {'known':>6s} | bars of looked-at")
     order = sorted(g.items(), key=lambda kv: -kv[1]["looked_ns"])
     for k, s in order[:top]:
         b = bars[k]
         bt = ", ".join(f"{BARS[i]} {b[i] / frames:.0f}" for i in range(len(BARS)) if b[i] / frames >= 0.5)
         print(f"{k[:90]:90s} {s['copies']:6d} {s['bytes'] / 1048576:7.1f} {s['looked'] / frames:7.1f} {s['found'] / frames:6.1f} {s['firsts'] / frames:6.1f} "
-              f"{s['looked_ns'] / 1e6 / frames:6.2f} {100 * s['looked_ns'] / max(total['looked_ns'], 1):5.1f} {s['written'] / 1024 / frames:8.1f} {s['differed'] / 1024 / frames:8.1f} "
+              f"{s["looked_ns"] / 1e6 / frames:6.2f} {(s["looked_ns"] - s["comparing_ns"]) / 1e6 / frames:6.2f} {100 * s['looked_ns'] / max(total['looked_ns'], 1):5.1f} {s['written'] / 1024 / frames:8.1f} {s['differed'] / 1024 / frames:8.1f} "
               f"{s['known'] / frames:6.1f} | {bt}")
     print()
     print("copies by the time of their looked-at refreshes:")

@@ -1221,6 +1221,15 @@ pub(crate) fn class_at(at: u64) -> Option<Class> {
     with(|table| table.at(at).map(|(_, e)| class_now(table, e))).flatten()
 }
 
+/// The end of the title's buffer object that holds `at` (the address the
+/// card reads it at), if the table has one (`crate::refreshcut`).
+pub(crate) fn object_end(at: u64) -> Option<u64> {
+    if !WORKING.load(Relaxed) {
+        return None;
+    }
+    with(|table| table.at(at).map(|(start, entry)| start + u64::from(entry.len))).flatten()
+}
+
 /// Diagnostics (the refreshes' census, `crate::copychanges`): the way of
 /// making and the class of the buffer object that holds `at`, as the log
 /// says them; and its start and length.
