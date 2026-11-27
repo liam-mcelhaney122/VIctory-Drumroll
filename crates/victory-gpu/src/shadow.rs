@@ -4362,9 +4362,9 @@ impl Shadow {
             Own::Held => {
                 #[cfg(feature = "diagnostics")]
                 if let Some((a, b)) = crate::ownres::check_now(from, to) {
-                    let differing = self.count_differing(a, b);
+                    let differing = self.owned_differing(a, b);
                     crate::ownres::checked(a, b, differing);
-                    if differing != 0 {
+                    if differing.is_some_and(|d| d != 0) {
                         self.retake_all();
                         list.push_refresh(self, address, len);
                         return true;
@@ -4380,6 +4380,23 @@ impl Shadow {
             Own::No => {}
         }
         true
+    }
+
+    /// The proof of `crate::ownres`: the bytes of `[from, to)` (inside the
+    /// copy) that differ from title memory, read where the processor reads it
+    /// (`crate::ownres::readable_at`: the tiled heap's card side is the
+    /// processor side's twin); none if it cannot be read (not a difference).
+    #[cfg(feature = "diagnostics")]
+    fn owned_differing(&self, from: usize, to: usize) -> Option<u64> {
+        if self.data.is_null() || self.place.is_some() || from >= to {
+            return None;
+        }
+        let mut title = vec![0u8; to - from];
+        let at = crate::ownres::readable_at(from, to - from, &mut title)?;
+        let _ = at;
+        // SAFETY: inside the copy's mapping (`[from, to)` lies in the copy).
+        let held = unsafe { std::slice::from_raw_parts(self.data.add(from - self.start as usize), to - from) };
+        Some(held.iter().zip(&title).filter(|(a, b)| a != b).count() as u64)
     }
 
     /// Whether a byte of title memory `[from, to)` (inside the copy) is not

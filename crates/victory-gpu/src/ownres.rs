@@ -1355,7 +1355,7 @@ pub(crate) fn texture_generation(at: usize, len: usize) -> Option<u64> {
 // The census and the proof (diagnostics).
 
 #[cfg(feature = "diagnostics")]
-pub(crate) use proof::{check_now, checked, differed, fault, frame, texture_checked};
+pub(crate) use proof::{check_now, checked, differed, fault, frame, readable_at, texture_checked};
 
 #[cfg(feature = "diagnostics")]
 fn disarm(from: u64, to: u64, gone: bool) {
@@ -1442,7 +1442,11 @@ mod proof {
     /// The proof compared `[from, to)` of a copy it answered for: `differing`
     /// bytes. A difference makes the units there new (their copies take
     /// them again).
-    pub(crate) fn checked(from: usize, to: usize, differing: u64) {
+    pub(crate) fn checked(from: usize, to: usize, differing: Option<u64>) {
+        let Some(differing) = differing else {
+            READS[2].fetch_add(1, Relaxed);
+            return;
+        };
         CHECKS[0].fetch_add(1, Relaxed);
         CHECKS[1].fetch_add((to - from) as u64, Relaxed);
         let card = to_card(from as u64);
@@ -1455,6 +1459,25 @@ mod proof {
             CHECK_LIES[lies * 3 + 2].fetch_add(differing, Relaxed);
             life_mut().changed(card, card + (to - from) as u64, true);
         }
+    }
+
+    /// The proof's reads of title memory: at the copy's own address, at the
+    /// processor side's twin, neither (not compared).
+    static READS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    /// Reads title memory `[at, at + len)` into `into` where the processor
+    /// can: at `at`, or (the tiled heap's card side) at its processor twin.
+    /// The address read, if either could be.
+    pub(crate) fn readable_at(at: usize, len: usize, into: &mut [u8]) -> Option<usize> {
+        if crate::host::read_into(at as *const u8, &mut into[..len]) {
+            READS[0].fetch_add(1, Relaxed);
+            return Some(at);
+        }
+        let twin = heap().map(|h| h.to_cpu(at as u64) as usize).filter(|&t| t != at)?;
+        crate::host::read_into(twin as *const u8, &mut into[..len]).then(|| {
+            READS[1].fetch_add(1, Relaxed);
+            twin
+        })
     }
 
     /// Sampled compares by what the piece's first byte lies in: compares,
@@ -1715,8 +1738,15 @@ mod proof {
                 .map(|(i, name)| format!("{name}: {} compared, {} differed ({} bytes)", by[i * 3], by[i * 3 + 1], by[i * 3 + 2]))
                 .collect::<Vec<_>>()
                 .join("; ");
-            if !text.is_empty() {
-                tracing::warn!(frames, "own resources proof, sampled compares by what they lie in: {text}");
+            let reads = take(&READS);
+            if !text.is_empty() || reads.iter().any(|&r| r != 0) {
+                tracing::warn!(
+                    frames,
+                    read_at_the_copy_s_address = reads[0],
+                    read_at_the_processor_twin = reads[1],
+                    not_readable = reads[2],
+                    "own resources proof, sampled compares by what they lie in: {text}"
+                );
             }
         }
     }
