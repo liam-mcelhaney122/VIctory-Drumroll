@@ -86,6 +86,8 @@ pub mod tablefill;
 #[cfg(windows)]
 pub mod port_alloc;
 #[cfg(windows)]
+mod pool_cpu;
+#[cfg(windows)]
 pub mod port_locks;
 pub mod port_writes;
 #[cfg(windows)]
