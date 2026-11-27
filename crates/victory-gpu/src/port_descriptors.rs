@@ -145,6 +145,13 @@ pub(crate) fn let_go(start: u64) {
     }
 }
 
+/// The heap whose slots are marked, once there is one: its first byte and
+/// its length in bytes.
+pub(crate) fn marked_heap() -> Option<(u64, u64)> {
+    let len = MARKS.len.load(Acquire);
+    (len != 0).then(|| (MARKS.start.load(Relaxed), len))
+}
+
 /// Whether the heap at `start` is the one whose slots are marked.
 pub(crate) fn adopted(start: u64) -> bool {
     ADOPTED.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|a| a.start == start)

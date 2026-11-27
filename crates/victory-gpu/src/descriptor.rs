@@ -1223,6 +1223,14 @@ fn constant_words(address: u64, size: u32) -> Option<[u32; 2]> {
     Some(kind_words(CONSTANT, code << CONSTANT_ADDRESS_BITS | address))
 }
 
+/// A record naming the constant buffer view of `size` bytes at `address`
+/// whole, for tests.
+#[cfg(test)]
+pub(crate) fn constant_words_for_test(address: u64, size: u32) -> [u32; 3] {
+    let [a, b] = constant_words(address, size).expect("a constant buffer a record names whole");
+    [VIEW_TAG, a, b]
+}
+
 /// The constant buffer view [`constant_words`] named.
 fn constant_of(i: u32, generation: u32) -> View {
     let payload = payload(i, generation);

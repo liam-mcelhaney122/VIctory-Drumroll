@@ -34,6 +34,9 @@ pub use victory_gpu::pipeline::known as known_pipelines;
 /// Renderer port #2's switch and marks, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_descriptors;
+/// The table fill's switch and hook, for the launcher.
+#[cfg(windows)]
+pub use victory_gpu::tablefill;
 /// Where the title's image is, for what the layer records or decides by the
 /// place in the title that called it.
 #[cfg(windows)]
