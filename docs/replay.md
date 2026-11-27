@@ -181,3 +181,25 @@ The `--diverge` family runs the recorded copies without the merge.
 Tests: `cargo test -p victory-gpu --features diagnostics` (`tests/replay.rs`
 runs a small program and compares every byte; `VICTORY_TEST_D3D_DEBUG=1` adds
 the debug layer) and `tests/replay_big.rs` (`--ignored`).
+
+## Shaders that bind their constants another way
+
+`--retranslate` writes `tables.tsv` beside the shaders: a line a shader with the dwords of its
+user data, its root views, what its container declares in tables, and, when the translation
+reads tables' constant buffers through root views (`VICTORY_ROOT_CONSTANTS=1` or `2`,
+`crates/victory-gpu/src/rootcb.rs`), each such register with its table, its descriptor, the
+bytes read and the user-data dword of the table's base. A first line `#form <n>` says which form.
+
+A replay given such a folder (`--shaders`, or `--shaders-b` with `--compare`) cannot bind what
+the capture recorded: the capture has those constant buffers as views in heap slots. So
+(`replay/play/roots.rs`) every recorded root signature gets root views behind its own
+parameters, as many a stage as any pipeline of that signature needs, and in front of every
+command that runs such a pipeline each root view is bound to what the recorded slot shows at
+that submission (the table's base is a root constant of the stage's user data). The notes of
+the report say how many root signatures and pipelines that was. A register that the host would
+bind as a view in a table (one read at computed offsets) is a root view in the replay too.
+
+`--compare` saves one picture, the last loop's of the second set, under both names. For the
+pictures of two sets run each by itself with `--image`, and compare them with
+`tools/bench/picdiff.py <a.png> <b.png>`; two runs of the same set differ too (the title's
+culling gives out places by atomics), so run one set twice for what that is.

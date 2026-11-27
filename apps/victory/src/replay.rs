@@ -506,6 +506,10 @@ fn retranslate(
     // `VICTORY_SHADER_CENSUS` set: `census.tsv` beside the shaders, a line for each, what the
     // console program is and the translated module's instructions by kind.
     let census = std::sync::Mutex::new(Vec::new());
+    // Always: `tables.tsv` beside the shaders, a line for each, what the host binds for it
+    // (`table_line`); a replay given the folder reads it for the constant buffers that are
+    // root views (`VICTORY_ROOT_CONSTANTS=1`).
+    let tables = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
             s.spawn(|| {
@@ -514,6 +518,8 @@ fn retranslate(
                     let own = play::own_loop_limit(&bytes);
                     match victory_shader::emit::with_loop_limit(own, || victory_shader::emit::translate(&bytes)) {
                         Ok(t) => {
+                            let line = table_line(stage, hash, &bytes, &t);
+                            tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(line);
                             if let Some(counts) = victory_shader::emit::census::take(&t.dxil) {
                                 let line = census_line(stage, hash, &bytes, &counts.counts);
                                 census.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(line);
@@ -540,8 +546,66 @@ fn retranslate(
         text.extend(census);
         std::fs::write(into.join("census.tsv"), text)?;
     }
+    let mut tables = tables.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    tables.sort();
+    // (The form the registers are read in: what a replay binds them as.)
+    let mut text = format!("#form\t{}\n{TABLE_COLUMNS}\n", victory_shader::emit::table_constants_form());
+    text.extend(tables);
+    std::fs::write(into.join("tables.tsv"), text)?;
     println!("{} of {} shaders translated, {:.1} s", done.into_inner(), all.len(), started.elapsed().as_secs_f64());
     Ok(())
+}
+
+/// The columns of `tables.tsv` ([`table_line`]).
+const TABLE_COLUMNS: &str = "hash\tstage\tuser_dwords\troot_cbvs\troot_srvs\troot_uavs\ttable_cbvs_declared\ttables_declared\troot\theap";
+
+/// A line of `tables.tsv` ([`retranslate`]): the shader, the dwords of its user data, its root
+/// views, how many constant buffers and how many tables its container says it reads through
+/// tables, then the constant buffers the translation reads through registers of their own
+/// (`register:root parameter:descriptor:bytes read:user-data dword of the table's base:1 if
+/// also read at a computed offset`, `;` between them) and the root parameters of the tables that
+/// still have a constant buffer read through the heap.
+fn table_line(stage: &str, hash: &str, container: &[u8], t: &victory_shader::emit::HostShader) -> String {
+    use victory_shader::{Container, FourCC, HwStage, ResourceType, RootType};
+    let native = Container::parse(container).ok().and_then(|c| {
+        let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
+        victory_shader::native_programs(part.data)
+            .ok()?
+            .into_iter()
+            .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms))
+    });
+    let (mut declared, mut slots) = (0, std::collections::BTreeSet::new());
+    // (As the translator numbers user data: from 16 on where the table is spilled.)
+    let (mut layout, mut first) = (Vec::new(), 0);
+    if let Some(p) = &native {
+        declared = p.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Cbv).count();
+        slots = p.used.iter().filter(|u| u.root == RootType::Table).map(|u| u.slot).collect();
+        first = if victory_shader::spill::is_spilled(p) { 16 } else { 0 };
+        layout = p.layout.clone();
+    }
+    let base = |slot: u8| {
+        layout
+            .iter()
+            .find(|rp| rp.root == RootType::Table && rp.slot == slot)
+            .map_or_else(|| String::from("-"), |rp| u32::from(rp.user_data).saturating_sub(first).to_string())
+    };
+    let root: Vec<String> = t
+        .table_cbvs
+        .root
+        .iter()
+        .map(|c| format!("{}:{}:{}:{}:{}:{}", c.register, c.slot, c.descriptor, c.bytes, base(c.slot), u8::from(c.dynamic)))
+        .collect();
+    let heap: Vec<String> = t.table_cbvs.heap.iter().map(u8::to_string).collect();
+    format!(
+        "{hash}\t{stage}\t{}\t{}\t{}\t{}\t{declared}\t{}\t{}\t{}\n",
+        t.user_data_dwords(),
+        t.root_cbvs.len(),
+        t.root_srvs.len(),
+        t.root_uavs.len(),
+        slots.len(),
+        root.join(";"),
+        heap.join(";"),
+    )
 }
 
 /// A line of `census.tsv` ([`retranslate`]): the shader, its console program's wave size,
