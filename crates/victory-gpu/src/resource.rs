@@ -3080,6 +3080,12 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
 }
 
 impl Resource {
+    /// The bytes of its memory: a buffer's width, a texture's footprint.
+    #[cfg(feature = "diagnostics")]
+    fn span(&self) -> usize {
+        if self.desc.dimension == BUFFER { self.desc.width as usize } else { footprint(&self.desc).map_or(0, |info| info.size as usize) }
+    }
+
     fn data(&self) -> *mut u8 {
         match self.backing {
             Backing::Committed(ref memory) => memory.ptr.as_ptr(),
@@ -3632,12 +3638,39 @@ extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *m
     #[cfg(windows)]
     crate::port_buffers::mapped(this as usize);
     if !out.is_null() {
+        #[cfg(feature = "diagnostics")]
+        if crate::port_locks::on() {
+            let r = resource(this);
+            crate::port_locks::mapped(r.data() as usize, r.span());
+        }
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };
+        // (Diagnostics: which memory the title has a CPU pointer to.)
+        #[cfg(all(windows, feature = "diagnostics"))]
+        {
+            let r = resource(this);
+            let backing = match r.backing {
+                Backing::Committed(_) => "committed",
+                Backing::Placed { .. } => "placed in a heap of ours",
+                Backing::Address(_) => "at a title address",
+            };
+            crate::readsites::mapped(r.data() as usize, footprint(&r.desc).map_or(r.desc.width, |info| info.size), backing);
+        }
     }
     S_OK
 }
-extern "system" fn unmap(_: This, _sub: u32, _written: *const c_void) {}
+/// Nothing to do (memory is always mapped); the lock census notes it.
+extern "system" fn unmap(this: This, _sub: u32, written: *const c_void) {
+    #[cfg(feature = "diagnostics")]
+    if crate::port_locks::on() {
+        let r = resource(this);
+        // SAFETY: the title passes a range (begin, end) or null.
+        let written = unsafe { written.cast::<[usize; 2]>().as_ref() }.map(|w| (w[0], w[1]));
+        crate::port_locks::unmapped(this as usize, r.data() as usize, r.span(), written);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (this, written);
+}
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.

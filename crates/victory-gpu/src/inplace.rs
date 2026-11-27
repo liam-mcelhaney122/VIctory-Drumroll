@@ -307,6 +307,13 @@ fn views() -> std::sync::RwLockReadGuard<'static, Views> {
     VIEWS.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// For tests: whether a view the runtime told of lies in `[at, at + len)`.
+#[cfg(test)]
+pub(crate) fn any_view_in(at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len);
+    views().views.range(..end).any(|(&base, view)| base + view.0 > at)
+}
+
 fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
 }
@@ -523,6 +530,14 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
         }
     }
     runs
+}
+
+/// The section and the offset in it that the byte at `at` shows, by the
+/// views the runtime told of; `None` if no view holds it.
+pub(crate) fn view_of(at: usize) -> Option<(usize, u64)> {
+    let v = views();
+    let (&base, &(bytes, section, offset)) = v.views.range(..=at).next_back()?;
+    (at - base < bytes).then(|| (section, offset + (at - base) as u64))
 }
 
 /// How many bytes of `[at, at + len)` views of physical pages show; `None`

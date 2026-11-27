@@ -103,6 +103,12 @@ impl Heap {
             .as_ref()
     }
 
+    /// The slots the title asked for.
+    #[cfg(windows)]
+    pub(crate) fn slots(&self) -> u32 {
+        self.desc.count
+    }
+
     /// The handle of descriptor `index` of this heap.
     #[cfg(windows)]
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
@@ -268,6 +274,79 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     drop(rounds);
     SYNC_ROUNDS.1.notify_all();
     SyncedHeaps(Some(mine))
+}
+
+/// Renderer port #7 (`crate::port_journal`, from renderer patch #4): [`begin_sync_heaps`] for a
+/// submission that needs round `mark` (one that began after what it waits
+/// for was written, `crate::port_journal::round_after`): asked for if it has not
+/// been. 0: as [`begin_sync_heaps`].
+#[cfg(windows)]
+pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
+    if mark == 0 || !sync_aside() {
+        return begin_sync_heaps();
+    }
+    // (The thread is started by the first `begin_sync_heaps`.)
+    let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    if rounds.1 == 0 && rounds.0 == 0 {
+        drop(rounds);
+        return begin_sync_heaps();
+    }
+    let asked = rounds.0 < mark;
+    rounds.0 = rounds.0.max(mark);
+    drop(rounds);
+    if asked {
+        SYNC_ROUNDS.1.notify_all();
+        crate::port_journal::STATS[crate::port_journal::LATE_ROUNDS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        crate::port_journal::STATS[crate::port_journal::EARLY_ROUNDS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    SyncedHeaps(Some(mark))
+}
+
+/// Renderer port #7: the number of a round of the heaps' records that
+/// begins after this call, asked for if none is waiting to begin (at the
+/// title's submit: the round runs while the submission waits in the line).
+/// 0 if the records are not synced by a thread of their own (or it has not
+/// started yet).
+#[cfg(windows)]
+pub(crate) fn round_after_now() -> u64 {
+    if !sync_aside() {
+        return 0;
+    }
+    let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    if rounds.1 == 0 && rounds.0 == 0 {
+        return 0;
+    }
+    let (round, ask) = crate::port_journal::round_after(rounds.0, rounds.1);
+    if ask {
+        rounds.0 = round;
+        drop(rounds);
+        SYNC_ROUNDS.1.notify_all();
+        crate::port_journal::STATS[crate::port_journal::ROUNDS_ASKED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    round
+}
+
+/// Renderer port #7: the number of the first round that begins after this
+/// call, not asked for ([`begin_sync_heaps_after`] asks for it if nobody did).
+#[cfg(windows)]
+pub(crate) fn round_mark() -> u64 {
+    if !sync_aside() {
+        return 0;
+    }
+    let rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    if rounds.1 == 0 && rounds.0 == 0 {
+        return 0;
+    }
+    rounds.0 + 1
+}
+
+/// Whether `[at, at + len)` touches the title memory of a placed
+/// shader-visible heap of descriptors.
+#[cfg(windows)]
+pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
+    let (from, to) = (at as u64, at as u64 + len as u64);
+    SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(start, end, _)| from < end && start < to)
 }
 
 #[cfg(windows)]
@@ -795,6 +874,35 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// As [`release_dynamic`], of slots a table was made in in one go
+/// ([`host::HostHeap::make_listed_all`]): they read nothing from here on.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_nulled(heap: usize, first: u32, n: u32) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if heaps.iter().any(|&(_, _, h)| h == heap)
+        // SAFETY: registered heaps are live (removed when dropped).
+        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+    {
+        host.release_nulled(first, n);
+    }
+}
+
+/// Lets go of the title slots `slots` of the title heap at `heap` that the
+/// list `list` took for itself ([`host::HostHeap::claim`]), if that heap still
+/// exists.
+#[cfg(windows)]
+pub(crate) fn release_claims(heap: usize, list: u32, slots: &[u32]) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if heaps.iter().any(|&(_, _, h)| h == heap)
+        // SAFETY: registered heaps are live (removed when dropped).
+        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+    {
+        for &slot in slots {
+            host.unclaim(slot, list);
+        }
+    }
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]
@@ -1109,6 +1217,21 @@ fn constant_of(i: u32, generation: u32) -> View {
     let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
     let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
+}
+
+/// The constant buffer view the record `words` names whole: its address and
+/// size. `None` for any other record, and for a constant buffer view that is a
+/// table entry (one that did not fit a record, or all of them with
+/// `VICTORY_VIEW_INLINE=0`).
+#[cfg(windows)]
+pub(crate) fn constant_record(words: [u32; 3]) -> Option<(u64, u32)> {
+    if words[0] != VIEW_TAG || words[2] >> KIND_SHIFT != CONSTANT {
+        return None;
+    }
+    match constant_of(words[1], words[2]) {
+        View::Constant(address, size) => Some((address, size)),
+        _ => None,
+    }
 }
 
 /// A placed view's shape and its address.
@@ -1724,7 +1847,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(all(windows, test))]
-pub(crate) use tests::with_test_view_heap;
+pub(crate) use tests::{with_test_view_heap, with_test_view_heap_of};
 
 #[cfg(test)]
 mod tests {
@@ -1743,8 +1866,14 @@ mod tests {
 
     #[cfg(windows)]
     pub(crate) fn with_test_view_heap(run: impl FnOnce(&Heap)) {
+        with_test_view_heap_of(4, run);
+    }
+
+    /// A shader-visible view heap of the title's with `count` slots.
+    #[cfg(windows)]
+    pub(crate) fn with_test_view_heap_of(count: u32, run: impl FnOnce(&Heap)) {
         let mut this = std::ptr::null();
-        let desc = HeapDesc { kind: VIEWS_KIND, count: 4, flags: SHADER_VISIBLE, nodes: 0 };
+        let desc = HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 0 };
         let placement = Placement { address: 0, size: 0 };
         assert_eq!(create(desc, placement, &mut this), S_OK);
         struct TestHeap(This);

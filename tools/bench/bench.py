@@ -478,10 +478,30 @@ def write_png(path: Path, width: int, height: int, rgb: bytes):
                      + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
 
 
-def screenshot(pid: int, path: Path, max_width: int = 1280):
+def shot(pid: int, path: Path, seconds: float = 5.0) -> bool:
+    """A picture of the title's window as the compositor has it, whatever lies over it on the desktop.
+
+    In a thread of its own: False if it did not come in time (a window that does not answer) or failed."""
+    done = []
+
+    def work():
+        try:
+            done.append(screenshot(pid, path, window=True))
+        except Exception as error:  # a picture is a convenience
+            done.append(error)
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    return bool(done) and done[0] is not None and not isinstance(done[0], Exception)
+
+
+def screenshot(pid: int, path: Path, max_width: int = 1280, window: bool = False):
     """What the title's window shows on the desktop right now, scaled down, as a PNG.
 
-    Read back from the screen, so the window has to be visible (an unattended machine).
+    Read back from the screen, so the window has to be visible (an unattended machine); with
+    `window` asked of the compositor instead (PrintWindow, the client area as it is rendered), which
+    another window lying over it does not change. The screen is the fallback if that fails.
     Returns the mean brightness (0-255) so a black screen can be told without opening the file."""
     gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
     for name, res, argt in (
@@ -516,7 +536,12 @@ def screenshot(pid: int, path: Path, max_width: int = 1280):
     bitmap = gdi32.CreateCompatibleBitmap(screen, width, height)
     old = gdi32.SelectObject(memory, bitmap)
     SRCCOPY, CAPTUREBLT = 0x00CC0020, 0x40000000
-    gdi32.BitBlt(memory, 0, 0, width, height, screen, origin.x, origin.y, SRCCOPY | CAPTUREBLT)
+    printed = False
+    if window:
+        user32.PrintWindow.restype, user32.PrintWindow.argtypes = wt.BOOL, [wt.HWND, wt.HDC, wt.UINT]
+        printed = bool(user32.PrintWindow(best, memory, 3))  # the client area, with what the card rendered
+    if not printed:
+        gdi32.BitBlt(memory, 0, 0, width, height, screen, origin.x, origin.y, SRCCOPY | CAPTUREBLT)
     gdi32.SelectObject(memory, old)
 
     class BITMAPINFOHEADER(ctypes.Structure):
@@ -661,6 +686,7 @@ def run(args) -> int:
         process = subprocess.Popen(command, cwd=str(install), env=env, stdin=subprocess.DEVNULL,
                                    stdout=log_file, stderr=subprocess.STDOUT, creationflags=0x08000000)
     stop_sampling = threading.Event()
+    next_shot = 0.0
 
     def sampler():
         while not stop_sampling.wait(2.0):
@@ -701,6 +727,11 @@ def run(args) -> int:
                 if "draws" in row[1]:
                     last_frame = row
             elapsed = now - t0
+            if args.shots and phase["name"] in ("settling", "sampling") and now >= next_shot:
+                next_shot = now + args.shots
+                if not shot(process.pid, out / f"shot-{int(elapsed):03d}.png"):
+                    print("[bench] a picture of the window did not come: no more are taken")
+                    args.shots = 0.0
             if pressed_at is None:
                 # The start screen draws a dozen things at the display's rate; earlier screens fewer.
                 menu_ready = (last_frame is not None and last_frame[1]["fps"] >= 20
@@ -763,6 +794,7 @@ def run(args) -> int:
                         stack_job.kill()
                 try:
                     brightness = screenshot(process.pid, out / "world.png")
+                    shot(process.pid, out / "world-window.png")
                     meta["screenshot_mean_brightness"] = brightness
                     print(f"[bench] screenshot world.png, mean brightness {brightness}")
                 except Exception as error:  # a picture is a convenience, never a failed run
@@ -882,6 +914,8 @@ def main() -> int:
     r.add_argument("--stacks", type=int, default=0, metavar="N",
                    help="take N stack samples of every thread during the sample (perturbs frame times)")
     r.add_argument("--background", action="store_true", help="do not bring the title's window to the front")
+    r.add_argument("--shots", type=float, default=0.0, metavar="SECONDS",
+                   help="a picture of the title's window (shot-<second>.png, whatever lies over it) every so many seconds in the world")
     r.add_argument("--settings", help="settings file to apply (default: <runtime-dir>/launch-settings.txt if present)")
     r.add_argument("--no-settings", action="store_true", help="ignore the install's launch-settings.txt")
     r.add_argument("--note", default="")

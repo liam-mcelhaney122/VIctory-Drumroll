@@ -70,12 +70,27 @@ with the presented one.
 | `--no-merge` | copies of what the CPU wrote also overwrite the card's own results (below) |
 | `--skip-shader <text>` | leaves out what runs pipelines with the text in their name or DXIL hash (repeatable) |
 | `--shaders <folder>` | takes shaders from the folder where it has them: `<hash>.dxil`, by the hash the runtime names the title's shader by (a pass of ours: its own DXIL hash); with `--compare --shaders-b <folder>` a second set, turn by turn with the first |
-| `--retranslate <folder>` | only writes that folder: the capture's shaders translated by this build with the `VICTORY_*` switches of this run (`--view-limit`, `--raw-views`: the view heap's null slot and where raw views start, as the capture's shaders have them) |
+| `--retranslate <folder>` | only writes that folder: the capture's shaders translated by this build with the `VICTORY_*` switches of this run (`--view-limit`, `--raw-views`: the view heap's null slot and where raw views start, as the capture's shaders have them; `--host-wave 32`: for a host of 32-lane waves, default 64 with the console hardware's float forms; shaders named in `VICTORY_SHADER_LOOP_LIMITS` get their own loop limit as in a run) |
 | `--no-restore` | leaves what a loop changed, and makes no copies to restore from (of a capture that does not fit in the card's memory with them) |
 | `--pace <ms>` | a wait after each submission sent: the card stands idle between them, as in a game that prepares the next one |
 | `--awake` | keeps the card's clocks up (`VICTORY_CARD_AWAKE=1`) |
 | `--breadcrumbs` | the system's breadcrumbs (`VICTORY_D3D12_DRED=light`) |
 | `--debug-layer` | D3D12's debug layer; its errors in the report |
+
+A replay that loses the card says why: the step it was at (the capture's
+resources, pipelines, descriptors, contents; putting back; the frame), the
+system's reason by name, the card's memory in use, a page fault's address,
+the view a descriptor heap's slot was refused for, the copy of the capture's
+contents a list stopped at, and with `--breadcrumbs` the frame's lists that
+did not finish, each with the command it stopped at and its pipeline.
+
+`tools/bench/shaderrank.py --report <replay's text> --listing <--listing's
+text> --census <folder>/census.tsv` ranks the frame's pipelines by the card's
+time with what each translated program is: wave size, thread group, barriers,
+wave operations, group-shared loads and stores. With `--census-wide` (the
+census of `--retranslate --host-wave 64`) it shows what the lowering for
+32-lane waves adds to each. `VICTORY_SHADER_CENSUS=1` makes `--retranslate`
+write `census.tsv`.
 
 Use the median of several loops; the first is slower. An experiment that
 leaves out waits or work can draw another picture and, with wild data, lose
@@ -141,6 +156,12 @@ The `--diverge` family runs the recorded copies without the merge.
   (`CreateCommittedResource1` and on).
 - Not kept: contents of multisampled textures, of textures in memory the CPU
   sees, and of texture levels over 256 MB; resources of other queues' work.
+- How a texture was made is not kept (the host makes the ones the title
+  writes as R32_UINT and reads as R9G9B9E5 with a list of castable formats,
+  `CreateCommittedResource3`): a texture whose recorded views ask for another
+  format than its own typed one is made castable to those formats in the
+  replay, and the report says how many. Memory is made resident whatever the
+  host's flag was.
 - Texture states come from the barriers seen. A resource that overlaps the
   one last used (aliasing) is taken as without contents.
 - Addresses in memory are not rewritten: indirect arguments with addresses

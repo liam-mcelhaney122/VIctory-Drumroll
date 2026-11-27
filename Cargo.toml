@@ -80,3 +80,19 @@ debug = "line-tables-only"
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+# Test builds while iterating (`cargo test --profile quick ...`): incremental, our own crates at
+# opt-level 1, dependencies optimized. Measured 2026-11-26 on the graphics crate's test binary:
+# 6.6 s after a function added at the end of a 9,000-line file and 36 s after a line added at
+# its top, against 68 s with `diag`; the suite passes and runs as fast (2.9 s). Not for
+# benchmark or install binaries (those stay `diag`), and the `diag` suite is the last word
+# before a merge. The first build with it compiles every dependency once (about 110 s) and its
+# folder takes about 2.4 GB.
+[profile.quick]
+inherits = "release"
+incremental = true
+codegen-units = 256
+opt-level = 1
+
+[profile.quick.package."*"]
+opt-level = 3

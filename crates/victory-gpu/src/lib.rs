@@ -33,6 +33,8 @@ mod capture;
 mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
+mod copychanges;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
@@ -42,8 +44,12 @@ mod bufsites;
 pub mod callers;
 #[cfg(windows)]
 mod cardonly;
+#[cfg(windows)]
+mod narrow;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod readsites;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod bufmap;
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;
@@ -70,6 +76,11 @@ mod port_cbv;
 #[cfg(windows)]
 pub mod port_descriptors;
 #[cfg(windows)]
+pub mod port_locks;
+pub mod port_writes;
+#[cfg(windows)]
+mod port_journal;
+#[cfg(windows)]
 mod land;
 pub mod list;
 pub mod object;
@@ -93,10 +104,14 @@ pub mod root;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
+mod seal;
+#[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
 pub mod maps;
+#[cfg(windows)]
+pub mod tiletable;
 #[cfg(windows)]
 mod memory;
 mod memprofile;
@@ -104,6 +119,10 @@ mod memprofile;
 mod shadow;
 #[cfg(windows)]
 mod stamps;
+#[cfg(windows)]
+mod tablecensus;
+#[cfg(windows)]
+mod tablecosts;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
@@ -121,6 +140,8 @@ pub mod titlewrite;
 mod upload;
 #[cfg(windows)]
 mod watch;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod writers;
 #[cfg(windows)]
 mod texback;
 
@@ -166,5 +187,5 @@ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_secti
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
-    writing as kernel_will_write,
+    filled as title_memory_filled, writing as kernel_will_write,
 };

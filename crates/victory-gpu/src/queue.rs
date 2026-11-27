@@ -470,6 +470,7 @@ pub(crate) fn queued() -> u64 {
 #[cfg(windows)]
 pub(crate) fn behind_line(frames: f64) {
     crate::maps::line(frames);
+    crate::tiletable::line(frames);
     if behind::on() {
         crate::list::thin::line(frames);
         behind::line(frames);
@@ -1077,9 +1078,19 @@ fn frame_ends() {
     crate::timeline::presented();
     crate::faultbook::frame();
     crate::readsites::frame();
+    crate::writers::frame();
+    crate::copychanges::frame();
+    crate::port_locks::frame();
+    crate::bufmap::frame();
     crate::ab::presented(|switch, was, will| {
         if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
             behind::leave();
+        }
+        if switch == "VICTORY_PORT_WRITES" {
+            crate::port_writes::copy_switched(will);
+        }
+        if switch == "VICTORY_PORT_WRITES_FLAGS" {
+            crate::port_writes::switched(will);
         }
     });
     if let Some(on) = crate::ab::pick("VICTORY_LANE_CORE") {

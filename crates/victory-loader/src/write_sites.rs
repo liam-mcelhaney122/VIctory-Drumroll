@@ -186,8 +186,9 @@ fn stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
     vector_stub(code, at, stub).or_else(|| move_stub(code, at, stub)).or_else(|| or_stub(code, at, stub))
 }
 
-/// [`stub`] for the `or` of a byte with a constant.
-fn or_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
+/// [`stub`] for the `or` of a byte with a constant. (Also what `crate::port_writes` puts behind
+/// its switch.)
+pub(crate) fn or_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
     let (len, rex, modrm, rest, constant) = or_byte(code)?;
     if len < 5 {
         return None;

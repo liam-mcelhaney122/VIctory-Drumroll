@@ -205,7 +205,8 @@ pub(crate) struct Replay {
     /// Only translate the capture's shaders, into this folder (for --shaders),
     /// with the translator's settings of this run. Containers are looked up in
     /// `containers` beside the capture, and first collected there from the
-    /// title's files.
+    /// pipelines earlier runs kept (the cache's `pipelines` folder), then from
+    /// the title's files.
     #[arg(long)]
     retranslate: Option<PathBuf>,
     /// With --retranslate: the view heap's null slot, and where raw twins of
@@ -214,6 +215,11 @@ pub(crate) struct Replay {
     view_limit: u32,
     #[arg(long, default_value_t = 0)]
     raw_views: u32,
+    /// With --retranslate: the widest wave of the host the shaders are translated for (64: an
+    /// AMD card, with its float forms unless `VICTORY_HOST_RDNA=0`; 32: NVIDIA, where a
+    /// console wave of 64 lanes becomes two host waves).
+    #[arg(long, default_value_t = 64)]
+    host_wave: u32,
     /// Use the D3D12 debug layer (slow).
     #[arg(long)]
     debug_layer: bool,
@@ -249,7 +255,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         return play::look::flow(&r.folder, lists, r.flow_draws, r.flow_slots, &mut |line| println!("{line}"));
     }
     if let Some(into) = &r.retranslate {
-        return retranslate(&r.folder, into, r.view_limit, r.raw_views);
+        return retranslate(&r.folder, into, r.view_limit, r.raw_views, r.host_wave);
     }
     let until = match &r.until {
         Some(text) => Some(
@@ -434,7 +440,13 @@ pub(crate) fn run(r: Replay) -> Result<()> {
 }
 
 /// Translates the capture's shaders into `into`.
-fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32, raw_views: u32) -> Result<()> {
+fn retranslate(
+    folder: &std::path::Path,
+    into: &std::path::Path,
+    view_limit: u32,
+    raw_views: u32,
+    host_wave: u32,
+) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let wanted = play::title_shaders(folder)?;
     let kept = play::find(folder)?.with_file_name("containers");
@@ -445,6 +457,20 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         .map(|w| w.1.as_str())
         .filter(|h| !kept.join(format!("{h}.cdxil")).exists())
         .collect();
+    // First in what earlier runs kept of the title's pipelines (`VICTORY_PIPELINE_BOOK=1`,
+    // the cache's `pipelines` folder): every shader a run made a pipeline of is there, and
+    // it is one file to read instead of the title's.
+    if !missing.is_empty()
+        && let Ok(book) = victory_core::Config::load().and_then(|cfg| cfg.cache_subdir("pipelines"))
+    {
+        let names: std::collections::HashSet<String> = missing.iter().map(|h| (*h).to_owned()).collect();
+        let found = victory_hle::known_pipelines::containers(&book, &names);
+        for (hash, bytes) in &found {
+            std::fs::write(kept.join(format!("{hash}.cdxil")), bytes)?;
+        }
+        missing.retain(|h| !found.iter().any(|(name, _)| name == h));
+        println!("{} containers taken from the pipelines earlier runs kept ({})", found.len(), book.display());
+    }
     if !missing.is_empty() {
         println!("{} of {} containers are looked for in the title's files", missing.len(), wanted.len());
         for root in crate::default_paths(Vec::new())? {
@@ -465,20 +491,33 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         }
     }
     println!("{} containers not found", missing.len());
-    victory_shader::emit::set_host_max_wave(64);
-    victory_shader::emit::set_host_rdna(true);
+    // As a run on that host translates them: its widest wave, the float forms of the console's
+    // own hardware only where the host is that hardware, and the loop limits of their own that
+    // the run gives named shaders (`VICTORY_SHADER_LOOP_LIMITS`).
+    victory_shader::emit::set_host_max_wave(host_wave);
+    victory_shader::emit::set_host_rdna(
+        std::env::var_os("VICTORY_HOST_RDNA").map_or(host_wave == 64, |v| v == "1"),
+    );
     victory_shader::emit::set_view_heap_limit(view_limit);
     victory_shader::emit::set_raw_views(raw_views);
     let all: Vec<_> = wanted.iter().collect();
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let started = std::time::Instant::now();
+    // `VICTORY_SHADER_CENSUS` set: `census.tsv` beside the shaders, a line for each, what the
+    // console program is and the translated module's instructions by kind.
+    let census = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
             s.spawn(|| {
                 while let Some((stage, hash)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let Ok(bytes) = std::fs::read(kept.join(format!("{hash}.cdxil"))) else { continue };
-                    match victory_shader::emit::translate(&bytes) {
+                    let own = play::own_loop_limit(&bytes);
+                    match victory_shader::emit::with_loop_limit(own, || victory_shader::emit::translate(&bytes)) {
                         Ok(t) => {
+                            if let Some(counts) = victory_shader::emit::census::take(&t.dxil) {
+                                let line = census_line(stage, hash, &bytes, &counts.counts);
+                                census.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(line);
+                            }
                             if std::fs::write(into.join(format!("{hash}.dxil")), &t.dxil).is_ok() {
                                 done.fetch_add(1, Ordering::Relaxed);
                             }
@@ -489,12 +528,62 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
             });
         }
     });
+    let mut census = census.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !census.is_empty() {
+        census.sort();
+        let mut text = String::from("hash\tstage\twave64\tthreads\tlds_bytes\tcode_bytes");
+        for kind in victory_shader::emit::census::KINDS {
+            text.push('\t');
+            text.push_str(kind);
+        }
+        text.push('\n');
+        text.extend(census);
+        std::fs::write(into.join("census.tsv"), text)?;
+    }
     println!("{} of {} shaders translated, {:.1} s", done.into_inner(), all.len(), started.elapsed().as_secs_f64());
     Ok(())
 }
 
+/// A line of `census.tsv` ([`retranslate`]): the shader, its console program's wave size,
+/// thread group, group-shared bytes and code size, and the translated module's counts.
+fn census_line(stage: &str, hash: &str, container: &[u8], counts: &[u32]) -> String {
+    use victory_shader::{Container, FourCC, HwStage, native::StageIo};
+    let native = Container::parse(container).ok().and_then(|c| {
+        let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
+        victory_shader::native_programs(part.data)
+            .ok()?
+            .into_iter()
+            .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms))
+    });
+    let mut line = format!("{hash}\t{stage}");
+    match &native {
+        Some(p) => {
+            let (threads, lds) = match &p.io {
+                StageIo::Cs(cs) => (format!("{}x{}x{}", cs.threads[0], cs.threads[1], cs.threads[2]), cs.lds_bytes()),
+                _ => ("-".into(), 0),
+            };
+            line.push_str(&format!("\t{}\t{threads}\t{lds}\t{}", u8::from(p.wave64), p.code.len()));
+        }
+        None => line.push_str("\t-\t-\t0\t0"),
+    }
+    for n in counts {
+        line.push_str(&format!("\t{n}"));
+    }
+    line.push('\n');
+    line
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn census_lines_have_a_column_for_every_kind() {
+        let counts = [7u32; victory_shader::emit::census::KINDS.len()];
+        // (not a container: the console program's columns are dashes)
+        let line = super::census_line("compute", "0123456789abcdef", b"nothing", &counts);
+        assert!(line.starts_with("0123456789abcdef\tcompute\t-\t-\t0\t0\t7"));
+        assert_eq!(line.trim_end().split('\t').count(), 6 + counts.len());
+    }
+
     #[test]
     fn ranges() {
         assert_eq!(super::range("3..7"), Some((3, 7)));

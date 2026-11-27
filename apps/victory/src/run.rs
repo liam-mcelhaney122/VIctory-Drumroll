@@ -207,6 +207,48 @@ pub fn run(
         println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
         victory_hle::port_descriptors::hooked(image.base(), size, patched);
     }
+    // The renderer port for writes (VICTORY_PORT_WRITES=1): the title's copy
+    // of its table into its locked buffer copies only the pages that differ.
+    #[cfg(windows)]
+    if execute && victory_hle::port_writes::copy_wanted() {
+        use victory_loader::port_writes::{COPY, Hooked, apply_copy};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // function is the layer's.
+        let done = unsafe { apply_copy(image.base(), size, victory_hle::port_writes::copier_address(), &COPY) };
+        println!("renderer port for writes: the title's copy of its table {}", if done == Hooked::Done { "patched" } else { "not patched" });
+        victory_hle::port_writes::copy_hooked(done == Hooked::Done);
+    }
+    // Its other part (VICTORY_PORT_WRITES_FLAGS=1): the title's flag stores
+    // look first, and write only what changes.
+    #[cfg(windows)]
+    if execute && victory_hle::port_writes::wanted() {
+        use victory_loader::port_writes::{Hooked, SITES, apply};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // cell is a static.
+        let done = unsafe { apply(image.base(), size, victory_hle::port_writes::cell_address(), &SITES) };
+        let patched = done.iter().filter(|d| **d == Hooked::Done).count();
+        println!("renderer port for writes: {patched} of {} flag stores of the title patched", SITES.len());
+        victory_hle::port_writes::hooked(patched);
+    }
+    // The lock census (VICTORY_LOCK_CENSUS=1, diagnostics): the title's
+    // buffer lock and unlock tell the layer first.
+    #[cfg(windows)]
+    if execute && victory_hle::port_locks::wanted() {
+        use victory_loader::port_locks::{Hooked, LOCK, UNLOCK, apply};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // hooks are the layer's.
+        let (lock, unlock) = unsafe {
+            (
+                apply(image.base(), size, victory_hle::port_locks::lock_hook(), &LOCK) == Hooked::Done,
+                apply(image.base(), size, victory_hle::port_locks::unlock_hook(), &UNLOCK) == Hooked::Done,
+            )
+        };
+        println!("lock census: the title's lock {}, its unlock {}", if lock { "patched" } else { "not patched" }, if unlock { "patched" } else { "not patched" });
+        victory_hle::port_locks::hooked(lock, unlock);
+    }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS

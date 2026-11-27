@@ -58,6 +58,13 @@ pub(super) fn line(frames: f64) {
         mb(crate::shadow::UNWATCHED[1].swap(0, std::sync::atomic::Ordering::Relaxed)),
     );
     tracing::info!(
+        "refreshes of blocks counted as written, of copies in the card's memory that held them, per frame (VICTORY_WRITTEN_COMPARE=1: only the \
+         pages that differ go up): {:.1} MB the same and left, {:.1} MB sent up",
+        mb(crate::shadow::WRITTEN[0].swap(0, std::sync::atomic::Ordering::Relaxed)),
+        mb(crate::shadow::WRITTEN[1].swap(0, std::sync::atomic::Ordering::Relaxed)),
+    );
+    crate::narrow::line(frames);
+    tracing::info!(
         "bytes of host copies over the bus per frame: {:.1} MB up ({:.1} of copies nothing was fetched from), {:.1} MB fetched \
          ({:.1} of copies nothing was sent up to), {} copies; the most:",
         mb(sum(UP)),
