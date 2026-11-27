@@ -63,8 +63,8 @@ with the presented one.
 | `--no-barriers` | no unordered-access barriers |
 | `--merge-barriers` | joins barrier calls with no work between them |
 | `--buffers vram` / `sysmem` | all buffers in the card's / the PC's memory |
-| `--only-buffers <what>` | with `--buffers`: only the buffers all of these match: `name=<text>`, `min=<bytes>`, `max=<bytes>`, `seen=No`, `Cached` or `Combined`, `id=<a>..<b>`, or `!` and one of them (repeatable) |
-| `--listing 3..7` | only writes the frame's buffers and those lists' commands |
+| `--only-buffers <what>` | with `--buffers`: only the buffers all of these match: `name=<text>`, `min=<bytes>`, `max=<bytes>`, `seen=No`, `Cached` or `Combined`, `id=<a>..<b>`, `placed` (the buffers placed in heaps: the title's memory in place; a heap moves where all its buffers are meant), or `!` and one of them (repeatable) |
+| `--listing 3..7` | only writes the frame's buffers and textures and those lists' commands; a texture's line says when the replay has nothing to put into it (`idle: without contents`, `no contents recorded`) or zeros only |
 | `--one-submit` | one `ExecuteCommandLists`, with a full wait between the former ones |
 | `--only 3..7` | runs these lists; of the others only barriers |
 | `--no-merge` | copies of what the CPU wrote also overwrite the card's own results (below) |
@@ -76,6 +76,41 @@ with the presented one.
 | `--awake` | keeps the card's clocks up (`VICTORY_CARD_AWAKE=1`) |
 | `--breadcrumbs` | the system's breadcrumbs (`VICTORY_D3D12_DRED=light`) |
 | `--debug-layer` | D3D12's debug layer; its errors in the report |
+
+### More experiments: `--with`, and a ladder of variants
+
+`--with <words>` adds experiments named by words with `,` between them; `--variant <words>` (as
+often as wanted, `<name>:<words>` to name one) runs the frame unchanged and as each variant
+says, **turn by turn**, `--loops` times each, prints each report and then a table of all: frame,
+lists, copies, the change of the lists' time against the unchanged frame, and how each
+variant's last picture compares with the unchanged run's last (the unchanged run's own line:
+against its own of the loop before, which is what two runs of the same frame differ by). Each
+variant's picture is `replay-<n>.png` in the capture, the unchanged run's `replay-unchanged.png`.
+
+| word | does |
+|---|---|
+| `work=none` | every draw, dispatch and indirect execution does nothing (no instance, no group, a record of zeros); every pipeline bind, root argument, barrier and heap is left in: the price of the commands themselves |
+| `work=least` | the least: one group of a dispatch that had any, one instance of a draw, a record of ones (one group; a draw of one vertex, which is no primitive): what the passes cost to start |
+| `work=none-dispatches`, `work=least-dispatches`, `work=none-draws`, `work=least-draws` | the same of the direct dispatches alone, or of the direct draws and mesh dispatches alone (with `records=direct` every one of the title's is direct) |
+| `leave=runs` | no draws, dispatches or indirect executions at all (`leave=dispatches`, `leave=draws`: none of the direct ones of that kind); with `+pipelines`, `+roots` (root signatures, root arguments, heaps), `+targets` (targets, viewports, scissors, vertex and index buffers and the like) or `+state` (all three) those are left out too, and with `+copies` the copies, clears, resolves and queries: what is left is barriers |
+| `records=kept` | indirect executions of one record and no count buffer (all the title's) read their record from a copy a first run of the frame kept, in one buffer of ours |
+| `records=direct` | they are direct calls with the kept record's numbers; `records=live`: and a call of no vertex, instance or group is left out. The report says how many records there are of each kind, how many of nothing, and the groups or vertex instances of all |
+| `drop-clamps` | with `records`: without the clamp passes of those executions, the moves of their scratch buffers and the waits made with them |
+| `no-pixels` | every scissor rectangle is one texel: draws run their vertex or mesh stage and shade a pixel at the most (what follows in the frame then works on empty targets: read the draws' kinds in `--timing detailed`, not the frame) |
+| `no-shader-moves` | no moves of resources between the states shaders use them in (unordered access, shader resource, indirect argument, the common state); those to or from a target, depth, copy or resolve state stay. What such moves cost between passes, on a driver that reads what was written without them (the picture says) |
+| `repeat=<text>*<n>` | what runs a pipeline with the text in its name or DXIL hash is sent `n` times in a row: `(time with n - time with 1) / (n - 1)` is what one costs, without the doubt of timestamps between overlapping commands (for a pass that does the same work when run again) |
+| `shaders=<folder>` | in a ladder: this variant's pipelines are made with the folder's shaders (as `--shaders`), so a pass as translated and the same pass written by hand, or two translations, run turn by turn |
+| `no-barriers`, `merge-barriers`, `skip-hash-passes`, `one-submit`, `skip-shader=<text>`, `only=<a>..<b>` | as the switches of those names |
+
+`--commands-out <file>` (with `--timing detailed`) writes every timed command of the frame, a
+line each with tabs between: list, the command's place in it, kind, pipeline number and name,
+ms, and the command itself (a variant's file has the variant's number in its name). With
+`records=direct` the dispatches and draws stand there with the numbers the card computed.
+
+`tools/bench/replaybatch.py` runs several replays under one hold of the machine lock
+(`python tools/bench/cargo_slot.py --all -- python tools/bench/replaybatch.py <out> <name>=<args>
+-- <name>=<args> ...`), and with `REPLAY_SMI=1` samples the card's clocks, power state and load
+ten times a second beside each.
 
 A replay that loses the card says why: the step it was at (the capture's
 resources, pipelines, descriptors, contents; putting back; the frame), the
@@ -91,6 +126,10 @@ wave operations, group-shared loads and stores. With `--census-wide` (the
 census of `--retranslate --host-wave 64`) it shows what the lowering for
 32-lane waves adds to each. `VICTORY_SHADER_CENSUS=1` makes `--retranslate`
 write `census.tsv`.
+
+Every replay notes how many of the frame's textures have contents, hold zeros only, are idle or
+were not recorded: when the replayed picture is not the recorded one (a material black), look
+there first.
 
 Use the median of several loops; the first is slower. An experiment that
 leaves out waits or work can draw another picture and, with wild data, lose

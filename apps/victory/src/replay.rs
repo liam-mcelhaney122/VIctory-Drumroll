@@ -65,7 +65,7 @@ pub(crate) struct Replay {
     buffers: Buffers,
     /// With --buffers, only the buffers all of these match: `name=<text>`,
     /// `min=<bytes>`, `max=<bytes>`, `seen=<No, Cached, Combined>`,
-    /// `id=<a>..<b>`, or `!` and one of those (may be given several times).
+    /// `id=<a>..<b>`, `placed`, or `!` and one of those (may be given several times).
     #[arg(long)]
     only_buffers: Vec<String>,
     /// One ExecuteCommandLists for the whole frame.
@@ -223,6 +223,26 @@ pub(crate) struct Replay {
     /// Use the D3D12 debug layer (slow).
     #[arg(long)]
     debug_layer: bool,
+    /// More experiments on the frame, words with `,` between them: `work=none` (draws,
+    /// dispatches and indirect executions do nothing: the price of the commands themselves) or
+    /// `work=least` (one group, one instance); `leave=runs[+pipelines][+roots][+targets][+copies]`
+    /// (those kinds of commands left out; `state` for the three in the middle);
+    /// `records=kept|direct|live` (indirect executions of one record read the record a first
+    /// run kept, or are direct calls of it, or direct calls with those of nothing left out);
+    /// `drop-clamps` (with `records`: without the clamp passes); `no-pixels` (scissor
+    /// rectangles of one texel); and `no-barriers`, `merge-barriers`, `skip-hash-passes`, `one-submit`,
+    /// `skip-shader=<text>`, `only=<a>..<b>`.
+    #[arg(long = "with")]
+    with: Option<String>,
+    /// Run the frame unchanged and as each of these says (the words of --with), turn by turn,
+    /// --loops times each, and print a table of them (may be given several times; a name and
+    /// `:` may stand before the words).
+    #[arg(long)]
+    variant: Vec<String>,
+    /// With detailed timing: each timed command with its time, a line each, to this file (of
+    /// a variant: the file's name with the variant's number).
+    #[arg(long)]
+    commands_out: Option<PathBuf>,
 }
 
 /// `3..7` (both included) or `5`.
@@ -303,6 +323,12 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         compare: r.compare,
         debug: r.debug_layer,
         breadcrumbs: r.breadcrumbs,
+        commands_out: r.commands_out.clone(),
+        ..Options::default()
+    };
+    let options = match &r.with {
+        Some(words) => options.with(words).with_context(|| format!("--with {words}"))?,
+        None => options,
     };
     if let Some(text) = &r.slots {
         let (list, command) = text
@@ -429,6 +455,21 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         }
         return player.diverge(&search, &mut |line| println!("{line}"));
     }
+    if !r.variant.is_empty() {
+        let mut variants = Vec::new();
+        for (n, text) in r.variant.iter().enumerate() {
+            let (name, words) = variant_name(text);
+            let mut o = options.with(words).with_context(|| format!("--variant {text}"))?;
+            o.commands_out = r.commands_out.as_ref().map(|p| numbered(p, n + 1));
+            variants.push((name.to_owned(), o));
+        }
+        let reports = play::ladder(&r.folder, &options, &variants)?;
+        for (what, report) in &reports {
+            println!("{}", report.text(what));
+        }
+        print!("{}", table(&reports));
+        return Ok(());
+    }
     let reports = play::replay(&r.folder, &options)?;
     for (what, report) in &reports {
         println!("{}", report.text(what));
@@ -437,6 +478,54 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         println!("{:+.2} ms", after.median_ms() - before.median_ms());
     }
     Ok(())
+}
+
+/// A variant's name and its words: `<name>:<words>`, or the words as the name.
+fn variant_name(text: &str) -> (&str, &str) {
+    match text.split_once(':') {
+        Some((name, words)) if !name.contains(['=', ',']) => (name.trim(), words),
+        _ => (text, text),
+    }
+}
+
+/// `path` with `-<n>` before its extension.
+fn numbered(path: &std::path::Path, n: usize) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let name = match path.extension() {
+        Some(e) => format!("{stem}-{n}.{}", e.to_string_lossy()),
+        None => format!("{stem}-{n}"),
+    };
+    path.with_file_name(name)
+}
+
+/// The reports of a ladder as a table: each run's medians, and the change against the first.
+fn table(reports: &[(String, play::Report)]) -> String {
+    let median = |v: &[f64]| {
+        let mut v = v.to_vec();
+        v.sort_by(f64::total_cmp);
+        v.get(v.len() / 2).copied().unwrap_or(0.0)
+    };
+    let width = reports.iter().map(|r| r.0.len()).max().unwrap_or(0).max(7);
+    let mut t = format!(
+        "{:width$}  {:>8}  {:>8}  {:>8}  {:>8}  {}\n",
+        "variant", "frame ms", "lists ms", "copies", "change", "picture against the unchanged run's"
+    );
+    let first = reports.first().map_or(0.0, |r| median(&r.1.busy_ms));
+    for (name, r) in reports {
+        let picture = match r.against_unchanged {
+            Some(db) if db.is_infinite() => "the same".to_owned(),
+            Some(db) => format!("{db:.1} dB"),
+            None => "-".to_owned(),
+        };
+        let busy = median(&r.busy_ms);
+        t.push_str(&format!(
+            "{name:width$}  {:8.2}  {busy:8.2}  {:8.2}  {:+8.2}  {picture}\n",
+            r.median_ms(),
+            median(&r.delta_ms),
+            busy - first
+        ));
+    }
+    t
 }
 
 /// Translates the capture's shaders into `into`.
@@ -646,6 +735,29 @@ mod tests {
         let line = super::census_line("compute", "0123456789abcdef", b"nothing", &counts);
         assert!(line.starts_with("0123456789abcdef\tcompute\t-\t-\t0\t0\t7"));
         assert_eq!(line.trim_end().split('\t').count(), 6 + counts.len());
+    }
+
+    #[test]
+    fn variants_are_named_and_tabled() {
+        assert_eq!(super::variant_name("empty: work=none,leave=runs"), ("empty", " work=none,leave=runs"));
+        assert_eq!(super::variant_name("work=none"), ("work=none", "work=none"));
+        assert_eq!(super::variant_name("only=3..7"), ("only=3..7", "only=3..7"));
+        assert_eq!(super::numbered(std::path::Path::new("a/commands.tsv"), 2), std::path::PathBuf::from("a/commands-2.tsv"));
+        let report = |ms: f64, db| super::play::Report {
+            frame_ms: vec![ms + 4.0; 3],
+            busy_ms: vec![ms; 3],
+            delta_ms: vec![3.5; 3],
+            against_unchanged: db,
+            ..Default::default()
+        };
+        let table = super::table(&[
+            ("unchanged".into(), report(28.0, Some(41.5))),
+            ("empty".into(), report(3.25, Some(f64::INFINITY))),
+        ]);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[1].starts_with("unchanged     32.00     28.00      3.50     +0.00  41.5 dB"), "{table}");
+        assert!(lines[2].starts_with("empty          7.25      3.25      3.50    -24.75  the same"), "{table}");
     }
 
     #[test]

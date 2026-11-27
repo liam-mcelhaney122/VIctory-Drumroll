@@ -152,6 +152,18 @@ pub(super) fn buffer(
     }
 }
 
+/// Whether tiles of a reserved texture that have no memory read as zeros (tiled resources
+/// tier 2 and up): below that a read of them is undefined, and a copy of a level without
+/// memory must not be made.
+pub(super) fn reads_zeros_without_tiles(device: &ID3D12Device) -> bool {
+    let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    // SAFETY: a plain query that fills our structure.
+    let asked = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut o).cast(), size_of_val(&o) as u32)
+    };
+    asked.is_ok() && o.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_2.0
+}
+
 /// Planes of a format (depth and stencil, or a video format's).
 pub(super) fn planes(format: i32) -> u32 {
     match format {
