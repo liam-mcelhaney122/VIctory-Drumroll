@@ -1138,19 +1138,34 @@ impl Host {
         // the title's. (One step for each host copy, over all that is read of
         // it: a flush brings a copy up to date from the first range asked for
         // to the last, whatever the steps.)
-        let mut spans: ByCopy<(Arc<Shadow>, usize, usize)> = ByCopy::default();
+        // With `VICTORY_FRONT_UNION` (`crate::refreshcut`): the ranges the
+        // ops read, merged, one step each, which the refreshes in front take
+        // as they are; the hull of a copy's ranges over a window of the
+        // title's dynamic constants is most of the window (run
+        // rf-census-kind: 20 such refreshes a frame, 400 MB).
+        let by_ranges = crate::refreshcut::union_on();
+        let mut spans: ByCopy<(Arc<Shadow>, usize, usize, Vec<(usize, usize)>)> = ByCopy::default();
         for op in &ops {
             let to = match &op.to {
                 To::Copy(to, dst) => Some((to, *dst)),
                 _ => None,
             };
             for (shadow, at) in std::iter::once((&op.from.0, op.from.1)).chain(to) {
-                let span = spans.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| (shadow.clone(), at, at + op.len));
+                let span = spans.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| (shadow.clone(), at, at + op.len, Vec::new()));
                 (span.1, span.2) = (span.1.min(at), span.2.max(at + op.len));
+                if by_ranges {
+                    span.3.push((at, at + op.len));
+                }
             }
         }
-        for (shadow, from, to) in spans.into_values() {
-            shadow.refresh(&own.list, from as u64, (to - from) as u64);
+        for (shadow, from, to, ranges) in spans.into_values() {
+            if by_ranges {
+                for (a, b) in crate::refreshcut::union(ranges, from, to, crate::refreshcut::MERGE) {
+                    shadow.refresh(&own.list, a as u64, (b - a) as u64);
+                }
+            } else {
+                shadow.refresh(&own.list, from as u64, (to - from) as u64);
+            }
         }
         let mut copied = Vec::new();
         for op in &ops {

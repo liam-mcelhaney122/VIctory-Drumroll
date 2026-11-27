@@ -125,6 +125,16 @@ pub(crate) fn span(hull: usize, ranges: usize, bytes: usize, taken: bool) {
     N[8].fetch_add(u64::from(taken), Relaxed);
 }
 
+/// At most 64 KiB of `[from, to)`, from its middle (what the net checks).
+pub(crate) fn piece(from: usize, to: usize) -> (usize, usize) {
+    const MOST: usize = 64 << 10;
+    if to - from <= MOST {
+        return (from, to);
+    }
+    let at = from + (to - from - MOST) / 2;
+    (at, at + MOST)
+}
+
 /// Diagnostics: whether this refresh in front is checked against title
 /// memory after it (one in 32).
 #[cfg(feature = "diagnostics")]
@@ -256,6 +266,14 @@ mod tests {
             }
             assert!(u.iter().all(|&(x, y)| from <= x && y <= to));
         }
+    }
+
+    #[test]
+    fn the_checked_piece_is_short_and_inside() {
+        assert_eq!(piece(0, 100), (0, 100));
+        let (a, b) = piece(1000, 1000 + (1 << 30));
+        assert_eq!(b - a, 64 << 10);
+        assert!(a >= 1000 && b <= 1000 + (1 << 30));
     }
 
     #[test]

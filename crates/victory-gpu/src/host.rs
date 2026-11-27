@@ -9385,12 +9385,12 @@ const WIDE_PLAN_STEPS: usize = 4096;
 /// that are ([`Batch::refresh_spans`]).
 type FrontSpan = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 
-/// With [`crate::refreshcut`] asked for: per span of `spans`, the ranges the
+/// With `VICTORY_FRONT_UNION` on: per span of `spans`, the ranges the
 /// steps of `runs` refresh of its copy, merged and cut to the span (every
 /// refresh of the copy, also those the span leaves out, which only adds to
 /// what is taken). Empty otherwise.
 fn front_unions(runs: &[&HostList], spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) -> Vec<Vec<(usize, usize)>> {
-    if !crate::refreshcut::wanted() || spans.is_empty() {
+    if !crate::refreshcut::union_on() || spans.is_empty() {
         return Vec::new();
     }
     let mut at: ByCopy<usize> = ByCopy::default();
@@ -9993,6 +9993,10 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             if any && crate::refreshcut::wanted() && crate::refreshcut::check_now() {
                 let (from, to) = ranges[ranges.len() / 2];
+                // (64 KiB of it at most, from its middle: a span may be the
+                // whole 174 MB buffer, and the check is on the threads that
+                // refresh, in both phases.)
+                let (from, to) = crate::refreshcut::piece(from, to);
                 crate::refreshcut::checked(shadow.count_differing(from, to));
             }
             #[cfg(not(feature = "diagnostics"))]
