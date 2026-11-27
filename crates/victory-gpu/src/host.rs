@@ -2309,8 +2309,11 @@ impl Drop for Scratch {
 const SCRATCH_CHUNK: u64 = 4 << 20;
 /// The buffers root constants' copies are cut from with the card's steps
 /// ([`HostList::constants_room`]): a frame's lists copy 3.3 MB of constants
-/// in all (`re_notes/tables.md`), most lists a few kilobytes.
-const ROOT_CONSTANTS_CHUNK: u64 = 256 << 10;
+/// in all, 1,732 different buffers (`re_notes/tables.md`), so most lists a
+/// few kilobytes; a list holds what it took until it is reset, and some 230
+/// lists are recorded a frame, so the piece is small. The largest constant
+/// buffer there is (64 KiB) fits one.
+const ROOT_CONSTANTS_CHUNK: u64 = 64 << 10;
 /// A list's first chunk when the chunks are shared ([`scratch_pool`]): most
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
