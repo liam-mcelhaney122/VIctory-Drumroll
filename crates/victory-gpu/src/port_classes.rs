@@ -679,6 +679,10 @@ struct Census {
     moved: [AtomicU64; 2],
     /// Guard faults on its memory.
     faults: AtomicU64,
+    /// Bytes found differing by a refresh that lie inside its buffers (by
+    /// whatever copy: a window's refresh counts here for the buffer it
+    /// found them in).
+    inside: AtomicU64,
 }
 
 /// The most kinds kept: more are counted as one.
@@ -1265,7 +1269,24 @@ pub(crate) struct Seen {
 /// and those over several buffers or over a buffer and memory beside it; and
 /// the bytes of the first two in submissions' askings.
 #[cfg(feature = "diagnostics")]
-static OUTSIDE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static OUTSIDE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Diagnostics: `bytes` found differing by a refresh at `at` (of 64): to the
+/// buffer object there, or to no object (`OUTSIDE[5]`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn census_differed(at: usize, bytes: u64) {
+    if !ANY.load(Relaxed) {
+        return;
+    }
+    with(|table| match table.at(at as u64) {
+        Some((_, entry)) => {
+            table.kinds[entry.kind as usize].census.inside.fetch_add(bytes, Relaxed);
+        }
+        None => {
+            OUTSIDE[5].fetch_add(bytes, Relaxed);
+        }
+    });
+}
 
 /// Diagnostics: a refresh of `[from, to)` of a copy was done or answered
 /// (`window`: the copy is a window outside the layer's buffers).
@@ -1476,7 +1497,7 @@ pub(crate) fn say_census(frames: u64, window: usize) {
             let m = &kind.made;
             let _ = write!(
                 tsv,
-                "{:#x}\t{:#x}\t{:#x}\t{:#x}\t{}\t{:#x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{:#x}\t{:#x}\t{:#x}\t{:#x}\t{}\t{:#x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 m.path,
                 m.place,
                 m.usage,
@@ -1508,6 +1529,7 @@ pub(crate) fn say_census(frames: u64, window: usize) {
                 l(&kind.locked),
                 l(&kind.changed),
                 l(&kind.written),
+                l(&c.inside),
             );
             // By what the layer spends: the refreshes' time, then the askings' bytes.
             rows.push((cost + l(&c.asked) / 64, line, tsv));
@@ -1536,7 +1558,7 @@ pub(crate) fn say_census(frames: u64, window: usize) {
     static FILE: OnceLock<Option<String>> = OnceLock::new();
     if let Some(file) = FILE.get_or_init(|| std::env::var("VICTORY_PORT_CLASSES_FILE").ok().filter(|v| !v.is_empty())) {
         let mut out = String::from(
-            "path\tplace\tusage\tflags\tinit\ttable\tclass\twhy\tmade\talive\tbytes\talive_bytes\tlocked_by_title\trefreshed_buffers\tdiffering_buffers\trefreshes\tknown\tsealed\tclassed\tshader_copies\tns\tasked_bytes\twritten\tdiffered\tfirst\tup\tfetched\tfaults\tnet_locked\tnet_changed\tnet_written\n",
+            "path\tplace\tusage\tflags\tinit\ttable\tclass\twhy\tmade\talive\tbytes\talive_bytes\tlocked_by_title\trefreshed_buffers\tdiffering_buffers\trefreshes\tknown\tsealed\tclassed\tshader_copies\tns\tasked_bytes\twritten\tdiffered\tfirst\tup\tfetched\tfaults\tnet_locked\tnet_changed\tnet_written\tdiffered_inside\n",
         );
         for (_, _, tsv) in &rows {
             out.push_str(tsv);
@@ -1544,13 +1566,14 @@ pub(crate) fn say_census(frames: u64, window: usize) {
         }
         let _ = writeln!(
             out,
-            "# frames\t{frames}\toutside_window\t{}\toutside_buffer\t{}\tpast\t{}\tasked_window\t{}\tasked_buffer\t{}\tacting\t{}",
+            "# frames\t{frames}\toutside_window\t{}\toutside_buffer\t{}\tpast\t{}\tasked_window\t{}\tasked_buffer\t{}\tacting\t{}\tdiffered_in_no_object\t{}",
             o[0],
             o[1],
             o[2],
             o[3],
             o[4],
-            u8::from(acting())
+            u8::from(acting()),
+            o[5]
         );
         let file = format!("{file}.{window}.tsv");
         if let Err(e) = std::fs::write(&file, out) {
@@ -1562,7 +1585,7 @@ pub(crate) fn say_census(frames: u64, window: usize) {
     with(|table| {
         for kind in &table.kinds {
             let c = &kind.census;
-            for n in [&c.refreshes, &c.known, &c.sealed, &c.classed, &c.shaders, &c.ns, &c.asked, &c.written, &c.differed, &c.first, &c.buffers, &c.differing, &c.moved[0], &c.moved[1], &c.faults] {
+            for n in [&c.refreshes, &c.known, &c.sealed, &c.classed, &c.shaders, &c.ns, &c.asked, &c.written, &c.differed, &c.first, &c.buffers, &c.differing, &c.moved[0], &c.moved[1], &c.faults, &c.inside] {
                 n.store(0, Relaxed);
             }
         }

@@ -151,6 +151,7 @@ pub(crate) fn line(frames: f64) {
     }
     let n: Vec<u64> = N.iter().map(|n| n.swap(0, Relaxed)).collect();
     let f = frames.max(1.0);
+    tracing::info!("the helper threads (victory-wide-*) worked {:.2} ms a frame in jobs", crate::shadow::wide_worked() as f64 / 1e6 / f);
     let mb = |b: u64| b as f64 / 1048576.0 / f;
     tracing::info!(
         "refreshes cut (VICTORY_CUT_TO_OBJECT {}, VICTORY_FRONT_UNION {}) per frame: {:.1} refreshes reached their copy's end past their buffer object ({:.1} MB, {:.1} MB to the object's end), \

@@ -1778,6 +1778,15 @@ fn wide_threads() -> usize {
     set.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6))
 }
 
+/// Nanoseconds the kept threads (`victory-wide-*`) spent in jobs, since the
+/// last frame-rate line that took them ([`wide_worked`]).
+static WIDE_WORKED: AtomicU64 = AtomicU64::new(0);
+
+/// The kept threads' time in jobs since the last call, nanoseconds.
+pub(crate) fn wide_worked() -> u64 {
+    WIDE_WORKED.swap(0, Ordering::Relaxed)
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1806,7 +1815,9 @@ fn workers() -> &'static Workers {
                         }
                     };
                     let _working = crate::timeline::span("a job for another thread");
+                    let began = std::time::Instant::now();
                     job();
+                    WIDE_WORKED.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
             });
         }
@@ -4396,7 +4407,18 @@ impl Shadow {
                 // SAFETY: inside the mapping of the copy's CPU side (`from`
                 // and `to` are within the buffer); read only.
                 let held = unsafe { std::slice::from_raw_parts(self.data.add(at - start).cast_const(), n) };
-                differing += crate::port_locks::differing_by(title, held, at, cover, &mut by, &mut crate::port_locks::credit);
+                let here = crate::port_locks::differing_by(title, held, at, cover, &mut by, &mut crate::port_locks::credit);
+                differing += here;
+                // The refreshes' census: whose bytes they are, 64 at a time
+                // (`crate::port_classes::census_differed`).
+                if here != 0 && crate::copychanges::on() {
+                    for (k, (a, b)) in title.chunks(64).zip(held.chunks(64)).enumerate() {
+                        let d = a.iter().zip(b).filter(|(x, y)| x != y).count() as u64;
+                        if d != 0 {
+                            crate::port_classes::census_differed(at + k * 64, d);
+                        }
+                    }
+                }
                 at += n;
             }
             (differing, by)
