@@ -1808,7 +1808,8 @@ impl HostHeap {
         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
         let extra = if sampler { 0 } else { dynamic_slots(count, null) };
         let (heap, count, size) = if sampler {
-            let fitted = count.min(SAMPLERS - 1);
+            // (Under `VICTORY_TITLE_ROOTS=1` our heap samplers take a block under the null slot.)
+            let fitted = if crate::rootlayout::on() { crate::rootlayout::title_samplers(count) } else { count.min(SAMPLERS - 1) };
             match make(SAMPLERS) {
                 Ok(heap) => (heap, fitted, SAMPLERS),
                 Err(e) => {
@@ -1928,6 +1929,9 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        if sampler && crate::rootlayout::on() {
+            crate::rootlayout::sampler_heap(&h.heap, h.step);
+        }
         Some(h)
     }
 

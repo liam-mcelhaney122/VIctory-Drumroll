@@ -35,6 +35,10 @@ mod writer;
 
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
+/// Under `VICTORY_TITLE_ROOTS=1` (`crate::rootlayout`): per pipeline (length, then its key and
+/// the blob of the title root signature it names), so that `victory warm` makes it with the fixed
+/// layout of that signature.
+const ROOTS: &str = "known-roots.bin";
 /// Stages by their number in the files.
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -49,8 +53,8 @@ struct Book {
     dir: PathBuf,
     keys: HashSet<[u8; 16]>,
     shaders: HashSet<[u8; 32]>,
-    /// Not yet written: shaders, then pipelines.
-    new: [Vec<u8>; 2],
+    /// Not yet written: shaders, pipelines, root signatures.
+    new: [Vec<u8>; 3],
     added: usize,
 }
 
@@ -72,8 +76,9 @@ fn book() -> Option<&'static Recorder> {
             walk_pipelines(&dir, |_, bytes| {
                 keys.extend(bytes.first_chunk::<16>().copied());
             }),
+            walk_entries(&dir, ROOTS, |_, _| {}),
         ];
-        for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
+        for (file, end) in [SHADERS, PIPELINES, ROOTS].iter().zip(ends) {
             let path = dir.join(file);
             if std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
                 && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path)
@@ -91,7 +96,7 @@ fn book() -> Option<&'static Recorder> {
 }
 
 /// The title created a pipeline.
-pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
+pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>, root: Option<&[u8]>) {
     let Some(recorder) = book() else { return };
     let mut id = [0u8; 16];
     for (at, b) in id.iter_mut().enumerate() {
@@ -122,6 +127,11 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     }
     book.new[1].extend((entry.len() as u32).to_le_bytes());
     book.new[1].extend(entry);
+    if let Some(root) = root {
+        book.new[2].extend(((16 + root.len()) as u32).to_le_bytes());
+        book.new[2].extend(id);
+        book.new[2].extend(root);
+    }
     book.added += 1;
 }
 
@@ -150,7 +160,7 @@ fn flush_book(book: &Mutex<Book>) {
         }
         (book.dir.clone(), std::mem::take(&mut book.new), std::mem::take(&mut book.added))
     };
-    for (file, bytes) in [SHADERS, PIPELINES].into_iter().zip(&mut new) {
+    for (file, bytes) in [SHADERS, PIPELINES, ROOTS].into_iter().zip(&mut new) {
         if bytes.is_empty() {
             continue;
         }
@@ -218,8 +228,13 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
 
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
-fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
-    let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
+fn walk_pipelines(dir: &Path, f: impl FnMut(usize, &[u8])) -> u64 {
+    walk_entries(dir, PIPELINES, f)
+}
+
+/// [`walk_pipelines`] for any file of length-prefixed entries.
+fn walk_entries(dir: &Path, file: &str, mut f: impl FnMut(usize, &[u8])) -> u64 {
+    let bytes = std::fs::read(dir.join(file)).unwrap_or_default();
     let (mut at, mut n) = (0, 0);
     while let Some(head) = bytes.get(at..at + 4) {
         let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
@@ -322,6 +337,15 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             entries.insert(n, bytes.to_vec());
         }
     });
+    // The title root signatures they name, under `VICTORY_TITLE_ROOTS=1`.
+    let mut roots: HashMap<[u8; 16], Vec<u8>> = HashMap::new();
+    if crate::rootlayout::on() {
+        walk_entries(dir, ROOTS, |_, bytes| {
+            if let Some((id, blob)) = bytes.split_first_chunk::<16>() {
+                roots.insert(*id, blob.to_vec());
+            }
+        });
+    }
     let mut read = |hash: &[u8; 32]| {
         let &(_, at, len) = places.get(hash)?;
         let mut bytes = vec![0; len as usize];
@@ -333,8 +357,9 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
         let began = std::time::Instant::now();
+        let root = entry.first_chunk::<16>().and_then(|id| roots.get(id));
         let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref(), root.map(Vec::as_slice)))
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
@@ -541,7 +566,7 @@ mod tests {
                 dir: dir.into(),
                 keys: HashSet::new(),
                 shaders: HashSet::new(),
-                new: [vec![1], vec![11]],
+                new: [vec![1], vec![11], Vec::new()],
                 added: 1,
             });
             std::fs::create_dir(dir.join(blocked)).unwrap();
@@ -560,6 +585,33 @@ mod tests {
             assert_eq!(std::fs::read(dir.join(PIPELINES)).unwrap(), [11, 12]);
             assert_eq!(book.lock().unwrap().added, 0);
         }
+    }
+
+    /// Under `VICTORY_TITLE_ROOTS=1` a pipeline's title root signature is written beside it,
+    /// under its key, and read back whole.
+    #[test]
+    fn a_pipelines_root_signature_is_written_beside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (id, blob) = ([7u8; 16], b"root signature blob".to_vec());
+        let mut root = ((16 + blob.len()) as u32).to_le_bytes().to_vec();
+        root.extend(id);
+        root.extend(&blob);
+        let book = Mutex::new(Book {
+            dir: dir.into(),
+            keys: HashSet::new(),
+            shaders: HashSet::new(),
+            new: [Vec::new(), Vec::new(), root],
+            added: 1,
+        });
+        flush_book(&book);
+        let mut read = Vec::new();
+        let end = walk_entries(dir, ROOTS, |_, bytes| {
+            let (id, blob) = bytes.split_first_chunk::<16>().unwrap();
+            read.push((*id, blob.to_vec()));
+        });
+        assert_eq!(read, [(id, blob.clone())]);
+        assert_eq!(end, 4 + 16 + blob.len() as u64);
     }
 
     #[test]

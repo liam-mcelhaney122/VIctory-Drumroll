@@ -94,7 +94,8 @@ position.
   and they are written only when the pipeline's need changes their value (**derived**).
 - **Stage visibility**: the title's own visibility is kept on its parameters; D3D12 checks at
   pipeline creation that a stage reads only what it sees, so a mismatch is a refused pipeline,
-  counted (reason "host refused"). Host words: visibility all, one register per stage (b0, b1),
+  made again with today's layout and counted (reason "host refused the pipeline"; the test
+  `programs_of_the_title_roots_form_make_pipelines_with_the_fixed_signature` shows the refusal). Host words: visibility all, one register per stage (b0, b1),
   so the vertex/mesh and pixel programs never share words. **Derived** from the D3D12 rules.
 - **The 64-dword limit**: title cost = sum of the table above. Ours in order of priority:
   host words of at least 4 dwords per stage, `t255` (2), `t254` + `u253` (4); host words then take
@@ -168,6 +169,74 @@ position.
   signatures are serialized by the host's d3d12.dll, which refuses more than 64 dwords; a title
   signature that failed there would have failed on our device today too).
 
-## 4. Statements to check with a run (section 4 of the brief, filled after the code)
+## 4. What was built (`fast/rootlayout`)
 
-See the end of this note (written after the implementation).
+- `victory-shader`: `title_roots()` / `with_title_roots(on, f)` (a thread-local form of the
+  translation), `USER_SAMPLER` (0x108), `TITLE_ROOT_SPACE` (3), `HOST_WORD_SPACE` (4),
+  `host_word_register`. In that form `lower.rs` `user` reads `b<slot> space 3` dword `d`
+  (constant buffers of exactly the bytes read: 4 for a table), `host_word` numbers our words from
+  0 in `b0`/`b1 space 4`, and every immediate sampler (`sampler_at`, also inside the control-flow
+  choices) is `SamplerDescriptorHeap[host word]`; no static sampler is declared.
+  `table_constants_form()` answers 0 while `VICTORY_TITLE_ROOTS=1` is set. The fingerprint and
+  the store key gain bytes only when the form or the switch is on.
+- `victory-gpu` `rootlayout.rs`: `title_root` (the blob through the host's
+  `D3D12CreateVersionedRootSignatureDeserializer`), `Layout::new` (the table of section 2),
+  `Layout::fits` (the reasons), `fixed` (cache by the blob's BLAKE3: one `ID3D12RootSignature`
+  per title signature), the heap-sampler block (`SAMPLER_FIRST` = 1,919 .. 2,046; title sampler
+  heaps cut to 1,919 slots under the switch, or the block given up and counted if one is larger;
+  our own 2,048-slot heap for lists that set none), `Sent` (what a host list has per fixed
+  parameter), the counters and their per-frame line.
+- `pipeline.rs` keeps the blob of the root signature a description names (graphics, compute,
+  stream subobject 0), only under the switch; `Shader::translated_in(titled)` holds both forms;
+  `make::Pending::with_root` keys a pipeline by its blob too; `HostPipeline::new(.., title_root)`
+  takes the fixed layout when every stage's title-roots translation fits, else today's path with
+  the reason counted (`fixed_for`).
+- `draw.rs` `bind`: under a fixed layout the root signature is set only when it changes (that
+  resets `State::sent`), and every host root call (title parameters, host words, root views,
+  one-view tables, our `t255`/`t254`/`u253`) is sent only if it differs from what the host list
+  was sent under that signature (`send_constants`, `send_view`); `VICTORY_SAME_STATE`'s filter is
+  not used for such pipelines (it would have nothing left: the sent-filter is the same
+  predicate for root arguments, per host list). Dispatches that write a host word themselves
+  (`USER_DISPATCH_THREADS_X`) forget it in `sent`.
+- `known.rs`: under the switch the book writes `known-roots.bin` (pipeline key -> the title
+  signature's blob) and `victory warm` passes that blob to `HostPipeline::new`.
+- **Not done**: the call is still made at the next bind, not at the title's call (2.1);
+  `Set*RootSignature` stays ignored (the pipeline names its signature; held arguments behave as
+  today); the switch cannot alternate inside a run (below).
+
+## 5. The runs that remain (for the parent session, when benchmark runs are allowed again)
+
+The switch **cannot alternate in one run** (`VICTORY_AB`): it is read once (`OnceLock`) and decides
+the form of every translation, the cut of every host sampler heap made, the shader store key and
+the pipelines' keys. So the A/B is two runs, both of the opening cutscene, with the same settings
+otherwise.
+
+1. **Book run** (records the root signatures the warm step needs; picture not judged):
+   `VICTORY_TITLE_ROOTS=1 VICTORY_PIPELINE_BOOK=1` plus the installed settings, the opening
+   cutscene once. It writes `known-roots.bin` and keys of its own into the cache folder's
+   `pipelines\` (the installed shader store gets a set under a key of its own; the pipeline
+   library gets entries named by the fixed signatures' blobs, beside the installed ones). If the
+   installed cache must stay byte-for-byte as it is, set `VICTORY_CACHE_DIR` to a copy-free folder
+   of its own for both runs and the warm step (the texture and unpacked stores are then rebuilt:
+   slower first run).
+2. **Warm**: `victory-warm.exe --jobs 4 --used` with `VICTORY_TITLE_ROOTS=1` in the environment (the
+   new key: every pipeline the book run used; about 7 minutes for the installed key, more here
+   since both forms of a fallback pipeline's shaders may be translated).
+3. **Measured run A**: installed settings with `VICTORY_ROOT_CONSTANTS=0` (the switch forces
+   that form; without this run the root-layout change is mixed with the loss of
+   `ROOT_CONSTANTS`). **Run B**: the same with `VICTORY_TITLE_ROOTS=1`. Both with
+   `VICTORY_CAPTURE` frames at the same cutscene times for the picture check
+   (`emulator-picture-check`: judge saved frames, not the harness's `world.png`).
+4. **Read in the logs** (per frame, `root arguments per frame (VICTORY_TITLE_ROOTS ..)`):
+   title root arguments set; host calls in binds (constants, views and one-view tables, root
+   signatures); left out as unchanged; binds with fixed layouts against per-pipeline ones; and
+   once per run the pipelines kept per-pipeline by reason (`slot`, `constant`, `host words`,
+   `ours`, `samplers`, `no room`, `blob`, `no root signature named`, `no title-roots
+   translation`, `host refused the signature`, `host refused the pipeline`). Also: one `title root signature: fixed host
+   layout` (or `no fixed host layout`) line per title signature, which answers section 3's open
+   count (how many signatures, their dwords, whether any lacks room), and any `title sampler heap
+   reaches our block` warning. Compare A and B: `host state given to lists` (samestate) and
+   `listcost` lines, the list threads' ms, and frame times; host constants calls should fall
+   from the order of 8,000 a frame towards the number of title constant sets.
+5. **Picture**: B's saved frames against A's at the same times; a wrong word shows as wrong
+   geometry or colours, a wrong heap sampler as wrong filtering or wrapping.

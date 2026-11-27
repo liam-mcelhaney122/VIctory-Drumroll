@@ -529,6 +529,11 @@ pub(crate) struct State {
     rest_tables: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// What the host list was last given (`crate::samestate`).
     given: crate::samestate::Given,
+    /// Under `VICTORY_TITLE_ROOTS=1`: what the host list has of the parameters of the fixed
+    /// root signature it has (`crate::rootlayout::Sent`), graphics and compute.
+    sent: [crate::rootlayout::Sent; 2],
+    /// The host list has our sampler heap (`crate::rootlayout::own_sampler_heap`).
+    own_samplers: bool,
 }
 
 impl Drop for State {
@@ -1402,6 +1407,119 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     found
 }
 
+/// Binding by a fixed root layout (`crate::rootlayout`, `VICTORY_TITLE_ROOTS=1`).
+impl State {
+    /// Whether the host list has a fixed root signature's parameters as `self.sent` says: its
+    /// root signature is the one they were sent under.
+    fn sent_holds(&self, compute: bool) -> bool {
+        let c = usize::from(compute);
+        self.sent[c].root != 0 && self.sent[c].root == self.host_roots[c]
+    }
+
+    /// Whether a view or table `value` must go to host parameter `param`: always, except under
+    /// a fixed root signature whose host list has it already. Counted.
+    fn send_view(&mut self, compute: bool, param: u32, value: u64) -> bool {
+        use crate::rootlayout::{Count, count};
+        let send = !self.sent_holds(compute) || self.sent[usize::from(compute)].view(param, value);
+        count(if send { Count::HostViews } else { Count::Unchanged }, 1);
+        send
+    }
+
+    /// Root constants `values` for host parameter `param`: those the host list lacks.
+    fn send_constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
+        use crate::rootlayout::{Count, count};
+        let span = if self.sent_holds(compute) {
+            self.sent[usize::from(compute)].constants(param, values)
+        } else {
+            Some((0, values.len() as u32))
+        };
+        let Some((first, n)) = span else {
+            count(Count::Unchanged, 1);
+            return;
+        };
+        count(Count::HostConstants, 1);
+        let from = values[first as usize..].as_ptr().cast();
+        // SAFETY: an open list; the parameter holds `first + n` constants.
+        unsafe {
+            if compute {
+                list.list.SetComputeRoot32BitConstants(param, n, from, first);
+            } else {
+                list.list.SetGraphicsRoot32BitConstants(param, n, from, first);
+            }
+        }
+    }
+
+    /// The title's parameters a stage reads, and its host words, under a fixed layout: the
+    /// title's values as it set them (a table's offset, or that of the copy `tables` made: `made`)
+    /// into the host parameter of the same index, our words into their block.
+    fn fixed_words(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        stage: &crate::pipeline::host::Stage,
+        layout: &crate::rootlayout::Layout,
+        made: &[(u8, u32)],
+        memory: Option<&crate::memory::Ready>,
+    ) {
+        use crate::rootlayout::TitleParam;
+        let t = stage.translated();
+        // The slots it reads, each once.
+        let mut read = [0u64; 4];
+        for u in &t.host.user_data {
+            if matches!(u.root, RootType::Constants | RootType::Table) {
+                read[usize::from(u.slot) / 64] |= 1 << (u.slot % 64);
+            }
+        }
+        for slot in (0..=255u8).filter(|&s| read[usize::from(s) / 64] >> (s % 64) & 1 != 0) {
+            let mut room = [0u32; crate::rootlayout::ROOT_DWORDS as usize];
+            let values: &[u32] = match layout.title.get(usize::from(slot)) {
+                Some(TitleParam::Table) => {
+                    room[0] = match made.iter().find(|m| m.0 == slot) {
+                        Some(&(_, offset)) => offset,
+                        None => self.user_value(compute, slot, RootType::Table, 0),
+                    };
+                    &room[..1]
+                }
+                Some(&TitleParam::Constants(n)) => {
+                    let n = (n as usize).min(room.len());
+                    match self.roots_ref(compute).get(usize::from(slot)) {
+                        Some(Root::Constants(c)) => {
+                            for (to, from) in room[..n].iter_mut().zip(c) {
+                                *to = *from;
+                            }
+                        }
+                        _ => once!(slot, "a shader reads root constants the title did not set"),
+                    }
+                    &room[..n]
+                }
+                // (`Layout::fits` let no other through.)
+                _ => continue,
+            };
+            self.send_constants(list, compute, u32::from(slot), values);
+        }
+        if let Some((param, words)) = stage.user_data {
+            let mut room = [0u32; crate::rootlayout::HOST_WORDS_MOST as usize];
+            for u in &t.host.user_data {
+                let RootType::Other(kind) = u.root else { continue };
+                let value = if kind == victory_shader::emit::USER_SAMPLER {
+                    stage.sampler_slots.get(u.dword as usize).copied().unwrap_or(0)
+                } else {
+                    self.host_word(compute, kind, u.slot, u.dword, memory)
+                };
+                if let Some(at) = room.get_mut(u.index as usize) {
+                    *at = value;
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                self.user.clear();
+                self.user.extend_from_slice(&room[..words as usize]);
+            }
+            self.send_constants(list, compute, param, &room[..(words as usize).min(room.len())]);
+        }
+    }
+}
+
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         *self = State::default();
@@ -1458,14 +1576,17 @@ impl State {
     }
 
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        crate::rootlayout::count(crate::rootlayout::Count::TitleSets, 1);
         set(self.roots(compute), slot, Root::Table(handle));
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
+        crate::rootlayout::count(crate::rootlayout::Count::TitleSets, 1);
         set(self.roots(compute), slot, Root::View(address));
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
+        crate::rootlayout::count(crate::rootlayout::Count::TitleSets, 1);
         let roots = self.roots(compute);
         let s = slot as usize;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
@@ -1684,6 +1805,7 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.own_samplers = false;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2031,7 +2153,9 @@ impl State {
         // heap of one slot for one the title did not set; else only those it
         // set, as before.)
         let fallback = crate::host::fallback_heaps();
-        if (fallback && !self.host_heaps_set) || self.host_heaps != self.heaps {
+        // Heap samplers of a fixed layout with no sampler heap of the title's: ours.
+        let own_samplers = self.heaps[1] == 0 && p.stages.iter().any(|s| !s.sampler_slots.is_empty());
+        if (fallback && !self.host_heaps_set) || self.host_heaps != self.heaps || own_samplers && !self.own_samplers {
             let mut view_heap: Option<ID3D12DescriptorHeap> = None;
             let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
             for &h in &self.heaps {
@@ -2050,7 +2174,10 @@ impl State {
             if fallback && view_heap.is_none() {
                 view_heap = crate::host::host().and_then(|h| h.fallback_view_heap().cloned());
             }
-            if fallback && sampler_heap.is_none() {
+            self.own_samplers = own_samplers && sampler_heap.is_none();
+            if self.own_samplers {
+                sampler_heap = crate::rootlayout::own_sampler_heap().cloned();
+            } else if fallback && sampler_heap.is_none() {
                 sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
             }
             let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
@@ -2081,8 +2208,18 @@ impl State {
         let root = p.root.as_raw() as usize;
         // What the host list has of the graphics root arguments
         // (`crate::samestate`); compute is left alone.
-        let filter = !compute && self.given.active(std::ptr::from_ref(list) as usize);
+        // (Not for a fixed root layout: `self.sent` is its filter.)
+        let filter = p.fixed.is_none() && !compute && self.given.active(std::ptr::from_ref(list) as usize);
+        crate::rootlayout::count(
+            if p.fixed.is_some() { crate::rootlayout::Count::FixedBinds } else { crate::rootlayout::Count::PipelineBinds },
+            1,
+        );
         if self.host_roots[usize::from(compute)] != root {
+            crate::rootlayout::count(crate::rootlayout::Count::HostSignatures, 1);
+            // A new root signature: the host list has none of its arguments.
+            if let Some(fixed) = &p.fixed {
+                self.sent[usize::from(compute)].reset(root, fixed.layout.params.len());
+            }
             if filter {
                 self.given.root_set(root);
             }
@@ -2147,7 +2284,10 @@ impl State {
             } else {
                 None
             };
-            if let Some((param, dwords)) = stage.user_data {
+            if let Some(fixed) = &p.fixed {
+                // The title's parameters and our words: only what the host list lacks.
+                self.fixed_words(list, compute, stage, &fixed.layout, &made, memory.as_ref());
+            } else if let Some((param, dwords)) = stage.user_data {
                 // (A root signature holds 64 dwords.)
                 let mut room = [0u32; 64];
                 let mut more = Vec::new();
@@ -2179,6 +2319,9 @@ impl State {
                 }
                 let skip = filter && self.given.same_words(param, values);
                 crate::samestate::count(crate::samestate::What::Constants, skip);
+                if compute || !skip {
+                    crate::rootlayout::count(crate::rootlayout::Count::HostConstants, 1);
+                }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
                     if compute {
@@ -2225,7 +2368,7 @@ impl State {
                         if let Some(m) = &memory {
                             let skip = filter && self.given.same_address(param, 1, m.directory);
                             crate::samestate::count(crate::samestate::What::OwnViews, skip);
-                            if skip {
+                            if skip || !self.send_view(compute, param, m.directory) {
                                 continue;
                             }
                             // SAFETY: an open list; the directory lives as
@@ -2247,6 +2390,7 @@ impl State {
                             Some(gpu) if filter && self.given.same_address(param, 1, gpu) => {
                                 crate::samestate::count(crate::samestate::What::OwnViews, true);
                             }
+                            Some(gpu) if !self.send_view(compute, param, gpu) => {}
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe {
@@ -2308,6 +2452,9 @@ impl State {
                             None,
                         ));
                     }
+                    if !self.send_view(compute, param, gpu) {
+                        continue;
+                    }
                     // SAFETY: an open list; the address is in live memory.
                     unsafe {
                         match (compute, srv) {
@@ -2325,7 +2472,7 @@ impl State {
                     if let Some(m) = &memory {
                         let skip = filter && self.given.same_address(param, 2, m.faults);
                         crate::samestate::count(crate::samestate::What::OwnViews, skip);
-                        if skip {
+                        if skip || !self.send_view(compute, param, m.faults) {
                             continue;
                         }
                         // SAFETY: an open list; the buffer lives as long as
@@ -2531,6 +2678,9 @@ impl State {
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let gpu = base + ((s.gpu(a) - base) & !15);
+            if !self.send_view(compute, param, gpu) {
+                return true;
+            }
             // SAFETY: an open list; the address is in a live buffer.
             unsafe {
                 if compute {
@@ -2583,6 +2733,9 @@ impl State {
             ready(*a, s);
         }
         let handle = host.gpu_handle(index);
+        if !self.send_view(compute, param, handle.ptr) {
+            return true;
+        }
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
@@ -2669,6 +2822,9 @@ impl State {
             s.refresh(list, *a, s.left(*a));
         }
         let handle = host.gpu_handle(index);
+        if !self.send_view(compute, param, handle.ptr) {
+            return true;
+        }
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
@@ -3565,6 +3721,8 @@ impl State {
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+                // (Not what `bind` sent: the next one sends its words again.)
+                self.sent[1].forget(param);
             }
         }
         // SAFETY: an open list with everything set.
@@ -5934,6 +6092,7 @@ pub(crate) fn table_line(frames: f64) {
     crate::tablecosts::places_line(frames);
     crate::listcost::line(frames);
     crate::samestate::line(frames);
+    crate::rootlayout::line(frames);
     #[cfg(feature = "diagnostics")]
     heap_census_line(frames);
     #[cfg(feature = "diagnostics")]

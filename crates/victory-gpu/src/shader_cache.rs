@@ -161,6 +161,12 @@ fn build() -> [u8; 32] {
             2 => bytes.extend_from_slice(b"VICTORY_ROOT_CONSTANTS=2"),
             _ => {}
         }
+        // One host root signature per title root signature (`VICTORY_TITLE_ROOTS=1`): a set of
+        // its own, both forms ([`host_shader`] keys the title-roots one apart), so the stores of
+        // runs without it are left as they are. Only when on.
+        if victory_shader::emit::title_roots_switch() {
+            bytes.extend_from_slice(b"VICTORY_TITLE_ROOTS=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -209,6 +215,15 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
             *h.finalize().as_bytes()
         }
         None => build(),
+    };
+    // The title-roots form of a translation (`crate::rootlayout`), keyed apart from the other.
+    let key = if victory_shader::emit::title_roots() {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"title-roots form");
+        *h.finalize().as_bytes()
+    } else {
+        key
     };
     match CACHE.get() {
         Some(cache) => cached(cache, &key, container, translate, refresh_in_runs()),

@@ -1,0 +1,1138 @@
+//! One host root signature per title root signature (`VICTORY_TITLE_ROOTS=1`, off by default;
+//! precondition P5 of `re_notes/direct.md`, design in `re_notes/rootlayout.md`).
+//!
+//! Today's host root signature is made per host pipeline from what its translated shaders read
+//! (`pipeline::host::HostPipeline::new`), so a root argument the title sets has no host parameter
+//! until the next draw's pipeline is known, and every root argument is written again at every
+//! draw. Here the host root signature is made from the title's own description alone (the
+//! title's blob is the host's serialization: `root.rs`), title parameter `i` is host parameter
+//! `i`, our own words have parameters of their own after them, and shaders are translated in the
+//! title-roots form (`victory_shader::emit::title_roots`), which reads by slot. A pipeline whose
+//! shaders want what such a layout cannot give takes today's path, counted by reason.
+//!
+//! | title parameter `i` | host parameter `i` | dwords |
+//! |---|---|---|
+//! | 32-bit constants, n | root constants `b<i> space 3`, n | n |
+//! | descriptor table | root constants `b<i> space 3`, 1 (the byte offset in its heap) | 1 |
+//! | root CBV | root CBV `b<i> space 1` (a raw root SRV `t<i>` with `VICTORY_PORT_CBV=1`) | 2 |
+//! | root SRV, UAV | one-view table `t<i>`/`u<i> space 1` (root descriptor with `VICTORY_ROOT_SRV_DIRECT=1`) | 1 (2) |
+//!
+//! then ours: the host words of the first stage (`b0 space 4`) and of the pixel stage (`b1 space
+//! 4`), the strides `t255`, the memory directory `t254` and its faults `u253` where room is left.
+//! Static samplers: none; immediate samplers are heap samplers in a block at the top of every
+//! host sampler heap ([`sampler_slot`]).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use victory_shader::RootType;
+use victory_shader::emit::{
+    HOST_WORD_SPACE, HostShader, ROOT_CBV_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, StaticSampler,
+    TITLE_ROOT_SPACE,
+};
+
+/// `VICTORY_TITLE_ROOTS=1`.
+pub(crate) fn on() -> bool {
+    victory_shader::emit::title_roots_switch()
+}
+
+/// A root signature's dwords (D3D12).
+pub(crate) const ROOT_DWORDS: u32 = 64;
+/// The least host words a stage gets, and the most.
+pub(crate) const HOST_WORDS_LEAST: u32 = 4;
+pub(crate) const HOST_WORDS_MOST: u32 = 16;
+
+/// A title root parameter, as far as the layout needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TitleParam {
+    Constants(u32),
+    Table,
+    Cbv,
+    Srv,
+    Uav,
+}
+
+/// The title's root signature as the layout needs it: each parameter and its visibility
+/// (`D3D12_SHADER_VISIBILITY`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct TitleRoot {
+    pub(crate) params: Vec<(TitleParam, i32)>,
+    /// Its static samplers (not taken over: see the module notes).
+    pub(crate) static_samplers: u32,
+}
+
+impl TitleRoot {
+    /// The dwords its own parameters take of the title's 64.
+    pub(crate) fn dwords(&self) -> u32 {
+        self.params
+            .iter()
+            .map(|(p, _)| match p {
+                TitleParam::Constants(n) => *n,
+                TitleParam::Table => 1,
+                _ => 2,
+            })
+            .sum()
+    }
+}
+
+/// What a host parameter is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostKind {
+    /// Root constants: count.
+    Constants(u32),
+    /// Root descriptors.
+    Cbv,
+    Srv,
+    Uav,
+    /// One-view tables.
+    SrvTable,
+    UavTable,
+}
+
+impl HostKind {
+    pub(crate) fn dwords(self) -> u32 {
+        match self {
+            HostKind::Constants(n) => n,
+            HostKind::SrvTable | HostKind::UavTable => 1,
+            _ => 2,
+        }
+    }
+}
+
+/// One host root parameter: kind, register, space, visibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostParam {
+    pub(crate) kind: HostKind,
+    pub(crate) register: u32,
+    pub(crate) space: u32,
+    pub(crate) visibility: i32,
+}
+
+/// Switches that change the kind of a parameter (global for a run).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Options {
+    /// Root SRVs and UAVs as one-view tables (`pipeline::host::bounded_root_srvs`).
+    pub(crate) bounded_views: bool,
+    /// Root CBVs read as raw root SRVs (`VICTORY_PORT_CBV=1`).
+    pub(crate) raw_cbvs: bool,
+}
+
+impl Options {
+    pub(crate) fn now() -> Options {
+        Options {
+            bounded_views: crate::pipeline::host::bounded_root_srvs(),
+            raw_cbvs: victory_shader::emit::constants_raw(),
+        }
+    }
+}
+
+/// Why a signature has no fixed layout, or a pipeline does not fit one.
+pub(crate) type Why = &'static str;
+
+/// The fixed host layout of one title root signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Layout {
+    /// Host parameters: the title's first (title parameter `i` is host parameter `i`), then ours.
+    pub(crate) params: Vec<HostParam>,
+    pub(crate) title: Vec<TitleParam>,
+    /// The host parameters of the host words of the first stage and the pixel stage, and their
+    /// dwords (the same for both).
+    pub(crate) host_words: ([u32; 2], u32),
+    /// Our root views, where there was room: strides, memory directory, faults.
+    pub(crate) strides: Option<u32>,
+    pub(crate) memory: Option<u32>,
+    pub(crate) faults: Option<u32>,
+}
+
+impl Layout {
+    /// The layout of `title`, a function of it and of `o` alone.
+    pub(crate) fn new(title: &TitleRoot, o: Options) -> Result<Layout, Why> {
+        let mut params = Vec::with_capacity(title.params.len() + 5);
+        for (i, &(p, visibility)) in title.params.iter().enumerate() {
+            let register = i as u32;
+            let (kind, space) = match p {
+                TitleParam::Constants(n) => (HostKind::Constants(n), TITLE_ROOT_SPACE),
+                TitleParam::Table => (HostKind::Constants(1), TITLE_ROOT_SPACE),
+                TitleParam::Cbv if o.raw_cbvs => (HostKind::Srv, ROOT_CBV_SPACE),
+                TitleParam::Cbv => (HostKind::Cbv, ROOT_CBV_SPACE),
+                TitleParam::Srv if o.bounded_views => (HostKind::SrvTable, ROOT_CBV_SPACE),
+                TitleParam::Srv => (HostKind::Srv, ROOT_CBV_SPACE),
+                TitleParam::Uav if o.bounded_views => (HostKind::UavTable, ROOT_CBV_SPACE),
+                TitleParam::Uav => (HostKind::Uav, ROOT_CBV_SPACE),
+            };
+            if i >= usize::from(SLOT_FAULTS) {
+                return Err("more parameters than slots below ours");
+            }
+            if matches!(p, TitleParam::Constants(0)) {
+                return Err("a constants parameter of no values");
+            }
+            params.push(HostParam { kind, register, space, visibility });
+        }
+        let used: u32 = params.iter().map(|p| p.kind.dwords()).sum();
+        let mut room = ROOT_DWORDS.checked_sub(used).ok_or("no room")?;
+        room = room.checked_sub(2 * HOST_WORDS_LEAST).ok_or("no room")?;
+        let strides = (room >= 2).then(|| {
+            room -= 2;
+        });
+        let memory = (room >= 4).then(|| {
+            room -= 4;
+        });
+        let words = HOST_WORDS_LEAST + (room / 2).min(HOST_WORDS_MOST - HOST_WORDS_LEAST);
+        let all = windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_ALL.0;
+        let mut push = |kind, register, space| {
+            params.push(HostParam { kind, register, space, visibility: all });
+            params.len() as u32 - 1
+        };
+        let host_words = (
+            [
+                push(HostKind::Constants(words), victory_shader::emit::host_word_register(false), HOST_WORD_SPACE),
+                push(HostKind::Constants(words), victory_shader::emit::host_word_register(true), HOST_WORD_SPACE),
+            ],
+            words,
+        );
+        let strides = strides.map(|()| push(HostKind::Srv, u32::from(SLOT_STRIDES), ROOT_CBV_SPACE));
+        let (memory, faults) = match memory {
+            Some(()) => (
+                Some(push(HostKind::Srv, u32::from(SLOT_MEMORY), ROOT_CBV_SPACE)),
+                Some(push(HostKind::Uav, u32::from(SLOT_FAULTS), ROOT_CBV_SPACE)),
+            ),
+            None => (None, None),
+        };
+        let layout = Layout {
+            params,
+            title: title.params.iter().map(|p| p.0).collect(),
+            host_words,
+            strides,
+            memory,
+            faults,
+        };
+        debug_assert!(layout.dwords() <= ROOT_DWORDS);
+        Ok(layout)
+    }
+
+    /// The dwords of the whole host signature.
+    pub(crate) fn dwords(&self) -> u32 {
+        self.params.iter().map(|p| p.kind.dwords()).sum()
+    }
+
+    /// The host parameter of a stage's host words.
+    pub(crate) fn host_words_param(&self, pixel: bool) -> u32 {
+        self.host_words.0[usize::from(pixel)]
+    }
+
+    /// The host words a translation of the title-roots form reads (one past the last).
+    pub(crate) fn host_words_read(s: &HostShader) -> u32 {
+        s.user_data
+            .iter()
+            .filter(|u| matches!(u.root, RootType::Other(_)))
+            .map(|u| u.index + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Whether a program translated in the title-roots form, of a pixel stage or not, reads only
+    /// what this layout gives.
+    pub(crate) fn fits(&self, s: &HostShader) -> Result<(), Why> {
+        if !s.table_cbvs.root.is_empty() {
+            return Err("table constant buffers");
+        }
+        for u in &s.user_data {
+            match u.root {
+                RootType::Other(_) => {}
+                RootType::Constants => match self.title.get(usize::from(u.slot)) {
+                    Some(&TitleParam::Constants(n)) if u.dword < n => {}
+                    Some(TitleParam::Constants(_)) => return Err("constant"),
+                    _ => return Err("slot"),
+                },
+                RootType::Table => match self.title.get(usize::from(u.slot)) {
+                    Some(TitleParam::Table) if u.dword == 0 => {}
+                    _ => return Err("slot"),
+                },
+                _ => return Err("slot"),
+            }
+        }
+        if Self::host_words_read(s) > self.host_words.1 {
+            return Err("host words");
+        }
+        let kind = |slot: u8| self.params.get(usize::from(slot)).map(|p| p.kind);
+        for &slot in &s.root_cbvs {
+            if !matches!(self.title.get(usize::from(slot)), Some(TitleParam::Cbv)) || kind(slot) != Some(HostKind::Cbv) {
+                return Err("slot");
+            }
+        }
+        for &slot in &s.root_srvs {
+            let ok = match slot {
+                SLOT_STRIDES => self.strides.is_some(),
+                SLOT_MEMORY => self.memory.is_some(),
+                _ => match self.title.get(usize::from(slot)) {
+                    Some(TitleParam::Srv) => true,
+                    // A root CBV read as raw bytes (`VICTORY_PORT_CBV=1`).
+                    Some(TitleParam::Cbv) => kind(slot) == Some(HostKind::Srv),
+                    _ => false,
+                },
+            };
+            if !ok {
+                return Err(if slot >= SLOT_FAULTS { "ours" } else { "slot" });
+            }
+        }
+        for &slot in &s.root_uavs {
+            let ok = match slot {
+                SLOT_FAULTS => self.faults.is_some(),
+                _ => matches!(self.title.get(usize::from(slot)), Some(TitleParam::Uav)),
+            };
+            if !ok {
+                return Err(if slot >= SLOT_FAULTS { "ours" } else { "slot" });
+            }
+        }
+        Ok(())
+    }
+
+    /// The host parameter of a root view a program reads at `slot` (its title slot or ours).
+    pub(crate) fn view_param(&self, slot: u8) -> Option<u32> {
+        match slot {
+            SLOT_STRIDES => self.strides,
+            SLOT_MEMORY => self.memory,
+            SLOT_FAULTS => self.faults,
+            _ => (usize::from(slot) < self.title.len()).then_some(u32::from(slot)),
+        }
+    }
+}
+
+/// The title's description, read back from its blob with the host's deserializer.
+#[cfg(windows)]
+pub(crate) fn title_root(blob: &[u8]) -> Result<TitleRoot, Why> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+    let mut out = std::ptr::null_mut();
+    // SAFETY: the blob's bytes; the host writes an interface pointer or fails.
+    unsafe {
+        D3D12CreateVersionedRootSignatureDeserializer(
+            blob.as_ptr().cast(),
+            blob.len(),
+            &ID3D12VersionedRootSignatureDeserializer::IID,
+            &mut out,
+        )
+    }
+    .map_err(|_| "blob")?;
+    // SAFETY: the host handed out this interface.
+    let d = unsafe { ID3D12VersionedRootSignatureDeserializer::from_raw(out) };
+    // SAFETY: the description lives as long as the deserializer.
+    let desc = unsafe { d.GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1) }.map_err(|_| "blob")?;
+    // SAFETY: a 1.1 description, as asked.
+    let desc = unsafe { &(*desc).Anonymous.Desc_1_1 };
+    let params = if desc.NumParameters == 0 || desc.pParameters.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: the description's own array.
+        unsafe { std::slice::from_raw_parts(desc.pParameters, desc.NumParameters as usize) }
+    };
+    let params = params
+        .iter()
+        .map(|p| {
+            let kind = match p.ParameterType {
+                // SAFETY: the union member the type names.
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => TitleParam::Constants(unsafe { p.Anonymous.Constants.Num32BitValues }),
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => TitleParam::Table,
+                D3D12_ROOT_PARAMETER_TYPE_CBV => TitleParam::Cbv,
+                D3D12_ROOT_PARAMETER_TYPE_SRV => TitleParam::Srv,
+                D3D12_ROOT_PARAMETER_TYPE_UAV => TitleParam::Uav,
+                _ => return Err("blob"),
+            };
+            Ok((kind, p.ShaderVisibility.0))
+        })
+        .collect::<Result<Vec<_>, Why>>()?;
+    Ok(TitleRoot { params, static_samplers: desc.NumStaticSamplers })
+}
+
+/// A title root signature's fixed layout and the host root signature made of it.
+#[cfg(windows)]
+pub(crate) struct Fixed {
+    pub(crate) layout: Layout,
+    pub(crate) root: windows::Win32::Graphics::Direct3D12::ID3D12RootSignature,
+    /// The host's serialization, for the library's names.
+    pub(crate) blob: Vec<u8>,
+    /// The title's own dwords.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) title_dwords: u32,
+}
+
+/// The host root signature of a layout.
+#[cfg(windows)]
+pub(crate) fn host_root(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    layout: &Layout,
+) -> windows::core::Result<(windows::Win32::Graphics::Direct3D12::ID3D12RootSignature, Vec<u8>)> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = layout
+        .params
+        .iter()
+        .map(|p| {
+            Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                RangeType: if p.kind == HostKind::UavTable {
+                    D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+                } else {
+                    D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                },
+                NumDescriptors: 1,
+                BaseShaderRegister: p.register,
+                RegisterSpace: p.space,
+                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                OffsetInDescriptorsFromTableStart: 0,
+            })
+        })
+        .collect();
+    let params: Vec<D3D12_ROOT_PARAMETER1> = layout
+        .params
+        .iter()
+        .zip(&ranges)
+        .map(|(p, range)| {
+            let descriptor = |kind| D3D12_ROOT_PARAMETER1 {
+                ParameterType: kind,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: p.register,
+                        RegisterSpace: p.space,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY(p.visibility),
+            };
+            match p.kind {
+                HostKind::Constants(n) => D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: p.register, RegisterSpace: p.space, Num32BitValues: n },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY(p.visibility),
+                },
+                HostKind::Cbv => descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV),
+                HostKind::Srv => descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV),
+                HostKind::Uav => descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV),
+                HostKind::SrvTable | HostKind::UavTable => D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: &raw const **range },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY(p.visibility),
+                },
+            }
+        })
+        .collect();
+    // (With an input layout allowed: the one signature serves graphics, mesh and compute.)
+    crate::pipeline::host::root_signature(device, &params, &[], false)
+}
+
+/// Fixed layouts by the BLAKE3 of the title's blob (with the options of the run).
+#[cfg(windows)]
+static FIXED: Mutex<Option<HashMap<[u8; 32], Result<Arc<Fixed>, Why>>>> = Mutex::new(None);
+
+/// The fixed layout of the title root signature `blob`, made once.
+#[cfg(windows)]
+pub(crate) fn fixed(blob: &[u8]) -> Result<Arc<Fixed>, Why> {
+    let key = *blake3::hash(blob).as_bytes();
+    if let Some(found) = FIXED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&key) {
+        return found.clone();
+    }
+    let made = (|| {
+        let title = title_root(blob)?;
+        let layout = Layout::new(&title, Options::now());
+        match &layout {
+            Ok(l) => tracing::info!(
+                parameters = ?title.params,
+                title_dwords = title.dwords(),
+                host_dwords = l.dwords(),
+                host_words = l.host_words.1,
+                strides = l.strides.is_some(),
+                memory = l.memory.is_some(),
+                static_samplers = title.static_samplers,
+                "title root signature: fixed host layout (VICTORY_TITLE_ROOTS)"
+            ),
+            Err(why) => tracing::warn!(
+                parameters = ?title.params,
+                title_dwords = title.dwords(),
+                why,
+                "title root signature: no fixed host layout; its pipelines take the per-pipeline layout (VICTORY_TITLE_ROOTS)"
+            ),
+        }
+        let layout = layout?;
+        let host = crate::host::host().ok_or("no host")?;
+        let (root, blob) = host_root(&host.device, &layout).map_err(|e| {
+            tracing::warn!(error = %e, "host refused a fixed root signature");
+            "host refused the signature"
+        })?;
+        Ok(Arc::new(Fixed { layout, root, blob, title_dwords: title.dwords() }))
+    })();
+    if made.is_ok() {
+        SIGNATURES.fetch_add(1, Relaxed);
+    }
+    FIXED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, made.clone());
+    made
+}
+
+// ---- Immediate samplers as heap samplers --------------------------------------------------
+
+/// Host sampler heaps hold 2,048 slots, the last a null sampler (`descriptor::host`); the block
+/// below it holds ours.
+pub(crate) const SAMPLER_HEAP: u32 = 2048;
+pub(crate) const SAMPLER_BLOCK: u32 = 128;
+/// The first slot of our block; the title's samplers must end before it.
+pub(crate) const SAMPLER_FIRST: u32 = SAMPLER_HEAP - 1 - SAMPLER_BLOCK;
+
+/// Whether a title sampler heap has reached into our block (then no program in the title-roots
+/// form may sample: its pipelines take today's path).
+static SAMPLER_ROOM_LOST: AtomicBool = AtomicBool::new(false);
+
+/// Called by a host sampler heap of `count` title slots: how many it may keep.
+pub(crate) fn title_samplers(count: u32) -> u32 {
+    if count > SAMPLER_FIRST && !SAMPLER_ROOM_LOST.swap(true, Relaxed) {
+        tracing::warn!(
+            count,
+            first = SAMPLER_FIRST,
+            "a title sampler heap reaches our block of heap samplers: programs with immediate samplers keep the per-pipeline layout (VICTORY_TITLE_ROOTS)"
+        );
+    }
+    if SAMPLER_ROOM_LOST.load(Relaxed) { count.min(SAMPLER_HEAP - 1) } else { count.min(SAMPLER_FIRST) }
+}
+
+#[cfg(windows)]
+struct Samplers {
+    /// Distinct samplers, slot `SAMPLER_FIRST + k`.
+    known: Vec<(StaticSampler, u32)>,
+    /// Every host sampler heap: its CPU start and increment (kept alive).
+    heaps: Vec<(windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap, usize, u32)>,
+}
+
+#[cfg(windows)]
+static SAMPLERS: Mutex<Samplers> = Mutex::new(Samplers { known: Vec::new(), heaps: Vec::new() });
+
+/// Whether the host takes anisotropic filtering with point mips (as `HostPipeline::new` asks).
+#[cfg(windows)]
+fn aniso_point_mip() -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let Some(host) = crate::host::host() else { return false };
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+        // SAFETY: the query writes the structure of the given size.
+        unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS19,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        }
+        .is_ok()
+            && options.AnisoFilterWithPointMipSupported.as_bool()
+    })
+}
+
+#[cfg(windows)]
+fn write_sampler(s: &StaticSampler, cpu: usize, step: u32, slot: u32) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let Some(host) = crate::host::host() else { return };
+    let desc = D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip()) as i32),
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+        MipLODBias: s.mip_lod_bias,
+        MaxAnisotropy: s.max_anisotropy,
+        ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+        BorderColor: match s.border {
+            // D3D12_STATIC_BORDER_COLOR: transparent black, opaque black, opaque white.
+            1 => [0.0, 0.0, 0.0, 1.0],
+            2 => [1.0; 4],
+            _ => [0.0; 4],
+        },
+        MinLOD: s.min_lod,
+        MaxLOD: s.max_lod,
+    };
+    let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (slot * step) as usize };
+    // SAFETY: a slot of our block in a live sampler heap; nothing else writes it.
+    unsafe { host.device.CreateSampler(&desc, at) };
+}
+
+/// A host sampler heap was made: our block is written into it.
+#[cfg(windows)]
+pub(crate) fn sampler_heap(heap: &windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap, step: u32) {
+    // SAFETY: a live heap.
+    let cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart().ptr };
+    let mut s = SAMPLERS.lock().unwrap_or_else(|e| e.into_inner());
+    for &(sampler, slot) in &s.known {
+        write_sampler(&sampler, cpu, step, slot);
+    }
+    s.heaps.push((heap.clone(), cpu, step));
+}
+
+/// The slot of the heap sampler standing for an immediate sampler (registered on first use and
+/// written into every host sampler heap); `None` when the block is full or a title heap took
+/// its room.
+#[cfg(windows)]
+pub(crate) fn sampler_slot(sampler: &StaticSampler) -> Option<u32> {
+    if SAMPLER_ROOM_LOST.load(Relaxed) {
+        return None;
+    }
+    let mut s = SAMPLERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, slot)) = s.known.iter().find(|k| k.0 == *sampler) {
+        return Some(slot);
+    }
+    let k = s.known.len() as u32;
+    if k >= SAMPLER_BLOCK {
+        return None;
+    }
+    let slot = SAMPLER_FIRST + k;
+    for &(_, cpu, step) in &s.heaps {
+        write_sampler(sampler, cpu, step, slot);
+    }
+    s.known.push((*sampler, slot));
+    Some(slot)
+}
+
+/// A sampler heap of ours for lists that set none: our block, the rest null samplers.
+#[cfg(windows)]
+pub(crate) fn own_sampler_heap() -> Option<&'static windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    static HEAP: OnceLock<Option<ID3D12DescriptorHeap>> = OnceLock::new();
+    HEAP.get_or_init(|| {
+        let host = crate::host::host()?;
+        // SAFETY: plain heap creation; every slot written below.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: SAMPLER_HEAP,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .ok()?;
+            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+            let cpu = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let plain = StaticSampler::from_words([0; 4]);
+            for slot in 0..SAMPLER_HEAP {
+                write_sampler(&plain, cpu, step, slot);
+            }
+            sampler_heap(&heap, step);
+            crate::host::name(&heap, || "heap samplers of the title-roots layout".to_owned());
+            Some(heap)
+        }
+    })
+    .as_ref()
+}
+
+// ---- Counters -----------------------------------------------------------------------------
+
+/// What the per-frame line counts.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Count {
+    /// Root arguments the title set (constants calls, tables, root views).
+    TitleSets,
+    /// Host root calls made in `bind`: constants (the user-data block, or the title's
+    /// parameters and host words), root views and one-view tables, root signatures.
+    HostConstants,
+    HostViews,
+    HostSignatures,
+    /// Under the switch: host calls left out because the host list had the same.
+    Unchanged,
+    /// Draws and dispatches bound with a fixed layout, and with today's.
+    FixedBinds,
+    PipelineBinds,
+}
+const COUNTS: usize = 7;
+static COUNTED: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+
+thread_local! {
+    static LOCAL: std::cell::Cell<([u64; COUNTS], u32)> = const { std::cell::Cell::new(([0; COUNTS], 0)) };
+}
+
+/// Counts `n` of `what` (batched per thread).
+#[inline]
+pub(crate) fn count(what: Count, n: u64) {
+    LOCAL.with(|c| {
+        let (mut v, mut asked) = c.get();
+        v[what as usize] += n;
+        asked += 1;
+        if asked >= 1024 {
+            for (total, n) in COUNTED.iter().zip(v) {
+                total.fetch_add(n, Relaxed);
+            }
+            (v, asked) = ([0; COUNTS], 0);
+        }
+        c.set((v, asked));
+    });
+}
+
+/// Pipelines that took today's layout under the switch, by reason (cumulative).
+static FALLBACKS: Mutex<Vec<(Why, u64)>> = Mutex::new(Vec::new());
+/// Pipelines made with a fixed layout (cumulative), and title signatures with one.
+static FIXED_PIPELINES: AtomicU64 = AtomicU64::new(0);
+static SIGNATURES: AtomicU64 = AtomicU64::new(0);
+
+/// A pipeline took today's layout for `why`.
+pub(crate) fn fell_back(why: Why) {
+    let mut f = FALLBACKS.lock().unwrap_or_else(|e| e.into_inner());
+    match f.iter_mut().find(|f| f.0 == why) {
+        Some(f) => f.1 += 1,
+        None => {
+            tracing::info!(why, "a pipeline keeps the per-pipeline root layout (VICTORY_TITLE_ROOTS; logged once per reason)");
+            f.push((why, 1));
+        }
+    }
+}
+
+/// A pipeline was made with a fixed layout.
+pub(crate) fn made_fixed() {
+    FIXED_PIPELINES.fetch_add(1, Relaxed);
+}
+
+/// The per-frame line (with the other table lines).
+pub(crate) fn line(frames: f64) {
+    let n = COUNTED.each_ref().map(|t| t.swap(0, Relaxed) as f64 / frames);
+    if n.iter().all(|&n| n == 0.0) {
+        return;
+    }
+    let fallbacks = FALLBACKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    tracing::info!(
+        "root arguments per frame (VICTORY_TITLE_ROOTS {}): {:.0} set by the title; host calls in binds {:.0} constants, {:.0} views and one-view tables, {:.0} root signatures; {:.0} left out as unchanged; binds {:.0} with fixed layouts, {:.0} with per-pipeline ones; since the start {} pipelines and {} title signatures with fixed layouts, pipelines kept per-pipeline by reason {:?}",
+        if on() { "on" } else { "off" },
+        n[Count::TitleSets as usize],
+        n[Count::HostConstants as usize],
+        n[Count::HostViews as usize],
+        n[Count::HostSignatures as usize],
+        n[Count::Unchanged as usize],
+        n[Count::FixedBinds as usize],
+        n[Count::PipelineBinds as usize],
+        FIXED_PIPELINES.load(Relaxed),
+        SIGNATURES.load(Relaxed),
+        fallbacks,
+    );
+}
+
+// ---- What the host list was sent -----------------------------------------------------------
+
+/// What a host list has of the parameters of one fixed root signature: per host parameter the
+/// constants it was given (unset ones `None`) and the address or descriptor of a view.
+#[derive(Debug, Default)]
+pub(crate) struct Sent {
+    /// The host root signature these are of (0: none).
+    pub(crate) root: usize,
+    pub(crate) constants: Vec<Option<Vec<u32>>>,
+    pub(crate) views: Vec<u64>,
+}
+
+impl Sent {
+    /// The host list was given root signature `root`: what it had is gone.
+    pub(crate) fn reset(&mut self, root: usize, params: usize) {
+        self.root = root;
+        self.constants.clear();
+        self.constants.resize(params, None);
+        self.views.clear();
+        self.views.resize(params, 0);
+    }
+
+    /// Of `values` for parameter `param`, the span (first dword, dwords) that differs from what
+    /// was sent, recorded as sent; `None` when nothing differs.
+    pub(crate) fn constants(&mut self, param: u32, values: &[u32]) -> Option<(u32, u32)> {
+        let slot = self.constants.get_mut(param as usize)?;
+        let span = match slot {
+            Some(old) if old.len() == values.len() => {
+                let first = old.iter().zip(values).position(|(a, b)| a != b)?;
+                let last = old.iter().zip(values).rposition(|(a, b)| a != b)?;
+                (first as u32, (last - first + 1) as u32)
+            }
+            _ => (0, values.len() as u32),
+        };
+        *slot = Some(values.to_vec());
+        Some(span)
+    }
+
+    /// Parameter `param` was given constants other than what [`Sent::constants`] recorded.
+    pub(crate) fn forget(&mut self, param: u32) {
+        if let Some(slot) = self.constants.get_mut(param as usize) {
+            *slot = None;
+        }
+    }
+
+    /// Whether view `value` (an address or a descriptor) must be sent for `param`; recorded as
+    /// sent.
+    pub(crate) fn view(&mut self, param: u32, value: u64) -> bool {
+        match self.views.get_mut(param as usize) {
+            Some(old) if *old == value && value != 0 => false,
+            Some(old) => {
+                *old = value;
+                true
+            }
+            None => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use victory_shader::emit::{TableCbv, TableCbvs, USER_SAMPLER, UserData};
+
+    const ALL: i32 = 0;
+    const VERTEX: i32 = 1;
+    const PIXEL: i32 = 5;
+
+    fn every_kind() -> TitleRoot {
+        TitleRoot {
+            params: vec![
+                (TitleParam::Constants(3), VERTEX),
+                (TitleParam::Table, PIXEL),
+                (TitleParam::Cbv, ALL),
+                (TitleParam::Srv, ALL),
+                (TitleParam::Uav, ALL),
+            ],
+            static_samplers: 2,
+        }
+    }
+
+    const BOUNDED: Options = Options { bounded_views: true, raw_cbvs: false };
+
+    /// Each kind of title parameter maps to the host parameter of the same index, with the
+    /// title's visibility; ours follow.
+    #[test]
+    fn every_kind_of_title_parameter_maps_to_its_host_parameter() {
+        let l = Layout::new(&every_kind(), BOUNDED).unwrap();
+        let p = |kind, register, space, visibility| HostParam { kind, register, space, visibility };
+        assert_eq!(
+            l.params[..5],
+            [
+                p(HostKind::Constants(3), 0, TITLE_ROOT_SPACE, VERTEX),
+                p(HostKind::Constants(1), 1, TITLE_ROOT_SPACE, PIXEL),
+                p(HostKind::Cbv, 2, ROOT_CBV_SPACE, ALL),
+                p(HostKind::SrvTable, 3, ROOT_CBV_SPACE, ALL),
+                p(HostKind::UavTable, 4, ROOT_CBV_SPACE, ALL),
+            ]
+        );
+        // Title: 3 + 1 + 2 + 1 + 1 = 8; ours: strides 2, memory and faults 4, host words
+        // 2 x 16 (all the room they may take).
+        assert_eq!(l.host_words, ([5, 6], HOST_WORDS_MOST));
+        assert_eq!(l.params[5], p(HostKind::Constants(16), 0, HOST_WORD_SPACE, ALL));
+        assert_eq!(l.params[6], p(HostKind::Constants(16), 1, HOST_WORD_SPACE, ALL));
+        assert_eq!((l.strides, l.memory, l.faults), (Some(7), Some(8), Some(9)));
+        assert_eq!(l.params[7], p(HostKind::Srv, 255, ROOT_CBV_SPACE, ALL));
+        assert_eq!(l.params[9], p(HostKind::Uav, 253, ROOT_CBV_SPACE, ALL));
+        assert_eq!(l.dwords(), 8 + 32 + 6);
+        // Root descriptors where asked, raw CBVs as SRVs.
+        let direct = Layout::new(&every_kind(), Options { bounded_views: false, raw_cbvs: true }).unwrap();
+        let kinds: Vec<HostKind> = direct.params[..5].iter().map(|p| p.kind).collect();
+        assert_eq!(kinds, [HostKind::Constants(3), HostKind::Constants(1), HostKind::Srv, HostKind::Srv, HostKind::Uav]);
+    }
+
+    /// The layout is the title's and the options' alone: the same description gives the same
+    /// layout, whatever pipelines use it.
+    #[test]
+    fn a_title_signature_has_one_layout() {
+        assert_eq!(Layout::new(&every_kind(), BOUNDED), Layout::new(&every_kind().clone(), BOUNDED));
+    }
+
+    /// 64 dwords: ours give way in order (host words to their least, then the memory
+    /// directory, then the strides), and a signature that leaves no room for the least host
+    /// words has no layout.
+    #[test]
+    fn the_64_dwords_are_kept() {
+        let of = |n| TitleRoot { params: vec![(TitleParam::Constants(n), ALL)], static_samplers: 0 };
+        for n in 1..=64 {
+            match Layout::new(&of(n), BOUNDED) {
+                Ok(l) => {
+                    assert!(l.dwords() <= ROOT_DWORDS, "{n}: {}", l.dwords());
+                    assert!(l.host_words.1 >= HOST_WORDS_LEAST);
+                }
+                Err(why) => {
+                    assert!(n > ROOT_DWORDS - 2 * HOST_WORDS_LEAST, "{n}: {why}");
+                    assert_eq!(why, "no room");
+                }
+            }
+        }
+        let l = Layout::new(&of(54), BOUNDED).unwrap(); // 10 left: 8 words, 2 strides
+        assert_eq!((l.host_words.1, l.strides.is_some(), l.memory.is_some()), (4, true, false));
+        let l = Layout::new(&of(56), BOUNDED).unwrap(); // 8 left: the words alone
+        assert_eq!((l.host_words.1, l.strides, l.memory), (4, None, None));
+        let l = Layout::new(&of(50), BOUNDED).unwrap(); // 14 left: 8, 2, 4
+        assert_eq!((l.host_words.1, l.strides.is_some(), l.memory.is_some()), (4, true, true));
+        let l = Layout::new(&of(40), BOUNDED).unwrap(); // 24 left: 8, 2, 4, then 10 more words
+        assert_eq!(l.host_words.1, 4 + 5);
+        assert!(Layout::new(&of(57), BOUNDED).is_err());
+    }
+
+    fn shader(user_data: Vec<UserData>, cbvs: Vec<u8>, srvs: Vec<u8>, uavs: Vec<u8>) -> HostShader {
+        HostShader {
+            stage: victory_shader::HwStage::Ps,
+            dxil: Vec::new(),
+            user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: cbvs,
+            root_srvs: srvs,
+            root_uavs: uavs,
+            root_indexed_views: Vec::new(),
+            table_cbvs: TableCbvs::default(),
+        }
+    }
+
+    fn read(slot: u8, root: RootType, dword: u32) -> UserData {
+        UserData { index: dword, slot, root, dword }
+    }
+
+    /// The words a program of the title-roots form reads are those the layout's parameters
+    /// hold: constants by slot and dword, a table's offset, host words within the block, root
+    /// views of the right kind; anything else is refused with its reason.
+    #[test]
+    fn a_program_fits_only_what_the_layout_gives() {
+        let l = Layout::new(&every_kind(), BOUNDED).unwrap();
+        let ok = shader(
+            vec![
+                read(0, RootType::Constants, 2),
+                read(1, RootType::Table, 0),
+                UserData { index: 15, slot: 0, root: RootType::Other(USER_SAMPLER), dword: 3 },
+            ],
+            vec![2],
+            vec![3, SLOT_STRIDES, SLOT_MEMORY],
+            vec![4, SLOT_FAULTS],
+        );
+        assert_eq!(l.fits(&ok), Ok(()));
+        let refused = |s: HostShader| l.fits(&s).unwrap_err();
+        assert_eq!(refused(shader(vec![read(0, RootType::Constants, 3)], vec![], vec![], vec![])), "constant");
+        assert_eq!(refused(shader(vec![read(1, RootType::Constants, 0)], vec![], vec![], vec![])), "slot");
+        assert_eq!(refused(shader(vec![read(5, RootType::Table, 0)], vec![], vec![], vec![])), "slot");
+        assert_eq!(refused(shader(vec![], vec![3], vec![], vec![])), "slot");
+        assert_eq!(refused(shader(vec![], vec![], vec![2], vec![])), "slot");
+        assert_eq!(refused(shader(vec![], vec![], vec![], vec![3])), "slot");
+        let words = UserData { index: 16, slot: 0, root: RootType::Other(USER_SAMPLER), dword: 0 };
+        assert_eq!(refused(shader(vec![words], vec![], vec![], vec![])), "host words");
+        let mut cbvs = shader(vec![], vec![], vec![], vec![]);
+        cbvs.table_cbvs.root.push(TableCbv { register: 0, slot: 1, descriptor: 0, bytes: 16, dynamic: false });
+        assert_eq!(refused(cbvs), "table constant buffers");
+        // Ours left out for room.
+        let tight = TitleRoot { params: vec![(TitleParam::Constants(56), ALL)], static_samplers: 0 };
+        let tight = Layout::new(&tight, BOUNDED).unwrap();
+        assert_eq!(tight.fits(&shader(vec![], vec![], vec![SLOT_STRIDES], vec![])), Err("ours"));
+        assert_eq!(tight.view_param(SLOT_STRIDES), None);
+        assert_eq!(l.view_param(SLOT_FAULTS), Some(9));
+        assert_eq!(l.view_param(3), Some(3));
+        assert_eq!(l.view_param(5), None);
+    }
+
+    /// The host list is sent only what changed since it was last sent under this signature.
+    #[test]
+    fn only_what_changed_is_sent_again() {
+        let mut s = Sent::default();
+        s.reset(7, 4);
+        assert_eq!(s.constants(0, &[1, 2, 3, 4]), Some((0, 4)));
+        assert_eq!(s.constants(0, &[1, 2, 3, 4]), None);
+        assert_eq!(s.constants(0, &[1, 9, 8, 4]), Some((1, 2)));
+        assert_eq!(s.constants(0, &[1, 9, 8, 5]), Some((3, 1)));
+        assert!(s.view(1, 0x1000));
+        assert!(!s.view(1, 0x1000));
+        assert!(s.view(1, 0x2000));
+        // A new signature (or a list that continues after a cut) has nothing.
+        s.reset(7, 4);
+        assert_eq!(s.constants(0, &[1, 9, 8, 5]), Some((0, 4)));
+        assert!(s.view(1, 0x2000));
+        // Out of range: sent, not recorded.
+        assert_eq!(s.constants(9, &[1]), None);
+        assert!(s.view(9, 1));
+    }
+
+    /// The sampler block lies under the null slot, and title heaps are cut to stay below it.
+    #[test]
+    fn the_sampler_block_sits_under_the_null_slot() {
+        assert_eq!(SAMPLER_FIRST + SAMPLER_BLOCK, SAMPLER_HEAP - 1);
+        assert_eq!(title_samplers(16), 16);
+    }
+}
+
+/// On the host device: a title signature serialized by the host maps to one host root
+/// signature, which the host accepts, for any number of pipelines.
+#[cfg(all(test, windows))]
+mod device_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    /// The title's description of every parameter kind, serialized as the title's are (`root.rs`
+    /// hands it to the host).
+    fn title_blob() -> Vec<u8> {
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 4,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let root = |kind, vis, anon| D3D12_ROOT_PARAMETER { ParameterType: kind, Anonymous: anon, ShaderVisibility: vis };
+        let desc = |register| D3D12_ROOT_PARAMETER_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: register, RegisterSpace: 0 },
+        };
+        let params = [
+            root(
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                D3D12_SHADER_VISIBILITY_VERTEX,
+                D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 3 } },
+            ),
+            root(
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                D3D12_SHADER_VISIBILITY_PIXEL,
+                D3D12_ROOT_PARAMETER_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range } },
+            ),
+            root(D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_SHADER_VISIBILITY_ALL, desc(1)),
+            root(D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_SHADER_VISIBILITY_ALL, desc(5)),
+            root(D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_SHADER_VISIBILITY_ALL, desc(0)),
+        ];
+        let sampler = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            MaxLOD: f32::MAX,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            ..Default::default()
+        };
+        let d = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 1,
+            pStaticSamplers: &sampler,
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+        };
+        let (mut blob, mut error) = (None, None);
+        // SAFETY: a description of live arrays.
+        unsafe { D3D12SerializeRootSignature(&d, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, Some(&mut error)) }.unwrap();
+        let blob = blob.unwrap();
+        // SAFETY: the blob's own bytes.
+        unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) }.to_vec()
+    }
+
+    #[test]
+    fn a_title_blob_reads_back_as_its_parameters() {
+        let title = title_root(&title_blob()).unwrap();
+        assert_eq!(
+            title.params,
+            [
+                (TitleParam::Constants(3), D3D12_SHADER_VISIBILITY_VERTEX.0),
+                (TitleParam::Table, D3D12_SHADER_VISIBILITY_PIXEL.0),
+                (TitleParam::Cbv, D3D12_SHADER_VISIBILITY_ALL.0),
+                (TitleParam::Srv, D3D12_SHADER_VISIBILITY_ALL.0),
+                (TitleParam::Uav, D3D12_SHADER_VISIBILITY_ALL.0),
+            ]
+        );
+        assert_eq!(title.static_samplers, 1);
+        assert_eq!(title_root(&[0xff; 64]), Err("blob"));
+    }
+
+    /// Made on the host device: the host accepts the fixed signature, and asking again (as
+    /// every pipeline of the signature does) gives the same object.
+    #[test]
+    fn two_pipelines_of_one_title_signature_get_one_host_signature() {
+        let Some(_) = crate::host::host() else {
+            eprintln!("no host GPU here; skipped");
+            return;
+        };
+        let blob = title_blob();
+        let a = fixed(&blob).expect("a fixed layout");
+        let b = fixed(&blob).expect("a fixed layout");
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(a.layout, Layout::new(&title_root(&blob).unwrap(), Options::now()).unwrap());
+        assert_eq!(a.title_dwords, 3 + 1 + 2 + 2 + 2);
+    }
+
+    /// The PC `dxc.exe` beside the SDK's `dxil.dll` (`VICTORY_PC_DXC` names another).
+    fn dxc() -> Option<std::path::PathBuf> {
+        let dxc = match std::env::var_os("VICTORY_PC_DXC") {
+            Some(p) => std::path::PathBuf::from(p),
+            None => victory_shader::emit::validator::Validator::default_path()?.with_file_name("dxc.exe"),
+        };
+        dxc.exists().then_some(dxc)
+    }
+
+    fn compile(dxc: &std::path::Path, dir: &std::path::Path, name: &str, src: &str, profile: &str) -> Vec<u8> {
+        let (hlsl, out) = (dir.join(format!("{name}.hlsl")), dir.join(format!("{name}.dxil")));
+        std::fs::write(&hlsl, src).unwrap();
+        let status = std::process::Command::new(dxc)
+            .args(["-nologo", "-T", profile, "-E", "main", "-Fo"])
+            .arg(&out)
+            .arg(&hlsl)
+            .status()
+            .unwrap();
+        assert!(status.success(), "dxc failed for {name}");
+        std::fs::read(out).unwrap()
+    }
+
+    /// Programs that read as the title-roots form does (title parameters by slot in space 3,
+    /// host words in space 4, a heap sampler at a host word, a one-view table in space 1) make
+    /// a pipeline with the fixed signature on the host device; one that reads a parameter its
+    /// stage cannot see (the title's visibility kept) is refused, as `Layout::fits` cannot tell.
+    #[test]
+    fn programs_of_the_title_roots_form_make_pipelines_with_the_fixed_signature() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host GPU here; skipped");
+            return;
+        };
+        let Some(dxc) = dxc() else {
+            eprintln!("no PC dxc.exe; skipped");
+            return;
+        };
+        let fixed = fixed(&title_blob()).expect("a fixed layout");
+        let dir = tempfile::tempdir().unwrap();
+        // Parameter 0 (3 constants, vertex), host words of the first stage.
+        let vs = compile(
+            &dxc,
+            dir.path(),
+            "vs",
+            "cbuffer T0 : register(b0, space3) { uint3 c; };
+             cbuffer W : register(b0, space4) { uint w; };
+             float4 main(uint id : SV_VertexID) : SV_Position { return float4(c.x + w + id, c.y, c.z, 1); }",
+            "vs_6_6",
+        );
+        // Parameter 1 (the table's offset, pixel), parameter 3 (a root SRV as a one-view table),
+        // the pixel stage's host words with a heap sampler's slot.
+        let ps = |name: &str, extra: &str| {
+            compile(
+                &dxc,
+                dir.path(),
+                name,
+                &format!(
+                    "cbuffer T1 : register(b1, space3) {{ uint table; }};
+                     cbuffer W : register(b1, space4) {{ uint sampler_slot; }};
+                     ByteAddressBuffer v : register(t3, space1);
+                     {extra}
+                     float4 main() : SV_Target {{
+                         SamplerState s = SamplerDescriptorHeap[sampler_slot];
+                         Texture2D t = ResourceDescriptorHeap[table / 32];
+                         return t.Sample(s, float2(0.5, 0.5)) + asfloat(v.Load(0)) + more();
+                     }}"
+                ),
+                "ps_6_6",
+            )
+        };
+        let good = ps("ps", "float more() { return 0; }");
+        let unseen = ps("unseen", "cbuffer T0 : register(b0, space3) { uint3 c; }; float more() { return c.x; }");
+        let make = |ps: &[u8]| {
+            let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                // SAFETY: a borrowed pointer the description never releases.
+                pRootSignature: unsafe { std::mem::transmute_copy(&fixed.root) },
+                VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
+                PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr().cast(), BytecodeLength: ps.len() },
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            desc.RTVFormats[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+            // SAFETY: the description points at live data.
+            unsafe { host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc) }
+        };
+        make(&good).expect("the host makes the pipeline with the fixed signature");
+        assert!(make(&unseen).is_err(), "a pixel program read a vertex-only parameter");
+    }
+}
