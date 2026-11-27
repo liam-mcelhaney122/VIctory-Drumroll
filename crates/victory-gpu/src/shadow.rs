@@ -3889,33 +3889,45 @@ impl Shadow {
     /// copy but title memory in place, see [`Shadow::in_place_left_out`].)
     #[inline]
     pub(crate) fn sealed(&self, address: usize, len: usize) -> bool {
-        self.in_place_left_out() || self.sealed_range(address, len).is_some() || self.classed_range(address, len).is_some()
+        self.in_place_left_out() || self.sealed_range(address, len).is_some()
     }
 
-    /// `[address, address + len)` cut to the copy, if every byte of it lies
-    /// in title buffers classed written once that this copy took whole
-    /// (`crate::port_classes`): nothing of it was written since.
-    #[inline]
-    fn classed_range(&self, address: usize, len: usize) -> Option<(usize, usize)> {
+    /// What a refresh of `[address, address + len)` is by the class of the
+    /// title buffers there (`crate::port_classes`), asked where a list
+    /// that reads the range is recorded: held (every byte of it lies in
+    /// buffers classed written once that this copy took whole: the list
+    /// needs no refresh of it), to be taken (the buffers, whole, by a
+    /// refresh this list asks for, after which they are held), or neither.
+    ///
+    /// Asked there and not where the list is submitted: a submission is
+    /// prepared by one thread, in order, and that thread's work is what the
+    /// frame waits for; an answer there cost three lookups a step in a
+    /// table of 50,000 buffers (run classes-ab: 14 ms a frame). Lists are
+    /// recorded by several threads, each range once per list.
+    ///
+    /// One answer in a few is looked at byte for byte (the rotating check):
+    /// if the copy does not hold what title memory holds, the buffers lose
+    /// their class, the copy takes its memory anew, and the answer is no.
+    pub(crate) fn classed(&self, address: usize, len: usize) -> crate::port_classes::Answer {
+        use crate::port_classes::Answer;
         if !crate::port_classes::acting() || self.place.is_some() {
-            return None;
+            return Answer::No;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.clamp(start, end), address.saturating_add(len).clamp(start, end));
-        (from < to && crate::port_classes::holds(self.id, from, to - from)).then_some((from, to))
-    }
-
-    /// A refresh of `[from, to)` is answered by the buffers' class, unless
-    /// this is one of the answers the rotating check looks at and the copy
-    /// does not hold what title memory holds: then the buffers lose their
-    /// class, the copy takes its memory anew, and the refresh is done.
-    fn class_answered(&self, from: usize, to: usize) -> bool {
+        if from >= to {
+            return Answer::No;
+        }
+        let answer = crate::port_classes::answer(self.id, (start, end), from, to - from);
+        if !matches!(answer, Answer::Held) {
+            return answer;
+        }
         if let Some((a, b)) = crate::port_classes::check_now(from, to) {
             let differing = self.differs_from_title(a, b);
             crate::port_classes::checked(a, b, differing);
             if differing {
                 self.retake_all();
-                return false;
+                return Answer::No;
             }
         }
         crate::port_classes::answered();
@@ -3923,7 +3935,7 @@ impl Shadow {
         if crate::copychanges::on() {
             crate::copychanges::classed(self, from, to);
         }
-        true
+        Answer::Held
     }
 
     /// Whether a byte of title memory `[from, to)` (inside the copy) is not
@@ -3973,39 +3985,13 @@ impl Shadow {
             crate::seal::in_place();
             return true;
         }
-        if let Some((from, to)) = self.sealed_range(address, len) {
-            self.seal_answered(from, to);
-            return true;
+        match self.sealed_range(address, len) {
+            Some((from, to)) => {
+                self.seal_answered(from, to);
+                true
+            }
+            None => false,
         }
-        match self.classed_range(address, len) {
-            Some((from, to)) => self.class_answered(from, to),
-            None => self.class_taken(address, len),
-        }
-    }
-
-    /// A refresh of `[address, address + len)` is due where every byte of it
-    /// lies in title buffers classed written once that this copy has yet to
-    /// take (`crate::port_classes`): they are taken here, whole, and the
-    /// refresh is done with that. Refreshes in front of a submission go by
-    /// the hull of a copy's ranges, which holds memory between the buffers
-    /// too and so is never all classed: the buffers are taken step by step,
-    /// here, once each. Whether it was done.
-    fn class_taken(&self, address: usize, len: usize) -> bool {
-        if !crate::port_classes::acting() || self.place.is_some() {
-            return false;
-        }
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (address.clamp(start, end), address.saturating_add(len).clamp(start, end));
-        if from >= to {
-            return false;
-        }
-        let Some(taking) = crate::port_classes::taking(self.id, (start, end), from, to - from) else {
-            return false;
-        };
-        self.update_now(taking.from, taking.to - taking.from);
-        crate::port_classes::took(self.id, &taking);
-        // (Not if a write was told of meanwhile: then the refresh is done the old way.)
-        crate::port_classes::holds(self.id, from, to - from)
     }
 
     /// A refresh of `[from, to)` was answered by the seal.
@@ -4190,6 +4176,28 @@ impl Shadow {
         crate::cardonly::asked(self, address as usize, len as usize);
         #[cfg(feature = "diagnostics")]
         crate::bufmap::read(address as usize, len as usize);
+        // Title buffers classed written once (`crate::port_classes`): what
+        // this copy took of them needs no refresh, and the list gets no
+        // step for it (the copy's buffer is kept for the list all the
+        // same); what it has yet to take is refreshed whole by this list,
+        // and held from then on.
+        if crate::port_classes::acting() && self.place.is_none() {
+            use crate::port_classes::Answer;
+            let (address, len) = (address as usize, len as usize);
+            if !list.refresh_new(self, address, len) {
+                return;
+            }
+            match self.classed(address, len) {
+                Answer::Held => list.keep_copy(self),
+                Answer::Take(taking) => {
+                    list.push_refresh(self, taking.from, taking.to - taking.from);
+                    let id = self.id;
+                    list.defer_host(move || crate::port_classes::took(id, &taking));
+                }
+                Answer::No => list.push_refresh(self, address, len),
+            }
+            return;
+        }
         list.defer_refresh(self, address as usize, len as usize);
     }
 
@@ -4997,19 +5005,6 @@ impl Shadow {
         if self.seal.retake() {
             self.retake_all();
         }
-        // Title buffers classed written once (`crate::port_classes`): answered
-        // if this copy took them, else taken now, whole, so that they are.
-        let mut taking = None;
-        if from < to && self.place.is_none() && crate::port_classes::acting() {
-            if crate::port_classes::holds(self.id, from, to - from) && self.class_answered(from, to) {
-                return 0;
-            }
-            taking = crate::port_classes::taking(self.id, (start, end), from, to - from);
-        }
-        let (address, len, from, to) = match &taking {
-            Some(t) => (t.from, t.to - t.from, t.from, t.to),
-            None => (address, len, from, to),
-        };
         #[cfg(feature = "diagnostics")]
         let noting = (crate::copychanges::on() && self.place.is_none()).then(|| {
             self.noted[..8].iter().for_each(|n| n.store(0, Ordering::Relaxed));
@@ -5037,9 +5032,6 @@ impl Shadow {
                     under,
                 },
             );
-        }
-        if let Some(taking) = &taking {
-            crate::port_classes::took(self.id, taking);
         }
         if self.place.is_none() {
             // Quiet for long enough, it is sealed here.
@@ -5114,17 +5106,6 @@ impl Shadow {
         if self.seal.holds(from, to) {
             self.seal_answered(from, to);
             return true;
-        }
-        // Title buffers classed written once (`crate::port_classes`):
-        // answered if this copy took them; if it has yet to, the refresh is
-        // done (once), whatever the watch knows.
-        if crate::port_classes::acting() {
-            if crate::port_classes::holds(self.id, from, to - from) {
-                return self.class_answered(from, to);
-            }
-            if crate::port_classes::taking(self.id, (start, end), from, to - from).is_some() {
-                return false;
-            }
         }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;

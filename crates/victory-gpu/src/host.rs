@@ -6354,6 +6354,13 @@ impl Host {
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
             let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+            // A card-only copy's interior is the card's: no refresh looks at
+            // it (`Shadow::update` cuts it out), so nothing is asked about it
+            // either, only about what of the range lies before and behind it
+            // (`VICTORY_PORT_CLASSES`: the copies classed card-only were asked
+            // about whole at every submission, most of what is asked: run
+            // classes-ab).
+            let cut = crate::port_classes::acting();
             for list in runs {
                 for step in &list.deferred().copies {
                     if let Step::Refresh(shadow, address, len) = step
@@ -6361,14 +6368,20 @@ impl Host {
                         // (A sealed copy is not asked about: `crate::seal`.)
                         && !shadow.sealed(*address, *len)
                     {
-                        #[cfg(feature = "diagnostics")]
-                        if crate::copychanges::on() {
-                            crate::copychanges::asked(shadow, *address, *address + *len, this_submission);
+                        let (from, to) = (*address, *address + *len);
+                        let inner = if cut { crate::cardonly::of(shadow) } else { None };
+                        for (from, to, part) in asked_pieces(from, to, inner) {
+                            if from >= to {
+                                continue;
+                            }
+                            #[cfg(feature = "diagnostics")]
+                            if crate::copychanges::on() {
+                                crate::copychanges::asked(shadow, from, to, this_submission);
+                            }
+                            // (A span each for what lies before the interior and behind it.)
+                            let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize + part).or_insert((from, to));
+                            *span = (span.0.min(from), span.1.max(to));
                         }
-                        let span = spans
-                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((*address, *address + *len));
-                        *span = (span.0.min(*address), span.1.max(*address + *len));
                     }
                 }
             }
@@ -7852,6 +7865,32 @@ impl HostList {
         }
     }
 
+    /// Whether the list has yet to deal with a refresh of `[address,
+    /// address + len)` of a copy (it has from now on, until a title copy
+    /// intervenes): [`HostList::defer_refresh`]'s question, for a caller
+    /// that may answer it without a step (`crate::port_classes`).
+    pub(crate) fn refresh_new(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) -> bool {
+        self.deferred().refreshed.insert((std::sync::Arc::as_ptr(shadow) as usize, address, len))
+    }
+
+    /// The refresh step itself, of a range [`HostList::refresh_new`] said
+    /// is new to the list (or of more around it).
+    pub(crate) fn push_refresh(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        self.deferred().copies.push(Step::Refresh(shadow.clone(), address, len));
+    }
+
+    /// Keeps a copy's host buffer alive until the list is reset, for a
+    /// range the list reads and needs no refresh of (a refresh step holds
+    /// the copy itself). Once per copy until a title copy intervenes.
+    pub(crate) fn keep_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        let mut deferred = self.deferred();
+        if deferred.refreshed.insert((std::sync::Arc::as_ptr(shadow) as usize, usize::MAX, 0))
+            && let Ok(object) = shadow.buffer.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(object);
+        }
+    }
+
     /// Shaders of the list write `[address, address + len)` of a buffer's
     /// host copy: copied back into title memory once the list has run.
     /// Declared once until the list next writes title memory (but with
@@ -8382,6 +8421,37 @@ impl HostList {
             SPLIT[7].fetch_add(us.as_nanos() as u64, Ordering::Relaxed);
         }
     }
+}
+
+/// What of a refresh of `[from, to)` a submission asks the write watch
+/// about, for a copy whose card-only interior is `inner` (none: all of
+/// it): the part before the interior and the part behind it, each with
+/// the number of its span (0, 1). A part may be empty.
+fn asked_pieces(from: usize, to: usize, inner: Option<(usize, usize)>) -> [(usize, usize, usize); 2] {
+    match inner {
+        Some((a, b)) => [(from, to.min(a), 0), (from.max(b), to, 1)],
+        None => [(from, to, 0), (0, 0, 1)],
+    }
+}
+
+/// A range is asked about whole unless the copy has a card-only interior:
+/// then only what of it lies before and behind the interior.
+#[cfg(test)]
+#[test]
+fn a_card_only_interior_is_not_asked_about() {
+    let whole = |from, to, inner| -> Vec<(usize, usize, usize)> { asked_pieces(from, to, inner).into_iter().filter(|p| p.0 < p.1).collect() };
+    assert_eq!(whole(0x1000, 0x9000, None), [(0x1000, 0x9000, 0)]);
+    // The interior in the middle: both ends; a range inside it: nothing.
+    assert_eq!(whole(0x1000, 0x9000, Some((0x2000, 0x8000))), [(0x1000, 0x2000, 0), (0x8000, 0x9000, 1)]);
+    assert!(whole(0x3000, 0x4000, Some((0x2000, 0x8000))).is_empty());
+    // A range that ends, or begins, in the interior: its one end.
+    assert_eq!(whole(0x1000, 0x4000, Some((0x2000, 0x8000))), [(0x1000, 0x2000, 0)]);
+    assert_eq!(whole(0x4000, 0x9000, Some((0x2000, 0x8000))), [(0x8000, 0x9000, 1)]);
+    // A range beside the interior is asked about whole, in the span of its side.
+    assert_eq!(whole(0x1000, 0x1800, Some((0x2000, 0x8000))), [(0x1000, 0x1800, 0)]);
+    assert_eq!(whole(0x8800, 0x9000, Some((0x2000, 0x8000))), [(0x8800, 0x9000, 1)]);
+    // The whole copy is the interior (a transient that starts on a page): nothing.
+    assert!(whole(0x2000, 0x8000, Some((0x2000, 0x8000))).is_empty());
 }
 
 /// The numbers of [`HostList::epoch`].
