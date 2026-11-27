@@ -1355,7 +1355,7 @@ pub(crate) fn texture_generation(at: usize, len: usize) -> Option<u64> {
 // The census and the proof (diagnostics).
 
 #[cfg(feature = "diagnostics")]
-pub(crate) use proof::{check_now, checked, differed, fault, frame, readable_at, texture_checked};
+pub(crate) use proof::{check_now, differed, fault, frame, texture_checked, title_changed};
 
 #[cfg(feature = "diagnostics")]
 fn disarm(from: u64, to: u64, gone: bool) {
@@ -1442,11 +1442,54 @@ mod proof {
     /// The proof compared `[from, to)` of a copy it answered for: `differing`
     /// bytes. A difference makes the units there new (their copies take
     /// them again).
-    pub(crate) fn checked(from: usize, to: usize, differing: Option<u64>) {
-        let Some(differing) = differing else {
-            READS[2].fetch_add(1, Relaxed);
-            return;
+    /// The pieces looked at, by their range: the generation they were
+    /// first looked at in and the digest of the title's bytes then.
+    static DIGESTS: Mutex<Option<HashMap<(usize, usize), (u64, u128)>>> = Mutex::new(None);
+    const DIGESTS_MOST: usize = 200_000;
+
+    /// The proof's question for an owned answer's piece `[from, to)`: did
+    /// title memory change there within the generation it is owned at? The
+    /// first look at a piece in a generation notes a digest of its bytes;
+    /// a later look in the same generation that finds other bytes is a
+    /// change nobody told (counted by what it lies in, and the units there
+    /// move to a new generation: their copies take them again). This asks
+    /// title memory only, so it holds whatever the copies are and whenever
+    /// their refreshes run.
+    pub(crate) fn title_changed(from: usize, to: usize) -> bool {
+        let card = to_card(from as u64);
+        let Some(generation) = with(|life| life.generation(card, card + (to - from) as u64)).flatten() else {
+            return false;
         };
+        let mut title = vec![0u8; to - from];
+        if readable_at(from, to - from, &mut title).is_none() {
+            READS[2].fetch_add(1, Relaxed);
+            return false;
+        }
+        let digest = crate::texture::digest(&title).0;
+        let mut digests = DIGESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let digests = digests.get_or_insert_with(HashMap::new);
+        match digests.get(&(from, to)) {
+            Some(&(g, d)) if g == generation => {
+                let differing = if d == digest { 0 } else { (to - from) as u64 };
+                drop(title);
+                checked(from, to, differing);
+                differing != 0
+            }
+            _ => {
+                if digests.len() >= DIGESTS_MOST {
+                    digests.clear();
+                }
+                digests.insert((from, to), (generation, digest));
+                FIRST_LOOKS.fetch_add(1, Relaxed);
+                false
+            }
+        }
+    }
+
+    /// Pieces looked at for the first time in their generation (a digest noted).
+    static FIRST_LOOKS: AtomicU64 = AtomicU64::new(0);
+
+    fn checked(from: usize, to: usize, differing: u64) {
         CHECKS[0].fetch_add(1, Relaxed);
         CHECKS[1].fetch_add((to - from) as u64, Relaxed);
         let card = to_card(from as u64);
@@ -1745,7 +1788,8 @@ mod proof {
                     read_at_the_copy_s_address = reads[0],
                     read_at_the_processor_twin = reads[1],
                     not_readable = reads[2],
-                    "own resources proof, sampled compares by what they lie in: {text}"
+                    first_looks = FIRST_LOOKS.swap(0, Relaxed),
+                    "own resources proof, title memory of owned pieces looked at again within their generation, by what they lie in (differed: changed with nobody telling; bytes are the pieces' whole length): {text}"
                 );
             }
         }
