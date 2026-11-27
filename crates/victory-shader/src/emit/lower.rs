@@ -1511,6 +1511,33 @@ fn own_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_TABLE_SLOT_WORDS=1`: a 16-bit typed access (`_d16`) of a buffer view the program
+/// reads through a descriptor table asks the host's table by heap slot for the view's format
+/// kind, as one of a view picked from the heap does ([`Lower::integer_view`]), and the host
+/// enters the words of the dynamic slots it copies tables into
+/// (`victory_gpu::descriptor::host::HostHeap::table_word`).
+///
+/// Without it the face network (the title's `CS_*Operation` matrix programs, bound through
+/// tables, their 16-bit tensors in `R16_UINT` and `R16G16B16A16_UINT` views) reads its
+/// integers as halves, which are zero: its result, the translations of the blend shapes,
+/// stays zero and no face moves (`docs/findings.md`, 2026-11-25; after fork pull requests
+/// #114 and #129 of avatarmanz/VIctory-7900XTX). Off by default: the translations differ,
+/// so the shader cache keys on it (`victory_gpu::shader_cache`).
+pub fn table_slot_words() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_TABLE_SLOT_WORDS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_SLOT_WORDS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`table_slot_words`], for its thread only.
+    pub(super) static TEST_TABLE_SLOT_WORDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, what
 /// it writes for the console's own hardware, and whether wide indirect
@@ -6809,7 +6836,7 @@ impl<'a> Lower<'a> {
         // Renderer port 5 on a host without raw twins: the slot itself is
         // read as raw bytes, where the host's word marks a constant buffer.
         let in_slot = super::shader::constants_in_slot();
-        let word = if in_slot && picked.is_some() { self.slot_word(src)? } else { None };
+        let word = if in_slot && picked.is_some() { self.slot_word(src, false)? } else { None };
         if let Some(stride) = picked {
             let zero = self.s.m.i32(0);
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
@@ -8232,13 +8259,14 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether the typed buffer view `src` names is one of an integer format,
-    /// and whether a signed one, as [`Self::slot_stride`], and of a view in a
-    /// table too: the host keeps the word of a table's slots as well (the
-    /// face network's programs have their views of halves in tables, and
-    /// their results were all zero: `docs/findings.md`, 2026-11-25).
-    /// `None`: a view that is in neither.
+    /// and whether a signed one, as [`Self::slot_stride`], and with
+    /// [`table_slot_words`] of a view in a table too: the host keeps the word
+    /// of a table's slots as well then (the face network's programs have
+    /// their views of halves in tables, and their results were all zero:
+    /// `docs/findings.md`, 2026-11-25). `None`: a view the host's table by
+    /// heap slot does not describe.
     fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
-        let Some(word) = self.slot_word(src, true)? else {
+        let Some(word) = self.slot_word(src, table_slot_words())? else {
             return Ok(None);
         };
         let c = self.cur;
@@ -14171,5 +14199,52 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    /// A d16 typed buffer load through a table asks the host's table by heap
+    /// slot for its view's format kind with `VICTORY_TABLE_SLOT_WORDS` (the
+    /// face network's programs load `R16G16B16A16_UINT` data this way and
+    /// compute with it as integers); without the switch, and for a 32-bit
+    /// load, the program is as before. (The program is the one of fork pull
+    /// request #129's test.)
+    #[test]
+    fn a_d16_typed_buffer_load_through_a_table_reads_its_views_format_kind() {
+        let layout = vec![root(RootType::Table, 0, 0)];
+        let used = vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }];
+        let words = |d16: bool| {
+            // buffer_load_format(_d16)_xyzw v[1:..], v0, s[8:11], 0 idxen
+            let op: u32 = if d16 { 0x83 } else { 0x03 };
+            [
+                0xBE84_0300, // s_mov_b32 s4, s0
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x38 << 26 | op << 18 | 1 << 13,
+                0x8002_0100,
+                0xBF8C_3F70, // s_waitcnt vmcnt(0)
+                0xD834_0000,
+                0x0000_0100, // ds_write_b32 v0, v1
+                S_ENDPGM,
+            ]
+        };
+        let table = |d16, on| {
+            let was = super::TEST_TABLE_SLOT_WORDS.replace(Some(on));
+            let l = lower_with(&words(d16), layout.clone(), used.clone());
+            super::TEST_TABLE_SLOT_WORDS.set(was);
+            l.unwrap().root_srvs.contains(&super::super::shader::SLOT_STRIDES)
+        };
+        assert!(table(true, true), "d16");
+        assert!(!table(false, true), "32-bit");
+        assert!(!table(true, false), "d16, switch off");
     }
 }

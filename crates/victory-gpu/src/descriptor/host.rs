@@ -1363,6 +1363,34 @@ fn view_kind(view: &View) -> u32 {
     }
 }
 
+/// The dword of the table of element strides for a dynamic slot that shows
+/// `view` ([`HostHeap::table_word`]): its stride with its format kind; 0 for
+/// what is no buffer view (a constant buffer too: a program reads a table's
+/// by its register, not through the table by slot).
+fn slot_word(view: &View) -> u32 {
+    if matches!(view, View::Constant(..)) {
+        return 0;
+    }
+    view_stride(view).map_or(0, |stride| stride | view_kind(view))
+}
+
+/// `VICTORY_TABLE_SLOT_WORDS=1` as the translator has it
+/// (`victory_shader::emit::table_slot_words`): the words of dynamic slots are
+/// entered ([`HostHeap::table_word`]). Off: nothing is written, as before.
+fn slot_words_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SLOT_WORDS.get() {
+        return on;
+    }
+    victory_shader::emit::table_slot_words()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`slot_words_on`], for its thread only.
+    static TEST_SLOT_WORDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// A buffer view's structure stride, whether it is raw, and its format;
 /// `None` if `view` is not a buffer view.
 fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
@@ -2005,20 +2033,38 @@ impl HostHeap {
         self.count
     }
 
-    /// Writes the word of the table of element strides for the dynamic slot
-    /// `index`, which holds `view` of a table made afresh: shaders ask it
-    /// whether a typed view in a table is of an integer format
-    /// (`victory_shader::emit::VIEW_INTEGER`).
-    pub(crate) fn dynamic_word(&self, index: u32, view: Option<&View>) {
+    /// Enters `word` ([`slot_word`]) for the dynamic slot `index` in the table
+    /// of element strides, with `VICTORY_TABLE_SLOT_WORDS=1`
+    /// ([`slot_words_on`]): a program asks it whether a typed view it reads
+    /// through a table, which the host copies into dynamic slots, is of an
+    /// integer format (`victory_shader::emit::VIEW_INTEGER`). The face
+    /// network's tables are all made so; without their words its 16-bit
+    /// integers were read as halves and no face moved.
+    ///
+    /// Everything that makes a dynamic slot enters its word, 0 for what is
+    /// no typed buffer view, so a slot never shows the word of what it held
+    /// before. The title's slots have theirs from [`HostHeap::note_buffer`]
+    /// whatever the switch, and are left alone here.
+    fn table_word(&self, index: u32, word: u32) {
+        if index < self.count || !slot_words_on() {
+            return;
+        }
         if let Some((_, _, data)) = &self.strides
-            && index >= self.count
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
-            let word = view.and_then(view_stride).unwrap_or(0) | view.map_or(0, view_kind);
-            // SAFETY: inside the mapping; the slot is this caller's until
-            // its flight has landed.
+            // SAFETY: inside the mapping; shaders read it while we write (a
+            // dword, either value is one the slot had), and the slot is this
+            // caller's until its flight has landed.
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
         }
+    }
+
+    /// The word the table of element strides holds for slot `index` (tests).
+    #[cfg(test)]
+    pub(crate) fn table_word_at(&self, index: u32) -> Option<u32> {
+        let (_, _, data) = self.strides.as_ref()?;
+        // SAFETY: inside the mapping.
+        (index < victory_shader::emit::SLOT_STRIDES_COUNT).then(|| unsafe { (*data as *const u32).add(index as usize).read_volatile() })
     }
 
     /// The GPU address of the table of element strides by title slot (view
@@ -2891,6 +2937,7 @@ impl HostHeap {
         if kept.is_none() {
             null_for(view, self.at(index));
         }
+        self.table_word(index, if kept.is_some() { slot_word(view) } else { 0 });
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.keep(index, kept.flatten());
@@ -2944,7 +2991,8 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
-                views.made.insert(words, ListView { view, at, twin, kept, listed, recording, held_for: 0 });
+                let word = slot_word(&view);
+                views.made.insert(words, ListView { view, at, twin, kept, listed, recording, held_for: 0, word });
                 clock.lap(Part::Make);
             }
             let made = views.made.get_mut(&words)?;
@@ -2957,9 +3005,10 @@ impl HostHeap {
                 made.listed.tabled = None;
                 FRAME_VIEWS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            let (at, twin, listed) = (made.at, made.twin, made.listed);
+            let (at, twin, listed, word) = (made.at, made.twin, made.listed, made.word);
             let from = [views.slot(at), views.slot(at + 1)];
             clock.lap(Part::Look);
+            self.table_word(index, word);
             self.copy_from(index, from[0]);
             if twin && twins {
                 self.copy_from(self.raw + index, from[1]);
@@ -3043,6 +3092,9 @@ impl HostHeap {
         let null = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: *nulls };
         let mut clock = crate::tablecosts::Clock::start();
         let mut from = [null; BATCH_SLOTS];
+        // (Their words in the table of element strides: 0 for a null view
+        // and a constant buffer.)
+        let mut slot_words = [0u32; BATCH_SLOTS];
         let copied = LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
@@ -3117,7 +3169,8 @@ impl HostHeap {
                                 ready: (0, 0, false),
                                 tabled: None,
                             };
-                            break Some(room.insert(ListView { view, at: 2 * len, twin: false, kept, listed, recording, held_for: 0 }));
+                            let word = slot_word(&view);
+                            break Some(room.insert(ListView { view, at: 2 * len, twin: false, kept, listed, recording, held_for: 0, word }));
                         }
                     }
                 };
@@ -3136,6 +3189,7 @@ impl HostHeap {
                     held.extend(made.kept.clone());
                 }
                 (from[k], out[k]) = (slot(made.at), Some(Filled::Listed(made.listed)));
+                slot_words[k] = made.word;
             }
             clock.lap(Part::Look);
             // The copies, with nothing between them.
@@ -3148,6 +3202,12 @@ impl HostHeap {
         if copied.is_none() {
             out.fill(None);
             return;
+        }
+        // Their words, after the copies (another stream of writes).
+        if slot_words_on() {
+            for (k, _) in out.iter().enumerate().take(records.len()).filter(|(_, made)| made.is_some()) {
+                self.table_word(first + k as u32, slot_words[k]);
+            }
         }
         // A hold of its own that a slot still has (it was made by itself
         // before): what it showed is not shown there any more.
@@ -3167,6 +3227,7 @@ impl HostHeap {
         let Some((_, nulls)) = &self.nulls else {
             return self.make_null(index);
         };
+        self.table_word(index, 0);
         self.copy_from(index, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: *nulls });
         self.clear_twin(index);
         if self.kept_any.has(index) {
@@ -3220,6 +3281,7 @@ impl HostHeap {
         if self.sampler {
             self.null_sampler(index);
         } else {
+            self.table_word(index, 0);
             null_view(self.at(index));
             self.put(index);
         }
@@ -3350,6 +3412,7 @@ impl HostHeap {
             host.device
                 .CreateShaderResourceView(buffer, Some(&desc), self.at(index))
         };
+        self.table_word(index, 0);
         self.put(index);
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
@@ -3360,6 +3423,7 @@ impl HostHeap {
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
         null_buffer_view(self.at(index));
+        self.table_word(index, 0);
         self.put(index);
         self.clear_twin(index);
         self.keep(index, None);
@@ -3394,6 +3458,7 @@ impl HostHeap {
                 self.at(index),
             )
         };
+        self.table_word(index, 0);
         self.put(index);
         self.clear_twin(index);
         self.keep(index, Some(buffer.clone()));
@@ -3423,6 +3488,7 @@ impl HostHeap {
                 self.at(index),
             )
         };
+        self.table_word(index, 0);
         self.put(index);
         self.clear_twin(index);
         self.keep(index, None);
@@ -3449,6 +3515,7 @@ impl HostHeap {
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
+        self.table_word(index, 0);
         let Some(host) = host() else { return };
         if crate::port_cbv::in_slot() {
             // Renderer port 5 without twins: the slot is a raw view of the
@@ -3549,6 +3616,9 @@ impl HostHeap {
     /// null one. Whether the twin was made (`false`: the caller copies the
     /// bytes as before).
     pub(crate) fn constant_raw_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
+        // (Whether it is made here or by the caller after a `false`: no
+        // typed buffer view.)
+        self.table_word(index, 0);
         let Some(host) = host() else { return false };
         if crate::port_cbv::in_slot() {
             // No twins: the slot itself is the raw view shaders read.
@@ -5978,6 +6048,96 @@ mod tests {
         assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
         assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
         assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
+        assert_eq!(slot_word(&uav(57, 0, 0)), 2 | VIEW_INTEGER, "R16_UINT");
+        assert_eq!(slot_word(&uav(54, 0, 0)), 2, "R16_FLOAT");
+        assert_eq!(slot_word(&View::Constant(0, 256)), 0, "a constant buffer");
+    }
+
+    /// With `VICTORY_TABLE_SLOT_WORDS=1` what makes a dynamic slot enters its
+    /// word in the table of element strides: a typed view of an integer
+    /// format its stride and kind, whether the slot is made by itself, from
+    /// the list's descriptor of the view, or with its table in one go;
+    /// anything else 0, so a slot does not keep the word of what it showed
+    /// before. The title's slots are not written here, and nothing is with
+    /// the switch off.
+    #[test]
+    fn dynamic_slots_get_their_words_in_the_table_of_strides() {
+        use victory_shader::emit::VIEW_INTEGER;
+        let (Some(host), Some(heap)) = (host(), HostHeap::new(false, 4)) else {
+            return; // no host GPU here
+        };
+        if heap.strides.is_none() {
+            return;
+        }
+        // Title memory with a buffer in it, and typed views of it (format,
+        // buffer, mapping, first element, count, stride, flags).
+        let start = crate::shadow::own_window_cells(1 << 18) as u64;
+        let len = 64u64 << 10;
+        crate::shadow::register(start as usize, start, len);
+        let view = |format: u32| {
+            let resource: [u32; 14] = [1, 0, 0, 0, len as u32, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+            let mut desc = [0u32; 16];
+            desc[..10].copy_from_slice(&[format, 1, 5768, 0, 0, 0, 64, 0, 0, 0]);
+            (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
+            View::Placed(false, resource, desc)
+        };
+        let record = |format: u32| {
+            let [a, b] = crate::descriptor::words_for(view(format));
+            [VIEW_TAG, a, b]
+        };
+        // R16_UINT and R16_FLOAT.
+        const UINT: u32 = 57;
+        const FLOAT: u32 = 54;
+        let was = TEST_SLOT_WORDS.replace(Some(true));
+        let first = heap.dynamic(4).unwrap();
+        let word = |k: u32| heap.table_word_at(first + k).unwrap();
+        assert_eq!([word(0), word(1), word(2), word(3)], [0; 4], "nothing yet");
+        // By itself.
+        heap.make_at(first, &view(UINT));
+        assert_eq!(word(0), 2 | VIEW_INTEGER, "made by itself");
+        heap.make_at(first, &view(FLOAT));
+        assert_eq!(word(0), 2, "a float view since");
+        // From the list's descriptor of it: when the list makes it, and when it has it.
+        let recording = 0xface_0001;
+        for again in [false, true] {
+            heap.make_null(first + 1);
+            assert_eq!(word(1), 0, "a null view");
+            assert!(heap.make_listed(recording, record(UINT), first + 1).is_some());
+            assert_eq!(word(1), 2 | VIEW_INTEGER, "from the list's (again: {again})");
+        }
+        // With its table in one go (a heap without raw twins).
+        let mut held = Vec::new();
+        if heap.batches() {
+            let records = [record(FLOAT), [0; 3], record(UINT)];
+            let mut out = [None; 3];
+            heap.make_listed_all(recording, first + 1, &records, &mut out, &mut held, None);
+            assert!(out.iter().all(Option::is_some), "all made");
+            assert_eq!([word(1), word(2), word(3)], [2, 0, 2 | VIEW_INTEGER], "in one go");
+        }
+        // What the slot is made next takes the word away.
+        let (buffer, _) = host.upload_buffer(1 << 16).unwrap();
+        heap.make_at(first, &view(UINT));
+        heap.null_copied(first);
+        assert_eq!(word(0), 0, "a null view copied in");
+        heap.make_at(first, &view(UINT));
+        heap.raw_at(first, &buffer, 0, 256);
+        assert_eq!(word(0), 0, "a raw view");
+        heap.make_at(first, &view(UINT));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        heap.constant_at(first, &buffer, gpu, 256);
+        assert_eq!(word(0), 0, "a constant buffer");
+        // The title's slots are not written here.
+        heap.table_word(1, 7);
+        assert_eq!(heap.table_word_at(1), Some(0), "a title slot");
+        // Off: nothing is written.
+        TEST_SLOT_WORDS.set(Some(false));
+        heap.make_at(first, &view(UINT));
+        assert_eq!(word(0), 0, "switched off");
+        TEST_SLOT_WORDS.set(was);
+        heap.release_nulled(first, 4);
+        drop(held);
+        crate::shadow::unregister(start as usize, start);
     }
 
     /// What may stand for a texture that is not there yet: one of its kind in
@@ -7472,6 +7632,8 @@ struct ListView {
     /// The recording that holds `kept` for its tables made in one go
     /// ([`HostHeap::make_listed_all`]; 0: none).
     held_for: u64,
+    /// Its dword in the table of element strides ([`slot_word`]).
+    word: u32,
 }
 
 /// The descriptors a thread made for one recording of a list, by the record
