@@ -4277,6 +4277,8 @@ fn late_line(frames: f64) {
     card_steps::log(frames);
     crate::port::log(frames);
     crate::port_alloc::log(frames);
+    crate::port_alloc::log_heap(frames);
+    ask_cut_log(frames);
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
     crate::port_journal::line(frames);
@@ -6355,6 +6357,10 @@ impl Host {
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
             let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+            // What is asked of card-only copies: the pieces outside their
+            // interiors (`VICTORY_ASK_CUT`).
+            let mut edges: Vec<(usize, usize)> = Vec::new();
+            let cut = ask_cut();
             for list in runs {
                 for step in &list.deferred().copies {
                     if let Step::Refresh(shadow, address, len) = step
@@ -6362,6 +6368,23 @@ impl Host {
                         // (A sealed copy is not asked about: `crate::seal`.)
                         && !shadow.sealed(*address, *len)
                     {
+                        // A card-only copy's refresh leaves its interior
+                        // alone (`Shadow::update_now`): nothing is asked
+                        // about it.
+                        if cut && crate::cardonly::of(shadow).is_some() {
+                            let pieces = crate::cardonly::cut(shadow, *address, *address + *len);
+                            let left: usize = pieces.iter().map(|p| p.1 - p.0).sum();
+                            ASK_CUT[0].fetch_add(1, Ordering::Relaxed);
+                            ASK_CUT[1].fetch_add(len.saturating_sub(left) as u64, Ordering::Relaxed);
+                            #[cfg(feature = "diagnostics")]
+                            if crate::copychanges::on() {
+                                for &(from, to) in &pieces {
+                                    crate::copychanges::asked(shadow, from, to, this_submission);
+                                }
+                            }
+                            edges.extend(pieces);
+                            continue;
+                        }
                         #[cfg(feature = "diagnostics")]
                         if crate::copychanges::on() {
                             crate::copychanges::asked(shadow, *address, *address + *len, this_submission);
@@ -6373,7 +6396,12 @@ impl Host {
                     }
                 }
             }
-            let ranges: Vec<(usize, usize)> = spans.into_values().collect();
+            let mut ranges: Vec<(usize, usize)> = spans.into_values().collect();
+            if !edges.is_empty() {
+                edges.sort_unstable();
+                edges.dedup();
+                ranges.extend(edges);
+            }
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
@@ -9545,6 +9573,38 @@ impl Batch {
         if ahead {
             crate::watch::ask_ahead_done();
         }
+    }
+}
+
+/// Whether a submission's asking of the write watch leaves out the interiors
+/// of card-only copies (`VICTORY_ASK_CUT=1`, off by default; with
+/// `VICTORY_AB` naming it, on and off while the title runs).
+///
+/// The asking took the span of every copy a submission refreshes. A
+/// card-only copy's refresh looks at nothing of its interior (the card holds
+/// those bytes and the title's pages there are closed or left alone,
+/// `Shadow::update_now`), so the kernel was asked about memory whose answer
+/// nobody reads: in run `alloc-census` 128 such copies made 1,165 of the
+/// 1,895 MB a frame that the submissions' askings named, a 45 MB one of them
+/// eight times a frame. With the switch only the pieces of such a copy
+/// outside its interior are asked about, as its refresh takes them.
+fn ask_cut() -> bool {
+    crate::opted!("VICTORY_ASK_CUT")
+}
+
+/// Since the last line: refresh ranges of card-only copies whose interior
+/// was left out of an asking, and the bytes left out.
+static ASK_CUT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// For the frame-rate line.
+fn ask_cut_log(frames: f64) {
+    let (n, bytes) = (ASK_CUT[0].swap(0, Ordering::Relaxed), ASK_CUT[1].swap(0, Ordering::Relaxed));
+    if n != 0 {
+        tracing::info!(
+            "a submission's asking without the interiors of card-only copies (VICTORY_ASK_CUT) per frame: {:.0} refresh ranges cut, {:.1} MB not asked about",
+            n as f64 / frames.max(1e-9),
+            bytes as f64 / (1 << 20) as f64 / frames.max(1e-9),
+        );
     }
 }
 

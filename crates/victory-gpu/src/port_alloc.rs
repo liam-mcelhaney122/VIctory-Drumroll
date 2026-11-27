@@ -37,6 +37,16 @@
 //! card has passed the fence of the submission that carries the list, so
 //! they are the same bytes then as at the submission; the census counts
 //! whether that held for every fill of a window.
+//!
+//! And (`VICTORY_ALLOC_HEAP=1`, off by default, the same with `VICTORY_AB`):
+//! the pool is the upper part of the title's view heap, and the fallback of
+//! renderer port #2 (`crate::port_descriptors`) asked the guards about the
+//! whole heap every few frames to learn which of its pages were written,
+//! which left the pool's blocks read-only and made the allocator's users
+//! fault on them (44 to 48 times a frame, run `alloc-census`). With the
+//! switch the pool's part of that question is answered from the records:
+//! the blocks taken since the last asking, and those a context holds
+//! ([`heap_written`]); the guards are asked about the rest of the heap only.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
@@ -90,10 +100,10 @@ pub struct Globals {
 /// or the fills done when they are recorded.
 pub fn wanted() -> bool {
     #[cfg(feature = "diagnostics")]
-    if census::asked() || crate::ab::bit("VICTORY_ALLOC_FILLS").is_some() {
+    if census::asked() || crate::ab::bit("VICTORY_ALLOC_FILLS").is_some() || crate::ab::bit("VICTORY_ALLOC_HEAP").is_some() {
         return true;
     }
-    crate::switch::on("VICTORY_ALLOC_FILLS")
+    crate::switch::on("VICTORY_ALLOC_FILLS") || crate::switch::on("VICTORY_ALLOC_HEAP")
 }
 
 /// Where the pool's description lies (addresses; the first 0: not told).
@@ -166,6 +176,71 @@ pub(crate) fn early(src: usize, len: usize) -> bool {
     crate::opted!("VICTORY_ALLOC_FILLS") && pool().is_some_and(|pool| pool.holds(src, len))
 }
 
+/// The records of the pool's blocks as they stand, read through the copy
+/// that survives a page that is not there.
+fn records(pool: &Pool) -> Option<Vec<Record>> {
+    let mut out = vec![Record::default(); pool.blocks];
+    // SAFETY: the title's array of `blocks` records, into a vector of as many.
+    let read = unsafe { read_into(out.as_mut_ptr().cast(), pool.records, pool.blocks * size_of::<Record>()) };
+    read.then_some(out)
+}
+
+/// What a block was when the heap's fallback last asked: its count of takes,
+/// and whether a context held it.
+pub type Seen = (u32, bool);
+
+/// The blocks written since `was` (the blocks as [`heap_written`] last saw
+/// them; another number of them: all are): those taken since, those a
+/// context holds now, and those one held then (it went on writing). As
+/// ranges of bytes from the pool's first, neighbours joined; and what to
+/// keep for the next time.
+pub fn moved(block_bytes: usize, was: &[Seen], now: &[Record]) -> (Vec<(usize, usize)>, Vec<Seen>) {
+    let known = was.len() == now.len();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (i, r) in now.iter().enumerate() {
+        let written = !known || was[i].0 != r.taken || was[i].1 || r.state == IN_USE;
+        if written {
+            let (from, to) = (i * block_bytes, (i + 1) * block_bytes);
+            match ranges.last_mut() {
+                Some(last) if last.1 == from => last.1 = to,
+                _ => ranges.push((from, to)),
+            }
+        }
+    }
+    (ranges, now.iter().map(|r| (r.taken, r.state == IN_USE)).collect())
+}
+
+/// The blocks as the heap's fallback last saw them.
+static SEEN: std::sync::Mutex<Vec<Seen>> = std::sync::Mutex::new(Vec::new());
+/// Since the last line: askings answered from the records, the bytes of the
+/// blocks they named, the bytes of the heap the guards were still asked about.
+static HEAP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the fallback of renderer port #2, which wants to know what of the
+/// title's view heap `[start, end)` was written since it last asked
+/// (`VICTORY_ALLOC_HEAP`): if the pool lies in the heap, the pieces of the
+/// heap outside the pool, which the guards are still to be asked about, and
+/// the pool's written blocks as the records tell them. `None`: ask as before.
+pub(crate) fn heap_written(start: usize, end: usize) -> Option<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
+    if !crate::opted!("VICTORY_ALLOC_HEAP") {
+        return None;
+    }
+    let pool = pool()?;
+    let (from, to) = (pool.card, pool.card + pool.bytes());
+    if from < start || to > end {
+        return None;
+    }
+    let now = records(&pool)?;
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (ranges, keep) = moved(pool.block_bytes, &seen, &now);
+    *seen = keep;
+    let outside: Vec<(usize, usize)> = [(start, from), (to, end)].into_iter().filter(|r| r.0 < r.1).collect();
+    HEAP[0].fetch_add(1, Relaxed);
+    HEAP[1].fetch_add(ranges.iter().map(|r| (r.1 - r.0) as u64).sum(), Relaxed);
+    HEAP[2].fetch_add(outside.iter().map(|r| (r.1 - r.0) as u64).sum(), Relaxed);
+    Some((outside, ranges.into_iter().map(|(a, b)| (from + a, from + b)).collect()))
+}
+
 /// Since the last line: fills done when they were recorded, and their bytes.
 static EARLY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -185,6 +260,20 @@ pub(crate) fn log(frames: f64) {
         "fills out of the title's frame blocks done when recorded (VICTORY_ALLOC_FILLS) per frame: {:.0} fills of {:.1} KB, no step of the submission",
         fills as f64 / frames.max(1e-9),
         bytes as f64 / 1024.0 / frames.max(1e-9),
+    );
+}
+
+/// For the frame-rate line: the heap's fallback answered from the records.
+pub(crate) fn log_heap(frames: f64) {
+    let h: Vec<u64> = HEAP.iter().map(|c| c.swap(0, Relaxed)).collect();
+    if h[0] == 0 {
+        return;
+    }
+    tracing::info!(
+        "the view heap's fallback asked the title's block records, not the guards, about the pool (VICTORY_ALLOC_HEAP): {:.2} askings a frame, {:.1} MB of blocks          named written an asking, the guards asked about {:.1} MB of the heap outside the pool",
+        h[0] as f64 / frames.max(1e-9),
+        h[1] as f64 / (1 << 20) as f64 / h[0] as f64,
+        h[2] as f64 / (1 << 20) as f64 / h[0] as f64,
     );
 }
 
@@ -280,7 +369,7 @@ pub(crate) use census::{deferred_fill, faulted, fill_batch, filled, frame, guard
 
 #[cfg(feature = "diagnostics")]
 mod census {
-    use super::{FREE, IN_USE, Over, Pool, Record, mix, over, pool, read_into};
+    use super::{FREE, IN_USE, Over, Pool, Record, mix, over, pool, read_into, records};
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
     use std::sync::{Mutex, OnceLock};
@@ -326,14 +415,6 @@ mod census {
     fn quick() -> Option<Pool> {
         let q = |i: usize| QUICK[i].load(Relaxed);
         (q(2) != 0).then(|| Pool { base: q(0), card: q(1), blocks: q(2) / q(3).max(1), block_bytes: q(3), records: q(4) })
-    }
-
-    fn records(pool: &Pool) -> Option<Vec<Record>> {
-        let mut out = vec![Record::default(); pool.blocks];
-        // SAFETY: the title's array of `blocks` records, into a vector of as
-        // many; a page that is not there fails the copy.
-        let read = unsafe { read_into(out.as_mut_ptr().cast(), pool.records, pool.blocks * size_of::<Record>()) };
-        read.then_some(out)
     }
 
     fn record(pool: &Pool, block: usize) -> Option<Record> {
@@ -904,6 +985,31 @@ mod tests {
         let nothing = 0usize;
         // SAFETY: as above, with a base that is not set yet.
         assert!(unsafe { read(&Globals { base: &raw const nothing as usize, ..g }) }.is_none());
+    }
+
+    /// What the heap's fallback is told was written: the blocks taken since
+    /// it last asked, those held now and those held then; all of them the
+    /// first time.
+    #[test]
+    fn the_blocks_taken_or_held_since_the_last_asking_are_the_written_ones() {
+        let r = |state, taken| Record { state, taken, ..Record::default() };
+        let waiting = 0x0400_0000_0000_0007;
+        let now = [r(waiting, 3), r(waiting, 5), r(IN_USE, 9), r(FREE, 1), r(waiting, 2)];
+        // Nothing known of before: every block.
+        let (ranges, seen) = moved(0x2_0000, &[], &now);
+        assert_eq!(ranges, [(0, 0xa_0000)]);
+        assert_eq!(seen, [(3, false), (5, false), (9, true), (1, false), (2, false)]);
+        // Nothing taken since: only the block that was held then (it went on
+        // being written after the look).
+        let (ranges, seen) = moved(0x2_0000, &seen, &[r(waiting, 3), r(waiting, 5), r(waiting, 9), r(FREE, 1), r(waiting, 2)]);
+        assert_eq!(ranges, [(0x4_0000, 0x6_0000)]);
+        // Blocks 0 and 1 taken again, block 4 held now: two runs.
+        let (ranges, seen) = moved(0x2_0000, &seen, &[r(waiting, 4), r(waiting, 6), r(waiting, 9), r(FREE, 1), r(IN_USE, 3)]);
+        assert_eq!(ranges, [(0, 0x4_0000), (0x8_0000, 0xa_0000)]);
+        assert_eq!(seen[4], (3, true));
+        // Nothing moved, but block 4 was held at the last look.
+        let (ranges, _) = moved(0x2_0000, &seen, &[r(waiting, 4), r(waiting, 6), r(waiting, 9), r(FREE, 1), r(waiting, 3)]);
+        assert_eq!(ranges, [(0x8_0000, 0xa_0000)]);
     }
 
     #[test]
