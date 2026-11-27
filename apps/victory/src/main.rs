@@ -135,6 +135,10 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
+        /// Make nothing: print the first line (how many there are to make)
+        /// and the translation key a shader step would use, then end.
+        #[arg(long)]
+        plan: bool,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
@@ -228,7 +232,7 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, plan, these } => warm::run(jobs, limit, again, used, plan, these),
         Command::Run {
             exe,
             unimplemented,
@@ -279,6 +283,17 @@ fn show_config() -> Result<()> {
 }
 
 /// Paths given on the command line, or the configured game + test titles.
+/// How often `shaders` and `warm` print a line of progress:
+/// `VICTORY_PROGRESS_EVERY=N` (the launcher's window asks for finer steps),
+/// else every 1000.
+pub(crate) fn progress_every() -> usize {
+    std::env::var("VICTORY_PROGRESS_EVERY")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(1000)
+}
+
 pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     if !paths.is_empty() {
         return Ok(paths);

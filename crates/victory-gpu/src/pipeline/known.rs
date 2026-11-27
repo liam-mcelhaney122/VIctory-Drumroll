@@ -281,6 +281,13 @@ pub fn fingerprint() -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
+/// What tells one set of shader translations from another (the shader
+/// cache's build key), as hex: unlike [`fingerprint`] the driver is not in
+/// it. Opens the host, as a translation does.
+pub fn translation_key() -> String {
+    crate::shader_cache::translation().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// The translations of earlier runs are in `dir` (the pipeline library is
 /// not used: what is made here is the driver's to keep).
 pub fn use_translations(dir: PathBuf) {
