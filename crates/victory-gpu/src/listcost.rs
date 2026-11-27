@@ -42,6 +42,55 @@ pub(crate) fn on() -> bool {
     crate::opted!("VICTORY_READS_ONCE")
 }
 
+/// Whether a table of the title's own slots that holds no texture view is
+/// left as it is until the list writes title memory (`VICTORY_OWN_BUFFERS_ONCE=1`;
+/// off by default; with `VICTORY_AB`), not only until the list's epoch
+/// changes (`VICTORY_OWN_TABLES_ONCE`): the same rule as [`Known`]'s for a
+/// buffer view, for the table whole, so that its entries are not looked at.
+pub(crate) fn buffer_tables_on() -> bool {
+    crate::opted!("VICTORY_OWN_BUFFERS_ONCE")
+}
+
+/// Tables of the title's own slots a list went through and found to hold no
+/// texture view: by key (table, the group of entries read, hash of their
+/// records), the writes and card-only count they were gone through at, and
+/// the readers that did. Cleared when the list's tables are given back.
+pub(crate) struct BufferTables<R>(std::collections::HashMap<(u64, usize, u64), (u64, u64, Vec<R>), std::hash::BuildHasherDefault<crate::host::AddressHash>>);
+
+impl<R> Default for BufferTables<R> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+impl<R: Copy + PartialEq> BufferTables<R> {
+    /// Whether `reader` went through the table `key` with nothing changed it
+    /// needs since.
+    pub(crate) fn ready(&self, key: &(u64, usize, u64), now: &Now, reader: R) -> bool {
+        self.0.get(key).is_some_and(|(writes, cards, readers)| *writes == now.writes && *cards == now.cards && readers.contains(&reader))
+    }
+
+    /// `reader` went through the table `key`, which holds no texture view;
+    /// `now` is the list after that.
+    pub(crate) fn note(&mut self, key: (u64, usize, u64), now: &Now, reader: R) {
+        if self.0.len() >= MOST {
+            self.0.clear();
+        }
+        let (writes, cards, readers) = self.0.entry(key).or_insert((now.writes, now.cards, Vec::new()));
+        if (*writes, *cards) != (now.writes, now.cards) {
+            (*writes, *cards) = (now.writes, now.cards);
+            readers.clear();
+        }
+        if readers.len() < 16 && !readers.contains(&reader) {
+            readers.push(reader);
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// What going through a view does, by what it is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Class {
@@ -223,6 +272,27 @@ mod tests {
         let uav = use_code(ResourceType::Uav, true);
         known.note(9, uav, Class::Texture, &tested, false, true);
         assert_eq!(known.ready(9, uav, &tested), None);
+    }
+
+    #[test]
+    fn a_table_of_buffer_views_lasts_until_the_list_writes_title_memory() {
+        let mut tables = BufferTables::<u8>::default();
+        let key = (0x1000, 7, 0xabcd);
+        assert!(!tables.ready(&key, &now(1, 10), 1));
+        tables.note(key, &now(1, 10), 1);
+        tables.note(key, &now(1, 10), 2);
+        assert!(tables.ready(&key, &now(1, 10), 1));
+        // Another epoch (a texture moved): still.
+        assert!(tables.ready(&key, &now(5, 10), 2));
+        // Another reader, other records, written title memory, a card-only copy: not.
+        assert!(!tables.ready(&key, &now(1, 10), 3));
+        assert!(!tables.ready(&(0x1000, 7, 0xabce), &now(1, 10), 1));
+        assert!(!tables.ready(&key, &now(1, 11), 1));
+        assert!(!tables.ready(&key, &Now { cards: 1, ..now(1, 10) }, 1));
+        // Gone through again after a write: the readers before it are forgotten.
+        tables.note(key, &now(1, 11), 1);
+        assert!(tables.ready(&key, &now(1, 11), 1));
+        assert!(!tables.ready(&key, &now(1, 11), 2));
     }
 
     #[test]

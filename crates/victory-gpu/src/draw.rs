@@ -511,6 +511,9 @@ pub(crate) struct State {
     own_tables: OwnTables,
     /// The views of tables this list went through (`crate::listcost`).
     known: crate::listcost::Known,
+    /// The tables of the title's own slots it went through that hold no
+    /// texture view (`crate::listcost::buffer_tables_on`).
+    buffer_tables: crate::listcost::BufferTables<Reader>,
     /// The dynamic slots of tables made in one go
     /// (`crate::descriptor::host::table_batch`): title heap, first, count;
     /// made to read nothing when they are given back.
@@ -590,6 +593,7 @@ impl State {
         self.ready_views.clear();
         self.own_tables.0.clear();
         self.known.clear();
+        self.buffer_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -3656,16 +3660,19 @@ impl State {
         }
     }
 
-    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
+    /// Brings the entry `u` of a table of the title's own slots up to date
+    /// for the draw: whether it is a texture's view (one that depends on the
+    /// list's epoch, `crate::listcost`).
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) -> bool {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return;
+            return false;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
         let Some(heap) = self.heap_of(handle) else {
-            return;
+            return false;
         };
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
-            return;
+            return false;
         };
         // Gone through before by the list, nothing changed it needs since,
         // and the title's slot still made from the record: only the slot
@@ -3681,27 +3688,30 @@ impl State {
                 } else {
                     host.slot_tabled(index);
                 }
-                return;
+                return texture;
             }
-            if let Some(view) = host.mirror(index, handle, true) {
-                readable_noted(&mut self.known, list, u.kind, words, &view);
-                if crate::descriptor::host::is_texture_view(&view) {
-                    host.texture_slot_tabled(index, true);
-                } else {
-                    host.slot_tabled(index);
-                }
-            }
-            return;
-        }
-        if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
-            // Up to date by this draw: not the texture pass's to make.
+            let Some(view) = host.mirror(index, handle, true) else {
+                return false;
+            };
+            readable_noted(&mut self.known, list, u.kind, words, &view);
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
             } else {
                 host.slot_tabled(index);
             }
+            return texture_class(&view);
         }
+        let Some(view) = host.mirror(index, handle, true) else {
+            return false;
+        };
+        readable(list, u.kind, &view);
+        // Up to date by this draw: not the texture pass's to make.
+        if crate::descriptor::host::is_texture_view(&view) {
+            host.texture_slot_tabled(index, true);
+        } else {
+            host.slot_tabled(index);
+        }
+        texture_class(&view)
     }
 
     /// Of the table at `table` as `group` reads it in the title's own slots:
@@ -3938,7 +3948,8 @@ impl State {
         // gone through below (`noted`: root parameter, key, whether a view
         // of the tested depth target was read).
         let mut ready = [0u64; 4];
-        let mut noted: Few<(u8, (u64, usize, u64), bool), 8> = Few::default();
+        let mut noted: Few<(u8, (u64, usize, u64), bool, bool), 8> = Few::default();
+        let buffer_tables = crate::listcost::buffer_tables_on();
         if own_tables_once() {
             for group in &plan.groups {
                 let slot = group.slot;
@@ -3954,7 +3965,9 @@ impl State {
                 };
                 let key = (table, std::ptr::from_ref(group) as usize, hash);
                 table_count(TableCount::OwnAsked, 1);
-                match self.own_tables.ready(&key, list.epoch(), reader).filter(|_| shown) {
+                // (Of buffer views alone: until the list writes title memory.)
+                let buffers_ready = || buffer_tables && self.buffer_tables.ready(&key, &known_now(list), reader);
+                match self.own_tables.ready(&key, list.epoch(), reader).or_else(|| buffers_ready().then_some(false)).filter(|_| shown) {
                     Some(depth) => {
                         if depth {
                             TESTED_DEPTH.set((reader.3, true));
@@ -3962,7 +3975,7 @@ impl State {
                         ready[usize::from(slot / 64)] |= 1u64 << (slot % 64);
                         table_count(TableCount::OwnAgain, 1);
                     }
-                    None => noted.push((slot, key, false)),
+                    None => noted.push((slot, key, false, false)),
                 }
             }
         }
@@ -3975,18 +3988,24 @@ impl State {
                 Some(note) => {
                     let before = TESTED_DEPTH.get();
                     TESTED_DEPTH.set((before.0, false));
-                    self.table_entry(list, &group.entries[e], compute);
+                    let texture = self.table_entry(list, &group.entries[e], compute);
                     let depth = TESTED_DEPTH.get().1;
                     note.2 |= depth;
+                    note.3 |= texture;
                     TESTED_DEPTH.set((before.0, before.1 || depth));
                 }
-                None => self.table_entry(list, &group.entries[e], compute),
+                None => {
+                    self.table_entry(list, &group.entries[e], compute);
+                }
             }
         }
         // (At the epoch as it is now: what going through them changed itself
         // need not be done again.)
-        for &(_, key, depth) in noted.iter() {
+        for &(_, key, depth, texture) in noted.iter() {
             self.own_tables.note(key, list.epoch(), reader, depth);
+            if buffer_tables && !texture && !depth {
+                self.buffer_tables.note(key, &known_now(list), reader);
+            }
         }
         clock.lap(Part::Own);
         let mut made = Few::default();
@@ -5278,9 +5297,10 @@ pub(crate) fn table_line(frames: f64) {
     if at(TableCount::OwnAsked) > 0.0 {
         tracing::info!(
             "tables of the title's own slots per frame (VICTORY_OWN_TABLES_ONCE=1): {:.0} read by draws, {:.0} of them left as they \
-             were (read before by the list, nothing changed in it since, every slot showing its record)",
+             were (read before by the list, nothing changed in it since, every slot showing its record; VICTORY_OWN_BUFFERS_ONCE now {})",
             at(TableCount::OwnAsked),
             at(TableCount::OwnAgain),
+            if crate::listcost::buffer_tables_on() { "on" } else { "off" },
         );
     }
     crate::tablecensus::line();
@@ -5443,6 +5463,14 @@ fn known_ready(known: &crate::listcost::Known, list: &HostList, kind: ResourceTy
     Some(texture)
 }
 
+/// Whether what [`readable`] does for `view` depends on the list's epoch: a
+/// texture's view, those the title placed among them, and unordered access
+/// to a texture (`crate::listcost::Class`).
+fn texture_class(view: &View) -> bool {
+    crate::descriptor::host::is_texture_view(view)
+        || matches!(view, View::Unordered(r, _, _) if crate::resource::buffer_bytes(*r as This).is_none())
+}
+
 /// [`readable`] of `view` (named by the record `words`) read as `kind`, and
 /// noted as gone through ([`note_known`]).
 fn readable_noted(known: &mut crate::listcost::Known, list: &HostList, kind: ResourceType, words: [u32; 3], view: &View) {
@@ -5462,8 +5490,7 @@ fn readable_noted(known: &mut crate::listcost::Known, list: &HostList, kind: Res
 fn note_known(known: &mut crate::listcost::Known, list: &HostList, kind: ResourceType, words: [u32; 3], view: &View, depth: bool) {
     use crate::listcost::Class;
     let texture = crate::descriptor::host::is_texture_view(view);
-    let written_texture = matches!(view, View::Unordered(r, _, _) if crate::resource::buffer_bytes(*r as This).is_none());
-    let class = if texture || written_texture { Class::Texture } else { Class::Buffer };
+    let class = if texture_class(view) { Class::Texture } else { Class::Buffer };
     crate::listcost::count(class == Class::Texture, false);
     let code = crate::listcost::use_code(kind, STORES.get());
     known.note(crate::listcost::key_of(words), code, class, &known_now(list), depth, texture);
