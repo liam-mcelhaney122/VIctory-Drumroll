@@ -524,6 +524,8 @@ pub(crate) struct State {
     /// ([`State::table_constants_rest`]): by which registers and what they
     /// show at which epoch of the list, the first dynamic slot.
     rest_tables: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// What the host list was last given (`crate::samestate`).
+    given: crate::samestate::Given,
 }
 
 impl Drop for State {
@@ -693,6 +695,74 @@ type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 /// read stale.
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
+
+/// The census of the pass over buffer views picked by index (diagnostics):
+/// what each slot it looks at is to `HostHeap::mirror`, and the time
+/// `mirror` and `buffer_copy` took for it, by [`HeapLook`]; then passes,
+/// slots, slots written since the pass before, and slots made from another
+/// record that a table read once (longer ago than the tables' frames).
+#[cfg(feature = "diagnostics")]
+static HEAP_CENSUS: [AtomicU64; HEAP_LOOKS * 2 + 4] = [const { AtomicU64::new(0) }; HEAP_LOOKS * 2 + 4];
+
+/// What a slot of the pass is ([`HEAP_CENSUS`]).
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy)]
+enum HeapLook {
+    /// A draw's table's: left to it.
+    Tabled,
+    /// No view's record, nothing made: nothing to do.
+    Empty,
+    /// No view's record (or one gone), the slot made: made null.
+    Gone,
+    /// Made from this record (the quick way).
+    Quick,
+    /// Made from this record, found under the slot's lock.
+    Same,
+    /// Another record, the slot not made (written since, left for a draw).
+    Fresh,
+    /// Another record, the slot made from an older one.
+    Other,
+}
+
+#[cfg(feature = "diagnostics")]
+const HEAP_LOOKS: usize = 7;
+
+#[cfg(feature = "diagnostics")]
+const HEAP_LOOK_NAMES: [&str; HEAP_LOOKS] = ["left to tables", "empty", "made null", "quick", "same under the lock", "made (not made before)", "made again (from another record)"];
+
+#[cfg(feature = "diagnostics")]
+fn heap_look(host: &crate::descriptor::host::HostHeap, index: u32, handle: u64) -> HeapLook {
+    let Some(words) = crate::descriptor::record_at(handle) else {
+        return if host.shows_none(index) { HeapLook::Empty } else { HeapLook::Gone };
+    };
+    let key = crate::listcost::key_of(words);
+    if host.quick_shows(index, key) {
+        HeapLook::Quick
+    } else if host.shows_record(index, key) {
+        HeapLook::Same
+    } else if host.shows_none(index) {
+        HeapLook::Fresh
+    } else {
+        HeapLook::Other
+    }
+}
+
+/// With the frame line: the census per frame over `frames`.
+#[cfg(feature = "diagnostics")]
+fn heap_census_line(frames: f64) {
+    let n = HEAP_CENSUS.each_ref().map(|t| t.swap(0, Ordering::Relaxed));
+    let [passes, slots, written, tabled_once] = [0, 1, 2, 3].map(|i| n[HEAP_LOOKS * 2 + i] as f64 / frames);
+    if passes == 0.0 {
+        return;
+    }
+    let parts: Vec<String> = (0..HEAP_LOOKS)
+        .map(|i| format!("{} {:.0} ({:.2} ms)", HEAP_LOOK_NAMES[i], n[i] as f64 / frames, n[HEAP_LOOKS + i] as f64 / frames / 1e6))
+        .collect();
+    tracing::info!(
+        "the heap pass's slots per frame: {passes:.1} passes, {slots:.0} slots, {written:.0} of them written since the pass before; {};          made again and once read by a table: {tabled_once:.0}",
+        parts.join(", ")
+    );
+}
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
@@ -939,7 +1009,9 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// streams of a cutscene frame reach further, and what lay past the first
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
-fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
+/// Also whether the address lasts for later draws of the list (false: a copy
+/// in upload memory made now).
+fn root_view_at(list: &HostList, address: u64, srv: bool) -> Option<(u64, bool)> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         std::env::var("VICTORY_ROOT_VIEW_MB")
@@ -958,9 +1030,9 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         shadow.refresh(list, address, len);
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, len);
-        return Some(gpu);
+        return Some((gpu, true));
     }
-    list.fill_scratch(address as *const u8, len)
+    list.fill_scratch(address as *const u8, len).map(|gpu| (gpu, false))
 }
 
 macro_rules! once {
@@ -978,6 +1050,23 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     roots[slot] = root;
 }
 
+/// Counts a slot of the heap pass when the look at it ends ([`HEAP_CENSUS`]):
+/// its class, when the look began, whether a table read it once.
+#[cfg(feature = "diagnostics")]
+struct Census(Option<HeapLook>, std::time::Instant, bool);
+
+#[cfg(feature = "diagnostics")]
+impl Drop for Census {
+    fn drop(&mut self) {
+        let Some(class) = self.0 else { return };
+        HEAP_CENSUS[class as usize].fetch_add(1, Ordering::Relaxed);
+        HEAP_CENSUS[HEAP_LOOKS + class as usize].fetch_add(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if matches!(class, HeapLook::Other | HeapLook::Fresh) && self.2 {
+            HEAP_CENSUS[HEAP_LOOKS * 2 + 3].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The pass over the buffer views of `heap` that shaders pick by index
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
@@ -992,6 +1081,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let BufferSweep { passes, ranges, unwatched } = &mut *kept;
     let changed = host.buffer_changes();
+    #[cfg(feature = "diagnostics")]
+    let changed_count = changed.len();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let slots = if all {
         ranges.0.clear();
@@ -1025,11 +1116,23 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let heap = Shared(heap);
     // What a slot of the title's shows: its copy and range, and whether it is
     // an unordered view.
+    #[cfg(feature = "diagnostics")]
+    {
+        HEAP_CENSUS[HEAP_LOOKS * 2].fetch_add(1, Ordering::Relaxed);
+        HEAP_CENSUS[HEAP_LOOKS * 2 + 1].fetch_add(slots.len() as u64, Ordering::Relaxed);
+        HEAP_CENSUS[HEAP_LOOKS * 2 + 2].fetch_add(changed_count as u64, Ordering::Relaxed);
+    }
     let look = |index: u32| {
         // A draw's table's: the draw brings what it reads up to date.
         if host.copied_tabled(index, frame) {
+            #[cfg(feature = "diagnostics")]
+            HEAP_CENSUS[HeapLook::Tabled as usize].fetch_add(1, Ordering::Relaxed);
             return None;
         }
+        #[cfg(feature = "diagnostics")]
+        let (class, began) = (heap.handle(index).map(|h| heap_look(host, index, h)), std::time::Instant::now());
+        #[cfg(feature = "diagnostics")]
+        let _census = Census(class, began, host.tabled_ever(index));
         let view = host.mirror(index, heap.handle(index)?, true)?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
@@ -1159,6 +1262,13 @@ impl State {
             }
             t => t,
         };
+        if self.given.active(std::ptr::from_ref(list) as usize) {
+            let skip = self.given.same_topology(host as i32);
+            crate::samestate::count(crate::samestate::What::Topology, skip);
+            if skip {
+                return;
+            }
+        }
         // SAFETY: an open list.
         unsafe {
             list.list
@@ -1320,6 +1430,13 @@ impl State {
         }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
+        if self.given.active(std::ptr::from_ref(list) as usize) {
+            let skip = self.given.same_viewports(viewports);
+            crate::samestate::count(crate::samestate::What::Viewports, skip);
+            if skip {
+                return;
+            }
+        }
         crate::draw::viewports(list, viewports);
     }
 
@@ -1336,24 +1453,56 @@ impl State {
                 right: 16384,
                 bottom: 16384,
             };
-            crate::draw::scissors(list, &vec![full; rects.len()]);
+            self.give_scissors(list, &vec![full; rects.len()]);
             return;
+        }
+        self.give_scissors(list, rects);
+    }
+
+    /// Scissors onto the host list, unless it has them (`crate::samestate`).
+    fn give_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if self.given.active(std::ptr::from_ref(list) as usize) {
+            let skip = self.given.same_scissors(rects);
+            crate::samestate::count(crate::samestate::What::Scissors, skip);
+            if skip {
+                return;
+            }
         }
         crate::draw::scissors(list, rects);
     }
 
+    /// Whether the host list has the fixed-function state `same` asks about
+    /// already (`crate::samestate`); counted.
+    fn given_other(&mut self, list: &HostList, same: impl FnOnce(&mut crate::samestate::Given) -> bool) -> bool {
+        if !self.given.active(std::ptr::from_ref(list) as usize) {
+            return false;
+        }
+        let skip = same(&mut self.given);
+        crate::samestate::count(crate::samestate::What::Other, skip);
+        skip
+    }
+
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
         self.blend = factor.copied();
+        if self.given_other(list, |g| g.same_blend(factor)) {
+            return;
+        }
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
         self.stencil = Some(reference);
+        if self.given_other(list, |g| g.same_stencil(reference)) {
+            return;
+        }
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
         self.depth_bounds = Some([min, max]);
+        if self.given_other(list, |g| g.same_bounds(min, max)) {
+            return;
+        }
         crate::draw::depth_bounds(list, min, max);
     }
 
@@ -1370,6 +1519,8 @@ impl State {
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
+        // (A new host list has none of it.)
+        self.given.forget();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -1585,10 +1736,30 @@ impl State {
             return false;
         }
         let l = &list.list;
+        // What the list has already (`crate::samestate`): the views of the
+        // slots the layout reads, while nothing their refreshes depend on
+        // changed.
+        let filter = self.given.active(std::ptr::from_ref(list) as usize);
+        let vertex_key = filter.then(|| {
+            let mut views = [(0u64, 0u32, 0u32); 32];
+            for (slot, (key, v)) in views.iter_mut().zip(&self.vertex).enumerate() {
+                if p.slots & 1 << slot != 0 {
+                    *key = (v.address, v.size, v.stride);
+                }
+            }
+            (p.slots, views)
+        });
+        let vertex_same = vertex_key.is_some_and(|(slots, views)| {
+            self.given.vertex_is(&crate::samestate::VertexKey { slots, views, writes: list.writes(), cards: crate::cardonly::promotions() })
+        });
+        crate::samestate::count(crate::samestate::What::Vertex, vertex_same);
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
         let mut count = 0;
         for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
+            if vertex_same {
+                break;
+            }
             if p.slots & 1 << slot == 0 {
                 continue;
             }
@@ -1614,7 +1785,16 @@ impl State {
                 l.IASetVertexBuffers(0, Some(&views[..count]));
             }
         }
-        if indexed {
+        if let Some((slots, views)) = vertex_key
+            && !vertex_same
+        {
+            self.given.vertex_given(crate::samestate::VertexKey { slots, views, writes: list.writes(), cards: crate::cardonly::promotions() });
+        }
+        let index_key = |v: IndexView| ((v.address, v.size, v.format), list.writes(), crate::cardonly::promotions());
+        if indexed && filter && self.given.index_is(index_key(self.index)) {
+            crate::samestate::count(crate::samestate::What::Index, true);
+        } else if indexed {
+            crate::samestate::count(crate::samestate::What::Index, false);
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 return false;
@@ -1629,6 +1809,9 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
+            if filter {
+                self.given.index_given(index_key(v));
+            }
         }
         const RENDER_TARGET: u32 = 0x4;
         for &t in &self.targets {
@@ -1737,7 +1920,13 @@ impl State {
         };
         TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
+        // What the host list has of the graphics root arguments
+        // (`crate::samestate`); compute is left alone.
+        let filter = !compute && self.given.active(std::ptr::from_ref(list) as usize);
         if self.host_roots[usize::from(compute)] != root {
+            if filter {
+                self.given.root_set(root);
+            }
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -1829,11 +2018,13 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
+                let skip = filter && self.given.same_words(param, values);
+                crate::samestate::count(crate::samestate::What::Constants, skip);
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
                     if compute {
                         l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
+                    } else if !skip {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     }
                 }
@@ -1846,6 +2037,11 @@ impl State {
                         once!("a draw whose constant buffer found no memory for its copy is dropped");
                         return false;
                     };
+                    let skip = filter && self.given.same_address(*param, u8::from(raw), gpu);
+                    crate::samestate::count(crate::samestate::What::OwnViews, skip);
+                    if skip {
+                        continue;
+                    }
                     // SAFETY: an open list; the address is in memory the list holds.
                     unsafe {
                         match (compute, raw) {
@@ -1868,6 +2064,11 @@ impl State {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
+                            let skip = filter && self.given.same_address(param, 1, m.directory);
+                            crate::samestate::count(crate::samestate::What::OwnViews, skip);
+                            if skip {
+                                continue;
+                            }
                             // SAFETY: an open list; the directory lives as
                             // long as the process and the list holds it.
                             unsafe {
@@ -1884,9 +2085,13 @@ impl State {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
                         match self.heap_buffers(list) {
+                            Some(gpu) if filter && self.given.same_address(param, 1, gpu) => {
+                                crate::samestate::count(crate::samestate::What::OwnViews, true);
+                            }
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe {
+                                crate::samestate::count(crate::samestate::What::OwnViews, false);
                                 if compute {
                                     l.SetComputeRootShaderResourceView(param, gpu);
                                 } else {
@@ -1919,9 +2124,22 @@ impl State {
                         }
                         continue;
                     }
-                    let Some(mut gpu) = root_view(list, address, srv) else {
+                    // Given already, and nothing its refresh depends on changed.
+                    if filter
+                        && !biased
+                        && self.given.title_view(param, address, srv, list.writes(), crate::cardonly::promotions()).is_some()
+                    {
+                        crate::samestate::count(crate::samestate::What::TitleViews, true);
+                        continue;
+                    }
+                    crate::samestate::count(crate::samestate::What::TitleViews, false);
+                    let Some((mut gpu, lasting)) = root_view_at(list, address, srv) else {
                         continue;
                     };
+                    if filter {
+                        let (writes, cards) = (list.writes(), crate::cardonly::promotions());
+                        self.given.title_view_given(param, lasting && !biased, address, srv, writes, cards, gpu);
+                    }
                     if biased {
                         gpu -= u64::from(self.host_word(
                             compute,
@@ -1946,6 +2164,11 @@ impl State {
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
+                        let skip = filter && self.given.same_address(param, 2, m.faults);
+                        crate::samestate::count(crate::samestate::What::OwnViews, skip);
+                        if skip {
+                            continue;
+                        }
                         // SAFETY: an open list; the buffer lives as long as
                         // the process and the list holds it.
                         unsafe {
@@ -4548,6 +4771,9 @@ impl State {
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
+        if rects {
+            self.given.vertex_set();
+        }
         if ran {
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
@@ -5294,6 +5520,9 @@ pub(crate) fn table_line(frames: f64) {
     crate::tablecosts::line(frames);
     crate::tablecosts::places_line(frames);
     crate::listcost::line(frames);
+    crate::samestate::line(frames);
+    #[cfg(feature = "diagnostics")]
+    heap_census_line(frames);
     if at(TableCount::OwnAsked) > 0.0 {
         tracing::info!(
             "tables of the title's own slots per frame (VICTORY_OWN_TABLES_ONCE=1): {:.0} read by draws, {:.0} of them left as they \

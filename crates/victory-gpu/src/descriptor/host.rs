@@ -2748,6 +2748,13 @@ impl HostHeap {
         tabled_out() && stamp != 0 && u64::from(now.wrapping_sub(stamp)) <= TABLED_FRAMES
     }
 
+    /// Whether title slot `index` was ever read through a table
+    /// (diagnostics: the census of the heap pass).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn tabled_ever(&self, index: u32) -> bool {
+        self.tabled_stamp(index) != 0
+    }
+
     /// What `tabled` holds for title slot `index`; 0: never a table's.
     fn tabled_stamp(&self, index: u32) -> u32 {
         self.tabled

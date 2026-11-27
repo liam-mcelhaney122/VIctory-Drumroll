@@ -130,6 +130,8 @@ mod stamps;
 #[cfg(windows)]
 mod listcost;
 #[cfg(windows)]
+mod samestate;
+#[cfg(windows)]
 mod tablecensus;
 #[cfg(windows)]
 mod tablecosts;
