@@ -883,8 +883,9 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 // size (8.3 MB each at 1920x1080). A frame presented while that many are on
 // their way is left out and counted (the stream's frame numbers say so).
 
-/// Read-back buffers on their way at once, at most.
-const DENSE_FLYING: u64 = 3;
+/// Read-back buffers on their way at once, at most (the present's list is
+/// not waited for: two or three are in the air at the title's frame rate).
+const DENSE_FLYING: u64 = 6;
 
 /// The times asked for, in seconds from the world's first frame.
 fn dense_asked() -> &'static [(f64, f64)] {

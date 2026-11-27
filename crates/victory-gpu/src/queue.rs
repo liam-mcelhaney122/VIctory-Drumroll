@@ -1093,6 +1093,9 @@ fn frame_ends() {
         if switch == "VICTORY_PORT_WRITES_FLAGS" {
             crate::port_writes::switched(will);
         }
+        if switch.starts_with("VICTORY_PORT_BUFFERS") && was && !will {
+            crate::cardonly::port_off(switch);
+        }
     });
     if let Some(on) = crate::ab::pick("VICTORY_LANE_CORE") {
         static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

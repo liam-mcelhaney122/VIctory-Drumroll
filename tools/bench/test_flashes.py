@@ -187,7 +187,7 @@ class Flashes(unittest.TestCase):
             self.assertEqual([by_frame[n]["counts"] for n in sorted(by_frame)], [True, False, True, True, False, False])
             self.assertTrue(by_frame[1310]["broken"] and by_frame[1314]["broken"])
             self.assertEqual(by_frame[1074]["on"], "A")
-            self.assertEqual(by_frame[1154]["on"], "A+B")
+            self.assertEqual(by_frame[1154]["on"], "A | B")
             self.assertEqual(by_frame[1074]["box"], [7 * 48, 6 * 48, 8 * 48, 7 * 48])
             self.assertGreater(by_frame[1074]["grid"], 3)
             a, b = result["switches"]

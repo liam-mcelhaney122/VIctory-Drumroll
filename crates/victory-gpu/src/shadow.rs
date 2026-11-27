@@ -3770,6 +3770,11 @@ impl Shadow {
         &self.only
     }
 
+    /// Whether this is a window of title memory outside buffers.
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
+    }
+
     /// The CPU side's bytes at offset `at` of the copy, `n` of them (fewer
     /// at its end).
     pub(crate) fn side(&self, at: usize, n: usize) -> Vec<u8> {
@@ -8324,6 +8329,84 @@ mod card_only_tests {
         assert_eq!(cardonly::region(&other), Some((start, start + BLOCK)));
     }
 
+    /// `VICTORY_AB` turns the buffer port off for a phase and on again: a copy
+    /// of the row and a copy the port closed both get their card's bytes into
+    /// title memory and are ordinary copies (their pages open, nothing of them
+    /// card-only), and both may be the port's again afterwards, which a copy
+    /// that something touched may not.
+    #[test]
+    fn the_port_turned_off_for_a_phase_gives_its_copies_back_and_may_take_them_again() {
+        let _row = cardonly::ROW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let title = Title::new(4);
+        let (row_at, closed_at, len) = (title.base, title.base + 2 * BLOCK, 2 * BLOCK);
+        let mut row_card = vec![1u8; len];
+        row_card[300] = 0x77;
+        let closed_card = Arc::new(card_bytes(len));
+        let (in_row, row_side) = copy_of(row_at, len, Arc::new(row_card));
+        let (closed, _closed_side) = copy_of(closed_at, len, closed_card.clone());
+        cardonly::row_add_for_test(&in_row);
+        cardonly::promote(&closed, Some(crate::port_buffers::Place::At(0x5701e63))).expect("card-only");
+        assert!(cardonly::row_has(&in_row) && in_row.only().now() && closed.only().now());
+        assert_eq!((protection(row_at), protection(closed_at)), (PAGE_READWRITE, PAGE_NOACCESS));
+        // (Of this test's copies only: other tests' are in the same tables.)
+        let mine = |c: &Shadow| std::ptr::eq(c, Arc::as_ptr(&in_row)) || std::ptr::eq(c, Arc::as_ptr(&closed));
+        cardonly::port_off_of(mine);
+        assert!(!cardonly::row_has(&in_row) && !in_row.only().now() && !closed.only().now());
+        assert!(!in_row.only().demoted() && !closed.only().demoted(), "ordinary, not for good");
+        assert_eq!(protection(closed_at), PAGE_READWRITE, "opened");
+        assert_eq!(title.bytes(row_at, len)[300], 0x77, "what shaders wrote in the row is in title memory");
+        assert_eq!(row_side[300], 0x77);
+        assert!(title.bytes(closed_at, len) == *closed_card, "and the closed copy's");
+        // The next phase with the port: both again.
+        cardonly::row_add_for_test(&in_row);
+        assert!(cardonly::row_has(&in_row) && in_row.only().now());
+        cardonly::promote(&closed, Some(crate::port_buffers::Place::At(0x5701e63))).expect("card-only again");
+        assert_eq!(protection(closed_at), PAGE_NOACCESS);
+        // A touch demotes for good, as ever.
+        assert_eq!(title_reads(closed_at + 5), closed_card[5]);
+        assert!(closed.only().demoted());
+        cardonly::port_off_of(mine);
+        assert!(closed.only().demoted(), "what a touch demoted stays so");
+        assert!(!in_row.only().now() && !in_row.only().demoted());
+    }
+
+    /// A window given to a list over memory a pending copy holds on the card
+    /// alone is counted (diagnostics: nothing closes a pending copy's pages,
+    /// so the tripwire does not see it); the pending copy's own refresh, and
+    /// a window beside it, are not.
+    #[test]
+    fn a_window_read_over_a_pending_copy_is_counted() {
+        let title = Title::new(4);
+        let (start, len) = (title.base + BLOCK, 2 * BLOCK);
+        let (copy, _side) = copy_of(start, len, Arc::new(card_bytes(len)));
+        let resource = start ^ 0x3c3c;
+        super::register(resource, start as u64, len as u64);
+        buffers().get_mut(&(start as u64, resource)).unwrap().shadow = Some(copy.clone());
+        super::card_listed(&copy);
+        copy.only().pend();
+        cardonly::unclosed_published();
+        // Another host copy over the same addresses and more, as a window is.
+        let (window, _window_side) = copy_of(title.base, 4 * BLOCK, Arc::new(card_bytes(4 * BLOCK)));
+        let mine = |whose: &[(String, u64, u64)]| whose.iter().filter(|w| w.0.contains(&format!(" {:#x}+", title.base))).map(|w| (w.1, w.2)).collect::<Vec<_>>();
+        let _ = cardonly::asked_over_taken();
+        // Its own refresh, and the window's first block (not the copy's memory): nothing.
+        cardonly::asked(&copy, start, len);
+        cardonly::asked(&window, title.base, BLOCK);
+        assert_eq!(mine(&cardonly::asked_over_taken().1), []);
+        // The window over the copy's first block, and over all of it.
+        cardonly::asked(&window, start + 16, 64);
+        cardonly::asked(&window, title.base, 4 * BLOCK);
+        let (_, whose) = cardonly::asked_over_taken();
+        assert_eq!(mine(&whose), [(2, 64 + 4 * BLOCK as u64)]);
+        assert!(whose.iter().any(|w| w.0.contains("over the copy of title buffer") && w.0.ends_with("pending")), "{whose:?}");
+        // Given back: an ordinary copy, nothing to count.
+        cardonly::give_back(&copy, "a test");
+        cardonly::unclosed_published();
+        cardonly::asked(&window, start + 16, 64);
+        assert_eq!(mine(&cardonly::asked_over_taken().1), []);
+        super::unregister(resource, start as u64);
+    }
+
     /// Who may stay beside a copy of the port's on its pages: one card-only
     /// or pending, or one of the port's still to be (ordinary); not one of
     /// the port's that was refused or demoted, which is ordinary for good and
@@ -8359,6 +8442,7 @@ mod card_only_tests {
     /// bytes kept. The runtime's write of its pages ends it too.
     #[test]
     fn the_transient_row_ends_on_a_write_that_is_not_ours() {
+        let _row = cardonly::ROW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let title = Title::new(2);
         let (start, len) = (title.base, 2 * BLOCK);
         let mut card = vec![1u8; len];

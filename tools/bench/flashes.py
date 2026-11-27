@@ -388,8 +388,8 @@ def strip(stream: Stream, e: Event, tile: int) -> tuple[np.ndarray, np.ndarray]:
 def bits_text(bits: int, switches: list[str]) -> str:
     if bits == NO_AB:
         return "-"
-    on = [s.removeprefix("VICTORY_") for n, s in enumerate(switches) if bits >> n & 1]
-    return "+".join(on) if on else "(all off)"
+    on = [s.replace("VICTORY_", "") for n, s in enumerate(switches) if bits >> n & 1]
+    return " | ".join(on) if on else "(all off)"
 
 
 def binomial_tail(k: int, n: int, p: float) -> float:
@@ -549,7 +549,7 @@ def report(stream: Stream, events: list[Event], counts: np.ndarray, tile: int, o
                 row[name] = {"on": k_on, "off": k_off, "chance": round(chance, 4)}
                 rates = "" if name == "all" else f" {1000 * k_on / max(1, frames_on):>8.2f} {1000 * k_off / max(1, frames_off):>6.2f}"
                 cells.append(f"{k_on:>4} {k_off:>4}{rates} {chance:>6.3f}")
-            lines(f"{switch.removeprefix('VICTORY_')[:28]:28} {frames_on:>9} {frames_off:>7} |        {cells[0]} |         {cells[1]} |             {cells[2]}")
+            lines(f"{switch.replace('VICTORY_', '')[:28]:28} {frames_on:>9} {frames_off:>7} |        {cells[0]} |         {cells[1]} |             {cells[2]}")
             table.append(row)
         lines("(counted are clusters; chance: of so many or more of them falling in the switch's on-phases if the switch had nothing to do with them)")
         result["switches"] = table

@@ -639,6 +639,8 @@ fn touch_but(but: Option<&Shadow>, at: usize, len: usize, who: Who, keep: Option
 /// the card-only copy itself.
 #[inline]
 pub(crate) fn asked(copy: &Shadow, at: usize, len: usize) {
+    #[cfg(any(test, feature = "diagnostics"))]
+    asked_over(copy, at, len);
     if ACTIVE.load(Relaxed) == 0 || len == 0 || !filtered(at, len) {
         return;
     }
@@ -646,6 +648,79 @@ pub(crate) fn asked(copy: &Shadow, at: usize, len: usize) {
     // leaves that alone, `Shadow::update`.)
     for (a, b) in cut(copy, at, at.saturating_add(len)) {
         touch_but(Some(copy), a, b - a, Who::Asked("another host copy of its memory was given to a list"), None);
+    }
+}
+
+/// Diagnostics. The memory, at their own addresses, of the copies that are
+/// card-only without closed pages: those pending ([`PENDING`]: not closed yet,
+/// or kept from closing by a window in use for as long as it is in use) and
+/// the row's ([`OPEN`]). What shaders write there is not landed, so another
+/// host copy of the same addresses (a window, a copy of one view) that is
+/// given to a list shows a draw what title memory held before, and nothing
+/// stops it: no page is closed, so no tripwire. Published at every frame's
+/// end ([`frame`]).
+#[cfg(any(test, feature = "diagnostics"))]
+static UNCLOSED: AtomicPtr<Runs> = AtomicPtr::new(std::ptr::null_mut());
+/// Since the last line: such asks, and of whom over whom (the first few).
+#[cfg(any(test, feature = "diagnostics"))]
+static OVER: Mutex<(u64, std::collections::BTreeMap<String, (u64, u64)>)> = Mutex::new((0, std::collections::BTreeMap::new()));
+
+/// A host copy is given to a list for `[at, at + len)`: counted if a copy
+/// that is card-only without closed pages holds some of it at that address
+/// and is not `copy` itself.
+#[cfg(any(test, feature = "diagnostics"))]
+fn asked_over(copy: &Shadow, at: usize, len: usize) {
+    if len == 0 || !meets_runs(&UNCLOSED, at, len) {
+        return;
+    }
+    // (Not what the copy itself holds card-only or pending.)
+    let Some((a, b, held)) = cut(copy, at, at.saturating_add(len)).into_iter().find_map(|(a, b)| Some((a, b, first_in(&UNCLOSED, a, b)?))) else {
+        return;
+    };
+    let (start, bytes) = copy.span();
+    let asker = if copy.is_window() { "the window" } else { "the copy" };
+    let what = format!("{asker} {start:#x}+{bytes:#x} ({}) over {}", state_of(copy), crate::shadow::copy_at(held));
+    let mut over = OVER.lock().unwrap_or_else(|e| e.into_inner());
+    over.0 += 1;
+    if over.1.len() < 64 || over.1.contains_key(&what) {
+        let e = over.1.entry(what).or_insert((0, 0));
+        e.0 += 1;
+        e.1 += (b - a) as u64;
+    }
+}
+
+/// The first address of `[a, b)` that lies in what `from` publishes.
+#[cfg(any(test, feature = "diagnostics"))]
+fn first_in(from: &AtomicPtr<Runs>, a: usize, b: usize) -> Option<usize> {
+    let runs = from.load(Acquire);
+    if runs.is_null() {
+        return None;
+    }
+    // SAFETY: published by `publish` and never freed (`GRAVE`).
+    let runs = unsafe { &(*runs).0 };
+    let i = runs.partition_point(|r| r.1 <= a);
+    (i < runs.len() && runs[i].0 < b).then(|| runs[i].0.max(a))
+}
+
+/// The asks counted by [`asked_over`] since the last call, and whose.
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn asked_over_taken() -> (u64, Vec<(String, u64, u64)>) {
+    let mut over = OVER.lock().unwrap_or_else(|e| e.into_inner());
+    let n = std::mem::take(&mut over.0);
+    (n, std::mem::take(&mut over.1).into_iter().map(|(k, v)| (k, v.0, v.1)).collect())
+}
+
+/// Publishes [`UNCLOSED`]: the regions of the copies pending or in the row.
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn unclosed_published() {
+    static LAST: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+    let mut now: Vec<(usize, usize)> =
+        crate::shadow::carded_copies().iter().filter(|c| matches!(c.only().state.load(Acquire), PENDING | OPEN)).filter_map(|c| region(c)).collect();
+    now.sort_unstable();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != now {
+        publish(&UNCLOSED, now.clone());
+        *last = now;
     }
 }
 
@@ -1333,6 +1408,12 @@ pub(crate) fn give_back(copy: &Arc<Shadow>, why: &str) {
 /// is card-only from the frame's end after its first shader write, without
 /// frames of watching, and may share pages with others of its kind.
 pub(crate) fn by_place(copy: &Shadow) -> Option<crate::port_buffers::Place> {
+    port_place(copy).filter(|&place| port_now(place))
+}
+
+/// The place the buffer port names `copy`'s buffer shaders-only by, acted on
+/// now or not ([`port_now`]).
+fn port_place(copy: &Shadow) -> Option<crate::port_buffers::Place> {
     if !crate::port_buffers::acting() {
         return None;
     }
@@ -1341,6 +1422,119 @@ pub(crate) fn by_place(copy: &Shadow) -> Option<crate::port_buffers::Place> {
         return None;
     }
     Some(crate::port_buffers::place_at(start, len).unwrap_or(crate::port_buffers::Place::At(0)))
+}
+
+/// Whether the buffer port's row for `place` is acted on now: always, unless
+/// `VICTORY_AB` names it (diagnostics builds), then in the phases that have
+/// it on. Three names: `VICTORY_PORT_BUFFERS` (every row),
+/// `VICTORY_PORT_BUFFERS_ROW` (the transient placer's buffers: the row) and
+/// `VICTORY_PORT_BUFFERS_SURE` (the others: closed with the tripwire, or
+/// pending). `VICTORY_PORT_BUFFERS` itself still says which rows there are
+/// (`1`, `all`). When a phase turns one off, [`port_off`] gives every copy of
+/// its back; in the phases without it the buffers it names are ordinary
+/// copies, not looked at by `auto` either ([`frame`]), so that a phase with it
+/// finds them as a run's beginning does.
+#[inline]
+pub(crate) fn port_now(place: crate::port_buffers::Place) -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static BITS: OnceLock<[Option<u32>; 3]> = OnceLock::new();
+        let [all, row, sure] =
+            *BITS.get_or_init(|| ["VICTORY_PORT_BUFFERS", "VICTORY_PORT_BUFFERS_ROW", "VICTORY_PORT_BUFFERS_SURE"].map(crate::ab::bit));
+        let on = |bit: Option<u32>| bit.is_none_or(crate::ab::on);
+        return on(all) && on(if transient(place) { row } else { sure });
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = place;
+        true
+    }
+}
+
+/// Whether `place` is the transient placer's (its buffers go to the row).
+#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+fn transient(place: crate::port_buffers::Place) -> bool {
+    place == crate::port_buffers::Place::At(TRANSIENT_PLACER)
+}
+
+/// A phase of `VICTORY_AB` turns the buffer port off (called at the title's
+/// present, before the switch changes): the row's copies leave it as its end
+/// would have them leave (what shaders wrote given back, [`give_back`], the
+/// copies whose shader writes were declared last last: on a shared page
+/// theirs is what stays; not counted as an end of the row, which says that
+/// something else wrote its pages), the copies the port closed are demoted as
+/// a touch demotes them, those pending give back what shaders wrote. Each of
+/// them then is an ordinary copy that may be the port's again when a phase
+/// turns it on: not "for good", which those paths mean for a copy something
+/// else touched.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn port_off(switch: &str) {
+    match switch {
+        "VICTORY_PORT_BUFFERS" => port_off_of(|_| true),
+        "VICTORY_PORT_BUFFERS_ROW" => port_off_of(|c| c.only().whole.load(Relaxed) || port_place(c).is_some_and(transient)),
+        "VICTORY_PORT_BUFFERS_SURE" => port_off_of(|c| !c.only().whole.load(Relaxed) && !port_place(c).is_some_and(transient)),
+        _ => {}
+    }
+}
+
+/// [`port_off`], of the copies `mine` picks (a test's own).
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn port_off_of(mine: impl Fn(&Shadow) -> bool) {
+    const WHY: &str = "VICTORY_AB turns the buffer port off for a phase";
+    let mut copies: Vec<Arc<Shadow>> = ROW.lock().unwrap_or_else(|e| e.into_inner()).copies.iter().filter(|c| mine(c)).cloned().collect();
+    copies.sort_by_key(|c| c.only().last.load(Relaxed));
+    for copy in &copies {
+        row_remove(copy, WHY);
+    }
+    {
+        // (Nothing left in it: the blocks looked at in turn go too, as at its
+        // end; the copies come back with theirs.)
+        let mut row = ROW.lock().unwrap_or_else(|e| e.into_inner());
+        if row.copies.is_empty() && !row.blocks.is_empty() {
+            row.blocks.clear();
+            row.views.clear();
+            row.next = 0;
+            ROW_COUNT[1].store(0, Relaxed);
+            row_publish(&row);
+        }
+    }
+    let closed: Vec<Arc<Shadow>> = LIVE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|l| l.job.place.is_some() && mine(&l.copy))
+        .map(|l| l.copy.clone())
+        .collect();
+    for copy in &closed {
+        demote_copy(copy, WHY);
+    }
+    copies.extend(closed);
+    for copy in crate::shadow::carded_copies() {
+        if copy.only().state.load(Acquire) == PENDING && mine(&copy) {
+            give_back(&copy, WHY);
+            copies.push(copy);
+        }
+    }
+    let n = copies.len();
+    for copy in &copies {
+        again(copy);
+    }
+    tracing::info!(copies = n, "VICTORY_CARD_ONLY: {WHY}: its copies are ordinary copies until a phase turns it on again");
+}
+
+/// `copy`, made ordinary by [`port_off`], may become card-only again.
+#[cfg(any(test, feature = "diagnostics"))]
+fn again(copy: &Shadow) {
+    let only = copy.only();
+    if only.state.compare_exchange(DEMOTED, ORDINARY, AcqRel, Acquire).is_ok() {
+        only.looks.store(0, Relaxed);
+        only.ours.store(0, Relaxed);
+        only.streak.store(0, Relaxed);
+        only.retry_at.store(0, Relaxed);
+        only.declared.store(false, Relaxed);
+        only.sent.store(false, Relaxed);
+        only.seen.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 /// Whether `other`, a host copy over memory a copy of the buffer port's
@@ -1364,6 +1558,12 @@ pub(crate) fn frame() {
     if !on() {
         return;
     }
+    frame_decides();
+    #[cfg(feature = "diagnostics")]
+    unclosed_published();
+}
+
+fn frame_decides() {
     let mode = mode();
     let after = after();
     let mut want: Vec<(Arc<Shadow>, Option<crate::port_buffers::Place>)> = Vec::new();
@@ -1373,6 +1573,20 @@ pub(crate) fn frame() {
     let lost = JOURNAL_LOST.swap(false, Relaxed);
     let mut looking = false;
     for copy in crate::shadow::carded_copies() {
+        // A phase without the port's row for this buffer (`VICTORY_AB`): it is
+        // an ordinary copy, and not `auto`'s either. (One named pending just
+        // as the phase began gives back what it holds.)
+        #[cfg(feature = "diagnostics")]
+        if port_place(&copy).is_some_and(|place| !port_now(place)) {
+            let only = copy.only();
+            only.declared.swap(false, Relaxed);
+            only.sent.swap(false, Relaxed);
+            if only.state.load(Acquire) == PENDING {
+                give_back(&copy, "VICTORY_AB turned the buffer port off for a phase");
+                again(&copy);
+            }
+            continue;
+        }
         if let Some(place) = by_place(&copy) {
             let only = copy.only();
             only.declared.swap(false, Relaxed);
@@ -1526,6 +1740,15 @@ pub(crate) fn log(frames: f64) {
         let row = ROW.lock().unwrap_or_else(|e| e.into_inner());
         (row.looked, row.ended)
     };
+    let (over, whose) = asked_over_taken();
+    if over != 0 {
+        let said: Vec<String> = whose.iter().take(12).map(|(what, n, bytes)| format!("{what}: {n} times, {:.2} MB", *bytes as f64 / 1e6)).collect();
+        tracing::warn!(
+            "VICTORY_CARD_ONLY: {:.1} times a frame ({over} since the last line) a host copy was given to a list over memory that a pending copy or a copy of the transient row holds on the card alone (what shaders wrote there is not in title memory, and no page is closed to say so: the draw reads what title memory held before): {}",
+            per(over),
+            said.join("; ")
+        );
+    }
     tracing::info!(
         "VICTORY_CARD_ONLY per frame: {} copies card-only ({:.1} MB of title memory closed): {} by observation ({:.1} MB), {} by place of creation \
          ({:.1} MB); {:.2} promoted and {:.2} demoted per frame ({promoted} and {demoted} since the last line); {:.2} MB of declared shader writes \
@@ -1748,6 +1971,11 @@ pub(crate) fn runtime(at: usize, len: usize, why: &'static str) {
 pub(crate) fn row_has(copy: &Shadow) -> bool {
     ROW.lock().unwrap_or_else(|e| e.into_inner()).copies.iter().any(|c| std::ptr::eq(Arc::as_ptr(c), copy))
 }
+
+/// The tests that use the row take this: there is one row, and its end takes
+/// every copy out of it, another test's too.
+#[cfg(test)]
+pub(crate) static ROW_TESTS: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 pub(crate) fn row_add_for_test(copy: &Arc<Shadow>) {
