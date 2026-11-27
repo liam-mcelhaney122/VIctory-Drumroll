@@ -8726,6 +8726,7 @@ impl HostList {
                     crate::bufmap::copied(dst, src, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     crate::ownbuf::cpu_copied(dst, src, len);
+                    crate::ownbuf::beside(crate::ownbuf::Beside::CopyOut, src as u64, dst as u64, len as u64);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although

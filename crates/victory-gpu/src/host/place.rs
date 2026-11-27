@@ -246,9 +246,13 @@ impl HostList {
             return false;
         };
         let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
+            crate::ownbuf::beside(crate::ownbuf::Beside::PlacedIn, dst as u64, src as u64, len as u64);
             return false;
         };
         let own = shaders_own(src, len);
+        if own.is_none() {
+            crate::ownbuf::beside(crate::ownbuf::Beside::PlacedOut, src as u64, dst as u64, len as u64);
+        }
         let scratch = match &own {
             Some(_) => None,
             None if len <= MOST => match self.scratch_at(len as u64) {

@@ -352,6 +352,10 @@ pub fn run(
                     slab_count: at(g.slab_count),
                     slab_table: at(g.slab_table),
                     slab_2: at(g.slab_2),
+                    heap_base: at(g.heap_base),
+                    heap_bytes: at(g.heap_bytes),
+                    heap_range: at(g.heap_range),
+                    heap_range_bytes: at(g.heap_range_bytes),
                 });
                 // SAFETY: the image stays mapped, nothing of it has run yet,
                 // and the hooks are the layer's.

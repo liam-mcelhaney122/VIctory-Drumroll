@@ -4753,6 +4753,8 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        // (Counted: another copy than the owned buffer over its memory.)
+        crate::ownbuf::beside(crate::ownbuf::Beside::WritesBeside, address, 0, len);
         // Write-combined title memory, which the title's CPU does not read
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays

@@ -1,5 +1,61 @@
 # The title's 174 MB graphics buffer owned by the layer (`VICTORY_OWN_BUFFER=1`)
 
+## TAKE-OVER (second agent, 2026-11-27 evening): the lighting fault
+
+Words: **read** (the image with capstone, or the decompiled C in
+`C:\Users\Liam\tools\ghidra-projects\decomp\`), **measured** (a run, named), **derived**, **assumed**.
+
+### What I found before any run of mine (read and measured in the first agent's runs)
+
+1. **The census of run 4 names a part of the buffer the processor writes and nothing tells of**
+   (measured, `20261127-173359-ownbuf-check4-fills`, the lines `own buffer check
+   (VICTORY_OWN_BUFFER_CHECK) per frame` and `untold at submissions in ... first written by`): "the
+   fourth placeholder, outside arenas 4-5": **10-42 KB a frame** at the submissions, first written by
+   **`title+0x4f66a2d`** and by the C runtime's copy (`0x7ffb699aaf93`, `...aaf11`, `...ab02f`,
+   `...ab043`, `...ab057`). The hand-over's table of causes does not have this row: it leaned on the
+   tripwire (reads the layer resolves through a refresh), which does not see these reads.
+2. **What that memory is** (read, decompiled C, then the instructions with `dis.py`):
+   - `+0x4f669b0` (holds `+0x4f66a2d`): a material's texture is set. It stores the texture's
+     **descriptor slot number** (`(record - [image+0xa943aa8]) >> 5`) as a dword into the material's
+     block of slot numbers; if the block's second word (a stamp) is set, it first takes a new block,
+     copies the old one into it (the C runtime's copy) and frees the old one three frames later
+     (`+0x4fb0200`).
+   - `+0x4f966a0`: a material gets its blocks: one for **each of its constant buffers** (sizes from
+     the shader's table at `+0x18`, filled with the material's own copy of the constants) and one of
+     **4 bytes for each texture** (`byte [[material]+0xcfd]` of them), filled with slot numbers.
+   - `+0x4f96890`: a material parameter is set: the processor's copy, then the block (4 or 16 bytes
+     in place, or a new block as above). `+0x249a790`: the slot numbers built anew.
+   - The blocks come from **a heap of 16-byte units with a bitmap** (`+0xf9f00` takes, `+0x4fb0330`
+     frees; base `[image+0x760e158]`, bytes `[image+0x760e160]`, bitmap object `image+0x760e170`).
+   - **Where the heap lies** (read, `+0xcc884e` in the arenas' set-up `+0xcc8170`): `lea rcx,
+     [r15+rbp]` / `mov [image+0x77ae388], rdx` / `mov [image+0x77ae380], rcx` / `vzeroupper` / `call
+     +0x5acf0e0`, which calls `+0x5acf100(base rcx, bytes rdx)`: `mov [image+0x760e158], rcx` / `mov
+     [image+0x760e160], rdx`. So it is the "further fixed range in the 4th placeholder"
+     `[image+0x77ae380]` of `writers-buffer.md` 2.1, behind arenas 4 and 5: **write-combined memory,
+     no `clwb`, no write-back, so none of the three hooks ever names it**.
+3. **Derived**: every material made, and every parameter or texture set, after `B` was made (2 s
+   into the run, when 12 bytes of the buffer were not zero) reads **zeros** on the card: constants
+   zero and every texture slot number 0. That fits the picture (surfaces black, only speculars, hair
+   and emissive parts left) and it is on the card side, where the hand-over's first experiment would
+   have pointed. With port 1 the card read the title's pages, so the reference never had the fault.
+4. Other paths read, **not yet measured** (run 8 counts them, changing nothing):
+   - `HostList::place_copy` (`host/place.rs`): a title copy at its place whose **source** lies in `B`
+     takes its bytes from the title's memory at the submission (`shaders_own` refuses a copy in
+     place), which lacks what shaders wrote in `B`; one whose **destination** lies in `B` is done on
+     the CPU at submission and told.
+   - `Shadow::gpu_writes` on a view's own copy (`shadow::exact`) over memory of `B`: what shaders
+     write there lands in the **title's memory**, not in `B` (`Step::GpuWrite`, the relay), and the
+     next list fills the copy from `B` again.
+   - `copy_memory` (`CopyMemoryToMemoryX`) into `B` when not placed: done by a deferred closure on
+     the CPU and **not told**.
+
+### Runs of mine
+
+| # | run folder | commit | switches | for (written before the run) | result |
+|---|---|---|---|---|---|
+| 8 | (below) | (below) | `VICTORY_OWN_BUFFER=1`, `VICTORY_OWN_BUFFER_LOOK=4`, frames `cap8` | **Is the lighting fault the material heap never reaching `B`?** One change of behaviour: the heap `[image+0x77ae380]` of `[image+0x77ae388]` bytes is compared whole and sent up at each submission (`heap` in `VICTORY_OWN_BUFFER_AT_SUBMIT`, on by default). Passive beside it: counters of the paths of point 4 (`own buffer: beside B per frame`) and, every 4 s, the title's memory of the whole buffer compared with the mirror by MiB (`own buffer look`), to see what else the processor writes that nothing tells of. | (below) |
+
+
 ## HAND-OVER (2026-11-27, 18:20): read this first
 
 **State in one paragraph.** Branch `fast/ownbuffer` (worktree `.worktrees\ownbuffer`, off `fast/next`

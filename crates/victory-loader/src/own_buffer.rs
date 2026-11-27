@@ -36,6 +36,20 @@
 //!   slab tail; and one more at [title+0x8f237c8] (+0xcc1385), whose memory
 //!   lies in the fourth placeholder (measured, run `ownbuf-check2`: the card
 //!   reads it, nothing writes it back).
+//! - title+0xcc8170 (the arenas' set-up) gives a range of the fourth
+//!   placeholder, behind arenas 4 and 5, to a heap of 16-byte units with a
+//!   bitmap: at title+0xcc884e it stores the range's bytes at
+//!   [title+0x77ae388] and its base at [title+0x77ae380] and calls
+//!   title+0x5acf0e0, which calls title+0x5acf100(base rcx, bytes rdx):
+//!   that stores them at [title+0x760e158] and [title+0x760e160] (read, with
+//!   the decompiled C of the heap's users: title+0xf9f00 takes units,
+//!   title+0x4fb0330 frees them, title+0x4f966a0 gives each material a block
+//!   for each of its constant buffers and one of the descriptor slot numbers
+//!   of its textures, title+0x4f96890, title+0x4f669b0 and title+0x249a790
+//!   store into them when a parameter or a texture is set). The memory is
+//!   write-combined: the title writes nothing back, so no code of its tells
+//!   of these stores (measured, run `ownbuf-check4-fills`: 10-42 KB a frame
+//!   written there by title+0x4f66a2d and the C runtime's copy).
 //!
 //! The patches are entry hooks in the form of `crate::buffer_hook`: whole
 //! instructions that read no address of their own go to a stub that keeps
@@ -148,7 +162,33 @@ pub const SLABS: Site = Site {
 /// `mov [the second slab], rsi` (title+0xcc1385).
 pub const SLAB_2: Site = Site { at: 0xcc1385, bytes: &[0x48, 0x89, 0x35, 0x3c, 0x24, 0x26, 0x08], what: "the second slab" };
 
-pub const SITES: [Site; 5] = [EXTENT, BULK_SITE, RESET, SLABS, SLAB_2];
+/// The material heap's set-up (title+0x5acf100), its first 32 bytes: `push
+/// rsi` / `push rdi` / `sub rsp, 0x28` / `lea rsi, [the bitmap]` / `mov
+/// [base], rcx` / `mov edi, 3` / `mov [bytes], rdx`.
+pub const HEAP: Site = Site {
+    at: 0x5acf100,
+    bytes: &[
+        0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8d, 0x35, 0x63, 0xf0, 0xb3, 0x01, 0x48, 0x89, 0x0d, 0x44, 0xf0, 0xb3, 0x01, 0xbf, 0x03, 0x00, 0x00, 0x00, 0x48,
+        0x89, 0x15, 0x40, 0xf0, 0xb3, 0x01,
+    ],
+    what: "the material heap's set-up",
+};
+
+/// Its caller (title+0x5acf0e0): `sub rsp, 0x28` / `call title+0x5acf100`.
+pub const HEAP_CALL: Site = Site { at: 0x5acf0e0, bytes: &[0x48, 0x83, 0xec, 0x28, 0xe8, 0x17, 0x00, 0x00, 0x00], what: "the material heap's set-up, its caller" };
+
+/// In the arenas' set-up (title+0xcc8170): `lea rcx, [r15+rbp]` / `mov [the
+/// range's bytes], rdx` / `mov [the range's base], rcx` / `vzeroupper` /
+/// `call title+0x5acf0e0`.
+pub const HEAP_RANGE: Site = Site {
+    at: 0xcc884e,
+    bytes: &[
+        0x49, 0x8d, 0x0c, 0x2f, 0x48, 0x89, 0x15, 0x2f, 0x5b, 0xae, 0x06, 0x48, 0x89, 0x0d, 0x20, 0x5b, 0xae, 0x06, 0xc5, 0xf8, 0x77, 0xe8, 0x78, 0x68, 0xe0, 0x04,
+    ],
+    what: "the material heap's range in the fourth placeholder",
+};
+
+pub const SITES: [Site; 8] = [EXTENT, BULK_SITE, RESET, SLABS, SLAB_2, HEAP, HEAP_CALL, HEAP_RANGE];
 
 /// Where the facts lie, as image offsets (each a qword unless said).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +217,12 @@ pub struct Globals {
     pub slab_count: usize,
     pub slab_table: usize,
     pub slab_2: usize,
+    /// The material heap: its base and its bytes as the heap keeps them, and
+    /// as the arenas' set-up keeps them (the same two values).
+    pub heap_base: usize,
+    pub heap_bytes: usize,
+    pub heap_range: usize,
+    pub heap_range_bytes: usize,
 }
 
 /// What the instructions of [`SITES`] name (the test works each out from the
@@ -198,6 +244,10 @@ pub const GLOBALS: Globals = Globals {
     slab_count: 0x8f23604,
     slab_table: 0x8f23608,
     slab_2: 0x8f237c8,
+    heap_base: 0x760e158,
+    heap_bytes: 0x760e160,
+    heap_range: 0x77ae380,
+    heap_range_bytes: 0x77ae388,
 };
 
 /// The globals' image offsets in the image of `size` bytes at `base`, if
@@ -217,7 +267,7 @@ pub unsafe fn find(base: usize, size: usize) -> Result<Globals, &'static str> {
         }
     }
     let g = GLOBALS;
-    let last = [g.pool_base, g.pool_size, g.p4_base, g.p4_size, g.p5_base, g.p5_size, g.slices + 6 * 0x18, g.slice_bytes + 0x18, g.slice_counts + 0x18, g.current + 0x30, g.packed + 0x30, g.tail, g.tail_bytes, g.slab_count, g.slab_table + 64 * 8, g.slab_2];
+    let last = [g.pool_base, g.pool_size, g.p4_base, g.p4_size, g.p5_base, g.p5_size, g.slices + 6 * 0x18, g.slice_bytes + 0x18, g.slice_counts + 0x18, g.current + 0x30, g.packed + 0x30, g.tail, g.tail_bytes, g.slab_count, g.slab_table + 64 * 8, g.slab_2, g.heap_base, g.heap_bytes, g.heap_range, g.heap_range_bytes];
     if last.iter().any(|&at| at.checked_add(8).is_none_or(|end| end > size)) {
         return Err("a global past the image's end");
     }
@@ -340,6 +390,16 @@ mod tests {
         assert_eq!(named(&SLABS, 9, 7, 0) + 8, GLOBALS.slab_table);
         assert_eq!(named(&SLABS, 26, 6, 0), GLOBALS.slab_count);
         assert_eq!(named(&SLAB_2, 0, 7, 0), GLOBALS.slab_2);
+        // The material heap: mov [base], rcx (13..20), mov [bytes], rdx
+        // (25..32); its caller's call (4..9); in the arenas' set-up mov [the
+        // range's bytes], rdx (4..11), mov [the range's base], rcx (11..18),
+        // the call of the caller (21..26).
+        assert_eq!(named(&HEAP, 13, 7, 0), GLOBALS.heap_base);
+        assert_eq!(named(&HEAP, 25, 7, 0), GLOBALS.heap_bytes);
+        assert_eq!(called(&HEAP_CALL, 4), HEAP.at);
+        assert_eq!(named(&HEAP_RANGE, 4, 7, 0), GLOBALS.heap_range_bytes);
+        assert_eq!(named(&HEAP_RANGE, 11, 7, 0), GLOBALS.heap_range);
+        assert_eq!(called(&HEAP_RANGE, 21), HEAP_CALL.at);
     }
 
     /// Whole instructions are taken, five bytes or more, none reads an

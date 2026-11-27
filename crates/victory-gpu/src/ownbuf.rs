@@ -39,6 +39,13 @@
 //!   compared at each submission over the ranges they have handed out
 //!   (`VICTORY_OWN_BUFFER_AT_SUBMIT`, the arenas named, `4,5` unless set;
 //!   `none` for none).
+//! - The material heap (a range of the fourth placeholder behind arenas 4
+//!   and 5, [title+0x77ae380]: a block for each constant buffer of each
+//!   material and one of the descriptor slot numbers of its textures, which
+//!   the title's processor stores into whenever a parameter or a texture is
+//!   set, title+0x4f96890, +0x4f669b0, +0x249a790, +0x4f966a0) is
+//!   write-combined too and written back by nobody: compared whole at each
+//!   submission (`heap` in `VICTORY_OWN_BUFFER_AT_SUBMIT`).
 //!
 //! The check (`VICTORY_OWN_BUFFER_CHECK=1`, diagnostics builds): the write
 //! watch is asked about the buffer at each submission and at each present,
@@ -105,25 +112,25 @@ pub(crate) fn check() -> bool {
 
 /// What is compared at each submission (`VICTORY_OWN_BUFFER_AT_SUBMIT`: a
 /// list of arenas, `tail` and `slabs`, such as `1,2,3,4,5,tail,slabs`, or
-/// `none`; `1,2,3,4,5,slabs` unless set: the tail, 12-17 MB, goes up with
-/// the bulk write-back, and no submitted list read a byte of it untold in
-/// run `ownbuf-check2`), a bit each (bit 6 the slab tail, bit 7 the
-/// slabs outside it).
+/// `none`; `1,2,3,4,5,slabs,heap` unless set: the tail, 12-17 MB, goes up
+/// with the bulk write-back, and no submitted list read a byte of it untold
+/// in run `ownbuf-check2`), a bit each (bit 6 the slab tail, bit 7 the slabs
+/// outside it, bit 8 the material heap, `heap`).
 ///
 /// Why arenas 1-3 and the tail too: the bulk write-back that names them
 /// (title+0x2678250) is a job that nothing waits for (`writers-open.md` 5.2;
 /// measured in run `ownbuf-check`: it came after 1.4-2.5 of a frame's 19
 /// submissions); the submission is the moment the title's own contract gives
 /// (the bytes a list reads are written before it is submitted).
-fn at_submit() -> u8 {
-    static ARENAS: OnceLock<u8> = OnceLock::new();
+fn at_submit() -> u16 {
+    static ARENAS: OnceLock<u16> = OnceLock::new();
     *ARENAS.get_or_init(|| arenas_named(std::env::var("VICTORY_OWN_BUFFER_AT_SUBMIT").ok().as_deref()))
 }
 
 /// The arenas a setting names, a bit each (unset: 4 and 5).
-fn arenas_named(setting: Option<&str>) -> u8 {
+fn arenas_named(setting: Option<&str>) -> u16 {
     match setting.map(str::trim) {
-        None => 0b1011_1110,
+        None => 0b1_1011_1110,
         // (`0` alone is off, as for the other switches: arena 0 is the
         // processor's own.)
         Some("none" | "" | "0") => 0,
@@ -133,7 +140,8 @@ fn arenas_named(setting: Option<&str>) -> u8 {
             .filter_map(|a| match a {
                 "tail" => Some(6),
                 "slabs" => Some(7),
-                _ => a.parse::<u8>().ok().filter(|&a| a < 6),
+                "heap" => Some(8),
+                _ => a.parse::<u16>().ok().filter(|&a| a < 6),
             })
             .fold(0, |m, a| m | 1 << a),
     }
@@ -168,6 +176,10 @@ pub struct Globals {
     pub slab_count: usize,
     pub slab_table: usize,
     pub slab_2: usize,
+    pub heap_base: usize,
+    pub heap_bytes: usize,
+    pub heap_range: usize,
+    pub heap_range_bytes: usize,
 }
 
 static GLOBALS: OnceLock<Globals> = OnceLock::new();
@@ -334,6 +346,15 @@ fn slabs_now() -> Vec<(u64, u64)> {
 fn tail_now() -> Option<(u64, u64)> {
     let g = GLOBALS.get()?;
     Some((word(g.tail), word(g.tail_bytes)))
+}
+
+/// The material heap: where, how many bytes, if the title has set it up and
+/// its two records of it agree (the heap's own, read in title+0x5acf100, and
+/// the arenas' set-up's, title+0xcc884e).
+fn heap_now() -> Option<(u64, u64)> {
+    let g = GLOBALS.get()?;
+    let (base, bytes) = (word(g.heap_base), word(g.heap_bytes));
+    (base != 0 && bytes != 0 && bytes <= 1 << 30 && base == word(g.heap_range) && bytes == word(g.heap_range_bytes)).then_some((base, bytes))
 }
 
 /// `B`, once made.
@@ -710,6 +731,61 @@ pub(crate) fn cpu_wrote(at: usize, len: usize) {
     }
 }
 
+/// What else of ours reads or writes the title's memory of the buffer beside
+/// `B` (counted and the first few named; nothing is changed by the counting).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Beside {
+    /// A title copy at its place in a list whose source lies in the buffer:
+    /// its bytes are taken from the title's memory at the submission
+    /// (`crate::host::place`), which lacks what shaders wrote in `B`.
+    PlacedOut = 0,
+    /// A title copy whose destination lies in the buffer: done on the CPU at
+    /// the submission and told.
+    PlacedIn = 1,
+    /// A title copy done on the CPU at the submission out of the buffer.
+    CopyOut = 2,
+    /// Shader writes declared on another copy than `B` over the buffer's
+    /// memory (a view's own bytes): they land in the title's memory, not `B`.
+    WritesBeside = 3,
+    /// A landing of shader writes into the title's memory of the buffer.
+    Landing = 4,
+    /// `CopyMemoryToMemoryX` into the buffer done on the CPU at submission
+    /// and not told.
+    MemoryIn = 5,
+}
+
+const BESIDES: usize = 6;
+const BESIDE_NAMES: [&str; BESIDES] = [
+    "title copies at their place out of the buffer (source read from the title's memory)",
+    "title copies into the buffer (done on the CPU, told)",
+    "title copies out of the buffer done on the CPU",
+    "shader writes declared on another copy over the buffer's memory",
+    "landings of shader writes into the buffer's title memory",
+    "CopyMemory into the buffer on the CPU (not told)",
+];
+/// Since the last line, by kind: how many, their bytes, how many past the
+/// pool.
+static BESIDE: [[AtomicU64; 3]; BESIDES] = [const { [const { AtomicU64::new(0) }; 3] }; BESIDES];
+/// The first few of each kind since the start: where in the buffer, the
+/// other side's address, bytes.
+static BESIDE_FIRST: Mutex<Vec<(Beside, u64, u64, u64)>> = Mutex::new(Vec::new());
+static BESIDE_NAMED: [AtomicU64; BESIDES] = [const { AtomicU64::new(0) }; BESIDES];
+
+/// Counts one of [`Beside`] if `[at, at + len)` touches the buffer (`other`:
+/// the other side's address, 0 if none).
+pub(crate) fn beside(what: Beside, at: u64, other: u64, len: u64) {
+    if !touches(at, len) {
+        return;
+    }
+    let k = what as usize;
+    BESIDE[k][0].fetch_add(1, Relaxed);
+    BESIDE[k][1].fetch_add(len, Relaxed);
+    BESIDE[k][2].fetch_add(u64::from(at >= POOL_END.load(Relaxed)), Relaxed);
+    if BESIDE_NAMED[k].fetch_add(1, Relaxed) < 24 {
+        BESIDE_FIRST.lock().unwrap_or_else(|e| e.into_inner()).push((what, at.wrapping_sub(SPAN[0].load(Relaxed)), other, len));
+    }
+}
+
 /// The write watch was asked about `[start, end)` (by whoever): its bytes in
 /// `B`'s span are counted (the check's own askings apart).
 pub(crate) fn watch_asked(start: usize, end: usize) {
@@ -749,10 +825,13 @@ pub(crate) enum Kind {
     Ours = 4,
     /// The whole buffer when `B` was made.
     Made = 5,
+    /// The material heap compared at a submission.
+    Heap = 6,
 }
 
-const KINDS: usize = 6;
-const KIND_NAMES: [&str; KINDS] = ["give-backs", "bulk write-back", "other write-backs", "arenas at submission", "our CPU's copies and writes", "B made"];
+const KINDS: usize = 7;
+const KIND_NAMES: [&str; KINDS] =
+    ["give-backs", "bulk write-back", "other write-backs", "arenas at submission", "our CPU's copies and writes", "B made", "the material heap at submission"];
 
 /// Since the last line, by kind: tellings, bytes looked at, bytes sent,
 /// copies, nanoseconds.
@@ -1062,7 +1141,33 @@ fn at_submission() {
             tell(from, to - from, Kind::AtSubmit);
         }
     }
+    // The material heap: the processor stores into its blocks at any time and
+    // nothing of the title's says so (write-combined memory).
+    if which & 1 << 8 != 0 {
+        match heap_now() {
+            Some((base, bytes)) => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    let start = SPAN[0].load(Relaxed);
+                    tracing::warn!(
+                        base = format_args!("{base:#x}"),
+                        bytes,
+                        offset = format_args!("{:#x}", base.wrapping_sub(start)),
+                        "own buffer: the material heap (constant blocks and texture slot numbers of materials, written by the processor, written back by nobody) is compared at each submission"
+                    );
+                });
+                tell(base, bytes, Kind::Heap);
+            }
+            None => {
+                NO_HEAP.fetch_add(1, Relaxed);
+            }
+        }
+    }
 }
+
+/// Submissions at which the material heap's globals were not set or did not
+/// agree (it was not compared), since the last line.
+static NO_HEAP: AtomicU64 = AtomicU64::new(0);
 
 /// A batch of copies into `B` for one submission.
 pub(crate) struct Batch {
@@ -1351,6 +1456,101 @@ pub(crate) fn frame() {
     {
         checking::now(o, true);
     }
+    look();
+}
+
+/// `VICTORY_OWN_BUFFER_LOOK=<seconds>` (0 or unset: off): every so many
+/// seconds, at a present, the title's memory of the whole buffer is compared
+/// with what was told (the mirror; nothing is sent or taken), and the bytes
+/// that differ are logged by the MiB of the buffer they lie in. Bytes of a
+/// part that is told lag by what was written since its last telling; bytes of
+/// a part nothing tells of add up for good, which is what this is for: memory
+/// the processor (the title's, or the layer's landings and copies) writes and
+/// the card never gets.
+fn look() {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    let every = *EVERY.get_or_init(|| std::env::var("VICTORY_OWN_BUFFER_LOOK").ok().and_then(|v| v.trim().parse::<f64>().ok()).map_or(0, |s| (s * 1000.0) as u64));
+    if every == 0 {
+        return;
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::coarse_ms();
+    let last = LAST.load(Relaxed);
+    if now < last + every || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let Some(o) = OWNED.get() else { return };
+    let e = o.extent;
+    let began = std::time::Instant::now();
+    const MIB: usize = 1 << 20;
+    let mut by = vec![0u64; (e.len() as usize).div_ceil(MIB)];
+    let mut read = vec![0u8; STEP];
+    let mut unread = 0u64;
+    let mut off = 0usize;
+    while off < e.len() as usize {
+        let n = STEP.min(e.len() as usize - off);
+        // SAFETY: title memory of the buffer into a vector of ours that holds
+        // `n`; a page that is not there fails the copy.
+        if crate::safecopy::on() && unsafe { crate::safecopy::copy(read.as_mut_ptr(), (e.start as usize + off) as *const u8, n) } {
+            // (The lock a piece at a time: tellings go on between.)
+            let guard = state();
+            if let Some(st) = guard.as_ref() {
+                let mirror = &st.mirror[off..off + n];
+                if read[..n] != *mirror {
+                    by[off / MIB] += read[..n].iter().zip(mirror).filter(|(a, b)| a != b).count() as u64;
+                }
+            }
+        } else {
+            unread += n as u64;
+        }
+        off += n;
+    }
+    let arenas = arenas_now().unwrap_or_default();
+    let tail = tail_now().unwrap_or((0, 0));
+    let heap = heap_now().unwrap_or((0, 0));
+    let slabs = slabs_now();
+    let area = |mib: usize| -> String {
+        let at = e.start + (mib * MIB) as u64;
+        let mid = at + (MIB as u64) / 2;
+        if mid < e.p4 {
+            return "pool".to_owned();
+        }
+        if let Some(i) = arenas.iter().position(|a| a.holds(at) || a.holds(mid)) {
+            return format!("arena {i}");
+        }
+        if heap.0 != 0 && mid >= heap.0 && mid - heap.0 < heap.1 {
+            return "material heap".to_owned();
+        }
+        if tail.0 != 0 && mid >= tail.0 && mid - tail.0 < tail.1 {
+            return "slab tail".to_owned();
+        }
+        if slabs.iter().any(|&(from, to)| mid >= from && mid < to) {
+            return "slab".to_owned();
+        }
+        if mid < e.p5 { "P4".to_owned() } else { "P5".to_owned() }
+    };
+    let total: u64 = by.iter().sum();
+    let mut top: Vec<(usize, u64)> = by.iter().copied().enumerate().filter(|&(_, b)| b != 0).collect();
+    top.sort_unstable_by_key(|&(_, b)| std::cmp::Reverse(b));
+    let text: Vec<String> = top.iter().take(40).map(|&(mib, b)| format!("+{:#x} ({}): {:.1} KB", mib * MIB, area(mib), b as f64 / 1024.0)).collect();
+    let parts: Vec<String> = arenas
+        .iter()
+        .enumerate()
+        .map(|(i, a)| format!("arena {i}: {} slices of {:#x} from +{:#x}", a.count, a.bytes, a.slices[0].wrapping_sub(e.start)))
+        .chain([
+            format!("material heap +{:#x}+{:#x}", heap.0.wrapping_sub(e.start), heap.1),
+            format!("slab tail +{:#x}+{:#x}", tail.0.wrapping_sub(e.start), tail.1),
+            format!("P4 +{:#x}, P5 +{:#x}", e.p4 - e.start, e.p5 - e.start),
+        ])
+        .collect();
+    tracing::info!(
+        "own buffer look (VICTORY_OWN_BUFFER_LOOK): {:.1} KB of the title's memory of the buffer differ from what was told ({:.0} KB unread), by MiB: [{}]; parts: [{}]; {} ms",
+        total as f64 / 1024.0,
+        unread as f64 / 1024.0,
+        text.join(", "),
+        parts.join("; "),
+        began.elapsed().as_millis()
+    );
 }
 
 /// A write fault of the title's at `at` by the instruction at `ip` (the
@@ -1761,6 +1961,30 @@ pub(crate) fn log(frames: f64) {
         unread as f64 / 1024.0 / f,
         no_memory as f64 / 1024.0 / f,
     );
+    let beside: Vec<[u64; 3]> = BESIDE.iter().map(|b| [0, 1, 2].map(|i| b[i].swap(0, Relaxed))).collect();
+    if beside.iter().any(|b| b[0] != 0) {
+        let text = beside
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b[0] != 0)
+            .map(|(i, b)| format!("{}: {:.2} ({:.1} KB, {:.2} past the pool)", BESIDE_NAMES[i], b[0] as f64 / f, b[1] as f64 / 1024.0 / f, b[2] as f64 / f))
+            .collect::<Vec<_>>()
+            .join("; ");
+        tracing::info!("own buffer: beside B per frame: {text}");
+    }
+    for (what, offset, other, len) in std::mem::take(&mut *BESIDE_FIRST.lock().unwrap_or_else(|e| e.into_inner())) {
+        tracing::info!(
+            what = BESIDE_NAMES[what as usize],
+            offset = format_args!("{offset:#x}"),
+            other = format_args!("{other:#x}"),
+            len,
+            "own buffer: beside B (one of the first)"
+        );
+    }
+    let no_heap = NO_HEAP.swap(0, Relaxed);
+    if no_heap != 0 {
+        tracing::info!("own buffer: the material heap was not compared at {:.1} submissions a frame (its globals not set, or not agreeing)", no_heap as f64 / f);
+    }
     let textures: Vec<u64> = TEXTURES.iter().map(|c| c.swap(0, Relaxed)).collect();
     if textures.iter().any(|&v| v != 0) {
         tracing::warn!(
@@ -1871,7 +2095,8 @@ mod tests {
 
     #[test]
     fn the_arenas_compared_at_submission_are_the_ones_named() {
-        assert_eq!(arenas_named(None), 0b1011_1110);
+        assert_eq!(arenas_named(None), 0b1_1011_1110);
+        assert_eq!(arenas_named(Some("heap, 4")), 0b1_0001_0000);
         assert_eq!(arenas_named(Some("slabs")), 0b1000_0000);
         assert_eq!(arenas_named(Some("4,5")), 0b11_0000);
         assert_eq!(arenas_named(Some("1, tail")), 0b100_0010);
