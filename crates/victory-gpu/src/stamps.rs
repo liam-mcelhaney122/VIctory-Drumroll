@@ -104,10 +104,38 @@ pub(crate) type Found<T> = (u64, u64, u64, u64, Weak<T>);
 /// pushed out by others of the same place (`quick_find_bench`).
 pub(crate) const FOUND_MOST: usize = 4096;
 
+/// With [`wide`]: eight times as many (1.25 MiB a thread). The list threads
+/// ask 34,000-48,000 a frame and found 53-59 % answered (run `rd-prof`,
+/// `re_notes/readiness.md`).
+pub(crate) const FOUND_WIDE: usize = 32768;
+
+/// Whether threads keep room for [`FOUND_WIDE`] answers: `VICTORY_FOUND_WIDE`
+/// set, or named in `VICTORY_AB` (then in both phases).
+pub(crate) fn wide_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::switch::on("VICTORY_FOUND_WIDE")
+            || std::env::var("VICTORY_AB").is_ok_and(|ab| ab.split([',', '+']).any(|s| s.trim() == "VICTORY_FOUND_WIDE"))
+    })
+}
+
+/// Whether answers are placed among [`FOUND_WIDE`] (with `VICTORY_AB` on and
+/// off in a run; an answer placed under the other setting is just not found).
+pub(crate) fn wide() -> bool {
+    wide_wanted() && crate::opted!("VICTORY_FOUND_WIDE")
+}
+
 /// The place of an ask among a thread's answers.
 pub(crate) fn found_at(address: u64, len: u64) -> usize {
+    let places = if wide() { FOUND_WIDE } else { FOUND_MOST };
     let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> (64 - FOUND_MOST.trailing_zeros())) as usize
+    (h >> (64 - places.trailing_zeros())) as usize
+}
+
+/// Whether the place of the ask holds another ask's answer (why an ask was
+/// not answered: pushed out, not gone stale).
+pub(crate) fn taken_by_other<T>(found: &[Found<T>], address: u64, len: u64) -> bool {
+    found.get(found_at(address, len)).is_some_and(|(a, n, ..)| *a != 0 && (*a, *n) != (address, len))
 }
 
 /// What `found` remembers of the ask, if `holds(start, at)` says it still
@@ -125,8 +153,9 @@ pub(crate) fn recall<T>(found: &[Found<T>], address: u64, len: u64, holds: impl 
 
 /// Remembers an answer found at `at`.
 pub(crate) fn note<T>(found: &mut Vec<Found<T>>, address: u64, len: u64, at: u64, start: u64, answer: &Arc<T>) {
-    if found.is_empty() {
-        found.resize_with(FOUND_MOST, || (0, 0, 0, 0, Weak::new()));
+    let places = if wide_wanted() { FOUND_WIDE } else { FOUND_MOST };
+    if found.len() < places {
+        found.resize_with(places, || (0, 0, 0, 0, Weak::new()));
     }
     found[found_at(address, len)] = (address, len, at, start, Arc::downgrade(answer));
 }
@@ -151,6 +180,23 @@ mod tests {
     /// after `since`: what `quiet` answers, looked at one by one.
     fn changed_in(changes: &[(u64, u64)], lo: u64, hi: u64, since: u64) -> bool {
         changes.iter().any(|&(start, at)| at > since && (lo..=hi).contains(&start))
+    }
+
+    #[test]
+    fn an_ask_not_answered_tells_whether_another_had_its_place() {
+        let answer = Arc::new(5u32);
+        let mut found: Vec<Found<u32>> = Vec::new();
+        // Nothing yet: not pushed out.
+        assert!(!taken_by_other(&found, 0x1000, 64));
+        note(&mut found, 0x1000, 64, 1, 0x1000, &answer);
+        assert!(found.len() >= FOUND_MOST);
+        // Its own place: not another's.
+        assert!(!taken_by_other(&found, 0x1000, 64));
+        // An ask of the same place: pushed out by the first.
+        let (other, n) = (1u64..).map(|k| (0x1000 + k * 64, 64)).find(|&(a, n)| found_at(a, n) == found_at(0x1000, 64)).unwrap();
+        assert!(taken_by_other(&found, other, n));
+        // (Without the switch, 4,096 places.)
+        assert!(found_at(other, n) < FOUND_MOST);
     }
 
     #[test]

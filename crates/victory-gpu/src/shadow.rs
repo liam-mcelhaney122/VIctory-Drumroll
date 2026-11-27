@@ -6382,13 +6382,28 @@ thread_local! {
     /// Of [`lookup`]'s asks on this thread not yet added to
     /// [`QUICK_STATS`]: asks, and those [`FOUND`] answered.
     static QUICK_COUNT: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// Of those not answered, pushed out ([`quick_pushed_out`]), not yet added.
+    static QUICK_PUSHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Since the last frame line: [`lookup`]'s asks while [`FOUND`] is kept, and
 /// those it answered (counted by each thread, added here every 1,024: one
 /// line shared by the recording threads at every ask would cost more than
 /// the answer).
-static QUICK_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static QUICK_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// An ask [`FOUND`] did not answer found another ask's answer in its place.
+fn quick_pushed_out() {
+    QUICK_PUSHED.with(|c| {
+        let n = c.get() + 1;
+        if n < 256 {
+            c.set(n);
+            return;
+        }
+        QUICK_STATS[2].fetch_add(n, Ordering::Relaxed);
+        c.set(0);
+    });
+}
 
 fn quick_count(answered: bool) {
     QUICK_COUNT.with(|c| {
@@ -6450,15 +6465,18 @@ fn remember(address: u64, len: u64, at: u64, start: u64, shadow: &Arc<Shadow>) {
 /// many of them the thread's own memory of them answered. Nothing while
 /// there are none.
 pub(crate) fn quick_line(frames: f64) {
-    let [asked, answered] = [0, 1].map(|i| QUICK_STATS[i].swap(0, Ordering::Relaxed));
+    let [asked, answered, pushed] = [0, 1, 2].map(|i| QUICK_STATS[i].swap(0, Ordering::Relaxed));
     if asked == 0 {
         return;
     }
     tracing::info!(
-        "buffer copies looked up per frame (VICTORY_QUICK_FIND_RANGES={}): {:.0} asked, {:.1} % answered by the thread's memory of them",
+        "buffer copies looked up per frame (VICTORY_QUICK_FIND_RANGES={}): {:.0} asked, {:.1} % answered by the thread's memory of them \
+         ({:.1} % not answered because another ask's answer had its place; VICTORY_FOUND_WIDE now {})",
         u8::from(quick_ranges()),
         asked as f64 / frames,
-        100.0 * answered as f64 / asked as f64
+        100.0 * answered as f64 / asked as f64,
+        100.0 * pushed as f64 / asked as f64,
+        if crate::stamps::wide() { "on" } else { "off" }
     );
 }
 
@@ -6609,6 +6627,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         quick_count(answer.is_some());
         if answer.is_some() {
             return answer;
+        }
+        if FOUND.with(|f| crate::stamps::taken_by_other(&f.borrow(), address, len)) {
+            quick_pushed_out();
         }
     }
     let end = address.checked_add(len.max(1))?;

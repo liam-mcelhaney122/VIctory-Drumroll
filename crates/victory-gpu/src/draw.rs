@@ -4137,6 +4137,38 @@ impl State {
             }
         }
         clock.lap(Part::OwnCheck);
+        // The buffer views' slots of each table gone through, made together
+        // (`HostHeap::mirror_buffers`): `table_entry` then finds them made.
+        if own_slots_batch() {
+            let mut slots = Vec::new();
+            for note in noted.iter() {
+                let Some(group) = plan.groups.iter().find(|g| g.slot == note.0) else {
+                    continue;
+                };
+                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(note.0)) else {
+                    continue;
+                };
+                if group.entries.len() < 2 {
+                    continue;
+                }
+                let Some(heap) = self.heap_of(table) else {
+                    continue;
+                };
+                let Some(host) = heap.host() else {
+                    continue;
+                };
+                slots.clear();
+                for u in &group.entries {
+                    let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    if let Some(index) = heap.index(handle) {
+                        slots.push((index, handle));
+                    }
+                }
+                let n = host.mirror_buffers(&slots);
+                crate::moved::count(crate::moved::Count::SlotsBatched, n as u64);
+            }
+            clock.lap(Part::OwnMirror);
+        }
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if selected_slot(&fresh, group.slot) || selected_slot(&ready, group.slot) {
@@ -5514,6 +5546,14 @@ fn own_tables_once() -> bool {
     crate::opted!("VICTORY_OWN_TABLES_ONCE")
 }
 
+/// Whether the buffer views' slots of a table of the title's own slots that
+/// a draw goes through are made together (`HostHeap::mirror_buffers`), not
+/// one by one as `table_entry` reaches them: `VICTORY_OWN_SLOTS_BATCH=1`; off
+/// by default; with `VICTORY_AB` on and off while the title runs.
+fn own_slots_batch() -> bool {
+    crate::opted!("VICTORY_OWN_SLOTS_BATCH")
+}
+
 /// A stage's reader of a table: its list of what it reads (address, entries),
 /// whether it stores, the depth target tested.
 type Reader = (usize, usize, bool, usize);
@@ -6342,6 +6382,24 @@ mod in_place_tests {
             assert_eq!(state.own_table(group, table), Some((written, true)));
             // A table that reaches past the heap has no key.
             assert_eq!(state.own_table(group, heap.start + 3 * 32), None);
+        });
+    }
+
+    /// `HostHeap::mirror_buffers` makes only slots of buffers' views that are
+    /// not made from their records: a constant buffer's record, a slot with
+    /// nothing, and fewer than two slots are left to `mirror`, unchanged.
+    #[test]
+    fn slots_made_together_are_only_buffer_views_not_made() {
+        crate::descriptor::with_test_view_heap(|heap| {
+            let Some(host) = heap.host() else {
+                return; // no host GPU
+            };
+            let table = heap.start + 32;
+            crate::descriptor::create_cbv(std::ptr::null(), &[0x3500_0000, 0, 256, 0], table);
+            let slots = [(1, table), (2, table + 32), (3, table + 64)];
+            assert_eq!(host.mirror_buffers(&slots), 0);
+            assert_eq!(host.mirror_buffers(&slots[..1]), 0);
+            assert!(host.shows_none(1) && host.shows_none(2) && host.shows_none(3));
         });
     }
 

@@ -116,8 +116,16 @@ impl Made {
     /// step are at (with one of 512 by the slot's lowest bits, they stood 2 to
     /// 4 ms a frame of each in each other's way, run b5-small).
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
-        let lock = index.wrapping_mul(0x9E37_79B1) as usize >> (32 - 14);
-        self.locks[lock].lock().unwrap_or_else(|e| e.into_inner())
+        self.lock_stripe(Self::stripe(index))
+    }
+
+    /// Which of the locks is slot `index`'s (several slots share one).
+    fn stripe(index: u32) -> usize {
+        index.wrapping_mul(0x9E37_79B1) as usize >> (32 - 14)
+    }
+
+    fn lock_stripe(&self, stripe: usize) -> std::sync::MutexGuard<'_, ()> {
+        self.locks[stripe].lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -3975,6 +3983,97 @@ impl HostHeap {
             self.unmake_stale(index, stale);
         }
         Some(view)
+    }
+
+    /// [`HostHeap::mirror`] for a draw of the title slots `slots` (index and
+    /// handle) of one table, for those that hold a buffer's view their host
+    /// slot is not made from (`VICTORY_OWN_SLOTS_BATCH`, `re_notes/readiness.md`):
+    /// made together, as [`HostHeap::make_listed_all`] makes a table afresh.
+    /// Their locks are taken first (each lock once, in the locks' order, so
+    /// two threads that do this never wait for each other in a ring; every
+    /// other taker holds one at a time), then every view is made and copied
+    /// into the heap one after the other, then the slots' holds and quick
+    /// keys are set: the heap's memory is written through the processor's
+    /// write-combining buffers, and a locked instruction after such a write
+    /// waits for them to empty (200 ns each time, `per_slot_costs`): once
+    /// for the table here, once a slot by `mirror`. What a slot ends up with
+    /// is what `mirror`'s making of it gives (the same steps, in the same
+    /// order for the slot). Slots it leaves (another kind of view, a slot a
+    /// list has for itself, one made meanwhile) are the caller's `mirror`'s
+    /// as before. Returns how many it made.
+    pub(crate) fn mirror_buffers(&self, slots: &[(u32, u64)]) -> usize {
+        if self.sampler || slots.len() < 2 {
+            return 0;
+        }
+        let mut todo: Vec<(u32, u64, View)> = Vec::with_capacity(slots.len());
+        for &(index, handle) in slots {
+            if index >= self.count {
+                continue;
+            }
+            // SAFETY: the handle is a descriptor slot in title memory.
+            let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            if tag != VIEW_TAG {
+                continue;
+            }
+            let key = u64::from(generation) << 32 | u64::from(i);
+            if self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+                || todo.iter().any(|t| t.0 == index)
+            {
+                continue;
+            }
+            let Some(view) = view_at(i, generation) else {
+                continue;
+            };
+            let buffer = match view {
+                View::Shader(r, _) | View::Unordered(r, _, _) => crate::resource::buffer_bytes(r as crate::object::This).is_some(),
+                _ => false,
+            };
+            if !buffer || self.claims.holder(index) != 0 {
+                continue;
+            }
+            todo.push((index, key, view));
+        }
+        if todo.len() < 2 {
+            return 0;
+        }
+        let mut stripes: Vec<usize> = todo.iter().map(|t| Made::stripe(t.0)).collect();
+        stripes.sort_unstable();
+        stripes.dedup();
+        let held: Vec<_> = stripes.iter().map(|&s| self.made.lock_stripe(s)).collect();
+        let mut made = Vec::with_capacity(todo.len());
+        for (index, key, view) in todo {
+            // (Made meanwhile, or taken by a list since: left as it is.)
+            if self.made.get(index).unwrap_or(0) == key || self.claims.holder(index) != 0 {
+                continue;
+            }
+            if crate::tablecosts::places() {
+                crate::tablecosts::slot_at(index);
+            }
+            let stale = self.note_buffer(index, Some(&view), true);
+            self.quick_is(index, 0);
+            self.made.set(index, key);
+            let kept = make_twinned(&view, self.at(index), self.twin(index));
+            if kept.is_none() {
+                null_for(&view, self.at(index));
+            }
+            self.put(index);
+            made.push((index, key, kept, twinned(&view), stale));
+        }
+        let n = made.len();
+        let mut stale_all = Vec::new();
+        for (index, key, kept, twin, stale) in made {
+            self.twin_made(index, kept.is_some() && twin);
+            self.keep(index, kept.flatten());
+            self.quick_is(index, key);
+            if !stale.is_empty() {
+                stale_all.push((index, stale));
+            }
+        }
+        drop(held);
+        for (index, stale) in stale_all {
+            self.unmake_stale(index, stale);
+        }
+        n
     }
 
     /// Whether [`HostHeap::mirror`] of title slot `index` with the record

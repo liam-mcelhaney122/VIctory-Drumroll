@@ -213,9 +213,11 @@ pub(crate) enum Count {
     MovedOne,
     MovedAll,
     MovedNone,
+    /// Slots of own tables made together (`VICTORY_OWN_SLOTS_BATCH`).
+    SlotsBatched,
 }
 
-const COUNTS: usize = 10;
+const COUNTS: usize = 11;
 static COUNTED: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 thread_local! {
@@ -239,14 +241,14 @@ pub(crate) fn count(what: Count, n: u64) {
 
 /// With the frame line: what was kept per frame over `frames`.
 pub(crate) fn line(frames: f64) {
-    if !wanted() {
+    if !wanted() && !crate::switch::on("VICTORY_OWN_SLOTS_BATCH") && !std::env::var("VICTORY_AB").is_ok_and(|ab| ab.contains("VICTORY_OWN_SLOTS_BATCH")) {
         return;
     }
     let n = COUNTED.each_ref().map(|t| t.swap(0, Relaxed) as f64 / frames);
     tracing::info!(
         "readiness kept by moves per frame (VICTORY_MOVED_ONLY now {}): texture views kept {:.0}; own tables kept {:.0}, \
          asked again at another epoch and not kept {:.0}; census: views {:.0} changed {:.1}, tables {:.0} changed {:.1}; \
-         list moves: one texture {:.0}, all {:.0}, none that a texture view depends on {:.0}",
+         list moves: one texture {:.0}, all {:.0}, none that a texture view depends on {:.0}; own slots made together {:.0}",
         if used() { "on" } else { "off" },
         n[Count::ViewsKept as usize],
         n[Count::TablesKept as usize],
@@ -258,6 +260,7 @@ pub(crate) fn line(frames: f64) {
         n[Count::MovedOne as usize],
         n[Count::MovedAll as usize],
         n[Count::MovedNone as usize],
+        n[Count::SlotsBatched as usize],
     );
 }
 
