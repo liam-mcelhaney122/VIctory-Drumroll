@@ -271,7 +271,7 @@ thread_local! {
 
 /// The pipelines this thread makes while the guard lives have static
 /// samplers (`samplers`): they are made, never loaded from or stored in the
-/// library, unless `VICTORY_LIBRARY_STATIC_SAMPLERS=1`.
+/// library, if `VICTORY_LIBRARY_STATIC_SAMPLERS=0` ([`static_samplers_kept`]).
 ///
 /// Why: the card's driver (NVIDIA, 4070 SUPER) keeps static samplers in a
 /// table of its own and puts their places in that table into the compiled
@@ -306,13 +306,21 @@ impl Drop for StaticSamplers {
     }
 }
 
-/// `VICTORY_LIBRARY_STATIC_SAMPLERS=1`: pipelines with static samplers are
-/// loaded from and stored in the library too, as before.
+/// Pipelines with static samplers are loaded from and stored in the library
+/// too, as before, unless `VICTORY_LIBRARY_STATIC_SAMPLERS=0`.
+///
+/// Off here by default (unlike the fork this comes from, foxhound 7fa0e958e):
+/// with the skip, such pipelines are compiled in every run, and a timed run
+/// here needs every pipeline in the library before it starts (the warm step).
+/// Whether this PC's driver shows the posterized light at all is not known.
 fn static_samplers_kept() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_some_and(|v| v == "1")
-    })
+    #[cfg(test)]
+    return false;
+    #[cfg(not(test))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_none_or(|v| v != "0"))
+    }
 }
 
 /// Names the pipeline this thread makes next.
