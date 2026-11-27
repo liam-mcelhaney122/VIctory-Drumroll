@@ -1778,6 +1778,15 @@ fn wide_threads() -> usize {
     set.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6))
 }
 
+/// Nanoseconds the kept threads (`victory-wide-*`) spent in jobs, since the
+/// last frame-rate line that took them ([`wide_worked`]).
+static WIDE_WORKED: AtomicU64 = AtomicU64::new(0);
+
+/// The kept threads' time in jobs since the last call, nanoseconds.
+pub(crate) fn wide_worked() -> u64 {
+    WIDE_WORKED.swap(0, Ordering::Relaxed)
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1806,7 +1815,9 @@ fn workers() -> &'static Workers {
                         }
                     };
                     let _working = crate::timeline::span("a job for another thread");
+                    let began = std::time::Instant::now();
                     job();
+                    WIDE_WORKED.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
             });
         }
@@ -4288,6 +4299,43 @@ impl Shadow {
         *self.ranged.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
     }
 
+    /// Diagnostics (the refreshes' census, `crate::copychanges`): why the
+    /// copy is not sealed now, by the first of the seal's bars it meets
+    /// ([`crate::copychanges::BARS`]): 0 sealed, 1 it could be (quiet time
+    /// not reached, or written), 2 in place, 3 not watched, 4 guarded, 5
+    /// watch not known, 6 sent as changes only, 7 a window while windows
+    /// are left alone, 8 ranges shaders wrote wait to be landed, 9 what is
+    /// refreshed of it is more than a seal holds.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn seal_bar(&self) -> u8 {
+        let (closed, hull, most, windows) = crate::seal::census_of(&self.seal);
+        if closed {
+            return 0;
+        }
+        if self.place.is_some() {
+            return 2;
+        }
+        match self.watched.load(Ordering::Relaxed) {
+            1 => {}
+            NOT_WATCHED => return 3,
+            GUARDED => return 4,
+            _ => return 5,
+        }
+        if self.changes_only.load(Ordering::Relaxed) {
+            return 6;
+        }
+        if self.window && !windows {
+            return 7;
+        }
+        if !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return 8;
+        }
+        if hull > most {
+            return 9;
+        }
+        1
+    }
+
     /// What the copy is, as `crate::copychanges` keeps it.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn kind_bits(&self) -> u8 {
@@ -4359,7 +4407,18 @@ impl Shadow {
                 // SAFETY: inside the mapping of the copy's CPU side (`from`
                 // and `to` are within the buffer); read only.
                 let held = unsafe { std::slice::from_raw_parts(self.data.add(at - start).cast_const(), n) };
-                differing += crate::port_locks::differing_by(title, held, at, cover, &mut by, &mut crate::port_locks::credit);
+                let here = crate::port_locks::differing_by(title, held, at, cover, &mut by, &mut crate::port_locks::credit);
+                differing += here;
+                // The refreshes' census: whose bytes they are, 64 at a time
+                // (`crate::port_classes::census_differed`).
+                if here != 0 && crate::copychanges::on() {
+                    for (k, (a, b)) in title.chunks(64).zip(held.chunks(64)).enumerate() {
+                        let d = a.iter().zip(b).filter(|(x, y)| x != y).count() as u64;
+                        if d != 0 {
+                            crate::port_classes::census_differed(at + k * 64, d);
+                        }
+                    }
+                }
                 at += n;
             }
             (differing, by)
@@ -4413,6 +4472,13 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        // A root view's refresh runs to the copy's end: cut at its title
+        // buffer object's (`crate::refreshcut`, `VICTORY_CUT_TO_OBJECT`).
+        let len = crate::refreshcut::cut(address, len, self.start + self.len);
+        #[cfg(feature = "diagnostics")]
+        if crate::copychanges::on() {
+            crate::refreshcut::requested(crate::bufmap::reading_now(), self.window, address, len);
+        }
         // A card-only copy of this memory (or of another view of its pages)
         // gives its bytes back first (`crate::cardonly`): this copy's refresh
         // would not see what shaders wrote there.

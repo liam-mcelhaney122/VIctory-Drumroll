@@ -211,6 +211,12 @@ pub(crate) fn reading(kind: Read) {
     AS.set(kind as u8);
 }
 
+/// The kind of read the binding being recorded on this thread said
+/// ([`reading`]), without taking it.
+pub(crate) fn reading_now() -> u8 {
+    AS.get()
+}
+
 /// What the switches say.
 struct Settings {
     ranges: Vec<(usize, usize)>,
