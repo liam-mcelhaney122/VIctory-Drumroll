@@ -6950,7 +6950,26 @@ impl<'a> Lower<'a> {
         };
         // (Constants as root views: a register of its own where every byte read is named.)
         let end = constant.and_then(|base| base.checked_add(4 * count));
-        let h = match self.table_constant_root(src, end) {
+        let rooted = self.table_constant_root(src, end);
+        if let Some(h) = rooted
+            && super::shader::table_constants_raw()
+        {
+            if constant.is_some() {
+                // (As raw bytes: the dwords of this one console load, as port 5 reads them.)
+                for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+            } else {
+                for k in 0..count {
+                    let off = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(c, Bin::Add, addr, off);
+                    let x = self.table_constant_raw_dword(h, a);
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+            }
+            return Ok(());
+        }
+        let h = match rooted {
             Some(h) => h,
             None => {
                 self.heap_constant(src);
@@ -7445,14 +7464,14 @@ impl<'a> Lower<'a> {
     ///
     /// Taken when the descriptor is the one loaded from a fixed place of one table (no
     /// descriptor chosen by control flow, by a condition or by lane; not a waterfall's load; no
-    /// offset register on the load), the table's list of what the program reads says a constant
-    /// buffer lies there, and the read ends at byte `end` of the buffer (`None`: an offset the
-    /// program computes, which no size the host knows of would bound).
+    /// offset register on the load) and the table's list of what the program reads says a
+    /// constant buffer lies there. The read ends at byte `end` of the buffer; `None`: at an
+    /// offset the program computes, for which the register is one the host gives a view with
+    /// an end ([`super::TableCbv::dynamic`]).
     fn table_constant_root(&mut self, src: &Source, end: Option<u32>) -> Option<V> {
         if !super::shader::table_constants_root() || super::shader::constants_raw() {
             return None;
         }
-        let end = end?;
         let Source::Loaded { load, first } = src else {
             return None;
         };
@@ -7473,7 +7492,16 @@ impl<'a> Lower<'a> {
         }
         // (As `heap_index` has it: the table's base is a multiple of 32.)
         let byte = a.offset.checked_add(4 * u32::from(*first))?;
-        self.s.table_cbv_handle(rp.slot, byte >> 5, end)
+        self.s.table_cbv_handle(rp.slot, byte >> 5, end.unwrap_or(0), end.is_none())
+    }
+
+    /// The dword at the byte `a` the program computed of a table's constant buffer read as raw
+    /// bytes through its register `h` ([`super::shader::table_constants_raw`]): from the 4 bytes
+    /// it lies in, as a constant buffer's read is.
+    fn table_constant_raw_dword(&mut self, h: V, a: V) -> V {
+        let whole = self.s.m.i32(!3);
+        let at = self.s.m.bin(self.cur, Bin::And, a, whole);
+        self.raw_dwords(h, at, 1)[0]
     }
 
     /// Notes the tables whose constant buffer `src` is read through the view heap
@@ -12497,7 +12525,10 @@ impl<'a> Lower<'a> {
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
             // stride, as the vector loads of whole rows suggest.
             let raw = self.constants_raw(site, src)?;
-            let h = match raw {
+            // (Constants as root views: an offset the program computes, through the register.)
+            let rooted = if raw.is_none() { self.table_constant_root(src, None) } else { None };
+            let rooted_raw = rooted.is_some() && super::shader::table_constants_raw();
+            let h = match raw.or(rooted) {
                 Some(h) => h,
                 None => {
                     self.heap_constant(src);
@@ -12520,6 +12551,7 @@ impl<'a> Lower<'a> {
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
                 let x = match raw {
                     Some(_) => self.raw_dwords(h, a, 1)[0],
+                    None if rooted_raw => self.table_constant_raw_dword(h, a),
                     None => self.cbuffer_dword(h, a),
                 };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);

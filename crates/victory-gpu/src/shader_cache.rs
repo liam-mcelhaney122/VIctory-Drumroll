@@ -150,8 +150,11 @@ fn build() -> [u8; 32] {
         // buffers read through registers of their own. Only when on, so the
         // translations cached without it keep their key; an entry made with it
         // carries one more list ([`encode`]), which this key says.
-        if victory_shader::emit::table_constants_root() {
-            bytes.extend_from_slice(b"VICTORY_ROOT_CONSTANTS=1");
+        match victory_shader::emit::table_constants_form() {
+            1 => bytes.extend_from_slice(b"VICTORY_ROOT_CONSTANTS=1"),
+            // (As raw bytes through a root view of a buffer: another translation.)
+            2 => bytes.extend_from_slice(b"VICTORY_ROOT_CONSTANTS=2"),
+            _ => {}
         }
         bytes
     });
@@ -468,12 +471,12 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
 }
 
 /// The tables' constant buffers bound as root views: the registers (register,
-/// root parameter, descriptor, bytes read), then the tables still read
-/// through the heap.
+/// root parameter, descriptor, bytes read, whether also read at a computed
+/// offset), then the tables still read through the heap.
 fn encode_table_cbvs(out: &mut Vec<u8>, t: &TableCbvs) {
     out.extend((t.root.len() as u32).to_le_bytes());
     for c in &t.root {
-        for v in [u32::from(c.register), u32::from(c.slot), c.descriptor, c.bytes] {
+        for v in [u32::from(c.register), u32::from(c.slot), c.descriptor, c.bytes, u32::from(c.dynamic)] {
             out.extend(v.to_le_bytes());
         }
     }
@@ -493,13 +496,18 @@ fn decode_table_cbvs(bytes: &[u8]) -> Option<(TableCbvs, &[u8])> {
             slot: u8::try_from(word(at + 4)?).ok()?,
             descriptor: word(at + 8)?,
             bytes: word(at + 12)?,
+            dynamic: match word(at + 16)? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
         };
         // (The register is the position: what the host's lists go by.)
         if usize::from(c.register) != i {
             return None;
         }
         root.push(c);
-        at += 16;
+        at += 20;
     }
     let n = word(at)? as usize;
     let heap = bytes.get(at + 4..at + 4 + n)?.to_vec();
@@ -654,8 +662,8 @@ mod tests {
     fn table_constants_come_back_as_they_went_in() {
         let lists = TableCbvs {
             root: vec![
-                TableCbv { register: 0, slot: 3, descriptor: 0, bytes: 480 },
-                TableCbv { register: 1, slot: 5, descriptor: 17, bytes: 16 },
+                TableCbv { register: 0, slot: 3, descriptor: 0, bytes: 480, dynamic: false },
+                TableCbv { register: 1, slot: 5, descriptor: 17, bytes: 16, dynamic: true },
             ],
             heap: vec![5, 9],
         };

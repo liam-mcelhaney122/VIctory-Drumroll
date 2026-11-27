@@ -125,7 +125,7 @@ pub use shader::{
     SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_GROUP_BASE, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_in_slot, constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
-pub use shader::{TABLE_CBV_SPACE, table_constants_root};
+pub use shader::{TABLE_CBV_SPACE, table_constants_form, table_constants_raw, table_constants_root};
 
 /// The most constant buffers of tables one program reads through registers of their own
 /// ([`table_constants_root`]); a further one is read through the heap. (A register is a byte in
@@ -142,10 +142,14 @@ pub struct TableCbv {
     pub slot: u8,
     /// The descriptor within the table (32 bytes each).
     pub descriptor: u32,
-    /// The bytes the program reads of it at most, from its start: every read is at an offset
-    /// the code names. The host's address must be good for that many, whatever the title's
-    /// view says its size is.
+    /// The bytes the program reads of it at most, from its start, by the reads at offsets the
+    /// code names. The host's address must be good for that many, whatever the title's view
+    /// says its size is.
     pub bytes: u32,
+    /// It is also read at an offset the program computes (an array picked by an index): no
+    /// count of bytes bounds that, so the host gives this register a view with an end (one in
+    /// a table of views of its own) and not a root view, which has none.
+    pub dynamic: bool,
 }
 
 /// What [`table_constants_root`] made of a program's tables' constant buffers.
