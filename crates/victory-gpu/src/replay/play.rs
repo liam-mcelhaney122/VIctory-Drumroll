@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
-use super::edit::{self, Clamp, RESULTS};
+use super::edit::{self, Clamp, Kept, Leave, Of, RESULTS, Record, Work};
 use super::gpu::{self, Seen, Worker};
 use super::snap::read_sub;
 use super::states::{
@@ -110,6 +110,41 @@ pub struct Options {
     /// The system's breadcrumbs after every command, as
     /// `VICTORY_D3D12_DRED=light` has them.
     pub breadcrumbs: bool,
+    /// How much draws, dispatches and indirect executions do (`edit::work`), and which of
+    /// them.
+    pub work: Work,
+    pub work_of: Of,
+    /// Kinds of commands left out (`edit::leave_out`).
+    pub leave: Leave,
+    /// Every scissor rectangle one texel: a pixel is shaded at the most.
+    pub no_pixels: bool,
+    /// No moves of resources between the states shaders use them in (`edit::no_shader_moves`).
+    pub no_shader_moves: bool,
+    /// What indirect executions of one record read ([`Records`]).
+    pub records: Records,
+    /// With `records`: without the clamp passes of those executions.
+    pub drop_clamps: bool,
+    /// Each timed command of the frame with its time, a line each, to this file (with
+    /// `detailed`).
+    pub commands_out: Option<PathBuf>,
+    /// What runs a pipeline whose name or shader hash has the text in it is sent this many
+    /// times in a row (`edit::repeat`).
+    pub repeat: Vec<(String, u32)>,
+}
+
+/// What the indirect executions of one record and no count buffer read (all the title's are
+/// such): what a first run of the frame found in their records is kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Records {
+    /// The buffer recorded: the scratch buffer a clamp pass of ours writes.
+    #[default]
+    Recorded,
+    /// The kept record, still by an indirect execution.
+    Kept,
+    /// Nothing: a direct call with the kept record's numbers stands in its place.
+    Direct,
+    /// As `Direct`, and a call of no vertex, instance or group is left out.
+    DirectLive,
 }
 
 impl Default for Options {
@@ -141,6 +176,15 @@ impl Default for Options {
             compare: false,
             debug: false,
             breadcrumbs: false,
+            work: Work::Recorded,
+            work_of: Of::All,
+            leave: Leave::default(),
+            no_pixels: false,
+            no_shader_moves: false,
+            records: Records::Recorded,
+            drop_clamps: false,
+            commands_out: None,
+            repeat: Vec::new(),
         }
     }
 }
@@ -157,6 +201,13 @@ impl Options {
             || self.wait_lists
             || self.only.is_some()
             || !self.skip_shaders.is_empty()
+            || self.work != Work::Recorded
+            || self.leave.any()
+            || self.no_pixels
+            || self.no_shader_moves
+            || self.records != Records::Recorded
+            || self.drop_clamps
+            || !self.repeat.is_empty()
     }
 
     /// The same without the experiments.
@@ -173,8 +224,71 @@ impl Options {
             awake: false,
             only: None,
             skip_shaders: Vec::new(),
+            work: Work::Recorded,
+            work_of: Of::All,
+            leave: Leave::default(),
+            no_pixels: false,
+            no_shader_moves: false,
+            records: Records::Recorded,
+            drop_clamps: false,
+            commands_out: None,
+            repeat: Vec::new(),
             ..self.clone()
         }
+    }
+
+    /// These options with the experiments a variant names: words with `,` between them, each
+    /// one of `no-barriers`, `merge-barriers`, `skip-hash-passes`, `one-submit`, `no-pixels`,
+    /// `no-shader-moves`,
+    /// `drop-clamps`, `work=none|least` (`-dispatches`, `-draws`: of the direct ones of that
+    /// kind alone), `leave=<kinds with + between>` (`edit::Leave::parse`),
+    /// `records=kept|direct|live`, `skip-shader=<text>`, `repeat=<text>*<times>`,
+    /// `only=<a>..<b>`, `shaders=<folder>` (in a ladder: the variant's own shaders). For
+    /// `--variant`.
+    pub fn with(&self, variant: &str) -> Result<Options> {
+        let mut o = self.clone();
+        for word in variant.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+            let (key, value) = word.split_once('=').unwrap_or((word, ""));
+            match (key, value) {
+                ("no-barriers", "") => o.no_barriers = true,
+                ("merge-barriers", "") => o.merge_barriers = true,
+                ("skip-hash-passes", "") => o.skip_hash_passes = true,
+                ("one-submit", "") => o.one_submit = true,
+                ("no-pixels", "") => o.no_pixels = true,
+                ("no-shader-moves", "") => o.no_shader_moves = true,
+                ("drop-clamps", "") => o.drop_clamps = true,
+                ("work", "none") => o.work = Work::None,
+                ("work", "least") => o.work = Work::Least,
+                ("work", "none-dispatches") => (o.work, o.work_of) = (Work::None, Of::Dispatches),
+                ("work", "least-dispatches") => (o.work, o.work_of) = (Work::Least, Of::Dispatches),
+                ("work", "none-draws") => (o.work, o.work_of) = (Work::None, Of::Draws),
+                ("work", "least-draws") => (o.work, o.work_of) = (Work::Least, Of::Draws),
+                ("leave", kinds) => o.leave = Leave::parse(kinds).map_err(|e| anyhow!("{word}: {e}"))?,
+                ("records", "kept") => o.records = Records::Kept,
+                ("records", "direct") => o.records = Records::Direct,
+                ("records", "live") => o.records = Records::DirectLive,
+                ("skip-shader", text) if !text.is_empty() => o.skip_shaders.push(text.to_owned()),
+                ("shaders", folder) if !folder.is_empty() => o.shaders = Some(PathBuf::from(folder)),
+                ("repeat", what) => {
+                    let (text, times) = what
+                        .rsplit_once('*')
+                        .and_then(|(text, n)| Some((text, n.parse::<u32>().ok()?)))
+                        .filter(|(text, n)| !text.is_empty() && (1..=1000).contains(n))
+                        .with_context(|| format!("{word}: not `repeat=<text>*<times>`"))?;
+                    o.repeat.push((text.to_owned(), times));
+                }
+                ("only", range) => {
+                    let (a, b) = range.split_once("..").unwrap_or((range, range));
+                    let n = |t: &str| t.parse::<u32>().map_err(|_| anyhow!("{word}: not lists `<a>..<b>`"));
+                    o.only = Some((n(a)?, n(b)?));
+                }
+                _ => bail!("{word}: not an experiment of a variant"),
+            }
+        }
+        if o.drop_clamps && o.records == Records::Recorded {
+            bail!("{variant}: drop-clamps needs records=kept, direct or live (the executions would read what no pass wrote)");
+        }
+        Ok(o)
     }
 }
 
@@ -198,6 +312,9 @@ pub struct Report {
     pub picture: Option<(f64, bool)>,
     /// Of each loop's picture: dB against the presented one, and its hash.
     pub pictures: Vec<(f64, String)>,
+    /// In a ladder: the last picture against the unchanged run's last, dB (infinite: the
+    /// same); of the unchanged run itself, against its own of the loop before.
+    pub against_unchanged: Option<f64>,
     /// Things to know: from the capture and the replay.
     pub notes: Vec<String>,
 }
@@ -259,6 +376,11 @@ impl Report {
             }
             None => {}
         }
+        match self.against_unchanged {
+            Some(db) if db.is_infinite() => _ = writeln!(t, "  picture against the unchanged run's: the same"),
+            Some(db) => _ = writeln!(t, "  picture against the unchanged run's: PSNR {db:.1} dB"),
+            None => {}
+        }
         if self.pictures.len() > 1 {
             let all: Vec<String> = self
                 .pictures
@@ -282,28 +404,38 @@ impl Report {
 
 /// Whether `--only-buffers` means a buffer: all of `only` match it.
 /// `name=<text in its name>`, `min=<bytes>`, `max=<bytes>`,
-/// `seen=<how the CPU saw it>`, `id=<a>..<b>`; with `!` in front: that does not.
+/// `seen=<how the CPU saw it>`, `id=<a>..<b>`, `placed` (in a heap); with `!` in front: that
+/// does not. A heap goes with its buffers where all of them are meant.
 fn chosen(r: &wire::Resource, only: &[String]) -> bool {
-    only.iter().all(|f| {
-        let (no, f) = match f.strip_prefix('!') {
-            Some(f) => (true, f),
-            None => (false, f.as_str()),
-        };
-        let (key, value) = f.split_once('=').unwrap_or(("name", f));
-        let number = value.parse().unwrap_or(0u64);
-        let is = match key {
-            "min" => r.desc.width >= number,
-            "max" => r.desc.width <= number,
-            "seen" => {
-                matches!(&r.place, Place::Committed { props, .. } if format!("{:?}", gpu::seen(props)).eq_ignore_ascii_case(value))
-            }
-            "id" => value.split_once("..").is_some_and(|(a, b)| {
-                (a.parse().unwrap_or(0)..b.parse().unwrap_or(u32::MAX)).contains(&r.id)
-            }),
-            _ => r.name.contains(value),
-        };
-        is != no
-    })
+    // (A term of several with `|` between them: any of them.)
+    only.iter().all(|term| term.split('|').any(|f| one_chosen(r, f)))
+}
+
+/// One of `--only-buffers`' words ([`chosen`]).
+fn one_chosen(r: &wire::Resource, f: &str) -> bool {
+    let (no, f) = match f.strip_prefix('!') {
+        Some(f) => (true, f),
+        None => (false, f),
+    };
+    let (key, value) = match f {
+        "placed" => ("placed", ""),
+        _ => f.split_once('=').unwrap_or(("name", f)),
+    };
+    let number = value.parse().unwrap_or(0u64);
+    let is = match key {
+        "min" => r.desc.width >= number,
+        "max" => r.desc.width <= number,
+        "seen" => {
+            matches!(&r.place, Place::Committed { props, .. } if format!("{:?}", gpu::seen(props)).eq_ignore_ascii_case(value))
+        }
+        "id" => value.split_once("..").is_some_and(|(a, b)| {
+            (a.parse().unwrap_or(0)..b.parse().unwrap_or(u32::MAX)).contains(&r.id)
+        }),
+        // (in a heap: the title's memory in place and what else the host places)
+        "placed" => matches!(r.place, Place::Placed { .. }),
+        _ => r.name.contains(value),
+    };
+    is != no
 }
 
 /// A command's category in a list of ours (one that runs no shader of the
@@ -441,6 +573,9 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
     let frame = Frame::read(&find(folder)?.join("frame.bin"))?;
     let pipelines: HashMap<u32, &str> =
         frame.pipelines.iter().map(|p| (p.id, p.name.as_str())).collect();
+    // Resources with contents recorded, and those with other contents than zeros.
+    let recorded: HashSet<u32> = frame.contents.iter().map(|c| c.res).collect();
+    let kept: HashSet<u32> = frame.contents.iter().filter(|c| c.file != ZERO).map(|c| c.res).collect();
     for r in &frame.resources {
         if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
             let place = match &r.place {
@@ -450,8 +585,19 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
             line(&format!("buffer {} {} bytes, {place}: {}", r.id, r.desc.width, r.name));
         } else {
             let d = &r.desc;
+            // What a replay puts into it: nothing where it is idle (overlapped by a placed
+            // resource used later) or nothing was recorded, zeros where it held only zeros.
+            let holds = if r.idle {
+                ", idle: without contents"
+            } else if !recorded.contains(&r.id) {
+                ", no contents recorded"
+            } else if !kept.contains(&r.id) {
+                ", zeros"
+            } else {
+                ""
+            };
             line(&format!(
-                "texture {} {}x{}x{} mips {} f{}: {}",
+                "texture {} {}x{}x{} mips {} f{}: {}{holds}",
                 r.id, d.width, d.height, d.depth, d.mips, d.format, r.name
             ));
         }
@@ -478,38 +624,77 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
     Ok(())
 }
 
+/// Loads a capture and runs the frame unchanged and as each of `variants` says (a name and
+/// its options), turn by turn, `options.loops` times each: what else the machine does falls on
+/// all of them. A variant whose `shaders` is another folder than `options.shaders` runs with
+/// the pipelines made of that folder's shaders. The reports, the unchanged run's first; each
+/// variant's says how its last picture compares with the unchanged run's last.
+pub fn ladder(folder: &Path, options: &Options, variants: &[(String, Options)]) -> Result<Vec<(String, Report)>> {
+    let mut player = Player::load(folder, options)?;
+    let image = Some(player.folder.join("replay-unchanged.png"));
+    let plain = Options { image, commands_out: options.commands_out.clone(), ..options.plain() };
+    let mut runs = vec![("unchanged".to_owned(), plain.clone(), player.prepare(&plain)?)];
+    // The pipelines by the folder their shaders are from. Lists hold their pipelines by name
+    // alone: every set is kept to the end.
+    let mut sets = vec![(options.shaders.clone(), player.pipelines.clone())];
+    for (n, (name, o)) in variants.iter().enumerate() {
+        match sets.iter().find(|s| s.0 == o.shaders) {
+            Some((_, set)) => player.pipelines = set.clone(),
+            None => {
+                player.pipelines = HashMap::new();
+                player.make_pipelines(o.shaders.as_deref())?;
+                sets.push((o.shaders.clone(), player.pipelines.clone()));
+            }
+        }
+        let image = match (&o.image, variants.len()) {
+            (Some(image), 1) => image.clone(),
+            (None, 1) => player.folder.join("replay.png"),
+            _ => player.folder.join(format!("replay-{}.png", n + 1)),
+        };
+        let o = Options { image: Some(image), ..o.clone() };
+        let made = player.prepare(&o)?;
+        runs.push((name.clone(), o, made));
+    }
+    let loops = options.loops.max(1);
+    let mut stamps: Vec<Vec<Vec<u64>>> = vec![Vec::new(); runs.len()];
+    let mut pictures: Vec<Option<Vec<u8>>> = vec![None; runs.len()];
+    // The unchanged run's picture of the loop before the last: what two runs of the same
+    // frame differ by.
+    let mut before = None;
+    for n in 0..loops {
+        for (i, (_, o, made)) in runs.iter_mut().enumerate() {
+            stamps[i].push(player.once(o, made)?);
+            if n + 1 == loops {
+                pictures[i] = player.picture(o, &mut made.1)?;
+            } else if n + 2 == loops && i == 0 {
+                before = player.picture_now()?.map(|p| p.3);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (i, ((name, o, made), stamps)) in runs.into_iter().zip(&stamps).enumerate() {
+        let mut report = player.finish(&o, made, stamps, false)?;
+        let other = if i == 0 { &before } else { &pictures[0] };
+        if let (Some(mine), Some(other)) = (&pictures[i], other) {
+            report.against_unchanged = Some(gpu::psnr(mine, other));
+        }
+        out.push((name, report));
+    }
+    Ok(out)
+}
+
 /// Loads a capture and runs it: the whole of `victory replay`. The reports,
 /// with what each is of.
 pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>> {
+    if options.compare && (options.edited() || options.shaders_b.is_some()) {
+        let second = Options {
+            shaders: options.shaders_b.clone().or_else(|| options.shaders.clone()),
+            ..options.clone()
+        };
+        return ladder(folder, options, &[("with the experiments".into(), second)]);
+    }
     let mut player = Player::load(folder, options)?;
     let mut out = Vec::new();
-    if options.compare && (options.edited() || options.shaders_b.is_some()) {
-        // Turn by turn: what else the machine does falls on both.
-        let image = Some(player.folder.join("replay-unchanged.png"));
-        let plain = Options {
-            image,
-            ..options.plain()
-        };
-        let mut a = player.prepare(&plain)?;
-        // The lists of the first hold its pipelines by name alone: kept.
-        let _pipelines = match &options.shaders_b {
-            Some(folder) => {
-                let kept = std::mem::take(&mut player.pipelines);
-                player.make_pipelines(Some(folder))?;
-                kept
-            }
-            None => HashMap::new(),
-        };
-        let mut b = player.prepare(options)?;
-        let (mut stamps_a, mut stamps_b) = (Vec::new(), Vec::new());
-        for _ in 0..options.loops.max(1) {
-            stamps_a.push(player.once(&plain, &mut a)?);
-            stamps_b.push(player.once(options, &mut b)?);
-        }
-        out.push(("unchanged".into(), player.finish(&plain, a, &stamps_a)?));
-        out.push(("with the experiments".into(), player.finish(options, b, &stamps_b)?));
-        return Ok(out);
-    }
     let what = if options.edited() {
         "with the experiments"
     } else {
@@ -572,8 +757,11 @@ pub struct Player {
     /// What each call of the last lists of the replay's own is (the copies that put the
     /// capture's contents into the card's memory), for a report of a lost device.
     own_calls: std::cell::RefCell<std::collections::VecDeque<Vec<String>>>,
-    /// The results of clamp passes ([`RESULTS`]).
+    /// The results of clamp passes ([`RESULTS`]), or the kept records of indirect executions.
     results: Option<ID3D12Resource>,
+    /// The indirect executions of each list of the frame whose records a first run kept, and
+    /// the records (the contents of [`RESULTS`] after it): `Options::records`.
+    kept: Option<(Vec<Vec<Kept>>, Vec<u8>)>,
     /// Other buffers of ours that commands name.
     extra: HashMap<u32, ID3D12Resource>,
     commands: Vec<Vec<Cmd>>,
@@ -586,8 +774,8 @@ pub struct Player {
     table_roots: roots::TableRoots,
 }
 
-/// What a command of a list is timed as.
-type Stamp = (usize, &'static str, u32);
+/// What a command of a list is timed as: its query, kind, pipeline, and place in the list.
+type Stamp = (usize, &'static str, u32, usize);
 
 /// With a stamp of a copy to a texture: this bit and the texture's number
 /// stand for the pipeline's.
@@ -607,6 +795,8 @@ struct Built {
     /// Its commands that run a pipeline, in order: the command's number in the list, and the
     /// pipeline bound there.
     runs: Vec<(usize, u32)>,
+    /// Its commands, as sent.
+    cmds: Vec<Cmd>,
 }
 
 /// Heap flags a replay has no use for: sharing, display, not zeroed, and not resident. The
@@ -710,6 +900,7 @@ impl Player {
             uncastable: HashSet::new(),
             own_calls: Default::default(),
             results: None,
+            kept: None,
             extra: HashMap::new(),
             commands,
             fresh: true,
@@ -873,10 +1064,21 @@ impl Player {
                 .filter(|id| !textures.contains(id))
                 .collect()
         };
+        // With `--only-buffers`: a heap goes with its buffers where all of them are meant.
+        let left_out: HashSet<u32> = self
+            .frame
+            .resources
+            .iter()
+            .filter_map(|r| match r.place {
+                Place::Placed { heap, .. } if !chosen(r, only) => Some(heap),
+                _ => None,
+            })
+            .collect();
         for h in &self.frame.heaps {
+            let moved = used_by_buffers_only.contains(&h.id) && !left_out.contains(&h.id);
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: h.size,
-                Properties: props(&h.props, only.is_empty() && used_by_buffers_only.contains(&h.id)),
+                Properties: props(&h.props, moved),
                 Alignment: h.alignment,
                 Flags: D3D12_HEAP_FLAGS(h.flags & !DROP),
             };
@@ -897,6 +1099,14 @@ impl Player {
             if moved && let Place::Committed { props, .. } = &r.place {
                 let seen = gpu::seen(props);
                 let m = moves.entry(format!("{seen:?}")).or_insert((0u32, 0u64));
+                *m = (m.0 + 1, m.1 + r.desc.width);
+            }
+            if moved
+                && let Place::Placed { heap, .. } = &r.place
+                && used_by_buffers_only.contains(heap)
+                && !left_out.contains(heap)
+            {
+                let m = moves.entry("placed in a heap".to_owned()).or_insert((0u32, 0u64));
                 *m = (m.0 + 1, m.1 + r.desc.width);
             }
             let mut desc = gpu::to_desc(&r.desc);
@@ -1663,6 +1873,33 @@ impl Player {
         // Idle aliases first: a change of their state may write memory the
         // one in use holds.
         let known: HashSet<u32> = self.frame.contents.iter().map(|c| c.res).collect();
+        // What the frame's textures hold in the replay: a replay that draws another picture
+        // than the title did (a material black) usually reads one of those without contents.
+        {
+            let kept: HashSet<u32> =
+                self.frame.contents.iter().filter(|c| c.file != ZERO).map(|c| c.res).collect();
+            // With contents, of zeros only, idle (overlapped by a placed resource used
+            // later: taken as without contents), and none recorded: how many, MB.
+            let mut all = [(0u32, 0u64); 4];
+            for r in &self.frame.resources {
+                if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 || !self.objects.contains_key(&r.id) {
+                    continue;
+                }
+                let texels = r.desc.width * u64::from(r.desc.height) * u64::from(r.desc.depth.max(1));
+                let i = match (r.idle, kept.contains(&r.id), known.contains(&r.id)) {
+                    (true, ..) => 2,
+                    (_, true, _) => 0,
+                    (_, _, true) => 1,
+                    _ => 3,
+                };
+                all[i] = (all[i].0 + 1, all[i].1 + texels);
+            }
+            let m = |t: u64| t >> 20;
+            self.notes.push(format!(
+                "textures: {} with contents ({} million texels of the top level), {} of zeros only ({}), {} idle and without contents ({}), {} with none recorded ({})",
+                all[0].0, m(all[0].1), all[1].0, m(all[1].1), all[2].0, m(all[2].1), all[3].0, m(all[3].1)
+            ));
+        }
         let mut early = Vec::new();
         let mut into = Vec::new();
         for r in &self.frame.resources {
@@ -2253,6 +2490,21 @@ impl Player {
                 .notes
                 .push(format!("{} pipelines match --skip-shader", skip.len()));
         }
+        let repeats: Vec<(HashSet<u32>, u32)> = o
+            .repeat
+            .iter()
+            .map(|(text, times)| {
+                let psos: HashSet<u32> = self
+                    .frame
+                    .pipelines
+                    .iter()
+                    .filter(|p| p.name.contains(text.as_str()) || self.hashes(p).iter().any(|h| h.contains(text.as_str())))
+                    .map(|p| p.id)
+                    .collect();
+                (psos, *times)
+            })
+            .collect();
+        let mut repeated = vec![0; repeats.len()];
         let hash = self.pipelines_named(COMPARE);
         let clamp = self.pipelines_named(CLAMP);
         let compute: HashSet<u32> = self
@@ -2266,6 +2518,8 @@ impl Player {
         let mut jobs = Vec::new();
         let mut scratches = Vec::new();
         let (mut skipped, mut hashed, mut uavs, mut merged) = (0, 0, 0, 0);
+        let (mut worked, mut left, mut direct, mut clamps_dropped) = (0, 0, edit::Direct::default(), (0, 0));
+        let mut moves = 0;
         let mut place = 0;
         let mut out = Vec::new();
         for s in &self.frame.submits {
@@ -2283,7 +2537,11 @@ impl Player {
                 {
                     let from = if here > list { 0 } else { (command + 1).min(cmds.len()) };
                     let rest = cmds.split_off(from);
-                    cmds.extend(edit::barriers_only(rest));
+                    // (as many commands as before: the kept executions keep their places)
+                    cmds.extend(rest.into_iter().map(|c| match c {
+                        c @ Cmd::Barriers { .. } => c,
+                        _ => Cmd::Barriers { all: Vec::new() },
+                    }));
                 }
                 if o.skip_clamps
                     && let Some(c) = clamps.get(here as usize)
@@ -2309,10 +2567,46 @@ impl Player {
                         scratches.push((scratch, done.scratch));
                     }
                 }
+                if o.records != Records::Recorded
+                    && let Some((kept, results)) = &self.kept
+                    && let Some(kept) = kept.get(here as usize)
+                {
+                    // (the kept executions are named by their place in the list as recorded:
+                    // nothing before this may have moved a command)
+                    if o.records == Records::Kept {
+                        cmds = edit::from_results(cmds, kept);
+                    } else {
+                        let done;
+                        (cmds, done) = edit::direct(cmds, kept, results, o.records == Records::DirectLive);
+                        direct.calls += done.calls;
+                        direct.empty += done.empty;
+                    }
+                    if o.drop_clamps {
+                        let (passes, calls);
+                        (cmds, passes, calls) = edit::drop_clamps(cmds, kept, &clamp);
+                        clamps_dropped.0 += passes;
+                        clamps_dropped.1 += calls;
+                    }
+                }
                 let mut n;
                 if !skip.is_empty() {
                     (cmds, n) = edit::skip_pipelines(cmds, &skip);
                     skipped += n;
+                }
+                if o.work != Work::Recorded {
+                    (cmds, n) = edit::work(cmds, o.work, o.work_of);
+                    worked += n;
+                }
+                if o.leave.any() {
+                    (cmds, n) = edit::leave_out(cmds, o.leave);
+                    left += n;
+                }
+                if o.no_pixels {
+                    cmds = edit::no_pixels(cmds);
+                }
+                for ((psos, times), sum) in repeats.iter().zip(&mut repeated) {
+                    (cmds, n) = edit::repeat(cmds, psos, *times);
+                    *sum += n;
                 }
                 if o.skip_hash_passes {
                     (cmds, n) = edit::skip_pipelines(cmds, &hash);
@@ -2321,6 +2615,10 @@ impl Player {
                 if o.no_barriers {
                     (cmds, n) = edit::no_uav_barriers(cmds);
                     uavs += n;
+                }
+                if o.no_shader_moves {
+                    (cmds, n) = edit::no_shader_moves(cmds);
+                    moves += n;
                 }
                 if o.merge_barriers {
                     (cmds, n) = edit::merge_barriers(cmds);
@@ -2349,6 +2647,47 @@ impl Player {
             report
                 .notes
                 .push(format!("--skip-shader left out {skipped} commands"));
+        }
+        if o.records == Records::Kept {
+            report.notes.push("indirect executions of one record read the record a first run kept".into());
+        } else if o.records != Records::Recorded {
+            let left_out = if o.records == Records::DirectLive { " and left out" } else { "" };
+            report.notes.push(format!(
+                "{} indirect executions of one record became direct calls; {} of them do nothing (no vertex, instance or group){left_out}",
+                direct.calls, direct.empty
+            ));
+        }
+        if o.drop_clamps {
+            report.notes.push(format!(
+                "the clamps of those executions left out: {} passes, {} barrier calls of their scratch buffers",
+                clamps_dropped.0, clamps_dropped.1
+            ));
+        }
+        if o.work != Work::Recorded {
+            report.notes.push(format!(
+                "{worked} {} do {}",
+                match o.work_of {
+                    Of::All => "draws, dispatches and indirect executions",
+                    Of::Dispatches => "direct dispatches",
+                    Of::Draws => "direct draws and mesh dispatches",
+                },
+                if o.work == Work::None { "nothing" } else { "the least (one group, one instance)" }
+            ));
+        }
+        if o.leave.any() {
+            report.notes.push(format!("{left} commands left out ({:?})", o.leave));
+        }
+        if o.no_pixels {
+            report.notes.push("every scissor rectangle is one texel: a pixel is shaded at the most".into());
+        }
+        if o.no_shader_moves {
+            report.notes.push(format!("{moves} moves of resources between shader states left out"));
+        }
+        for (((text, times), (psos, _)), added) in o.repeat.iter().zip(&repeats).zip(&repeated) {
+            report.notes.push(format!(
+                "what runs the {} pipelines of `{text}` is sent {times} times: {added} commands more",
+                psos.len()
+            ));
         }
         if o.skip_hash_passes {
             report
@@ -2516,7 +2855,7 @@ impl Player {
                         }
                     }
                     let label = format!("the copies of what the CPU wrote before submission {i}");
-                    Some(self.close(open, &heap, &mut next, Vec::new(), label, Vec::new())?)
+                    Some(self.close(open, &heap, &mut next, Vec::new(), label, Vec::new(), Vec::new())?)
                 }
                 _ => None,
             };
@@ -2541,7 +2880,11 @@ impl Player {
                         _ => {}
                     }
                 }
-                built.push(self.close(open, &heap, &mut next, stamps, label, runs)?);
+                let closed = self.close(open, &heap, &mut next, stamps, label.clone(), runs, cmds.clone());
+                match closed {
+                    Ok(b) => built.push(b),
+                    Err(e) => return Err(e.context(self.refused_command(cmds, i, &label))),
+                }
             }
             steps.push((delta, built));
         }
@@ -2622,6 +2965,32 @@ impl Player {
         }
     }
 
+    /// Of a list the device refused to close: the first command whose list,
+    /// recorded up to it, the device refuses, found by halving.
+    fn refused_command(&self, cmds: &[Cmd], submit: usize, label: &str) -> String {
+        let closes = |n: usize| -> bool {
+            let Ok((_allocator, list)) = self.plain_list() else {
+                return true;
+            };
+            let _ = self.translate(&list, &cmds[..n], submit, None, false);
+            // SAFETY: an open list.
+            unsafe { list.Close().is_ok() }
+        };
+        if closes(cmds.len()) {
+            return format!("{label}: recorded again alone it closes");
+        }
+        let (mut good, mut bad) = (0usize, cmds.len());
+        while bad - good > 1 {
+            let mid = (good + bad) / 2;
+            if closes(mid) {
+                good = mid;
+            } else {
+                bad = mid;
+            }
+        }
+        format!("{label}: refused from its command {} on: {:?}", bad - 1, cmds.get(bad - 1))
+    }
+
     fn plain_list(&self) -> Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
         // SAFETY: plain creation.
         unsafe {
@@ -2658,6 +3027,7 @@ impl Player {
         stamps: Vec<Stamp>,
         label: String,
         runs: Vec<(usize, u32)>,
+        cmds: Vec<Cmd>,
     ) -> Result<Built> {
         // SAFETY: as above.
         unsafe {
@@ -2676,6 +3046,7 @@ impl Player {
             stamps,
             label,
             runs,
+            cmds,
         })
     }
 
@@ -2728,7 +3099,7 @@ impl Player {
         let mut compute: Vec<Cmd> = Vec::new();
         // What the root views of tables' constant buffers go by ([`roots`]).
         let mut rooted = roots::RootState::default();
-        for c in cmds {
+        for (place, c) in cmds.iter().enumerate() {
             if let Cmd::Pipeline { pso } = c {
                 bound = *pso;
             }
@@ -2816,7 +3187,7 @@ impl Player {
                     } => COPY_TO | dst,
                     _ => NONE,
                 };
-                stamps.push((**next as usize, category, runs));
+                stamps.push((**next as usize, category, runs, place));
                 **next += 1;
             }
         }
@@ -3260,6 +3631,19 @@ impl Player {
                 before,
                 after,
             } => {
+                // An aliasing barrier takes placed (or reserved) resources only: the
+                // device refuses to close a list that names a committed one. The
+                // recorder takes a reserved texture as a committed one, so such a
+                // side is left out (both left out: no barrier).
+                let placed = |id: &u32| {
+                    *id != 0
+                        && self.frame.resources.iter().any(|r| r.id == *id && matches!(r.place, Place::Placed { .. }))
+                };
+                let (before, after) = (if placed(before) { *before } else { 0 }, if placed(after) { *after } else { 0 });
+                if before == 0 && after == 0 {
+                    return None;
+                }
+                let (before, after) = (&before, &after);
                 let side = |id: &u32| -> std::mem::ManuallyDrop<Option<ID3D12Resource>> {
                     // SAFETY: a borrowed pointer (or none) never released.
                     self.resource(*id)
@@ -3348,7 +3732,7 @@ impl Player {
         for _ in 0..o.loops.max(1) {
             stamps.push(self.once(o, &mut made)?);
         }
-        self.finish(o, made, &stamps)
+        self.finish(o, made, &stamps, true)
     }
 
     /// The lists for a run as the options say.
@@ -3358,13 +3742,128 @@ impl Player {
             ..Default::default()
         };
         self.set_merging(o.merge)?;
+        if o.records != Records::Recorded && (o.skip_clamps || o.batch_clamps > 0) {
+            bail!("kept records and --skip-clamps or --batch-clamps: one or the other (both keep their results in one buffer and name commands by their place)");
+        }
         let clamps = if o.skip_clamps {
             self.clamp_results(&mut report)?
         } else {
             Vec::new()
         };
+        if o.records != Records::Recorded {
+            self.keep_records(&mut report)?;
+        }
+        if o.work != Work::Recorded {
+            self.make_fills()?;
+        }
         let submits = self.edited(o, &mut report, &clamps);
         Ok((self.build(&submits, o)?, report))
+    }
+
+    /// The buffers of zeros and of ones that indirect executions read in a list edited by
+    /// `edit::work`.
+    fn make_fills(&mut self) -> Result<()> {
+        for (id, byte) in [(edit::ZEROS, 0u8), (edit::ONES, 1)] {
+            if self.extra.contains_key(&id) {
+                continue;
+            }
+            // In the card's memory, as the scratch buffers they stand for.
+            let (from, data) = gpu::buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, edit::FILL_BYTES, D3D12_RESOURCE_FLAG_NONE)?;
+            let res = gpu::buffer(&self.device, D3D12_HEAP_TYPE_DEFAULT, edit::FILL_BYTES, D3D12_RESOURCE_FLAG_NONE)?.0;
+            let dword = [byte, 0, 0, 0];
+            // SAFETY: a mapping of as many bytes.
+            unsafe {
+                for i in 0..edit::FILL_BYTES as usize {
+                    data.add(i).write(dword[i % 4]);
+                }
+            }
+            // SAFETY: an open list; live buffers of one size.
+            self.worker.run(|list| unsafe { list.CopyBufferRegion(&res, 0, &from, 0, edit::FILL_BYTES) })?;
+            self.extra.insert(id, res);
+        }
+        Ok(())
+    }
+
+    /// What a buffer of ours holds now: its first `bytes`.
+    fn read_buffer(&mut self, res: &ID3D12Resource, bytes: u64) -> Result<Vec<u8>> {
+        let (back, data) = gpu::buffer(&self.device, D3D12_HEAP_TYPE_READBACK, bytes.max(4), D3D12_RESOURCE_FLAG_NONE)?;
+        // SAFETY: an open list; live buffers of at least as many bytes.
+        self.worker.run(|list| unsafe { list.CopyBufferRegion(&back, 0, res, 0, bytes) })?;
+        // SAFETY: the buffer's mapping; the copy into it has run.
+        Ok(unsafe { std::slice::from_raw_parts(data, bytes as usize) }.to_vec())
+    }
+
+    /// Runs the frame once with a copy of the record of every indirect execution of one
+    /// record, taken right before it runs, and keeps them ([`Player::kept`]): what the
+    /// experiments of [`Records`] read. Says what the records are.
+    fn keep_records(&mut self, report: &mut Report) -> Result<()> {
+        if self.kept.is_none() {
+            let simple: HashMap<u32, Record> = self
+                .frame
+                .signatures
+                .iter()
+                .filter_map(|s| Some((s.id, Record::of(&s.args)?)))
+                .collect();
+            let mut next = 0;
+            let (mut kept, mut submits) = (Vec::new(), Vec::new());
+            for s in &self.frame.submits {
+                // Buffers are in the common state when a submission starts.
+                let mut states = HashMap::new();
+                let mut lists = Vec::new();
+                for &l in s.lists.iter().filter(|&&l| l != MISSING) {
+                    let cmds = self.commands[l as usize].clone();
+                    let found = edit::find_records(&cmds, &simple, &mut next);
+                    lists.push(edit::keep_records(cmds, &found, &mut states));
+                    kept.push(found);
+                }
+                submits.push(lists);
+            }
+            let results = gpu::buffer(&self.device, D3D12_HEAP_TYPE_DEFAULT, next.max(4), D3D12_RESOURCE_FLAG_NONE)?.0;
+            self.results = Some(results.clone());
+            let built = self.build(&submits, &Options::default())?;
+            self.restore(true)?;
+            self.send(&built, &Options::default())?;
+            self.fresh = false;
+            let bytes = self.read_buffer(&results, next.max(4))?;
+            self.kept = Some((kept, bytes));
+        }
+        let Some((kept, results)) = &self.kept else {
+            return Ok(());
+        };
+        // By kind: executions, those of no work, and the groups or vertex instances of all.
+        let mut by_kind: BTreeMap<&str, (u32, u32, u64)> = BTreeMap::new();
+        let all = self.frame.submits.iter().flat_map(|s| s.lists.iter().filter(|&&l| l != MISSING));
+        let mut other = 0;
+        for (&l, kept) in all.zip(kept) {
+            let cmds = &self.commands[l as usize];
+            other += cmds.iter().filter(|c| matches!(c, Cmd::Indirect { .. })).count() - kept.len();
+            for k in kept {
+                let from = k.result as usize;
+                let Some(call) = results.get(from..from + k.record.bytes() as usize).and_then(|b| k.record.call(b)) else {
+                    continue;
+                };
+                let product = |g: &[u32; 3]| g.iter().map(|&g| u64::from(g)).product::<u64>();
+                let (kind, amount) = match &call {
+                    Cmd::Draw { vertices: n, instances, .. } | Cmd::DrawIndexed { indices: n, instances, .. } => {
+                        ("draws (vertex instances)", u64::from(*n) * u64::from(*instances))
+                    }
+                    Cmd::Dispatch { groups } => ("dispatches (groups)", product(groups)),
+                    Cmd::DispatchMesh { groups } => ("mesh dispatches (groups)", product(groups)),
+                    _ => ("other", 0),
+                };
+                let e = by_kind.entry(kind).or_default();
+                *e = (e.0 + 1, e.1 + u32::from(edit::empty(&call)), e.2 + amount);
+            }
+        }
+        let kinds: Vec<String> = by_kind
+            .iter()
+            .map(|(kind, (n, empty, amount))| format!("{n} {kind}: {empty} of nothing, {amount} in all"))
+            .collect();
+        report.notes.push(format!(
+            "kept records of indirect executions of one record: {}; {other} other indirect executions",
+            kinds.join("; ")
+        ));
+        Ok(())
     }
 
     /// One run of the frame, noted in the report; its timestamps.
@@ -3407,16 +3906,23 @@ impl Player {
         Ok(stamps)
     }
 
-    /// The report after the last run.
-    fn finish(&mut self, o: &Options, (built, mut report): (Sends, Report), stamps: &[Vec<u64>]) -> Result<Report> {
+    /// The report after the last run. `picture`: with the picture as it is now (the last run
+    /// was this one's).
+    fn finish(&mut self, o: &Options, (built, mut report): (Sends, Report), stamps: &[Vec<u64>], picture: bool) -> Result<Report> {
         if o.detailed {
             self.detail(&built, stamps, o, &mut report);
+            if let Some(path) = &o.commands_out {
+                std::fs::write(path, self.command_lines(&built, stamps))
+                    .with_context(|| format!("{}", path.display()))?;
+            }
         }
         if self.merging {
             let notes = self.merge_notes(o.loops)?;
             report.notes.extend(notes);
         }
-        self.picture(o, &mut report)?;
+        if picture {
+            self.picture(o, &mut report)?;
+        }
         if let Some(q) = &self.info {
             report.notes.extend(debug_messages(q));
         }
@@ -3434,7 +3940,7 @@ impl Player {
             let mut of_shader: HashMap<u32, (f64, u32)> = HashMap::new();
             for l in built.steps.iter().flat_map(|(_, l)| l) {
                 let mut before = stamps[l.first as usize];
-                for &(at, kind, pso) in &l.stamps {
+                for &(at, kind, pso, _) in &l.stamps {
                     let ms = stamps[at].saturating_sub(before) as f64 * 1e3 / self.frequency;
                     before = before.max(stamps[at]);
                     let k = of_kind.entry(kind).or_default();
@@ -3512,23 +4018,23 @@ impl Player {
         )))
     }
 
-    /// Saves the presented picture and compares it with the recorded one.
-    fn picture(&mut self, o: &Options, report: &mut Report) -> Result<()> {
+    /// Saves the presented picture and compares it with the recorded one; its pixels.
+    fn picture(&mut self, o: &Options, report: &mut Report) -> Result<Option<Vec<u8>>> {
         let Some(p) = self.frame.presents.last().cloned() else {
             report.notes.push("no picture was presented".into());
-            return Ok(());
+            return Ok(None);
         };
         let Some(bytes) = self.contents(p.res)? else {
             report
                 .notes
                 .push("the presented texture is not there".into());
-            return Ok(());
+            return Ok(None);
         };
         let Some(rgb) = gpu::rgb(p.width, p.height, p.pitch, p.format, &bytes) else {
             report
                 .notes
                 .push("the presented format is not shown".into());
-            return Ok(());
+            return Ok(None);
         };
         let path = o
             .image
@@ -3549,7 +4055,35 @@ impl Player {
             &blake3::hash(&rgb).to_hex()[..16],
             &blake3::hash(&was).to_hex()[..16]
         ));
-        Ok(())
+        Ok(Some(rgb))
+    }
+
+    /// Each timed command of the frame, a line each with tabs between: the list (its place
+    /// in the frame, as `--listing` numbers it), the command's place in the list as it was
+    /// sent, what it is timed as, its pipeline's number and name, its time in ms (from the
+    /// end of the command before to its own end: a share of its list; the median of the
+    /// loops, without the first where there are others), and the command.
+    fn command_lines(&self, built: &Sends, stamps: &[Vec<u64>]) -> String {
+        let loops = if stamps.len() > 2 { &stamps[1..] } else { stamps };
+        let mut text = String::from("list\tcommand\tkind\tpipeline\tname\tms\twhat\n");
+        for (place, l) in built.steps.iter().flat_map(|(_, l)| l).enumerate() {
+            let mut times: Vec<Vec<f64>> = vec![Vec::new(); l.stamps.len()];
+            for stamps in loops {
+                let mut before = stamps[l.first as usize];
+                for (n, &(at, _, _, _)) in l.stamps.iter().enumerate() {
+                    times[n].push(stamps[at].saturating_sub(before) as f64 * 1e3 / self.frequency);
+                    before = before.max(stamps[at]);
+                }
+            }
+            for (&(_, kind, pso, command), times) in l.stamps.iter().zip(&times) {
+                let name = if pso == NONE || pso & COPY_TO != 0 { String::new() } else { self.pipeline_name(pso) };
+                let what = l.cmds.get(command).map(|c| format!("{c:?}")).unwrap_or_default();
+                let what: String = what.chars().take(240).collect();
+                let pso = if pso & COPY_TO != 0 { NONE } else { pso };
+                let _ = writeln!(text, "{place}\t{command}\t{kind}\t{pso}\t{name}\t{:.5}\t{what}", median(times));
+            }
+        }
+        text
     }
 
     /// What a resource holds now (after a run): a buffer's bytes, or a
@@ -3854,5 +4388,35 @@ mod tests {
             ..Default::default()
         };
         assert!(o.edited() && !o.plain().edited() && o.plain().buffers == Buffers::Card);
+    }
+
+    #[test]
+    fn variants_are_read_from_their_words() {
+        let base = Options { loops: 9, ..Default::default() };
+        assert!(!base.with("").unwrap().edited());
+        let o = base.with("work=none, leave=runs+state,no-barriers").unwrap();
+        assert_eq!((o.work, o.loops, o.no_barriers), (Work::None, 9, true));
+        assert_eq!(
+            o.leave,
+            Leave { runs: true, dispatches: false, draws: false, pipelines: true, roots: true, targets: true, copies: false }
+        );
+        let o = base.with("records=direct,work=least-draws,leave=dispatches").unwrap();
+        assert_eq!((o.work, o.work_of, o.leave.dispatches, o.leave.runs), (Work::Least, Of::Draws, true, false));
+        assert!(o.edited() && !o.plain().edited());
+        let o = base.with("records=live,drop-clamps,repeat=compute 12ab*8,only=3..7,skip-shader=ab").unwrap();
+        assert_eq!((o.records, o.drop_clamps, o.only), (Records::DirectLive, true, Some((3, 7))));
+        assert_eq!(o.repeat, vec![("compute 12ab".to_owned(), 8)]);
+        assert_eq!(o.skip_shaders, vec!["ab".to_owned()]);
+        assert_eq!(base.with("only=5").unwrap().only, Some((5, 5)));
+        assert_eq!(base.with("work=least,no-pixels").map(|o| (o.work, o.no_pixels)).unwrap(), (Work::Least, true));
+        // The clamps cannot go while the executions read what they write.
+        for bad in ["drop-clamps", "work=some", "leave=pipelines", "repeat=x", "repeat=x*0", "records", "wait"] {
+            assert!(base.with(bad).is_err(), "{bad}");
+        }
+        // A report of a ladder says how the picture compares.
+        let r = Report { against_unchanged: Some(f64::INFINITY), ..Default::default() };
+        assert!(r.text("x").contains("against the unchanged run's: the same"));
+        let r = Report { against_unchanged: Some(38.25), ..Default::default() };
+        assert!(r.text("x").contains("against the unchanged run's: PSNR 38.2 dB") || r.text("x").contains("PSNR 38.3 dB"));
     }
 }

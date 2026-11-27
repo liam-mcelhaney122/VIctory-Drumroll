@@ -771,11 +771,23 @@ pub(super) fn chrome(
 }
 
 /// Writes both files.
-pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after: &Threads, stamps: Vec<(u64, u64)>) {
+pub(super) fn write(
+    file: &std::path::Path,
+    data: Data,
+    before: &Threads,
+    after: &Threads,
+    stamps: Vec<(u64, u64)>,
+    marks: Vec<(u64, crate::host::What)>,
+) {
     let mut names = Names::new();
     let (events, lost) = (data.events.len(), data.lost);
     let trace = Trace::new(data.events, &stamps);
     let mut text = summary(&trace, &mut names, &data.stacks, before, after);
+    if let Some((&(start, _), &(stop, _))) = trace.frames.first().zip(trace.frames.last())
+        && !marks.is_empty()
+    {
+        text.push_str(&split(&marks, start, stop, (trace.frames.len() - 1).max(1) as f64));
+    }
     if lost > 0 {
         let _ = writeln!(text, "\n{lost} events were lost: the buffer was full");
     }
@@ -791,9 +803,74 @@ pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after:
     }
 }
 
+/// The drawing queue's time from `start` to `stop` by what ran between its
+/// marks (`VICTORY_TIMELINE_SPLIT`), per frame: from each mark to the next the
+/// time goes to what the first one begins; after a mark of the queue idle to
+/// nobody's work. `marks` are in the card's order, in ticks of the PC's counter.
+pub(super) fn split(marks: &[(u64, crate::host::What)], start: u64, stop: u64, frames: f64) -> String {
+    use crate::host::What;
+    let mut sums = [0u64; What::ALL.len()];
+    let mut counts = [0u64; What::ALL.len()];
+    for pair in marks.windows(2) {
+        let ((t0, what), (t1, _)) = (pair[0], pair[1]);
+        let (a, b) = (t0.clamp(start, stop), t1.clamp(start, stop));
+        sums[what as usize] += b.saturating_sub(a);
+        if t0 >= start && t0 < stop {
+            counts[what as usize] += 1;
+        }
+    }
+    let busy: u64 = sums.iter().skip(1).sum();
+    let mut text = String::new();
+    let _ = writeln!(
+        text,
+        "\nthe drawing queue, per frame, by what ran (VICTORY_TIMELINE_SPLIT; from one mark to the next): {:.2} ms busy, {:.2} ms idle",
+        ms(busy) / frames,
+        ms(sums[0]) / frames
+    );
+    let mut order: Vec<What> = What::ALL.to_vec();
+    order.sort_by_key(|w| std::cmp::Reverse(sums[*w as usize]));
+    for w in order {
+        if counts[w as usize] == 0 && sums[w as usize] == 0 {
+            continue;
+        }
+        let _ = writeln!(
+            text,
+            "  {:7.2} ms  {:5.1} stretches  {}",
+            ms(sums[w as usize]) / frames,
+            counts[w as usize] as f64 / frames,
+            w.name()
+        );
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each stretch between two marks is the first one's; what lies outside
+    /// the frames is cut off.
+    #[test]
+    fn the_split_gives_each_stretch_to_the_mark_that_begins_it() {
+        use crate::host::What;
+        let marks = [
+            (900, What::CardUp),
+            (1100, What::Title),
+            (1500, What::Compare),
+            (1600, What::Idle),
+            (1700, What::Title),
+            (2300, What::Idle),
+        ];
+        let text = split(&marks, 1000, 2000, 1.0);
+        let per = |name: &str| -> f64 {
+            text.lines().find(|l| l.ends_with(name)).and_then(|l| l.split_whitespace().next()).map_or(-1.0, |v| v.parse().unwrap())
+        };
+        let near = |a: f64, b: f64| (a - b).abs() < 0.006;
+        assert!(near(per(What::Title.name()), ms(400 + 300)), "{text}");
+        assert!(near(per(What::CardUp.name()), ms(100)), "{text}");
+        assert!(near(per(What::Compare.name()), ms(100)), "{text}");
+        assert!(near(per(What::Idle.name()), ms(100)), "{text}");
+    }
 
     fn event(kind: Kind, name: &'static str, thread: u32, t: (u64, u64), a: u64, b: u64) -> Event {
         Event {

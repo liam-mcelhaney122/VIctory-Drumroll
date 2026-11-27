@@ -1,7 +1,8 @@
 //! The frame recorder and replayer on the PC's own adapter (skipped without
 //! one): a small program with clears, indirect draws of textures picked from
 //! a heap, compute, buffers the CPU changes between submissions, descriptors
-//! replaced between them, and textures that share memory. It runs without
+//! replaced between them, textures that share memory, and a reserved texture
+//! whose first level has no memory. It runs without
 //! the recorder, then with it, then one frame of it is replayed; every
 //! picture and buffer must be the same.
 //!
@@ -419,6 +420,78 @@ fn committed(
     }
 }
 
+/// A reserved texture as the host makes its copies of title textures without their largest
+/// level (`VICTORY_TEXTURE_SKIP_MIPS`): three levels, the first without memory (it reads as
+/// zeros), the others with tiles of a heap of their own, mapped on `queue`. `None` where
+/// tiles without memory do not read as zeros (tiled resources below tier 2).
+fn tiled(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Option<(ID3D12Resource, ID3D12Heap)> {
+    const TILE: u64 = 64 << 10;
+    // SAFETY: plain queries and creation; the mapping names one range of the heap's tiles,
+    // taken by the regions in order.
+    unsafe {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        let size = size_of_val(&o) as u32;
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut o).cast(), size).ok()?;
+        if o.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_2.0 {
+            return None;
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            MipLevels: 3,
+            Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            ..texture_desc(512, DXGI_FORMAT_BC7_UNORM, D3D12_RESOURCE_FLAG_NONE)
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        device.CreateReservedResource(&desc, TO, None, &mut made).unwrap();
+        let texture = made.unwrap();
+        record::name(&texture, "tiles");
+        let mut packed = D3D12_PACKED_MIP_INFO::default();
+        let mut count = 3;
+        let mut tilings = [D3D12_SUBRESOURCE_TILING::default(); 3];
+        device.GetResourceTiling(&texture, None, Some(&mut packed), None, Some(&mut count), 0, tilings.as_mut_ptr());
+        // Every level but the first: the whole ones, then the packed ones together.
+        let standard = usize::from(packed.NumStandardMips).min(3);
+        let mut regions: Vec<(u32, u32)> = (1..standard)
+            .map(|level| {
+                let t = &tilings[level];
+                (level as u32, t.WidthInTiles * u32::from(t.HeightInTiles) * u32::from(t.DepthInTiles))
+            })
+            .collect();
+        if packed.NumTilesForPackedMips > 0 {
+            regions.push((standard as u32, packed.NumTilesForPackedMips));
+        }
+        let tiles: u32 = regions.iter().map(|r| r.1).sum();
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: u64::from(tiles) * TILE,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        device.CreateHeap(&heap_desc, &mut heap).unwrap();
+        let heap = heap.unwrap();
+        let coordinates: Vec<D3D12_TILED_RESOURCE_COORDINATE> = regions
+            .iter()
+            .map(|&(level, _)| D3D12_TILED_RESOURCE_COORDINATE { X: 0, Y: 0, Z: 0, Subresource: level })
+            .collect();
+        let sizes: Vec<D3D12_TILE_REGION_SIZE> =
+            regions.iter().map(|&(_, n)| D3D12_TILE_REGION_SIZE { NumTiles: n, ..Default::default() }).collect();
+        let (flags, start) = (D3D12_TILE_RANGE_FLAG_NONE, 0u32);
+        queue.UpdateTileMappings(
+            &texture,
+            regions.len() as u32,
+            Some(coordinates.as_ptr()),
+            Some(sizes.as_ptr()),
+            &heap,
+            1,
+            Some(&raw const flags),
+            Some(&raw const start),
+            Some(&raw const tiles),
+            D3D12_TILE_MAPPING_FLAG_NONE,
+        );
+        Some((texture, heap))
+    }
+}
+
 fn moved(
     res: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
@@ -505,6 +578,8 @@ struct Scene {
     vertices: (ID3D12Resource, *mut u8),
     samplers: ID3D12DescriptorHeap,
     still: Vec<(&'static str, ID3D12Resource, D3D12_RESOURCE_STATES)>,
+    /// The memory of the tiles of the reserved texture among them.
+    _tiles_heap: Option<ID3D12Heap>,
     copies: (
         ID3D12CommandQueue,
         ID3D12CommandAllocator,
@@ -793,6 +868,11 @@ impl Scene {
                     (name, t, ends)
                 })
             };
+            let mut still = still.to_vec();
+            let tiles_heap = tiled(device, &queue).map(|(t, heap)| {
+                still.push(("tiles", t, READ));
+                heap
+            });
             let copies: (
                 ID3D12CommandQueue,
                 ID3D12CommandAllocator,
@@ -841,7 +921,8 @@ impl Scene {
                 mesh: mesh(device, blend),
                 vertices,
                 samplers,
-                still: still.to_vec(),
+                still,
+                _tiles_heap: tiles_heap,
                 copies,
                 args: compute(device, ARGS),
                 clamp,
@@ -1207,6 +1288,10 @@ impl Scene {
                     desc.DepthOrArraySize
                 };
                 for sub in 0..u32::from(layers * desc.MipLevels) {
+                    if *name == "tiles" && sub == 0 {
+                        // Its first level has no memory.
+                        continue;
+                    }
                     let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
                     let mut total = 0;
                     self.device.GetCopyableFootprints(
@@ -1587,10 +1672,13 @@ fn check(player: &mut Player, options: &Options, expected: &Outcome, what: &str)
         }
     }
     // Nothing was left out but what another queue ran.
+    // (and the mapping of the reserved texture's tiles, made before the frame: the texture
+    // is recorded whole)
     let known = [
         "submissions,",
         "waits of the drawing queue",
         "lists sent to a queue other than",
+        "queue method UpdateTileMappings",
     ];
     assert!(
         !report
@@ -1632,22 +1720,19 @@ fn a_frame_is_recorded_and_replayed() {
     // Something is in the picture.
     assert!(without.sum.iter().any(|&b| b != 0));
     for s in &without.still {
-        assert!(
-            s.subs
-                .iter()
-                .all(|(_, rows)| rows.iter().flatten().any(|&b| b != 0)),
-            "{}",
-            s.name
-        );
+        for (sub, (_, rows)) in s.subs.iter().enumerate() {
+            // (the first level of the reserved texture has no memory: it reads as zeros)
+            let empty = s.name == "tiles" && sub == 0;
+            assert_eq!(rows.iter().flatten().any(|&b| b != 0), !empty, "{} level {sub}", s.name);
+        }
     }
-    assert_eq!(
-        without
-            .still
-            .iter()
-            .map(|s| s.subs.len())
-            .collect::<Vec<_>>(),
-        [15, 3, 2]
-    );
+    let subs: Vec<usize> = without.still.iter().map(|s| s.subs.len()).collect();
+    assert_eq!(subs[..3], [15, 3, 2]);
+    // The reserved texture, where tiles without memory read as zeros.
+    assert!(subs.len() == 3 || subs[3..] == [3], "{subs:?}");
+    if subs.len() == 3 {
+        eprintln!("no reserved texture in the scene: tiled resources below tier 2");
+    }
     let colors: std::collections::HashSet<[u8; 4]> = without
         .picture
         .chunks_exact(4)

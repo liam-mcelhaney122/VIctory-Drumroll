@@ -4435,7 +4435,7 @@ pub(crate) mod upcheck;
 #[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]
-pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
+pub(crate) use stamps::{What, marks_ready, timeline_marks, timeline_marks_restart, timeline_ready, timeline_restart, timeline_stamps};
 
 #[cfg(test)]
 mod late_tests {
@@ -5107,6 +5107,9 @@ impl Host {
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     list.Close()?;
+                    #[cfg(feature = "diagnostics")]
+                    self.queue.ExecuteCommandLists(&stamps::marked(stamps::What::CardAhead, &[Some(list.cast()?)]));
+                    #[cfg(not(feature = "diagnostics"))]
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()
@@ -5238,6 +5241,9 @@ impl Host {
                         }
                     }
                     list.Close()?;
+                    #[cfg(feature = "diagnostics")]
+                    self.queue.ExecuteCommandLists(&stamps::marked(stamps::What::CardUp, &[Some(list.cast()?)]));
+                    #[cfg(not(feature = "diagnostics"))]
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()
@@ -5627,6 +5633,9 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(feature = "diagnostics")]
+                self.queue.ExecuteCommandLists(&stamps::marked(stamps::What::Fetch, &lists));
+                #[cfg(not(feature = "diagnostics"))]
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
                 drop(order);
@@ -5922,6 +5931,9 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    #[cfg(feature = "diagnostics")]
+                    self.queue.ExecuteCommandLists(&stamps::marked(stamps::What::Fetch, &[Some(list.cast()?)]));
+                    #[cfg(not(feature = "diagnostics"))]
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
@@ -6637,6 +6649,52 @@ impl Host {
             marks.push((lists.len(), crate::copystat::Timed::Other));
             lists.push(Some(behind));
             firsts.iter_mut().for_each(|first| *first += 1);
+        }
+        // The split of the card's time (`VICTORY_TIMELINE_SPLIT`): a mark
+        // where the kind of list changes, and one behind the last.
+        #[cfg(feature = "diagnostics")]
+        if stamps::split_on() {
+            let what = |kind: crate::copystat::Timed| match kind {
+                crate::copystat::Timed::Prelude => stamps::What::Prelude,
+                crate::copystat::Timed::Title(_) => stamps::What::Title,
+                crate::copystat::Timed::Steps => stamps::What::Steps,
+                crate::copystat::Timed::Compare => stamps::What::Compare,
+                crate::copystat::Timed::Other => stamps::What::Other,
+            };
+            let mut split: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(lists.len() + marks.len() + 2);
+            let mut was = None;
+            let mut next = marks.iter().peekable();
+            let mut moved = vec![0usize; lists.len() + 1];
+            for (i, l) in lists.iter().enumerate() {
+                let mut kind = None;
+                while let Some(&&(at, k)) = next.peek() {
+                    if at > i {
+                        break;
+                    }
+                    kind = Some(what(k));
+                    next.next();
+                }
+                if let Some(k) = kind.or(if i == 0 { Some(stamps::What::Other) } else { None })
+                    && was != Some(k)
+                    && let Some(m) = stamps::mark(k)
+                {
+                    split.push(Some(m));
+                    was = Some(k);
+                }
+                moved[i] = split.len();
+                split.push(l.clone());
+            }
+            if let Some(m) = stamps::mark(stamps::What::Idle) {
+                split.push(Some(m));
+            }
+            moved[lists.len()] = split.len();
+            // (A cut between runs stays before the run's first list; a mark
+            // ahead of it goes with the part before, which the queue runs
+            // first all the same.)
+            for first in firsts.iter_mut() {
+                *first = moved.get(*first).copied().unwrap_or(split.len());
+            }
+            lists = split;
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
