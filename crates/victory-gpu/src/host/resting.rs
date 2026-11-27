@@ -128,9 +128,32 @@ pub(crate) enum Kind {
 
 static RESTING: [Mutex<Rest<Buffer>>; 2] = [const { Mutex::new(Rest::new()) }; 2];
 
-/// Since the last frame line, per kind: taken from rest, made because none
-/// rested, given to rest, and let go instead (held elsewhere, or past the
-/// bound).
+/// Buffers a list is done with that something else still holds (a card
+/// step that fills one, a descriptor slot that shows one), the oldest
+/// first: each with its width and when it was given. One is taken once
+/// nobody else holds it ([`take`]); one that waits past [`IDLE_MS`] is
+/// freed. Within [`most`] bytes, as the resting ones.
+///
+/// Before this such a buffer was let go, and the next list made a new one.
+/// With `VICTORY_ROOT_CONSTANTS=1` every list's buffers of root constants
+/// were of this kind: 400-620 buffers made a frame, each made resident and
+/// waited for (runs next-s-5 and next-s-6: 610,200 and 490,000 waits in a
+/// run, 161/165/154 ms a frame against 42/59/52 before).
+static WAITING: [Mutex<Vec<(Buffer, u64, u64)>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
+
+/// Out of `waiting` at `now`: one of `width` that nobody else holds any
+/// more (`None` for `width` 0), and those that waited past `idle`, for the
+/// caller to free outside the lock.
+fn waited<T>(waiting: &mut Vec<(T, u64, u64)>, width: u64, now: u64, idle: u64, alone: impl Fn(&T) -> bool) -> (Option<T>, Vec<T>) {
+    let n = waiting.iter().take_while(|k| now.saturating_sub(k.2) >= idle).count();
+    let gone: Vec<T> = waiting.drain(..n).map(|k| k.0).collect();
+    let found = if width == 0 { None } else { waiting.iter().position(|k| k.1 == width && alone(&k.0)) };
+    (found.map(|at| waiting.remove(at).0), gone)
+}
+
+/// Since the last frame line, per kind: taken (from rest, or one that
+/// waited for its other holders), made because none was there, given (to
+/// rest or to wait), and let go instead (past the bound).
 static COUNTS: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
 
 /// Whether `object` is held by its caller alone.
@@ -156,6 +179,15 @@ fn take(kind: Kind, width: u64) -> Option<Buffer> {
         (rest.take(width), old)
     };
     drop(old);
+    // None rests: one that waited for its other holders, if they are gone.
+    let found = found.or_else(|| {
+        let (found, gone) = {
+            let mut waiting = WAITING[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+            waited(&mut waiting, width, super::now_ms(), IDLE_MS, |b: &Buffer| alone(&b.0))
+        };
+        drop(gone);
+        found
+    });
     COUNTS[kind as usize][if found.is_some() { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
     found
 }
@@ -163,8 +195,32 @@ fn take(kind: Kind, width: u64) -> Option<Buffer> {
 /// A list is done with `buffer` (`width` bytes of `kind`; `data` its mapping
 /// in the PC's memory): it rests, or is let go.
 pub(crate) fn give(kind: Kind, buffer: ID3D12Resource, data: usize, width: u64) {
-    if !on() || !alone(&buffer) {
+    if !on() {
         COUNTS[kind as usize][3].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if !alone(&buffer) {
+        // Held elsewhere still: it waits for that to end, unless it waits
+        // already (then this hold goes) or that takes the bytes past the
+        // bound (then it is let go, as all such were).
+        let now = super::now_ms();
+        let (kept, gone) = {
+            let mut waiting = WAITING[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+            let (_, gone) = waited(&mut waiting, 0, now, IDLE_MS, |_: &Buffer| false);
+            let there = waiting.iter().any(|k| k.0.0.as_raw() == buffer.as_raw());
+            let bytes: u64 = waiting.iter().map(|k| footprint(k.1)).sum();
+            let kept = there || bytes + footprint(width) <= most();
+            let back = if !there && kept {
+                waiting.push((Buffer(buffer, data), width, now));
+                None
+            } else {
+                Some(buffer)
+            };
+            (kept, (gone, back))
+        };
+        COUNTS[kind as usize][if kept { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+        // Freed outside the lock.
+        drop(gone);
         return;
     }
     let (back, old) = {
@@ -188,6 +244,11 @@ pub(crate) fn relieve() -> u64 {
             bytes += rest.bytes();
             rest.all()
         };
+        drop(gone);
+    }
+    for waiting in &WAITING {
+        let gone = std::mem::take(&mut *waiting.lock().unwrap_or_else(|e| e.into_inner()));
+        bytes += gone.iter().map(|k| footprint(k.1)).sum::<u64>();
         drop(gone);
     }
     bytes
@@ -276,6 +337,21 @@ mod tests {
     }
 
     #[test]
+    fn what_waits_is_taken_once_alone_by_width_and_goes_when_old() {
+        // (thing, width, given at); "alone" here: the thing is even.
+        let mut waiting: Vec<(u32, u64, u64)> = vec![(1, 256, 0), (2, 1 << 16, 5), (3, 256, 10), (4, 256, 20)];
+        let even = |t: &u32| t % 2 == 0;
+        // Nothing of a width nobody asked for; nothing old yet.
+        assert_eq!(waited(&mut waiting, 0, 30, 10_000, even), (None, vec![]));
+        // Of width 256 only 4 is alone; 1 and 3 stay.
+        assert_eq!(waited(&mut waiting, 256, 30, 10_000, even), (Some(4), vec![]));
+        assert_eq!(waited(&mut waiting, 256, 30, 10_000, even), (None, vec![]));
+        // At 10,007 those given at 0 and 5 waited too long, alone or not.
+        assert_eq!(waited(&mut waiting, 1 << 16, 10_007, 10_000, even), (None, vec![1, 2]));
+        assert_eq!(waiting, vec![(3, 256, 10)]);
+    }
+
+    #[test]
     fn upload_widths_hold_the_size_and_waste_at_most_an_eighth() {
         let mut size = 1u64;
         while size < 1 << 31 {
@@ -310,11 +386,13 @@ mod tests {
         // SAFETY: its mapping.
         unsafe { std::ptr::write_bytes(data, 0xab, WIDTH as usize) };
         let other = buffer.clone();
-        give(Kind::Shared, buffer, data as usize, WIDTH);
-        // Held by `other`: let go, not rested.
-        assert!(counts().1[0][3] >= 1);
         let raw = other.as_raw();
-        give(Kind::Shared, other, data as usize, WIDTH);
+        give(Kind::Shared, buffer, data as usize, WIDTH);
+        // Held by `other`: it waits, and is not handed out while held.
+        let (new, _) = host.shared_buffer_rested(WIDTH).unwrap();
+        assert_ne!(new.as_raw(), raw, "a buffer someone holds is not handed out");
+        // Its other holder done with it: the one that waited is taken.
+        drop(other);
         let (back, back_data) = host.shared_buffer_rested(WIDTH).unwrap();
         assert_eq!(back.as_raw(), raw, "the rested buffer");
         // SAFETY: its mapping.
