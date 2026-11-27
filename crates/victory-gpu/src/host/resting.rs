@@ -234,6 +234,35 @@ pub(crate) fn give(kind: Kind, buffer: ID3D12Resource, data: usize, width: u64) 
     drop((back, old));
 }
 
+/// How many times [`most`] buffers given by [`give_run`] may take: a
+/// frame's root constants are 17-18 MB in 64 KiB buffers (run next-s-5),
+/// and the lists of two or three frames are reset close together.
+const RUN_BOUND: u64 = 4;
+
+/// A list whose submissions have all run is done with `buffer` (`width`
+/// bytes of `kind`, `data` its mapping), which only that list's commands
+/// read: it rests whoever else still holds it. As the list's scratch
+/// memory goes back to its pool (`HostList::release`): nothing reads it any
+/// more, and what still names it (a descriptor slot that showed a part of
+/// it, the record of a card step that filled it) names it for no further
+/// use. [`give`] would let such a buffer wait for those holders, which for
+/// a slot is until something else is written there.
+pub(crate) fn give_run(kind: Kind, buffer: ID3D12Resource, data: usize, width: u64) {
+    if !on() {
+        COUNTS[kind as usize][3].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let (back, old) = {
+        let mut rest = RESTING[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+        let now = super::now_ms();
+        let old = rest.old(now, IDLE_MS);
+        (rest.give(Buffer(buffer, data), width, now, RUN_BOUND * most()), old)
+    };
+    COUNTS[kind as usize][if back.is_none() { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+    // Freed outside the lock.
+    drop((back, old));
+}
+
 /// Memory is short ([`super::relieve`]): every resting buffer goes. The bytes
 /// that went.
 pub(crate) fn relieve() -> u64 {

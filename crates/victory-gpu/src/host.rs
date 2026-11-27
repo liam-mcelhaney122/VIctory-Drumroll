@@ -2754,6 +2754,10 @@ struct Deferred {
     /// fills them (`VICTORY_CARD_STEPS`): a buffer both sides write, its
     /// mapping, the bytes of it used, its size.
     constants: Option<(ID3D12Resource, usize, u64, u64)>,
+    /// Every buffer [`HostList::constants_room`] took from the resident
+    /// pool for this recording, with its mapping and width: back to the
+    /// pool when the list is reset ([`resting::give_run`]).
+    constant_chunks: Vec<(ID3D12Resource, usize, u64)>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -2814,6 +2818,14 @@ impl Drop for Deferred {
         // waits in the run, 3.0 buffers a frame before).
         self.constants = None;
         self.copies.clear();
+        // The buffers of root constants rest whoever else still names them:
+        // a descriptor slot that showed a copy in one keeps the buffer for
+        // as long as nothing else is written to the slot, long after the
+        // list (run next-s-7: 330-540 such buffers a frame waited for their
+        // holders and were let go at the pool's bound).
+        for (buffer, data, width) in self.constant_chunks.drain(..) {
+            resting::give_run(resting::Kind::Shared, buffer, data, width);
+        }
         for (buffer, rests) in self.uploads.drain(..) {
             if let Some((data, width)) = rests {
                 resting::give(resting::Kind::Shared, buffer, data, width);
@@ -7996,7 +8008,11 @@ impl HostList {
         let (buffer, data) = host.shared_buffer_rested(width)?;
         name(&buffer, || "list root constants".into());
         let mut deferred = self.deferred();
-        deferred.hold_upload(buffer.clone(), width, rests.then_some(data as usize));
+        if rests {
+            deferred.constant_chunks.push((buffer.clone(), data as usize, width));
+        } else {
+            deferred.hold_upload(buffer.clone(), width, None);
+        }
         deferred.constants = Some((buffer.clone(), data as usize, len, width));
         Some((buffer, 0, data, true))
     }
