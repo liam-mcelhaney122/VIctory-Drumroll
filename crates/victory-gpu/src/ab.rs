@@ -4,7 +4,8 @@
 //! n is on in the phases whose number has bit n, so that all combinations
 //! come one after another, again and again. Each phase's frame times are
 //! logged at its end (the frames of its first second left out). A switch
-//! named here does not go by its own variable any more.
+//! named here does not go by its own variable any more. Switches joined by
+//! `+` (`VICTORY_A+VICTORY_B`) change together, as one.
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -28,15 +29,36 @@ fn asked() -> Option<&'static Asked> {
 
 /// The switches that are on now, a bit each.
 static BITS: AtomicU32 = AtomicU32::new(0);
+/// The number of the phase under way.
+static NUMBER: AtomicU32 = AtomicU32::new(0);
+
+/// The switches on now (a bit each) and the number of the phase under way;
+/// `u32::MAX` for both if no switch changes.
+pub(crate) fn now() -> (u32, u32) {
+    match asked() {
+        Some(_) => (BITS.load(Relaxed), NUMBER.load(Relaxed)),
+        None => (u32::MAX, u32::MAX),
+    }
+}
+
+/// The seconds of a phase and the switches that change, in the order of
+/// their bits.
+pub(crate) fn plan() -> Option<(f64, &'static [String])> {
+    asked().map(|a| (a.seconds, a.switches.as_slice()))
+}
 
 /// Whether `switch` is on now, if it is one of those that change.
 pub(crate) fn pick(switch: &str) -> Option<bool> {
     bit(switch).map(on)
 }
 
-/// The number of `switch` among those that change.
+/// The number of `switch` among those that change (of the group it is in).
 pub(crate) fn bit(switch: &str) -> Option<u32> {
-    Some(asked()?.switches.iter().position(|s| s == switch)? as u32)
+    bit_in(&asked()?.switches, switch)
+}
+
+fn bit_in(switches: &[String], switch: &str) -> Option<u32> {
+    Some(switches.iter().position(|group| group.split('+').any(|s| s.trim() == switch))? as u32)
 }
 
 /// Whether the switch of that number is on now.
@@ -105,10 +127,13 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         p.frames.len(),
         p.draws as f64 / p.frames.len().max(1) as f64
     );
-    for (n, switch) in asked.switches.iter().enumerate() {
-        change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
+    for (n, group) in asked.switches.iter().enumerate() {
+        for switch in group.split('+') {
+            change(switch.trim(), was >> n & 1 != 0, will >> n & 1 != 0);
+        }
     }
     BITS.store(will, Relaxed);
+    NUMBER.store(number as u32, Relaxed);
     (p.number, p.began, p.draws) = (number, now, 0);
     p.frames.clear();
 }
@@ -127,5 +152,10 @@ mod tests {
         assert_eq!(summary(&mut [30.0, 10.0, 20.0]), (20.0, 20.0, 30.0));
         assert_eq!(summary(&mut []), (0.0, 0.0, 0.0));
         assert_eq!(pick("VICTORY_NONE_SUCH"), None);
+        // Switches joined by `+` are one bit.
+        let a = parse("8,VICTORY_A,VICTORY_B+VICTORY_C, VICTORY_D").unwrap();
+        assert_eq!(a.switches.len(), 3);
+        let bits: Vec<Option<u32>> = ["VICTORY_A", "VICTORY_B", "VICTORY_C", "VICTORY_D", "VICTORY_B+VICTORY_C", "VICTORY_"].iter().map(|s| bit_in(&a.switches, s)).collect();
+        assert_eq!(bits, [Some(0), Some(1), Some(1), Some(2), None, None]);
     }
 }
