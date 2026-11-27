@@ -8709,6 +8709,11 @@ impl HostList {
                     {
                         copies += 1;
                     }
+                    // Within the owned buffer: on the card, from `B` to `B`
+                    // (what shaders wrote there is in `B` alone).
+                    if crate::ownbuf::card_copy(dst, src, len) {
+                        continue;
+                    }
                     batch.fill();
                     batch.title_written();
                     crate::port::copied(dst, src, len);

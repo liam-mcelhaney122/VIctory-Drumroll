@@ -603,7 +603,7 @@ pub(crate) fn card_fill(src: usize, len: usize, to: Option<(&ID3D12Resource, u64
     let n = (len as u64).min(o.extent.end - src as u64);
     let mut guard = state();
     let Some(st) = guard.as_mut() else { return false };
-    st.fills.push((buffer.clone(), at, from, n));
+    st.fills.push((Some(buffer.clone()), at, from, n));
     FILLS[0].fetch_add(1, Relaxed);
     FILLS[1].fetch_add(n, Relaxed);
     true
@@ -639,6 +639,27 @@ pub(crate) fn texture_read(at: usize, n: usize) {
         );
     }
 }
+
+/// A copy of the title's from `src` to `dst` that the layer does at a
+/// submission (`Step::Copy`): if both lie in the buffer, it is done on the
+/// card from `B` to `B` (through a buffer of ours) in the batch ahead of the
+/// submission's lists, in the order of the steps; the CPU's copy (title
+/// memory to title memory, which lacks what shaders wrote) is left out. True
+/// if so.
+pub(crate) fn card_copy(dst: usize, src: usize, len: usize) -> bool {
+    if len == 0 || !inside(src as u64, len as u64) || !inside(dst as u64, len as u64) {
+        return false;
+    }
+    let Some(o) = OWNED.get() else { return false };
+    let mut guard = state();
+    let Some(st) = guard.as_mut() else { return false };
+    st.fills.push((None, dst as u64 - o.extent.start, src as u64 - o.extent.start, len as u64));
+    COPIES.fetch_add(1, Relaxed);
+    true
+}
+
+/// Since the last line: copies from `B` to `B` done on the card.
+static COPIES: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the copy numbered `id` is `B`'s: its refresh is left out.
 #[inline]
@@ -785,9 +806,14 @@ struct State {
     scratch: Vec<u8>,
     /// Chunks made since the start.
     made: u64,
-    /// Fills to do on the card from `B` ahead of the next submission's lists:
-    /// the destination buffer, the offset in it, the offset in `B`, bytes.
-    fills: Vec<(ID3D12Resource, u64, u64, u64)>,
+    /// Fills and copies to do on the card from `B` ahead of the next
+    /// submission's lists, in the order the submission's steps name them:
+    /// the destination buffer (`None`: `B` itself), the offset in it, the
+    /// offset in `B`, bytes.
+    fills: Vec<(Option<ID3D12Resource>, u64, u64, u64)>,
+    /// A buffer of ours in the card's memory for copies from `B` to `B`, and
+    /// its bytes.
+    between: Option<(ID3D12Resource, u64)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the chunks' memory is ours and
@@ -805,6 +831,7 @@ impl State {
             scratch: vec![0; STEP],
             made: 0,
             fills: Vec::new(),
+            between: None,
         }
     }
 
@@ -1091,6 +1118,16 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
     }
     let pending = std::mem::take(&mut st.pending);
     let fills = std::mem::take(&mut st.fills);
+    // Room for the largest copy from `B` to `B`.
+    let most = fills.iter().filter(|f| f.0.is_none()).map(|f| f.3).max().unwrap_or(0);
+    if most > st.between.as_ref().map_or(0, |b| b.1) {
+        let bytes = most.next_multiple_of(1 << 20);
+        st.between = crate::host::host().and_then(|h| h.uav_buffer(bytes)).map(|b| (b, bytes));
+        if let Some((b, _)) = &st.between {
+            crate::host::name(b, || "copies within the owned buffer".to_owned());
+        }
+    }
+    let between = st.between.clone();
     let pieces = last_told(&pending.pieces);
     let (allocator, list) = match st.lists.pop() {
         Some(l) => l,
@@ -1121,13 +1158,29 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
             for p in &pieces {
                 list.CopyBufferRegion(&o.buffer, p.to, &pending.chunks[p.chunk].buffer, p.at as u64, p.len as u64);
             }
-            if !fills.is_empty() {
-                // `B` is read from here on: what was copied in is done first.
-                if !pieces.is_empty() {
-                    list.ResourceBarrier(&[crate::host::transition(&o.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            // `B`'s state in the list (`None`: common, promoted by its first
+            // use), and the between buffer's.
+            let mut b = (!pieces.is_empty()).then_some(D3D12_RESOURCE_STATE_COPY_DEST);
+            let mut w: Option<D3D12_RESOURCE_STATES> = None;
+            let to = |list: &ID3D12GraphicsCommandList, r: &ID3D12Resource, now: &mut Option<D3D12_RESOURCE_STATES>, want: D3D12_RESOURCE_STATES| {
+                match *now {
+                    Some(s) if s != want => list.ResourceBarrier(&[crate::host::transition(r, s, want)]),
+                    _ => {}
                 }
-                for (buffer, at, from, n) in &fills {
-                    list.CopyBufferRegion(buffer, *at, &o.buffer, *from, *n);
+                *now = Some(want);
+            };
+            for (dest, at, from, n) in &fills {
+                to(&list, &o.buffer, &mut b, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                match dest {
+                    Some(buffer) => list.CopyBufferRegion(buffer, *at, &o.buffer, *from, *n),
+                    None => {
+                        let Some((between, _)) = &between else { continue };
+                        to(&list, between, &mut w, D3D12_RESOURCE_STATE_COPY_DEST);
+                        list.CopyBufferRegion(between, 0, &o.buffer, *from, *n);
+                        to(&list, between, &mut w, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        to(&list, &o.buffer, &mut b, D3D12_RESOURCE_STATE_COPY_DEST);
+                        list.CopyBufferRegion(&o.buffer, *at, between, 0, *n);
+                    }
                 }
             }
             list.Close()
@@ -1141,7 +1194,7 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
     BATCHES[2].fetch_add(pieces.iter().map(|p| p.len as u64).sum(), Relaxed);
     BATCHES[3].fetch_add(pending.bytes.saturating_sub(pieces.iter().map(|p| p.len as u64).sum()), Relaxed);
     BATCHES[4].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
-    Some(Batch { list, allocator, chunks: pending.chunks, kept: fills.into_iter().map(|f| f.0).collect() })
+    Some(Batch { list, allocator, chunks: pending.chunks, kept: fills.into_iter().filter_map(|f| f.0).chain(between.map(|b| b.0)).collect() })
 }
 
 /// The batch went to the host queue; the card has run it when the host
@@ -1719,13 +1772,15 @@ pub(crate) fn log(frames: f64) {
         );
     }
     let fills: Vec<u64> = FILLS.iter().map(|c| c.swap(0, Relaxed)).collect();
-    if fills.iter().any(|&v| v != 0) {
+    let copies = COPIES.swap(0, Relaxed);
+    if fills.iter().any(|&v| v != 0) || copies != 0 {
         tracing::info!(
-            "own buffer: fills out of the buffer past its pool done on the card from B per frame: {:.1} ({:.1} KB); left to the CPU (no destination the card writes): {:.1}; fills out of the pool (the CPU's): {:.1}",
+            "own buffer: fills out of the buffer past its pool done on the card from B per frame: {:.1} ({:.1} KB); left to the CPU (no destination the card writes): {:.1}; fills out of the pool (the CPU's): {:.1}; title copies within the buffer done on the card: {:.1}",
             fills[0] as f64 / f,
             fills[1] as f64 / 1024.0 / f,
             fills[2] as f64 / f,
             fills[3] as f64 / f,
+            copies as f64 / f,
         );
     }
     if order[0] != 0 {
