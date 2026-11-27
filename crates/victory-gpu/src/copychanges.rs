@@ -503,6 +503,7 @@ pub(crate) fn frame() {
             write(&format!("{file}.{}.tsv", n - 1), &recs);
         }
         crate::port_locks::say(*frames, file.as_ref().map(|file| format!("{file}.{}", n - 1)).as_deref());
+        crate::port_alloc::say(*frames, file.as_ref().map(|file| format!("{file}.{}", n - 1)).as_deref());
         // Who writes the ones that change: `crate::writers`.
         if crate::writers::wanted() {
             crate::writers::begin(hot(&recs));

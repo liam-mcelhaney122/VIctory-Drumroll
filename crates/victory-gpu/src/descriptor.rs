@@ -442,7 +442,19 @@ pub(crate) fn sync_heaps() {
             if crate::port_descriptors::ask_due(frame) {
                 let began = std::time::Instant::now();
                 let phase = crate::timeline::span("the heaps' records: asking (renderer port 2's fallback)");
-                let taken = written.take(start as usize, end as usize);
+                // The pool of the title's frame allocator in the heap: what
+                // was written of it is known from the title's own records,
+                // and the guards are asked about the rest
+                // (`VICTORY_ALLOC_HEAP`).
+                let taken = match crate::port_alloc::heap_written(start as usize, end as usize) {
+                    Some((outside, mut blocks)) => {
+                        for (from, to) in outside {
+                            blocks.extend(written.take(from, to));
+                        }
+                        blocks
+                    }
+                    None => written.take(start as usize, end as usize),
+                };
                 phase.end();
                 spent[0] += since(began);
                 crate::port_descriptors::asked(&taken);

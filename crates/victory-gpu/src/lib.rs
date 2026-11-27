@@ -76,6 +76,8 @@ mod port_cbv;
 #[cfg(windows)]
 pub mod port_descriptors;
 #[cfg(windows)]
+pub mod port_alloc;
+#[cfg(windows)]
 pub mod port_locks;
 pub mod port_writes;
 #[cfg(windows)]

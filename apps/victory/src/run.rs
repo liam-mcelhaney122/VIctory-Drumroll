@@ -249,6 +249,27 @@ pub fn run(
         println!("lock census: the title's lock {}, its unlock {}", if lock { "patched" } else { "not patched" }, if unlock { "patched" } else { "not patched" });
         victory_hle::port_locks::hooked(lock, unlock);
     }
+    // The allocator census (VICTORY_ALLOC_CENSUS=1, diagnostics): where the
+    // title's pool of frame blocks is described. Nothing is patched.
+    #[cfg(windows)]
+    if execute && victory_hle::port_alloc::wanted() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped.
+        match unsafe { victory_loader::alloc_sites::find(image.base(), size) } {
+            Ok(g) => {
+                let at = |offset: usize| image.base() + offset;
+                println!("allocator census: the title's pool of frame blocks found where expected");
+                victory_hle::port_alloc::found(victory_hle::port_alloc::Globals {
+                    base: at(g.base),
+                    records: at(g.records),
+                    blocks: at(g.blocks),
+                    block_bytes: at(g.block_bytes),
+                    card_base: at(g.card_base),
+                });
+            }
+            Err(what) => println!("allocator census: not read, the title's bytes differ at {what} (another build?)"),
+        }
+    }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
