@@ -48,12 +48,15 @@
 //!   a buffer made where another was replaces it; the destructor ends it;
 //! - the title's own lock of a buffer classed written once ends the class
 //!   for that buffer, at once, and is counted for its place ([`locked`]):
-//!   the title says it is about to write it;
+//!   the title says it is about to write it (or read it: the lock does not
+//!   say which, so it ends the class of that buffer only);
 //! - a rotating check: of the answers given, one in [`CHECK_EVERY`] is
-//!   compared byte for byte with title memory ([`check_now`], [`differed`]);
+//!   compared byte for byte with title memory, a piece of up to 64 KiB of it
+//!   and no more than 256 KiB in a frame ([`check_now`], [`checked`]);
 //!   bytes that differ end the class for the buffer, make the copy take its
 //!   memory anew, and say the place of creation in the log. A place whose
-//!   buffers failed [`DEMOTE_AFTER`] times loses the class for all of them.
+//!   buffers were found changed [`DEMOTE_AFTER`] times loses the class for
+//!   all of them.
 //!
 //! The first two cannot miss; the lock catches every write that goes the
 //! title's own way; the rotating check finds the rest late (a write with no
@@ -268,11 +271,30 @@ pub(crate) fn any() -> bool {
     ANY.load(Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// This thread's test acts, in this frame (other tests count the real one on).
+    static TEST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The frame answers are withheld by.
+fn frame_now() -> u32 {
+    #[cfg(test)]
+    if let Some(frame) = TEST.get() {
+        return frame;
+    }
+    crate::frame::current() as u32
+}
+
 /// Whether refreshes are answered by class now.
 #[inline]
 pub(crate) fn acting() -> bool {
     if !ANY.load(Relaxed) {
         return false;
+    }
+    #[cfg(test)]
+    if TEST.get().is_some() {
+        return true;
     }
     #[cfg(feature = "diagnostics")]
     if let Some(bit) = changing() {
@@ -658,9 +680,10 @@ const MOST: usize = 400_000;
 /// A place loses its class when this many of its buffers failed.
 const DEMOTE_AFTER: u64 = 4;
 /// One answer in this many is compared with title memory.
-const CHECK_EVERY: u64 = 64;
-/// The longest range the rotating check compares in one go.
-const CHECK_MOST: usize = 1 << 20;
+const CHECK_EVERY: u64 = 16;
+/// The most the rotating check compares in one go, and in a frame.
+const CHECK_PIECE: usize = 64 << 10;
+const CHECK_A_FRAME: u64 = 256 << 10;
 
 #[derive(Default)]
 struct Table {
@@ -823,14 +846,19 @@ impl Table {
     }
 
     /// A buffer of `kind` classed written once failed (`how`: 0 locked, 1
-    /// found changed): the place loses its class after [`DEMOTE_AFTER`].
+    /// found changed). Whether to say it (the first two of each place). A
+    /// place loses its class after [`DEMOTE_AFTER`] buffers found changed:
+    /// its code does write them after they are made, with nothing telling.
+    /// A lock ends the class of the buffer locked and of no other: the
+    /// title may lock a buffer to read it, and those it writes this way it
+    /// tells of each time.
     fn failed(&self, kind: u16, how: usize) -> bool {
         let row = &self.kinds[kind as usize];
         let n = match how {
             0 => row.locked.fetch_add(1, Relaxed),
             _ => row.changed.fetch_add(1, Relaxed),
         } + 1;
-        let all = row.locked.load(Relaxed) + row.changed.load(Relaxed);
+        let all = row.changed.load(Relaxed);
         if all >= DEMOTE_AFTER && !row.demoted.swap(true, Relaxed) {
             row.class.store(Class::Unknown as u8, Relaxed);
             // (Its buffers alive lose the class where they are next asked about.)
@@ -886,7 +914,7 @@ pub(crate) fn holds(copy: u64, address: usize, len: usize) -> bool {
     if !acting() || len == 0 {
         return false;
     }
-    let frame = crate::frame::current() as u32;
+    let frame = frame_now();
     with(|table| {
         let Some(found) = table.cover(address as u64, (address + len) as u64) else {
             return false;
@@ -916,10 +944,36 @@ pub(crate) fn answered() {
     DONE[0].fetch_add(1, Relaxed);
 }
 
-/// Whether this answer is one the rotating check looks at (`len` bytes).
-pub(crate) fn check_now(len: usize) -> bool {
+/// If this answer, for `[from, to)`, is one the rotating check looks at:
+/// the piece of it to compare (all of a range of up to [`CHECK_PIECE`]
+/// bytes, else one piece of it, another each time). One answer in
+/// [`CHECK_EVERY`], and no more than [`CHECK_A_FRAME`] bytes in a frame: the
+/// compare runs where the refresh was due, on the submitting thread.
+pub(crate) fn check_now(from: usize, to: usize) -> Option<(usize, usize)> {
     static N: AtomicU64 = AtomicU64::new(0);
-    len <= CHECK_MOST && N.fetch_add(1, Relaxed).is_multiple_of(CHECK_EVERY)
+    static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    static USED: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Relaxed);
+    if !n.is_multiple_of(CHECK_EVERY) || from >= to {
+        return None;
+    }
+    let frame = crate::frame::current();
+    if FRAME.swap(frame, Relaxed) != frame {
+        USED.store(0, Relaxed);
+    }
+    let (a, b) = piece_of(from, to, n / CHECK_EVERY);
+    (USED.fetch_add((b - a) as u64, Relaxed) < CHECK_A_FRAME).then_some((a, b))
+}
+
+/// The `turn`th piece of [`CHECK_PIECE`] bytes of `[from, to)`, round and
+/// round; the range itself if it is no longer than one.
+fn piece_of(from: usize, to: usize, turn: u64) -> (usize, usize) {
+    let len = to - from;
+    if len <= CHECK_PIECE {
+        return (from, to);
+    }
+    let at = from + (turn % len.div_ceil(CHECK_PIECE) as u64) as usize * CHECK_PIECE;
+    (at, (at + CHECK_PIECE).min(to))
 }
 
 /// The rotating check compared `[from, to)` of a copy with title memory;
@@ -963,16 +1017,21 @@ pub(crate) struct Taking {
 /// A refresh of `[address, address + len)` of the copy `copy` (title memory
 /// `[start, end)`) is due and [`holds`] did not answer: if every byte of it
 /// lies in buffers classed written once, what the copy is to take so that
-/// later refreshes are answered (the buffers whole, cut to the copy). None
-/// while a write told of is still fresh.
-pub(crate) fn taking(copy: (usize, usize), address: usize, len: usize) -> Option<Taking> {
+/// later refreshes are answered (the buffers whole). None while a write told
+/// of is still fresh, if the copy does not hold the buffers whole, and if a
+/// buffer is two other copies' already (a third would take it at every
+/// refresh and never be answered: it stays with the watch).
+pub(crate) fn taking(id: u64, copy: (usize, usize), address: usize, len: usize) -> Option<Taking> {
     if !acting() || len == 0 {
         return None;
     }
-    let frame = crate::frame::current() as u32;
+    let frame = frame_now();
     with(|table| {
         let found = table.cover(address as u64, (address + len) as u64)?;
         if !found.iter().all(|(_, e)| class_now(table, e) == Class::WrittenOnce && frame >= e.quiet.load(Relaxed)) {
+            return None;
+        }
+        if found.iter().any(|(_, e)| !e.taken_by(id as u32) && e.taken.iter().all(|t| t.load(Relaxed) != NOBODY)) {
             return None;
         }
         let from = found.first()?.0 as usize;
@@ -1003,9 +1062,10 @@ pub(crate) fn took(copy: u64, taking: &Taking) {
             if entry.taken_by(id) {
                 continue;
             }
-            // The slot that is free, else the first.
-            let slot = entry.taken.iter().find(|t| t.load(Relaxed) == NOBODY).unwrap_or(&entry.taken[0]);
-            slot.store(id, Relaxed);
+            // The slot that is free (another copy may have taken the last one meanwhile: then this taking does not count).
+            if !entry.taken.iter().any(|t| t.compare_exchange(NOBODY, id, Relaxed, Relaxed).is_ok()) {
+                continue;
+            }
             if entry.writes.load(Relaxed) != writes {
                 entry.forget_takings();
             }
@@ -1021,7 +1081,7 @@ pub(crate) fn writing(at: usize, len: usize) {
     if !ANY.load(Relaxed) || len == 0 {
         return;
     }
-    let frame = crate::frame::current() as u32;
+    let frame = frame_now();
     let t = translation();
     let card = card_address(at as u64, t);
     with(|table| {
@@ -1106,6 +1166,11 @@ pub(crate) fn locked(at: usize, len: usize) {
                 );
             }
         }
+        // Named by what the title's lock says of it (and left to what it
+        // was): a buffer shaders may write that the processor locks is read
+        // back, one they cannot is written by the processor again.
+        let named = if table.kinds[entry.kind as usize].made.usage & UNORDERED != 0 { Class::ReadBack } else { Class::Dynamic };
+        let _ = entry.class.compare_exchange(Class::Unknown as u8, named as u8, Relaxed, Relaxed);
     });
 }
 
@@ -1243,12 +1308,16 @@ pub(crate) fn line(frames: f64) {
     let counts: Vec<u64> = COUNTS.iter().map(|n| n.load(Relaxed)).collect();
     let mb = |b: u64| b as f64 / 1048576.0;
     let by_class = with(|table| {
+        // By each buffer's own class (one the title locked has its own), and
+        // the ways of making by theirs.
         let mut sums = [(0u64, 0u64, 0u64); 5];
+        for entry in table.by_start.values() {
+            let s = &mut sums[class_now(table, entry) as usize % 5];
+            s.0 += 1;
+            s.1 += u64::from(entry.len);
+        }
         for kind in &table.kinds {
-            let s = &mut sums[kind.class.load(Relaxed) as usize % 5];
-            s.0 += kind.alive.load(Relaxed);
-            s.1 += kind.alive_bytes.load(Relaxed);
-            s.2 += 1;
+            sums[kind.class.load(Relaxed) as usize % 5].2 += 1;
         }
         (sums, table.by_start.len(), table.kinds.len())
     });
@@ -1289,11 +1358,14 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
-/// Diagnostics: the census by way of making, as lines and (with
-/// `VICTORY_PORT_CLASSES_FILE=<path>`) as a file of every way, written anew
-/// each time. `frames`: the frames of the copy-changes windows so far.
+/// Diagnostics: the census by way of making of the copy-changes window
+/// `window` that just ended (`frames` frames), as lines and (with
+/// `VICTORY_PORT_CLASSES_FILE=<path>`) as the file `<path>.<window>.tsv` of
+/// every way; then what was counted in the window is cleared for the next.
+/// The file's last line says whether refreshes were answered by class in
+/// the window (a run may change the switch while the title runs).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn say_census(frames: u64) {
+pub(crate) fn say_census(frames: u64, window: usize) {
     if !WORKING.load(Relaxed) {
         return;
     }
@@ -1386,8 +1458,9 @@ pub(crate) fn say_census(frames: u64) {
     };
     let o: Vec<u64> = OUTSIDE.iter().map(|n| n.load(Relaxed)).collect();
     tracing::info!(
-        "buffer classes: census over {frames} frames of the copy-changes windows, {} ways of making; per frame {:.1} refreshes of windows and {:.1} of the layer's buffers lay \
+        "buffer classes: census of copy-changes window {window} ({frames} frames, the classes {}), {} ways of making; per frame {:.1} refreshes of windows and {:.1} of the layer's buffers lay \
          in no buffer object the title told of ({:.2} and {:.2} MB of them in askings), {:.1} reached past their buffer; the ways the layer spends most on:",
+        if acting() { "acting" } else { "looking" },
         rows.len(),
         o[0] as f64 / f,
         o[1] as f64 / f,
@@ -1407,11 +1480,34 @@ pub(crate) fn say_census(frames: u64) {
             out.push_str(tsv);
             out.push('\n');
         }
-        let _ = writeln!(out, "# frames\t{frames}\toutside_window\t{}\toutside_buffer\t{}\tpast\t{}\tasked_window\t{}\tasked_buffer\t{}", o[0], o[1], o[2], o[3], o[4]);
-        if let Err(e) = std::fs::write(file, out) {
+        let _ = writeln!(
+            out,
+            "# frames\t{frames}\toutside_window\t{}\toutside_buffer\t{}\tpast\t{}\tasked_window\t{}\tasked_buffer\t{}\tacting\t{}",
+            o[0],
+            o[1],
+            o[2],
+            o[3],
+            o[4],
+            u8::from(acting())
+        );
+        let file = format!("{file}.{window}.tsv");
+        if let Err(e) = std::fs::write(&file, out) {
             tracing::warn!(?e, file, "buffer classes: the census file was not written");
         }
     }
+    // The next window counts anew.
+    OUTSIDE.iter().for_each(|n| n.store(0, Relaxed));
+    with(|table| {
+        for kind in &table.kinds {
+            let c = &kind.census;
+            for n in [&c.refreshes, &c.known, &c.sealed, &c.classed, &c.shaders, &c.ns, &c.asked, &c.written, &c.differed, &c.first, &c.buffers, &c.differing, &c.moved[0], &c.moved[1], &c.faults] {
+                n.store(0, Relaxed);
+            }
+        }
+        for entry in table.by_start.values() {
+            entry.seen.fetch_and(SEEN_LOCKED, Relaxed);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1537,9 +1633,13 @@ mod tests {
         let t = table();
         let entry = &t.by_start[&0x1000];
         assert_eq!(class_now(&t, entry), Class::WrittenOnce);
-        for n in 0..DEMOTE_AFTER {
+        // Locks of its buffers do not take the place's class, however many.
+        for _ in 0..3 * DEMOTE_AFTER {
+            t.failed(0, 0);
+        }
+        for _ in 0..DEMOTE_AFTER {
             assert!(!t.kinds[0].demoted.load(Relaxed));
-            t.failed(0, (n % 2) as usize);
+            t.failed(0, 1);
         }
         assert!(t.kinds[0].demoted.load(Relaxed));
         assert_eq!(class_now(&t, entry), Class::Unknown);
@@ -1562,13 +1662,141 @@ mod tests {
         assert!(!e.taken_by(7) && !e.taken_by(9));
     }
 
+    const KP: usize = 4096;
+
+    /// Committed memory under the write watch, as the title's own is.
+    fn title_memory(pages: usize) -> usize {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: a plain allocation of the test's.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), pages * KP, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        at
+    }
+
+    /// A copy over title memory that holds two buffers of a loaded resource
+    /// back to back: a refresh of one is done once, of the whole buffer, and
+    /// answered after that with nothing asked; a write the layer is told of
+    /// withdraws the answer for two frames and the buffer is taken anew; a
+    /// write nobody tells of is found by the rotating check, which ends the
+    /// class and has the copy take the bytes; the title's lock ends the class
+    /// at once.
+    #[test]
+    fn a_buffer_written_once_is_taken_once_and_no_write_stays_lost() {
+        use crate::shadow::Shadow;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const LEN: usize = 6 * KP;
+        crate::watch::install();
+        TEST.set(Some(10));
+        // (Two units of the write watch: an asking is of whole 64 KiB.)
+        let title = title_memory(32) + KP;
+        // SAFETY: (all of the test) its own memory.
+        unsafe { std::ptr::write_bytes(title as *mut u8, 5, LEN) };
+        let data = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        let copy = Shadow::unbacked(title as u64, data, LEN as u64, false);
+        let held = |at: usize| unsafe { data.add(at).read_volatile() };
+        let write = |at: usize, value: u8| unsafe { ((title + at) as *mut u8).write_volatile(value) };
+        let (first, second) = (title + 0x100, title + 0x900);
+        {
+            let told = told();
+            let mut table = table_mut();
+            table.insert(first as u64, 0x800, 1, way(PLACED, 0x1234, 0x01, INIT_MEMORY), Some(&told), 9);
+            table.insert(second as u64, 0x700, 2, way(PLACED, 0x1234, 0x01, INIT_MEMORY), Some(&told), 9);
+        }
+        ANY.store(true, Relaxed);
+        assert!(acting());
+        // Not answered before the copy took it: the refresh is done, of the whole buffer.
+        assert!(!copy.sealed(first + 0x100, 0x40));
+        assert!(!copy.nothing_new(first + 0x100, 0x40), "the taking is due whatever the watch knows");
+        assert_eq!(copy.update(first + 0x100, 0x40), 0x800, "the buffer whole");
+        assert_eq!((held(0x100), held(0x8ff)), (5, 5));
+        // Answered now, any part of it, with nothing asked; not the buffer beside it, nor memory outside both.
+        assert!(copy.sealed(first + 0x100, 0x40) && copy.sealed(first, 0x800) && copy.nothing_new(first + 0x7f0, 0x10));
+        assert_eq!(copy.update(first, 0x800), 0);
+        assert!(!copy.sealed(first, 0x801) && !copy.sealed(second, 0x10) && !copy.sealed(title, 0x200));
+        // A refresh over both takes what is not taken yet, and both are answered.
+        assert!(copy.update(first + 0x7f0, 0x20) >= 0x700);
+        assert!(copy.sealed(first, 0xf00));
+        assert_eq!((held(0x900), held(0xfff)), (5, 5));
+        // Another copy of the same memory has taken nothing; where its refresh is due
+        // (a submission's step) it takes the buffer and the step is done with that.
+        let other_data = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        let other = Shadow::unbacked(title as u64, other_data, LEN as u64, false);
+        assert!(!other.sealed(first, 0x800));
+        assert!(other.sealed_step(first + 0x10, 0x20), "taken at the step");
+        assert!(other.sealed(first, 0x800) && !other.sealed(second, 0x700));
+        assert_eq!(unsafe { other_data.add(0x100).read_volatile() }, 5);
+        assert_eq!(unsafe { other_data.add(0x8ff).read_volatile() }, 5);
+        // A step over memory that is no buffer's is not done here.
+        assert!(!other.sealed_step(title, 0x80) && !other.sealed_step(first - 0x10, 0x20));
+        // A third copy of a buffer two copies have taken is not answered and takes nothing: it stays with the watch.
+        let third = Shadow::unbacked(title as u64, other_data, LEN as u64, false);
+        assert!(taking(third.id(), (title, title + LEN), first, 0x800).is_none());
+        assert!(!third.sealed_step(first, 0x800) && !third.sealed(first, 0x800));
+
+        // A write the layer is told of (a file read of the title's, a landing): not answered, and after two frames taken anew.
+        writing(second + 0x10, 0x20);
+        write(0x910, 7);
+        assert!(!copy.sealed(second, 0x700), "withdrawn");
+        assert!(copy.sealed(first, 0x800), "the buffer beside it is not touched");
+        assert!(taking(copy.id(), (title, title + LEN), second, 0x700).is_none(), "nor taken while the write is fresh");
+        // The old way meanwhile: the watch finds the page written.
+        assert!(copy.update(second, 0x700) > 0);
+        assert_eq!(held(0x910), 7);
+        TEST.set(Some(12));
+        assert!(!copy.sealed(second, 0x700), "not until the copy took it again");
+        assert!(!copy.nothing_new(second, 0x700));
+        copy.update(second, 0x700);
+        assert!(copy.sealed(second, 0x700));
+
+        // A write nobody tells of: answered (stale) until the rotating check looks, which ends the class.
+        write(0x180, 9);
+        let mut answers = 0;
+        while copy.sealed_step(first, 0x800) {
+            answers += 1;
+            assert!(answers <= 2 * CHECK_EVERY, "one answer in {CHECK_EVERY} is looked at");
+        }
+        assert!(!copy.sealed(first, 0x800));
+        assert_eq!(class_at(first as u64), Some(Class::Unknown));
+        assert_eq!(class_at(second as u64), Some(Class::WrittenOnce));
+        // The copy takes the bytes the old way.
+        assert!(copy.update(first, 0x800) > 0);
+        assert_eq!(held(0x180), 9);
+        let failed = with(|t| t.kinds[t.by_start[&(first as u64)].kind as usize].changed.load(Relaxed)).unwrap();
+        assert_eq!(failed, 1);
+
+        // The title locks the other: the class ends at once, and the buffer is named dynamic.
+        locked(second + 0x20, 0x700);
+        assert!(!copy.sealed(second, 0x700));
+        assert_eq!(class_at(second as u64), Some(Class::Dynamic));
+        // Its memory is freed: the buffers are forgotten.
+        forget(title, LEN);
+        assert_eq!(class_at(first as u64), None);
+        assert_eq!(class_at(second as u64), None);
+        TEST.set(None);
+    }
+
+    /// The rotating check takes a short range whole and a long one piece by
+    /// piece, every piece in its turn and none past the range's end.
+    #[test]
+    fn the_rotating_check_goes_through_a_long_range_piece_by_piece() {
+        assert_eq!(piece_of(0x1000, 0x1800, 5), (0x1000, 0x1800));
+        assert_eq!(piece_of(0x1000, 0x1000 + CHECK_PIECE, 3), (0x1000, 0x1000 + CHECK_PIECE));
+        let (from, to) = (0x10_0000, 0x10_0000 + 2 * CHECK_PIECE + 0x123);
+        let pieces: Vec<(usize, usize)> = (0..6).map(|turn| piece_of(from, to, turn)).collect();
+        assert_eq!(pieces[0], (from, from + CHECK_PIECE));
+        assert_eq!(pieces[1], (from + CHECK_PIECE, from + 2 * CHECK_PIECE));
+        assert_eq!(pieces[2], (from + 2 * CHECK_PIECE, to), "the last piece ends with the range");
+        assert_eq!(pieces[3..], pieces[..3], "round and round");
+    }
+
     /// Off (the default): nothing is kept and nothing is answered.
     #[test]
     fn off_by_default() {
         if std::env::var_os("VICTORY_PORT_CLASSES").is_none() && std::env::var_os("VICTORY_AB").is_none() {
             assert!(!wanted() && !acting());
             assert!(!holds(1, 0x1000, 0x10));
-            assert!(taking((0x1000, 0x2000), 0x1000, 0x10).is_none());
+            assert!(taking(1, (0x1000, 0x2000), 0x1000, 0x10).is_none());
             making(std::ptr::null(), 0);
             super::made(std::ptr::null(), 0);
             gone(std::ptr::null(), 0);

@@ -3910,9 +3910,9 @@ impl Shadow {
     /// does not hold what title memory holds: then the buffers lose their
     /// class, the copy takes its memory anew, and the refresh is done.
     fn class_answered(&self, from: usize, to: usize) -> bool {
-        if crate::port_classes::check_now(to - from) {
-            let differing = self.differs_from_title(from, to);
-            crate::port_classes::checked(from, to, differing);
+        if let Some((a, b)) = crate::port_classes::check_now(from, to) {
+            let differing = self.differs_from_title(a, b);
+            crate::port_classes::checked(a, b, differing);
             if differing {
                 self.retake_all();
                 return false;
@@ -3979,8 +3979,33 @@ impl Shadow {
         }
         match self.classed_range(address, len) {
             Some((from, to)) => self.class_answered(from, to),
-            None => false,
+            None => self.class_taken(address, len),
         }
+    }
+
+    /// A refresh of `[address, address + len)` is due where every byte of it
+    /// lies in title buffers classed written once that this copy has yet to
+    /// take (`crate::port_classes`): they are taken here, whole, and the
+    /// refresh is done with that. Refreshes in front of a submission go by
+    /// the hull of a copy's ranges, which holds memory between the buffers
+    /// too and so is never all classed: the buffers are taken step by step,
+    /// here, once each. Whether it was done.
+    fn class_taken(&self, address: usize, len: usize) -> bool {
+        if !crate::port_classes::acting() || self.place.is_some() {
+            return false;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.clamp(start, end), address.saturating_add(len).clamp(start, end));
+        if from >= to {
+            return false;
+        }
+        let Some(taking) = crate::port_classes::taking(self.id, (start, end), from, to - from) else {
+            return false;
+        };
+        self.update_now(taking.from, taking.to - taking.from);
+        crate::port_classes::took(self.id, &taking);
+        // (Not if a write was told of meanwhile: then the refresh is done the old way.)
+        crate::port_classes::holds(self.id, from, to - from)
     }
 
     /// A refresh of `[from, to)` was answered by the seal.
@@ -4979,7 +5004,7 @@ impl Shadow {
             if crate::port_classes::holds(self.id, from, to - from) && self.class_answered(from, to) {
                 return 0;
             }
-            taking = crate::port_classes::taking((start, end), from, to - from);
+            taking = crate::port_classes::taking(self.id, (start, end), from, to - from);
         }
         let (address, len, from, to) = match &taking {
             Some(t) => (t.from, t.to - t.from, t.from, t.to),
@@ -5097,7 +5122,7 @@ impl Shadow {
             if crate::port_classes::holds(self.id, from, to - from) {
                 return self.class_answered(from, to);
             }
-            if crate::port_classes::taking((start, end), from, to - from).is_some() {
+            if crate::port_classes::taking(self.id, (start, end), from, to - from).is_some() {
                 return false;
             }
         }

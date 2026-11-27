@@ -527,7 +527,7 @@ pub(crate) fn frame() {
         }
         crate::port_locks::say(*frames, file.as_ref().map(|file| format!("{file}.{}", n - 1)).as_deref());
         // The same by where the title made each buffer (`crate::port_classes`).
-        crate::port_classes::say_census(*frames * n as u64);
+        crate::port_classes::say_census(*frames, n - 1);
         crate::texsites::say();
         // Who writes the ones that change: `crate::writers`.
         if crate::writers::wanted() {

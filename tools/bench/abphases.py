@@ -3,9 +3,10 @@
     python abphases.py <run folder> <switch> [--from S] [--to S]
 
 A run with `VICTORY_AB=<seconds>,<switch>[,..]` logs a line at the end of each phase naming the
-switches that were on in it. Every per-second line of the log that lies wholly inside a phase
-(its second ends at least a second and a half after the phase began: the frames of the phase's
-first second belong to the change) is taken for the state `<switch>` had in that phase, and the
+switches that were on in it. Every line of the log whose time lies wholly inside a phase (it
+ends at least its own length and a second and a half after the phase began: the frames of the
+phase's first second belong to the change; some lines sum one second, some five) is taken for
+the state `<switch>` had in that phase, and the
 median of each figure is printed for both states, over the seconds since the run entered the
 world (first frame line with 600 draws or more) between `--from` and `--to` (30 and 160 unless
 given), and for the three fixed stretches (light 30-80, heavy 80-115, steady 115-160).
@@ -61,7 +62,13 @@ FIGURES = [
     ("guard faults", COPIES, 5),
     ("MB of textures hashed", COPIES, 7),
     ("list calls translated, ms", THIN, 1),
+    ("copies sealed", SEAL, 0),
+    ("refreshes answered by a seal", SEAL, 2),
+    ("refreshes answered by class", CLASSES, 2),
+    ("first takings", CLASSES, 3),
 ]
+# The lines that sum five seconds (the others one): they count for a phase only if all five lie in it.
+SPANS = {id(FRAME): 5.0, id(COPIES): 5.0, id(SEAL): 5.0, id(CLASSES): 5.0}
 
 
 def at(text):
@@ -92,7 +99,7 @@ def main():
             if m:
                 phases.append((at(m.group(1)), switch in m.group(4).split(), int(m.group(5)), float(m.group(7))))
                 continue
-            for pattern in (FRAME, BEHIND, PREP, FRONT, ASKING, COPIES, THIN):
+            for pattern in (FRAME, BEHIND, PREP, FRONT, ASKING, COPIES, THIN, SEAL, CLASSES):
                 m = pattern.match(line)
                 if m:
                     lines.append((at(m.group(1)), pattern, m.groups()[1:]))
@@ -103,18 +110,18 @@ def main():
         raise SystemExit(f"{log}: no world or fewer than two A/B phases (is VICTORY_AB set, with {switch}?)")
     ends = [p[0] for p in phases]
 
-    def state(when):
-        """Whether the switch was on for the second that ended at `when`, if that second lies inside one phase."""
+    def state(when, span):
+        """Whether the switch was on for the `span` seconds that ended at `when`, if they lie inside one phase."""
         for i, end in enumerate(ends):
             if when <= end:
                 began = ends[i - 1] if i else None
-                if began is None or (when - began).total_seconds() < 2.5:
+                if began is None or (when - began).total_seconds() < span + 1.5:
                     return None
                 return phases[i][1]
         return None
 
     def table(name, a, b):
-        print(f"\n{name}: seconds {a:.0f}-{b:.0f} in the world; medians of the one-second lines, {switch} off | on (lines)")
+        print(f"\n{name}: seconds {a:.0f}-{b:.0f} in the world; medians of the lines that lie inside a phase, {switch} off | on (lines)")
         for label, pattern, group in FIGURES:
             values = {False: [], True: []}
             for when, p, groups in lines:
@@ -123,7 +130,7 @@ def main():
                 since = (when - world).total_seconds()
                 if not (a <= since < b):
                     continue
-                on = state(when)
+                on = state(when, SPANS.get(id(pattern), 1.0))
                 if on is None:
                     continue
                 values[on].append(float(groups[group]))
