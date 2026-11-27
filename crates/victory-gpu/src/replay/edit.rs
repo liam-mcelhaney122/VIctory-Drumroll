@@ -53,6 +53,37 @@ pub fn no_uav_barriers(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
     (out, dropped)
 }
 
+/// States a shader reads or writes a resource in, or that a buffer is bound in: the common
+/// state, vertex and constant buffer, index buffer, unordered access, the two shader-resource
+/// states, indirect argument. A move between two of them changes no layout of a texture that
+/// is neither a target nor compressed; what it does on the card is wait.
+const SHADER_STATES: i32 = 0x1 | 0x2 | 0x8 | 0x40 | 0x80 | 0x200;
+
+/// Drops the moves of resources between states shaders use them in ([`SHADER_STATES`]: not
+/// those to or from a render target, depth, copy or resolve state, nor halves of split
+/// moves); how many. The states the card's driver keeps are then not the ones the list says:
+/// an experiment for the time such moves cost, on a driver that does not need them to read
+/// what was written.
+pub fn no_shader_moves(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
+    let mut dropped = 0;
+    let out = cmds
+        .into_iter()
+        .filter_map(|c| match c {
+            Cmd::Barriers { mut all } => {
+                let n = all.len();
+                all.retain(|b| {
+                    !matches!(b, Barrier::Transition { flags: 0, before, after, .. }
+                        if before & !SHADER_STATES == 0 && after & !SHADER_STATES == 0)
+                });
+                dropped += (n - all.len()) as u32;
+                (n == 0 || !all.is_empty()).then_some(Cmd::Barriers { all })
+            }
+            c => Some(c),
+        })
+        .collect();
+    (out, dropped)
+}
+
 /// Barriers only: what a list left out still does to the states of
 /// resources.
 pub fn barriers_only(cmds: Vec<Cmd>) -> Vec<Cmd> {
@@ -629,9 +660,32 @@ pub enum Work {
     Least,
 }
 
-/// The list with its draws, dispatches and indirect executions doing as much as `work` says;
-/// how many were changed. Everything else (pipelines, root arguments, barriers) is left in.
-pub fn work(cmds: Vec<Cmd>, work: Work) -> (Vec<Cmd>, u32) {
+/// Which of the commands that run a pipeline an experiment is about.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Of {
+    #[default]
+    All,
+    /// Direct dispatches (with `records=direct`: every dispatch).
+    Dispatches,
+    /// Direct draws and mesh dispatches.
+    Draws,
+}
+
+impl Of {
+    pub fn has(self, c: &Cmd) -> bool {
+        match (self, c) {
+            (Of::All, c) => c.runs_shaders(),
+            (Of::Dispatches, Cmd::Dispatch { .. }) => true,
+            (Of::Draws, Cmd::Draw { .. } | Cmd::DrawIndexed { .. } | Cmd::DispatchMesh { .. }) => true,
+            _ => false,
+        }
+    }
+}
+
+/// The list with its draws, dispatches and indirect executions (those `of` names) doing as
+/// much as `work` says; how many were changed. Everything else (pipelines, root arguments,
+/// barriers) is left in.
+pub fn work(cmds: Vec<Cmd>, work: Work, of: Of) -> (Vec<Cmd>, u32) {
     if work == Work::Recorded {
         return (cmds, 0);
     }
@@ -641,7 +695,10 @@ pub fn work(cmds: Vec<Cmd>, work: Work) -> (Vec<Cmd>, u32) {
     let out = cmds
         .into_iter()
         .map(|c| {
-            changed += u32::from(c.runs_shaders());
+            if !of.has(&c) {
+                return c;
+            }
+            changed += 1;
             match c {
                 Cmd::Draw { vertices, instances, first, first_instance } => Cmd::Draw {
                     vertices,
@@ -679,6 +736,9 @@ pub fn work(cmds: Vec<Cmd>, work: Work) -> (Vec<Cmd>, u32) {
 pub struct Leave {
     /// Draws, dispatches and indirect executions.
     pub runs: bool,
+    /// Direct dispatches alone; direct draws and mesh dispatches alone.
+    pub dispatches: bool,
+    pub draws: bool,
     /// Pipeline binds. Only with `runs`: a draw must not find another kind of pipeline.
     pub pipelines: bool,
     /// Root signatures and all that is bound through them, and the descriptor heaps. Only with
@@ -696,18 +756,23 @@ impl Leave {
         *self != Leave::default()
     }
 
-    /// From `runs+pipelines+roots+targets+copies` (or `state` for the three in the middle).
+    /// From `runs+pipelines+roots+targets+copies` (or `state` for the three in the middle);
+    /// `dispatches` or `draws` in place of `runs` for those alone.
     pub fn parse(text: &str) -> Result<Leave, String> {
         let mut l = Leave::default();
         for word in text.split('+').filter(|w| !w.is_empty()) {
             match word {
                 "runs" => l.runs = true,
+                "dispatches" => l.dispatches = true,
+                "draws" => l.draws = true,
                 "pipelines" => l.pipelines = true,
                 "roots" => l.roots = true,
                 "targets" => l.targets = true,
                 "copies" => l.copies = true,
                 "state" => (l.pipelines, l.roots, l.targets) = (true, true, true),
-                other => return Err(format!("{other}: not runs, pipelines, roots, targets, copies or state")),
+                other => {
+                    return Err(format!("{other}: not runs, dispatches, draws, pipelines, roots, targets, copies or state"));
+                }
             }
         }
         if (l.pipelines || l.roots || l.targets) && !l.runs {
@@ -724,7 +789,9 @@ pub fn leave_out(cmds: Vec<Cmd>, leave: Leave) -> (Vec<Cmd>, u32) {
         .into_iter()
         .filter(|c| {
             let drop = match c {
-                c if c.runs_shaders() => leave.runs,
+                c if c.runs_shaders() => {
+                    leave.runs || (leave.dispatches && Of::Dispatches.has(c)) || (leave.draws && Of::Draws.has(c))
+                }
                 Cmd::Pipeline { .. } => leave.pipelines,
                 Cmd::RootSignature { .. }
                 | Cmd::Table { .. }
@@ -772,11 +839,13 @@ pub fn repeat(cmds: Vec<Cmd>, psos: &HashSet<u32>, times: u32) -> (Vec<Cmd>, u32
     (out, added)
 }
 
-/// Every scissor rectangle empty: draws run their vertex or mesh stage and shade no pixel.
+/// Every scissor rectangle one texel, the first of the target: draws run their vertex or mesh
+/// stage and shade a pixel at the most. (Not an empty rectangle: with those the picture of a
+/// frame came out as with the title's own, on an RTX 3080 Ti, 2026-11-26.)
 pub fn no_pixels(cmds: Vec<Cmd>) -> Vec<Cmd> {
     cmds.into_iter()
         .map(|c| match c {
-            Cmd::Scissors { all } => Cmd::Scissors { all: vec![[0; 4]; all.len()] },
+            Cmd::Scissors { all } => Cmd::Scissors { all: vec![[0, 0, 1, 1]; all.len()] },
             c => c,
         })
         .collect()
@@ -1067,8 +1136,8 @@ mod tests {
             barriers(&[uav(0)]),
             Cmd::Indirect { signature: 5, most: 4000, args: 9, at: 64, count: 8, count_at: 4 },
         ];
-        assert_eq!(work(list.clone(), Work::Recorded), (list.clone(), 0));
-        let (none, n) = work(list.clone(), Work::None);
+        assert_eq!(work(list.clone(), Work::Recorded, Of::All), (list.clone(), 0));
+        let (none, n) = work(list.clone(), Work::None, Of::All);
         assert_eq!(n, 6);
         assert_eq!(
             none,
@@ -1083,13 +1152,23 @@ mod tests {
                 Cmd::Indirect { signature: 5, most: 256, args: ZEROS, at: 0, count: NONE, count_at: 0 },
             ]
         );
-        let (least, _) = work(list, Work::Least);
+        let (least, _) = work(list.clone(), Work::Least, Of::All);
         assert_eq!(least[1], Cmd::Dispatch { groups: [1; 3] });
         // A dispatch of no group stays one.
         assert_eq!(least[2], Cmd::Dispatch { groups: [0; 3] });
         assert_eq!(least[3], Cmd::DispatchMesh { groups: [1; 3] });
         assert_eq!(least[4], Cmd::Draw { vertices: 3, instances: 1, first: 1, first_instance: 2 });
         assert!(matches!(least[7], Cmd::Indirect { args: ONES, at: 0, count: NONE, .. }));
+        // Of the dispatches alone, of the draws alone: the others stay as they are.
+        let (out, n) = work(list.clone(), Work::None, Of::Dispatches);
+        assert_eq!(n, 2);
+        assert_eq!(out[1..3], [Cmd::Dispatch { groups: [0; 3] }, Cmd::Dispatch { groups: [0; 3] }]);
+        assert_eq!(out[3..], list[3..]);
+        let (out, n) = work(list.clone(), Work::Least, Of::Draws);
+        assert_eq!(n, 3);
+        assert_eq!(out[..3], list[..3]);
+        assert_eq!(out[3], Cmd::DispatchMesh { groups: [1; 3] });
+        assert_eq!(out[7], list[7]);
     }
 
     #[test]
@@ -1111,6 +1190,8 @@ mod tests {
         let (out, n) = leave_out(list.clone(), runs);
         assert_eq!((out.len(), n), (7, 1));
         assert!(!out.contains(&go()));
+        assert_eq!(leave_out(list.clone(), Leave::parse("dispatches").unwrap()), (out, 1));
+        assert_eq!(leave_out(list.clone(), Leave::parse("draws").unwrap()), (list.clone(), 0));
         let state = Leave::parse("runs+state").unwrap();
         assert_eq!(
             leave_out(list.clone(), state),
@@ -1118,9 +1199,10 @@ mod tests {
         );
         let all = Leave::parse("runs+state+copies").unwrap();
         assert_eq!(leave_out(list.clone(), all), (vec![barriers(&[uav(0)])], 7));
+        assert_eq!(all, Leave { runs: true, dispatches: false, draws: false, pipelines: true, roots: true, targets: true, copies: true });
         assert_eq!(
             no_pixels(list)[6],
-            Cmd::Scissors { all: vec![[0; 4]] }
+            Cmd::Scissors { all: vec![[0, 0, 1, 1]] }
         );
     }
 
@@ -1225,6 +1307,25 @@ mod tests {
         assert_eq!(
             barriers_only(list.clone()),
             vec![list[0].clone(), list[2].clone()]
+        );
+        // Moves between shader states go; those of a target or a copy, and waits, stay.
+        let list = vec![
+            barriers(&[moved(1, 8, 0xc0), uav(0)]),
+            barriers(&[moved(1, 0xc0, 8), moved(2, 0, 0x200)]),
+            go(),
+            barriers(&[moved(3, 0xc0, 4), moved(4, 8, 0x800), moved(1, 0x40, 8)]),
+            barriers(&[Barrier::Transition { flags: 1, res: 5, sub: ALL, before: 8, after: 0xc0 }]),
+        ];
+        let (out, n) = no_shader_moves(list.clone());
+        assert_eq!(n, 4);
+        assert_eq!(
+            out,
+            vec![
+                barriers(&[uav(0)]),
+                go(),
+                barriers(&[moved(3, 0xc0, 4), moved(4, 8, 0x800)]),
+                list[4].clone(),
+            ]
         );
     }
 

@@ -12,16 +12,21 @@ exit code and seconds goes to stdout.
 The binary and the capture: `REPLAY_EXE` and `REPLAY_CAPTURE` in the environment, by default
 `bench\\cardfloor-exe\\victory.exe` and `bench\\cardfloor-capture\\capture-1` in the runtime's
 folder. With `REPLAY_SMI=1` the card's clocks, power state and load are sampled ten times a
-second into <out-folder>/<name>.smi.csv while each command runs (nvidia-smi).
+second into <out-folder>/<name>.smi.csv while each command runs (nvidia-smi), and the processor
+time the command's process has used so far five times a second into <name>.cpu.csv (seconds
+since its start, user and kernel seconds of all its threads): a replay's own thread does little
+while the frame loops, so what the process uses then beyond it is the driver's.
 
 A replay is a heavy job (it fills the card's memory): never start one beside a run of the title,
 which is what the lock is for (docs/replay.md).
 """
 from __future__ import annotations
 
+import ctypes
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -57,6 +62,29 @@ def command_of(words: list[str], exe: str, capture: str, environ: dict) -> tuple
     return name, [exe, "replay", capture, *args], env
 
 
+def cpu_seconds(handle) -> tuple[float, float] | None:
+    """User and kernel seconds a process has used on all its threads (Windows)."""
+    try:
+        times = [ctypes.c_ulonglong() for _ in range(4)]
+        ok = ctypes.windll.kernel32.GetProcessTimes(ctypes.c_void_p(int(handle)), *[ctypes.byref(t) for t in times])
+    except (AttributeError, OSError, ValueError):
+        return None
+    return (times[3].value / 1e7, times[2].value / 1e7) if ok else None
+
+
+def watch_cpu(process: subprocess.Popen, path: Path, stop: threading.Event) -> None:
+    """Writes the process's processor time to `path` until `stop` is set."""
+    began = time.time()
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("seconds,user_s,kernel_s\n")
+        while not stop.wait(0.2):
+            used = cpu_seconds(getattr(process, "_handle", 0))
+            if used is None:
+                break
+            f.write(f"{time.time() - began:.2f},{used[0]:.3f},{used[1]:.3f}\n")
+            f.flush()
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         print(__doc__)
@@ -80,10 +108,16 @@ def main() -> int:
                         stdout=s, stderr=subprocess.DEVNULL)
                 except OSError as e:
                     print(f"{name}: no nvidia-smi ({e})", flush=True)
+        stop = threading.Event()
         try:
             with open(out / f"{name}.txt", "wb") as o, open(out / f"{name}.err", "wb") as e:
-                code = subprocess.call(command, stdout=o, stderr=e, env=env)
+                process = subprocess.Popen(command, stdout=o, stderr=e, env=env)
+                if smi:
+                    threading.Thread(target=watch_cpu, args=(process, out / f"{name}.cpu.csv", stop),
+                                     daemon=True).start()
+                code = process.wait()
         finally:
+            stop.set()
             if watcher:
                 watcher.terminate()
                 watcher.wait()

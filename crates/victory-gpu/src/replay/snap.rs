@@ -463,8 +463,16 @@ impl Capture {
     fn snapshot(&mut self, r: &Recorder, all: &[Arc<Res>]) -> Result<(), Fault> {
         let device = self.worker.device.clone();
         let mut pieces: Vec<Piece> = Vec::new();
+        // Reserved textures: a level whose tiles have no memory reads as zeros (and is kept
+        // as zeros, which take no room in the file), where the card says so.
+        let reserved = lock(&r.reserved).clone();
+        let zeros = !reserved.is_empty() && gpu::reads_zeros_without_tiles(&device);
         for res in all.iter().filter(|res| res.seen == Seen::No) {
             if matches!(res.place, Place::BackBuffer {}) || self.idle.contains(&res.id) {
+                continue;
+            }
+            if reserved.contains(&res.id) && !zeros {
+                r.problem("contents of reserved textures are not in the capture (tiles without memory do not read as zeros on this card)");
                 continue;
             }
             if res.is_buffer() {
@@ -490,7 +498,7 @@ impl Capture {
             let (_, total) = gpu::footprints(&device, &desc, 0, res.subs);
             if total == u64::MAX {
                 r.problem("contents of a texture without a copyable layout are not in the capture");
-            } else if total <= STAGING {
+            } else if total <= STAGING && !reserved.contains(&res.id) {
                 pieces.push(Piece {
                     res: res.clone(),
                     first: 0,
@@ -499,6 +507,7 @@ impl Capture {
                     at: 0,
                 });
             } else {
+                // (a reserved texture level by level: the levels without memory are zeros)
                 for sub in 0..res.subs {
                     let (_, len) = gpu::footprints(&device, &desc, sub, 1);
                     if len <= STAGING {

@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
-use super::edit::{self, Clamp, Kept, Leave, RESULTS, Record, Work};
+use super::edit::{self, Clamp, Kept, Leave, Of, RESULTS, Record, Work};
 use super::gpu::{self, Seen, Worker};
 use super::snap::read_sub;
 use super::states::{
@@ -109,12 +109,16 @@ pub struct Options {
     /// The system's breadcrumbs after every command, as
     /// `VICTORY_D3D12_DRED=light` has them.
     pub breadcrumbs: bool,
-    /// How much draws, dispatches and indirect executions do (`edit::work`).
+    /// How much draws, dispatches and indirect executions do (`edit::work`), and which of
+    /// them.
     pub work: Work,
+    pub work_of: Of,
     /// Kinds of commands left out (`edit::leave_out`).
     pub leave: Leave,
-    /// Every scissor rectangle empty: no pixel is shaded.
+    /// Every scissor rectangle one texel: a pixel is shaded at the most.
     pub no_pixels: bool,
+    /// No moves of resources between the states shaders use them in (`edit::no_shader_moves`).
+    pub no_shader_moves: bool,
     /// What indirect executions of one record read ([`Records`]).
     pub records: Records,
     /// With `records`: without the clamp passes of those executions.
@@ -172,8 +176,10 @@ impl Default for Options {
             debug: false,
             breadcrumbs: false,
             work: Work::Recorded,
+            work_of: Of::All,
             leave: Leave::default(),
             no_pixels: false,
+            no_shader_moves: false,
             records: Records::Recorded,
             drop_clamps: false,
             commands_out: None,
@@ -197,6 +203,7 @@ impl Options {
             || self.work != Work::Recorded
             || self.leave.any()
             || self.no_pixels
+            || self.no_shader_moves
             || self.records != Records::Recorded
             || self.drop_clamps
             || !self.repeat.is_empty()
@@ -217,8 +224,10 @@ impl Options {
             only: None,
             skip_shaders: Vec::new(),
             work: Work::Recorded,
+            work_of: Of::All,
             leave: Leave::default(),
             no_pixels: false,
+            no_shader_moves: false,
             records: Records::Recorded,
             drop_clamps: false,
             commands_out: None,
@@ -229,7 +238,9 @@ impl Options {
 
     /// These options with the experiments a variant names: words with `,` between them, each
     /// one of `no-barriers`, `merge-barriers`, `skip-hash-passes`, `one-submit`, `no-pixels`,
-    /// `drop-clamps`, `work=none|least`, `leave=<kinds with + between>` (`edit::Leave::parse`),
+    /// `no-shader-moves`,
+    /// `drop-clamps`, `work=none|least` (`-dispatches`, `-draws`: of the direct ones of that
+    /// kind alone), `leave=<kinds with + between>` (`edit::Leave::parse`),
     /// `records=kept|direct|live`, `skip-shader=<text>`, `repeat=<text>*<times>`,
     /// `only=<a>..<b>`, `shaders=<folder>` (in a ladder: the variant's own shaders). For
     /// `--variant`.
@@ -243,9 +254,14 @@ impl Options {
                 ("skip-hash-passes", "") => o.skip_hash_passes = true,
                 ("one-submit", "") => o.one_submit = true,
                 ("no-pixels", "") => o.no_pixels = true,
+                ("no-shader-moves", "") => o.no_shader_moves = true,
                 ("drop-clamps", "") => o.drop_clamps = true,
                 ("work", "none") => o.work = Work::None,
                 ("work", "least") => o.work = Work::Least,
+                ("work", "none-dispatches") => (o.work, o.work_of) = (Work::None, Of::Dispatches),
+                ("work", "least-dispatches") => (o.work, o.work_of) = (Work::Least, Of::Dispatches),
+                ("work", "none-draws") => (o.work, o.work_of) = (Work::None, Of::Draws),
+                ("work", "least-draws") => (o.work, o.work_of) = (Work::Least, Of::Draws),
                 ("leave", kinds) => o.leave = Leave::parse(kinds).map_err(|e| anyhow!("{word}: {e}"))?,
                 ("records", "kept") => o.records = Records::Kept,
                 ("records", "direct") => o.records = Records::Direct,
@@ -546,6 +562,9 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
     let frame = Frame::read(&find(folder)?.join("frame.bin"))?;
     let pipelines: HashMap<u32, &str> =
         frame.pipelines.iter().map(|p| (p.id, p.name.as_str())).collect();
+    // Resources with contents recorded, and those with other contents than zeros.
+    let recorded: HashSet<u32> = frame.contents.iter().map(|c| c.res).collect();
+    let kept: HashSet<u32> = frame.contents.iter().filter(|c| c.file != ZERO).map(|c| c.res).collect();
     for r in &frame.resources {
         if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
             let place = match &r.place {
@@ -555,8 +574,19 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
             line(&format!("buffer {} {} bytes, {place}: {}", r.id, r.desc.width, r.name));
         } else {
             let d = &r.desc;
+            // What a replay puts into it: nothing where it is idle (overlapped by a placed
+            // resource used later) or nothing was recorded, zeros where it held only zeros.
+            let holds = if r.idle {
+                ", idle: without contents"
+            } else if !recorded.contains(&r.id) {
+                ", no contents recorded"
+            } else if !kept.contains(&r.id) {
+                ", zeros"
+            } else {
+                ""
+            };
             line(&format!(
-                "texture {} {}x{}x{} mips {} f{}: {}",
+                "texture {} {}x{}x{} mips {} f{}: {}{holds}",
                 r.id, d.width, d.height, d.depth, d.mips, d.format, r.name
             ));
         }
@@ -2449,6 +2479,7 @@ impl Player {
         let mut scratches = Vec::new();
         let (mut skipped, mut hashed, mut uavs, mut merged) = (0, 0, 0, 0);
         let (mut worked, mut left, mut direct, mut clamps_dropped) = (0, 0, edit::Direct::default(), (0, 0));
+        let mut moves = 0;
         let mut place = 0;
         let mut out = Vec::new();
         for s in &self.frame.submits {
@@ -2523,7 +2554,7 @@ impl Player {
                     skipped += n;
                 }
                 if o.work != Work::Recorded {
-                    (cmds, n) = edit::work(cmds, o.work);
+                    (cmds, n) = edit::work(cmds, o.work, o.work_of);
                     worked += n;
                 }
                 if o.leave.any() {
@@ -2544,6 +2575,10 @@ impl Player {
                 if o.no_barriers {
                     (cmds, n) = edit::no_uav_barriers(cmds);
                     uavs += n;
+                }
+                if o.no_shader_moves {
+                    (cmds, n) = edit::no_shader_moves(cmds);
+                    moves += n;
                 }
                 if o.merge_barriers {
                     (cmds, n) = edit::merge_barriers(cmds);
@@ -2590,7 +2625,12 @@ impl Player {
         }
         if o.work != Work::Recorded {
             report.notes.push(format!(
-                "{worked} draws, dispatches and indirect executions do {}",
+                "{worked} {} do {}",
+                match o.work_of {
+                    Of::All => "draws, dispatches and indirect executions",
+                    Of::Dispatches => "direct dispatches",
+                    Of::Draws => "direct draws and mesh dispatches",
+                },
                 if o.work == Work::None { "nothing" } else { "the least (one group, one instance)" }
             ));
         }
@@ -2598,7 +2638,10 @@ impl Player {
             report.notes.push(format!("{left} commands left out ({:?})", o.leave));
         }
         if o.no_pixels {
-            report.notes.push("every scissor rectangle is empty: no pixel is shaded".into());
+            report.notes.push("every scissor rectangle is one texel: a pixel is shaded at the most".into());
+        }
+        if o.no_shader_moves {
+            report.notes.push(format!("{moves} moves of resources between shader states left out"));
         }
         for (((text, times), (psos, _)), added) in o.repeat.iter().zip(&repeats).zip(&repeated) {
             report.notes.push(format!(
@@ -4263,7 +4306,12 @@ mod tests {
         assert!(!base.with("").unwrap().edited());
         let o = base.with("work=none, leave=runs+state,no-barriers").unwrap();
         assert_eq!((o.work, o.loops, o.no_barriers), (Work::None, 9, true));
-        assert_eq!(o.leave, Leave { runs: true, pipelines: true, roots: true, targets: true, copies: false });
+        assert_eq!(
+            o.leave,
+            Leave { runs: true, dispatches: false, draws: false, pipelines: true, roots: true, targets: true, copies: false }
+        );
+        let o = base.with("records=direct,work=least-draws,leave=dispatches").unwrap();
+        assert_eq!((o.work, o.work_of, o.leave.dispatches, o.leave.runs), (Work::Least, Of::Draws, true, false));
         assert!(o.edited() && !o.plain().edited());
         let o = base.with("records=live,drop-clamps,repeat=compute 12ab*8,only=3..7,skip-shader=ab").unwrap();
         assert_eq!((o.records, o.drop_clamps, o.only), (Records::DirectLive, true, Some((3, 7))));

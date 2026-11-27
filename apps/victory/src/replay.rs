@@ -229,8 +229,8 @@ pub(crate) struct Replay {
     /// (those kinds of commands left out; `state` for the three in the middle);
     /// `records=kept|direct|live` (indirect executions of one record read the record a first
     /// run kept, or are direct calls of it, or direct calls with those of nothing left out);
-    /// `drop-clamps` (with `records`: without the clamp passes); `no-pixels` (empty scissor
-    /// rectangles); and `no-barriers`, `merge-barriers`, `skip-hash-passes`, `one-submit`,
+    /// `drop-clamps` (with `records`: without the clamp passes); `no-pixels` (scissor
+    /// rectangles of one texel); and `no-barriers`, `merge-barriers`, `skip-hash-passes`, `one-submit`,
     /// `skip-shader=<text>`, `only=<a>..<b>`.
     #[arg(long = "with")]
     with: Option<String>,

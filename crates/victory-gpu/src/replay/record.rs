@@ -9,7 +9,7 @@
 //! captured, since the title records lists before they run.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
@@ -355,6 +355,10 @@ pub(super) struct Recorder {
     /// (its last reference was going when ours was taken) is taken out: see
     /// `Recorder::gone`.
     pub(super) held: Mutex<HashMap<u32, ID3D12Resource>>,
+    /// Reserved (tiled) textures, by id: the host's copies of title textures without their
+    /// largest levels (`VICTORY_TEXTURE_SKIP_MIPS`) and those made level by level. A replay
+    /// makes each as a whole texture with what its tiles held (`snap`).
+    pub(super) reserved: Mutex<HashSet<u32>>,
     /// What could not be recorded, with how often.
     problems: Mutex<BTreeMap<String, u64>>,
     /// Submissions and presents, one at a time.
@@ -445,6 +449,7 @@ impl Recorder {
             watching: AtomicBool::new(false),
             writes: Mutex::default(),
             held: Mutex::default(),
+            reserved: Mutex::default(),
             problems: Mutex::default(),
             submits: Mutex::new(snap::Phase::default()),
         })
@@ -621,6 +626,7 @@ impl Recorder {
                 }
                 self.ids.remove(ptr, id);
                 write(&self.resources).remove(&id);
+                lock(&self.reserved).remove(&id);
                 if va != 0 {
                     let mut all = write(&self.addresses);
                     if all.get(&va).is_some_and(|&(_, i)| i == id) {
@@ -973,6 +979,10 @@ fn device_table(t: &mut [usize; hook::SLOTS]) {
     );
     set!(t, ID3D12Device_Vtbl.CreateHeap = create_heap);
     set!(t, ID3D12Device_Vtbl.CreatePlacedResource = create_placed);
+    set!(
+        t,
+        ID3D12Device_Vtbl.CreateReservedResource = create_reserved
+    );
     set!(t, ID3D12Device_Vtbl.CreateQueryHeap = create_queries);
     set!(
         t,
@@ -985,7 +995,6 @@ fn device_table(t: &mut [usize; hook::SLOTS]) {
 
 fn device_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
     not_recorded!(t, DEVICE, NAMES:
-        ID3D12Device_Vtbl.CreateReservedResource,
         ID3D12Device_Vtbl.OpenSharedHandle,
         ID3D12Device4_Vtbl.CreateCommandList1,
         ID3D12Device4_Vtbl.CreateCommittedResource1,
@@ -1666,6 +1675,36 @@ unsafe extern "system" fn create_committed(
                 flags: flags.0,
             };
             r.add(p, place, state.0, clear_of(clear));
+        }
+        hr
+    }
+}
+
+/// A reserved texture is taken as a committed one of the card's memory: a replay makes it
+/// whole. Its tile mappings are not recorded (`UpdateTileMappings` is noted when called);
+/// what the tiles with memory hold is copied out with the frame's memory, and tiles without
+/// memory read as zeros there, as they do to the title's shaders. Before, such a texture was
+/// first seen where a view of it was made, was taken for a swap chain's buffer, and got no
+/// contents: the host's copies of title textures without their largest levels (725 material
+/// textures of a cutscene frame) were zeros in a replay, and the skin they are on black.
+unsafe extern "system" fn create_reserved(
+    this: Ptr,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    clear: *const D3D12_CLEAR_VALUE,
+    iid: *const GUID,
+    out: Out,
+) -> HRESULT {
+    // SAFETY: the caller's arguments, passed on; then a new resource no other thread knows.
+    unsafe {
+        let hr = own!(this, ID3D12Device_Vtbl.CreateReservedResource)(this, desc, state, clear, iid, out);
+        if let Some((r, p)) = made(hr, out) {
+            let place = Place::Committed {
+                props: wire::HeapProps { kind: D3D12_HEAP_TYPE_DEFAULT.0, cpu: 0, pool: 0 },
+                flags: 0,
+            };
+            let id = r.add(p, place, state.0, clear_of(clear));
+            lock(&r.reserved).insert(id);
         }
         hr
     }
