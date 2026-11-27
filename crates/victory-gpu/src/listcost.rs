@@ -156,11 +156,12 @@ pub(crate) struct Held {
     pub(crate) by_moves: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Mark {
     class: Class,
-    /// The epoch (a texture) or the writes (a buffer) it was gone through at.
-    at: u64,
+    /// The epoch (a texture) or the writes (a buffer) it was gone through at
+    /// (or, a texture's, kept at by the moves).
+    at: std::cell::Cell<u64>,
     cards: u64,
     tested: usize,
     /// Whether it was a view of the tested depth target.
@@ -187,14 +188,21 @@ impl Known {
     /// Whether the record `key` read as `code` needs nothing done now
     /// (`unmoved(life, at, textures)`: whether none of `textures` moved in
     /// the list since epoch `at` of its life `life`, `crate::moved`).
+    ///
+    /// A mark kept by the moves is stamped with the present epoch: what held
+    /// at its old one holds now (nothing it depends on moved between).
     pub(crate) fn ready(&self, key: u64, code: u8, now: &Now, unmoved: impl FnOnce(u64, u64, &[usize]) -> bool) -> Option<Held> {
         let mark = self.0.get(&(key, code))?;
+        let at = mark.at.get();
         let (holds, by_moves) = match mark.class {
-            Class::Buffer => (mark.at == now.writes && mark.cards == now.cards, false),
+            Class::Buffer => (at == now.writes && mark.cards == now.cards, false),
             Class::Texture if !now.textures || mark.tested != now.tested => (false, false),
-            Class::Texture if mark.at == now.epoch => (true, false),
+            Class::Texture if at == now.epoch => (true, false),
             Class::Texture => {
-                let kept = now.moved && !mark.deps.bound() && unmoved(mark.life, mark.at, &mark.deps.slice());
+                let kept = now.moved && !mark.deps.bound() && unmoved(mark.life, at, &mark.deps.slice());
+                if kept {
+                    mark.at.set(now.epoch);
+                }
                 (kept, kept)
             }
         };
@@ -218,7 +226,7 @@ impl Known {
             Class::Buffer => now.writes,
             Class::Texture => now.epoch,
         };
-        self.0.insert((key, code), Mark { class, at, cards: now.cards, tested: now.tested, depth, texture, deps, life: now.life });
+        self.0.insert((key, code), Mark { class, at: std::cell::Cell::new(at), cards: now.cards, tested: now.tested, depth, texture, deps, life: now.life });
     }
 
     pub(crate) fn clear(&mut self) {
@@ -369,15 +377,16 @@ mod tests {
         let held = held.unwrap();
         assert!(held.by_moves && held.texture);
         assert_eq!(held.deps, Deps::of(0x50).with(0x60));
-        // One of them moved: gone through again.
-        assert_eq!(known.ready(9, srv, &later, |_, _, _| false), None);
-        // Without the switch: by the epoch alone, as before.
-        assert_eq!(known.ready(9, srv, &Now { moved: false, ..later }, still), None);
-        // At the same epoch: held without asking.
-        let same = known.ready(9, srv, &at, |_, _, _| panic!("not asked")).unwrap();
+        // Stamped with the epoch it was kept at: held there without asking.
+        let same = known.ready(9, srv, &later, |_, _, _| panic!("not asked")).unwrap();
         assert!(!same.by_moves);
+        let after = Now { epoch: 8, ..later };
+        // One of them moved: gone through again.
+        assert_eq!(known.ready(9, srv, &after, |_, _, _| false), None);
+        // Without the switch: by the epoch alone, as before.
+        assert_eq!(known.ready(9, srv, &Now { moved: false, ..after }, still), None);
         // Another depth target tested: again, whatever moved.
-        assert_eq!(known.ready(9, srv, &Now { tested: 4, ..later }, still), None);
+        assert_eq!(known.ready(9, srv, &Now { tested: 4, ..after }, still), None);
         // Textures not known (no host copy, a placed view's alias): by the epoch.
         known.note(10, srv, Class::Texture, &at, false, true, Deps::BOUND);
         assert_eq!(known.ready(10, srv, &later, still), None);

@@ -42,12 +42,23 @@ pub(crate) enum Part {
     Other,
     /// A table read where the title has it (`table_in_place`).
     InPlace,
+    /// Tables of the title's own slots: their records hashed and their
+    /// readiness asked (`own_table`, `OwnTables::ready`, the fill's notes).
+    OwnCheck,
+    /// An entry of one, skipped (`table_entry`: the slot's quick test and the
+    /// list's mark of the view).
+    OwnSkipped,
+    /// An entry gone through: its slot made or found (`HostHeap::mirror`).
+    OwnMirror,
+    /// An entry gone through: its view made readable and noted.
+    OwnReadable,
 }
 
-const PARTS: usize = 13;
+const PARTS: usize = 17;
 const NAMES: [&str; PARTS] = [
     "keys", "own tables", "tables again", "slots taken", "views looked up", "views made", "descriptors copied", "holds",
-    "made readable", "title's slots", "constant buffers", "other slots", "in place",
+    "made readable", "title's slots", "constant buffers", "other slots", "in place", "own checked", "own entries skipped",
+    "own entries mirrored", "own entries made readable",
 ];
 
 /// Whether the parts are timed.
@@ -253,6 +264,6 @@ mod tests {
         assert_eq!((sums[Part::Hold as usize][1], laps), (2, 2));
         assert_eq!(sums[Part::Copy as usize], [0, 0]);
         assert!(per_ns() > 0.1);
-        assert_eq!(NAMES.len(), Part::InPlace as usize + 1);
+        assert_eq!(NAMES.len(), Part::OwnReadable as usize + 1);
     }
 }

@@ -3718,8 +3718,9 @@ impl State {
     /// for the draw: whether it is a texture's view (one that depends on the
     /// list's epoch, `crate::listcost`), and the textures its readiness
     /// depends on (`crate::moved`; none for a buffer's view).
-    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) -> (bool, crate::moved::Deps) {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool, clock: &mut crate::tablecosts::Clock) -> (bool, crate::moved::Deps) {
         use crate::moved::Deps;
+        use crate::tablecosts::Part;
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return (false, Deps::BOUND);
         };
@@ -3744,17 +3745,20 @@ impl State {
                 } else {
                     host.slot_tabled(index);
                 }
+                clock.lap(Part::OwnSkipped);
                 return (texture, deps);
             }
             let Some(view) = host.mirror(index, handle, true) else {
                 return (false, Deps::BOUND);
             };
+            clock.lap(Part::OwnMirror);
             let deps = readable_noted(&mut self.known, list, u.kind, words, &view);
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
             } else {
                 host.slot_tabled(index);
             }
+            clock.lap(Part::OwnReadable);
             return (texture_class(&view), deps);
         }
         let Some(view) = host.mirror(index, handle, true) else {
@@ -4132,6 +4136,7 @@ impl State {
                 }
             }
         }
+        clock.lap(Part::OwnCheck);
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if selected_slot(&fresh, group.slot) || selected_slot(&ready, group.slot) {
@@ -4141,7 +4146,7 @@ impl State {
                 Some(note) => {
                     let before = TESTED_DEPTH.get();
                     TESTED_DEPTH.set((before.0, false));
-                    let (texture, deps) = self.table_entry(list, &group.entries[e], compute);
+                    let (texture, deps) = self.table_entry(list, &group.entries[e], compute, &mut clock);
                     let depth = TESTED_DEPTH.get().1;
                     note.2 |= depth;
                     note.3 |= texture;
@@ -4152,7 +4157,7 @@ impl State {
                     TESTED_DEPTH.set((before.0, before.1 || depth));
                 }
                 None => {
-                    self.table_entry(list, &group.entries[e], compute);
+                    self.table_entry(list, &group.entries[e], compute, &mut clock);
                 }
             }
         }
@@ -5523,7 +5528,8 @@ struct OwnTables(std::collections::HashMap<(u64, usize, u64), OwnNote, std::hash
 
 #[derive(Default)]
 struct OwnNote {
-    at: u64,
+    /// (Kept by the moves at a later epoch: stamped with that one.)
+    at: std::cell::Cell<u64>,
     readers: Vec<(Reader, bool)>,
     /// The textures of its views (`crate::moved`).
     deps: crate::moved::TableDeps,
@@ -5559,14 +5565,16 @@ impl OwnTables {
         let Some(depth) = note.readers.iter().find(|(r, _)| *r == reader).map(|&(_, depth)| depth) else {
             return OwnReady::No;
         };
-        if note.at == now.epoch {
+        if note.at.get() == now.epoch {
             return OwnReady::Ready(depth);
         }
         if now.moved
             && !note.deps.bound()
             && (note.writes, note.cards) == (now.writes, now.cards)
-            && unmoved(note.life, note.at, note.deps.keys())
+            && unmoved(note.life, note.at.get(), note.deps.keys())
         {
+            // (What held at its epoch holds at this one.)
+            note.at.set(now.epoch);
             return OwnReady::Kept(depth);
         }
         OwnReady::Moved
@@ -5576,8 +5584,8 @@ impl OwnTables {
     /// textures `deps`; `now` is the list as it is after that.
     fn note(&mut self, key: (u64, usize, u64), now: &crate::listcost::Now, reader: Reader, depth: bool, deps: crate::moved::TableDeps) {
         let note = self.0.entry(key).or_default();
-        if note.at != now.epoch || note.readers.is_empty() {
-            *note = OwnNote { at: now.epoch, readers: Vec::new(), deps, life: now.life, writes: now.writes, cards: now.cards };
+        if note.at.get() != now.epoch || note.readers.is_empty() {
+            *note = OwnNote { at: std::cell::Cell::new(now.epoch), readers: Vec::new(), deps, life: now.life, writes: now.writes, cards: now.cards };
         } else {
             note.deps.join(&deps);
         }
@@ -6276,14 +6284,16 @@ mod in_place_tests {
         });
         assert_eq!(found, OwnReady::Kept(true));
         assert_eq!(asked, Some((3, 5, vec![0x50])));
+        // Stamped with the epoch it was kept at.
+        assert_eq!(tables.ready(&key, &now(9, 1), reader, |_, _, _| panic!("not asked")), OwnReady::Ready(true));
         // Its texture moved; the list wrote title memory; a card-only copy: not.
-        assert_eq!(tables.ready(&key, &now(9, 1), reader, |_, _, _| false), OwnReady::Moved);
-        assert_eq!(tables.ready(&key, &now(9, 2), reader, |_, _, _| true), OwnReady::Moved);
-        assert_eq!(tables.ready(&key, &crate::listcost::Now { cards: 1, ..now(9, 1) }, reader, |_, _, _| true), OwnReady::Moved);
+        assert_eq!(tables.ready(&key, &now(10, 1), reader, |_, _, _| false), OwnReady::Moved);
+        assert_eq!(tables.ready(&key, &now(10, 2), reader, |_, _, _| true), OwnReady::Moved);
+        assert_eq!(tables.ready(&key, &crate::listcost::Now { cards: 1, ..now(10, 1) }, reader, |_, _, _| true), OwnReady::Moved);
         // Of textures not known: by the epoch alone.
-        tables.note(key, &now(10, 1), reader, false, TableDeps::BOUND);
-        assert_eq!(tables.ready(&key, &now(11, 1), reader, |_, _, _| true), OwnReady::Moved);
-        assert_eq!(tables.ready(&key, &now(10, 1), reader, |_, _, _| true), OwnReady::Ready(false));
+        tables.note(key, &now(12, 1), reader, false, TableDeps::BOUND);
+        assert_eq!(tables.ready(&key, &now(13, 1), reader, |_, _, _| true), OwnReady::Moved);
+        assert_eq!(tables.ready(&key, &now(12, 1), reader, |_, _, _| true), OwnReady::Ready(false));
     }
 
     /// The records a group reads of a table are hashed where they lie, and a
