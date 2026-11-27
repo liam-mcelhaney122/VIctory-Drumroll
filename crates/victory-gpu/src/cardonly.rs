@@ -497,6 +497,18 @@ fn meets_runs(from: &AtomicPtr<Runs>, at: usize, len: usize) -> bool {
 
 fn refilter(live: &[Live]) {
     publish(&CLOSED, live.iter().flat_map(|l| l.ranges().collect::<Vec<_>>()).collect());
+    PROMOTIONS.fetch_add(1, Relaxed);
+}
+
+/// How often the closed blocks changed ([`refilter`]): what a list that
+/// skips asking about a buffer view it asked about before
+/// (`crate::listcost`) must see change, so that a copy card-only since gives
+/// its bytes back first.
+static PROMOTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// See [`PROMOTIONS`].
+pub(crate) fn promotions() -> u64 {
+    PROMOTIONS.load(Relaxed)
 }
 
 /// Whether `[at, at + len)` meets a closed block.

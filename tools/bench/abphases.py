@@ -65,6 +65,12 @@ LINES = [
         ("root_rest", r", ([\d.]+) through a table of views"),
         ("elsewhere", r"; (\d+) tables found by their views"),
     ]),
+    ("reads", "views of tables gone through by draws per frame", [
+        ("buffer_views", r"\): (\d+) buffer views"),
+        ("buffer_skipped", r"buffer views, (\d+) of them skipped"),
+        ("texture_views", r"; (\d+) texture views"),
+        ("texture_skipped", r"texture views, (\d+) of them skipped"),
+    ]),
     ("cardsteps", "steps done on the card instead of waiting for flights", [
         ("card_fills", r"\): ([\d.]+) fills"),
         ("refused", r"; ([\d.]+) submissions refused and waited"),

@@ -128,6 +128,8 @@ mod shadow;
 #[cfg(windows)]
 mod stamps;
 #[cfg(windows)]
+mod listcost;
+#[cfg(windows)]
 mod tablecensus;
 #[cfg(windows)]
 mod tablecosts;

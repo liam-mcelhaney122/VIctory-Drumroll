@@ -509,6 +509,8 @@ pub(crate) struct State {
     /// The tables of the title's own slots this list has read
     /// ([`own_tables_once`]).
     own_tables: OwnTables,
+    /// The views of tables this list went through (`crate::listcost`).
+    known: crate::listcost::Known,
     /// The dynamic slots of tables made in one go
     /// (`crate::descriptor::host::table_batch`): title heap, first, count;
     /// made to read nothing when they are given back.
@@ -587,6 +589,7 @@ impl State {
         self.rest_tables.clear();
         self.ready_views.clear();
         self.own_tables.0.clear();
+        self.known.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -3653,8 +3656,8 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
@@ -3664,6 +3667,32 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
+        // Gone through before by the list, nothing changed it needs since,
+        // and the title's slot still made from the record: only the slot
+        // marked as a table's again (`crate::listcost`).
+        if crate::listcost::on()
+            && let Some(words) = crate::descriptor::record_at(handle)
+        {
+            if host.quick_shows(index, crate::listcost::key_of(words))
+                && let Some(texture) = known_ready(&self.known, list, u.kind, words)
+            {
+                if texture {
+                    host.texture_slot_tabled(index, true);
+                } else {
+                    host.slot_tabled(index);
+                }
+                return;
+            }
+            if let Some(view) = host.mirror(index, handle, true) {
+                readable_noted(&mut self.known, list, u.kind, words, &view);
+                if crate::descriptor::host::is_texture_view(&view) {
+                    host.texture_slot_tabled(index, true);
+                } else {
+                    host.slot_tabled(index);
+                }
+            }
+            return;
+        }
         if let Some(view) = host.mirror(index, handle, true) {
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
@@ -4091,6 +4120,14 @@ impl State {
                         if readable_once(&mut self.ready_views, list, u.kind, handle) == Some(true) {
                             host.texture_slot_tabled(title + u.table_offset_dwords / 8, true);
                         }
+                    } else if crate::listcost::on()
+                        && let Some(words) = crate::descriptor::record_at(handle)
+                    {
+                        if known_ready(&self.known, list, u.kind, words).is_none()
+                            && let Some(view) = crate::descriptor::view(handle)
+                        {
+                            readable_noted(&mut self.known, list, u.kind, words, &view);
+                        }
                     } else if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view);
                     }
@@ -4234,15 +4271,21 @@ impl State {
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
+                        let reads_once = crate::listcost::on();
                         if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
+                        } else if reads_once && known_ready(&self.known, list, kind, words).is_some() {
+                            // Gone through before, nothing changed it needs.
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
                             TESTED_DEPTH.set((tested.0, false));
                             readable(list, kind, &view);
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                            if reads_once {
+                                note_known(&mut self.known, list, kind, words, &view, depth);
+                            }
                             if kind == ResourceType::Srv {
                                 listed.ready = (list.epoch(), tested.0, depth);
                             }
@@ -5231,6 +5274,7 @@ pub(crate) fn table_line(frames: f64) {
     }
     crate::tablecosts::line(frames);
     crate::tablecosts::places_line(frames);
+    crate::listcost::line(frames);
     if at(TableCount::OwnAsked) > 0.0 {
         tracing::info!(
             "tables of the title's own slots per frame (VICTORY_OWN_TABLES_ONCE=1): {:.0} read by draws, {:.0} of them left as they \
@@ -5370,6 +5414,59 @@ fn readable_once(ready: &mut ReadyViews, list: &HostList, kind: ResourceType, ha
         ready.insert(words, (list.epoch(), tested.0, depth, texture));
     }
     Some(texture)
+}
+
+/// What `list` is at now, as far as what a view a draw reads needs goes
+/// (`crate::listcost`).
+fn known_now(list: &HostList) -> crate::listcost::Now {
+    crate::listcost::Now {
+        epoch: list.epoch(),
+        writes: list.writes(),
+        cards: crate::cardonly::promotions(),
+        tested: TESTED_DEPTH.get().0,
+    }
+}
+
+/// Whether the view the record `words` names, read as `kind` by the shader
+/// being bound, needs nothing done ([`readable`] of it changes nothing,
+/// `crate::listcost`): then whether it is a texture's view (as
+/// `crate::descriptor::host::is_texture_view` says). A view of the tested
+/// depth target marks it read, as [`readable`] does.
+fn known_ready(known: &crate::listcost::Known, list: &HostList, kind: ResourceType, words: [u32; 3]) -> Option<bool> {
+    let now = known_now(list);
+    let found = known.ready(crate::listcost::key_of(words), crate::listcost::use_code(kind, STORES.get()), &now);
+    let (depth, texture) = found?;
+    if depth {
+        TESTED_DEPTH.set((now.tested, true));
+    }
+    crate::listcost::count(texture, true);
+    Some(texture)
+}
+
+/// [`readable`] of `view` (named by the record `words`) read as `kind`, and
+/// noted as gone through ([`note_known`]).
+fn readable_noted(known: &mut crate::listcost::Known, list: &HostList, kind: ResourceType, words: [u32; 3], view: &View) {
+    let tested = TESTED_DEPTH.get();
+    TESTED_DEPTH.set((tested.0, false));
+    readable(list, kind, view);
+    let depth = TESTED_DEPTH.get().1;
+    TESTED_DEPTH.set((tested.0, tested.1 || depth));
+    note_known(known, list, kind, words, view, depth);
+}
+
+/// `view` (named by the record `words`) was gone through as `kind`
+/// ([`readable`]), and was a view of the tested depth target (`depth`).
+/// What it needs again depends on what it is: textures, those the title
+/// placed among them, by the list's epoch; everything else (buffers,
+/// constant buffers, samplers) by the list's writes of title memory.
+fn note_known(known: &mut crate::listcost::Known, list: &HostList, kind: ResourceType, words: [u32; 3], view: &View, depth: bool) {
+    use crate::listcost::Class;
+    let texture = crate::descriptor::host::is_texture_view(view);
+    let written_texture = matches!(view, View::Unordered(r, _, _) if crate::resource::buffer_bytes(*r as This).is_none());
+    let class = if texture || written_texture { Class::Texture } else { Class::Buffer };
+    crate::listcost::count(class == Class::Texture, false);
+    let code = crate::listcost::use_code(kind, STORES.get());
+    known.note(crate::listcost::key_of(words), code, class, &known_now(list), depth, texture);
 }
 
 /// For the census: whether title slot `index`, made from the record at
