@@ -5915,6 +5915,7 @@ pub(crate) fn table_line(frames: f64) {
         }
     }
     crate::tablecosts::line(frames);
+    crate::viewstore::line(frames);
     crate::tablefill::line(frames);
     crate::tablecosts::places_line(frames);
     crate::listcost::line(frames);

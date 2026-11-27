@@ -142,6 +142,8 @@ mod tablecensus;
 #[cfg(windows)]
 mod tablecosts;
 #[cfg(windows)]
+mod viewstore;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 mod switch;

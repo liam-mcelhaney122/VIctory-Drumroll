@@ -4564,6 +4564,104 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     Some((from / 4, dwords, (start - from) as u32))
 }
 
+/// The address of a resource's interface (a key's part: [`crate::viewstore::Key`]).
+fn interface_address(resource: &ID3D12Resource) -> usize {
+    use windows::core::Interface;
+    resource.as_raw() as usize
+}
+
+/// What [`stored`] leaves to the making: the view's key, timed, and the
+/// store to keep it in (none while the store is off).
+type ToStore = Option<(crate::viewstore::Key, Option<&'static crate::viewstore::Store<crate::shadow::Shadow>>)>;
+
+/// The store of buffer views (`VICTORY_VIEW_STORE`) for the view of `key`,
+/// about to be made at `at` (its twin at `twin`) on `shadow`: `None` if the
+/// view was served from the store (the caller is done), else what
+/// [`made_now`] is to do with what the driver now makes. Only views made
+/// beside the heap ([`staged`]) are served: the store copies from and to the
+/// thread's own places there.
+fn stored(
+    key: Option<crate::viewstore::Key>,
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<ToStore> {
+    use crate::viewstore::{Count, Found, count};
+    if !crate::viewstore::wanted() {
+        return Some(None);
+    }
+    let Some(key) = key else {
+        return Some(None);
+    };
+    if !crate::viewstore::on() {
+        // (Off: the driver's making is timed all the same.)
+        return Some(Some((key, None)));
+    }
+    let beside = staged(false, 0).is_some_and(|s| s.ptr == at.ptr) && twin.is_none_or(|t| staged(false, 1).is_some_and(|s| s.ptr == t.ptr));
+    let Some(store) = crate::viewstore::store().filter(|_| beside) else {
+        count(Count::NotStaged, 1);
+        return Some(Some((key, None)));
+    };
+    count(Count::Asked, 1);
+    if crate::viewstore::check() {
+        return Some(Some((key, Some(store))));
+    }
+    let began = crate::viewstore::cycles();
+    match store.serve(&key, shadow, at, twin, crate::frame::current()) {
+        Found::Served { this_frame } => {
+            count(if this_frame { Count::ServedSameFrame } else { Count::ServedEarlier }, 1);
+            count(Count::ServedCycles, crate::viewstore::cycles().wrapping_sub(began));
+            None
+        }
+        Found::Missed => {
+            count(Count::Missed, 1);
+            Some(Some((key, Some(store))))
+        }
+    }
+}
+
+/// After the driver made a buffer view at `at` (and its twin at `twin`) that
+/// [`stored`] did not serve: its time counted, and the view kept in the store
+/// (with `VICTORY_VIEW_STORE_CHECK`, compared with the stored one first).
+fn made_now(
+    stored: ToStore,
+    began: Option<u64>,
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) {
+    use crate::viewstore::{Count, count};
+    let Some((key, store)) = stored else {
+        return;
+    };
+    if let Some(began) = began {
+        count(Count::MadeCycles, crate::viewstore::cycles().wrapping_sub(began));
+        count(Count::Made, 1);
+    }
+    let Some(store) = store else {
+        return;
+    };
+    let frame = crate::frame::current();
+    if crate::viewstore::check()
+        && let Some((same, this_frame)) = store.same(&key, shadow, at, twin, frame)
+    {
+        count(Count::Compared, 1);
+        count(Count::Differed, u64::from(!same));
+        count(if this_frame { Count::ServedSameFrame } else { Count::ServedEarlier }, 1);
+        if !same {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                tracing::warn!(?key, "a stored buffer view differs from the one made for the same key");
+            }
+        }
+        return;
+    }
+    if crate::viewstore::check() {
+        count(Count::Missed, 1);
+    }
+    crate::viewstore::kept(store.keep(&key, shadow, at, twin, frame));
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
@@ -4634,6 +4732,11 @@ fn buffer_srv(
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
     let host = host()?;
+    // Served from the store (`VICTORY_VIEW_STORE`): the view and its twin are there.
+    let Some(stored) = stored(crate::viewstore::Key::srv(std::sync::Arc::as_ptr(&shadow) as usize, interface_address(&shadow.buffer), width, &desc, twin.is_some()), &shadow, at, twin) else {
+        return Some(Some(shadow.buffer.clone()));
+    };
+    let began = stored.map(|_| crate::viewstore::cycles());
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device
@@ -4663,6 +4766,7 @@ fn buffer_srv(
             null_buffer_view(twin);
         }
     }
+    made_now(stored, began, &shadow, at, twin);
     Some(Some(shadow.buffer.clone()))
 }
 
@@ -4757,6 +4861,11 @@ fn buffer_uav(
         return None;
     }
     let host = host()?;
+    // Served from the store (`VICTORY_VIEW_STORE`): the view and its twin are there.
+    let Some(stored) = stored(crate::viewstore::Key::uav(std::sync::Arc::as_ptr(&shadow) as usize, interface_address(&shadow.buffer), width, &desc, twin.is_some()), &shadow, at, twin) else {
+        return Some(Some(shadow.buffer.clone()));
+    };
+    let began = stored.map(|_| crate::viewstore::cycles());
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device
@@ -4787,6 +4896,7 @@ fn buffer_uav(
             null_buffer_view(twin);
         }
     }
+    made_now(stored, began, &shadow, at, twin);
     Some(Some(shadow.buffer.clone()))
 }
 
