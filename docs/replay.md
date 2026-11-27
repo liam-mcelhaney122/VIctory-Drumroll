@@ -77,6 +77,38 @@ with the presented one.
 | `--breadcrumbs` | the system's breadcrumbs (`VICTORY_D3D12_DRED=light`) |
 | `--debug-layer` | D3D12's debug layer; its errors in the report |
 
+### More experiments: `--with`, and a ladder of variants
+
+`--with <words>` adds experiments named by words with `,` between them; `--variant <words>` (as
+often as wanted, `<name>:<words>` to name one) runs the frame unchanged and as each variant
+says, **turn by turn**, `--loops` times each, prints each report and then a table of all: frame,
+lists, copies, the change of the lists' time against the unchanged frame, and how each
+variant's last picture compares with the unchanged run's last (the unchanged run's own line:
+against its own of the loop before, which is what two runs of the same frame differ by). Each
+variant's picture is `replay-<n>.png` in the capture, the unchanged run's `replay-unchanged.png`.
+
+| word | does |
+|---|---|
+| `work=none` | every draw, dispatch and indirect execution does nothing (no instance, no group, a record of zeros); every pipeline bind, root argument, barrier and heap is left in: the price of the commands themselves |
+| `work=least` | the least: one group of a dispatch that had any, one instance of a draw, a record of ones (one group; a draw of one vertex, which is no primitive): what the passes cost to start |
+| `leave=runs` | no draws, dispatches or indirect executions at all; with `+pipelines`, `+roots` (root signatures, root arguments, heaps), `+targets` (targets, viewports, scissors, vertex and index buffers and the like) or `+state` (all three) those are left out too, and with `+copies` the copies, clears, resolves and queries: what is left is barriers |
+| `records=kept` | indirect executions of one record and no count buffer (all the title's) read their record from a copy a first run of the frame kept, in one buffer of ours |
+| `records=direct` | they are direct calls with the kept record's numbers; `records=live`: and a call of no vertex, instance or group is left out. The report says how many records there are of each kind, how many of nothing, and the groups or vertex instances of all |
+| `drop-clamps` | with `records`: without the clamp passes of those executions, the moves of their scratch buffers and the waits made with them |
+| `no-pixels` | every scissor rectangle is empty: draws run their vertex or mesh stage and shade no pixel (what follows in the frame then works on empty targets: read the draws' kinds in `--timing detailed`, not the frame) |
+| `repeat=<text>*<n>` | what runs a pipeline with the text in its name or DXIL hash is sent `n` times in a row: `(time with n - time with 1) / (n - 1)` is what one costs, without the doubt of timestamps between overlapping commands (for a pass that does the same work when run again) |
+| `no-barriers`, `merge-barriers`, `skip-hash-passes`, `one-submit`, `skip-shader=<text>`, `only=<a>..<b>` | as the switches of those names |
+
+`--commands-out <file>` (with `--timing detailed`) writes every timed command of the frame, a
+line each with tabs between: list, the command's place in it, kind, pipeline number and name,
+ms, and the command itself (a variant's file has the variant's number in its name). With
+`records=direct` the dispatches and draws stand there with the numbers the card computed.
+
+`tools/bench/replaybatch.py` runs several replays under one hold of the machine lock
+(`python tools/bench/cargo_slot.py --all -- python tools/bench/replaybatch.py <out> <name>=<args>
+-- <name>=<args> ...`), and with `REPLAY_SMI=1` samples the card's clocks, power state and load
+ten times a second beside each.
+
 A replay that loses the card says why: the step it was at (the capture's
 resources, pipelines, descriptors, contents; putting back; the frame), the
 system's reason by name, the card's memory in use, a page fault's address,

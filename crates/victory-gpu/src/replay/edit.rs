@@ -608,6 +608,389 @@ pub fn batch_clamps(
     (out, done)
 }
 
+/// A buffer of ours of [`FILL_BYTES`] zeros: the records indirect executions read in a list
+/// edited by [`work`] with [`Work::None`].
+pub const ZEROS: u32 = u32::MAX - 5;
+/// The same with a one in every dword: a dispatch of one group, a draw of one vertex (no
+/// primitive of any list or strip).
+pub const ONES: u32 = u32::MAX - 6;
+pub const FILL_BYTES: u64 = 64 << 10;
+
+/// How much the commands that run a pipeline do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Work {
+    #[default]
+    Recorded,
+    /// Nothing: no instance, no group, records of zeros. What is left is the price of the
+    /// commands themselves.
+    None,
+    /// The least: one group of a dispatch that had any, one instance of a draw; an indirect
+    /// execution reads a record of ones. What a pass costs to start.
+    Least,
+}
+
+/// The list with its draws, dispatches and indirect executions doing as much as `work` says;
+/// how many were changed. Everything else (pipelines, root arguments, barriers) is left in.
+pub fn work(cmds: Vec<Cmd>, work: Work) -> (Vec<Cmd>, u32) {
+    if work == Work::Recorded {
+        return (cmds, 0);
+    }
+    let none = work == Work::None;
+    let least = |g: [u32; 3]| if none || g.contains(&0) { [0; 3] } else { [1; 3] };
+    let mut changed = 0;
+    let out = cmds
+        .into_iter()
+        .map(|c| {
+            changed += u32::from(c.runs_shaders());
+            match c {
+                Cmd::Draw { vertices, instances, first, first_instance } => Cmd::Draw {
+                    vertices,
+                    instances: if none { 0 } else { instances.min(1) },
+                    first,
+                    first_instance,
+                },
+                Cmd::DrawIndexed { indices, instances, first, base, first_instance } => Cmd::DrawIndexed {
+                    indices,
+                    instances: if none { 0 } else { instances.min(1) },
+                    first,
+                    base,
+                    first_instance,
+                },
+                Cmd::Dispatch { groups } => Cmd::Dispatch { groups: least(groups) },
+                Cmd::DispatchMesh { groups } => Cmd::DispatchMesh { groups: least(groups) },
+                Cmd::Indirect { signature, most, .. } => Cmd::Indirect {
+                    signature,
+                    // (a record is 256 bytes at most here: the title's are 12 to 20)
+                    most: most.min((FILL_BYTES / 256) as u32),
+                    args: if none { ZEROS } else { ONES },
+                    at: 0,
+                    count: NONE,
+                    count_at: 0,
+                },
+                c => c,
+            }
+        })
+        .collect();
+    (out, changed)
+}
+
+/// Kinds of commands an experiment leaves out of a list ([`leave_out`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Leave {
+    /// Draws, dispatches and indirect executions.
+    pub runs: bool,
+    /// Pipeline binds. Only with `runs`: a draw must not find another kind of pipeline.
+    pub pipelines: bool,
+    /// Root signatures and all that is bound through them, and the descriptor heaps. Only with
+    /// `runs`.
+    pub roots: bool,
+    /// Targets, viewports, scissors, blend factor, stencil reference, depth bounds, topology,
+    /// index and vertex buffers. Only with `runs`.
+    pub targets: bool,
+    /// Copies, resolves, clears, discards, immediate writes and queries.
+    pub copies: bool,
+}
+
+impl Leave {
+    pub fn any(&self) -> bool {
+        *self != Leave::default()
+    }
+
+    /// From `runs+pipelines+roots+targets+copies` (or `state` for the three in the middle).
+    pub fn parse(text: &str) -> Result<Leave, String> {
+        let mut l = Leave::default();
+        for word in text.split('+').filter(|w| !w.is_empty()) {
+            match word {
+                "runs" => l.runs = true,
+                "pipelines" => l.pipelines = true,
+                "roots" => l.roots = true,
+                "targets" => l.targets = true,
+                "copies" => l.copies = true,
+                "state" => (l.pipelines, l.roots, l.targets) = (true, true, true),
+                other => return Err(format!("{other}: not runs, pipelines, roots, targets, copies or state")),
+            }
+        }
+        if (l.pipelines || l.roots || l.targets) && !l.runs {
+            return Err("pipelines, roots and targets can only be left out together with runs".into());
+        }
+        Ok(l)
+    }
+}
+
+/// The list without the kinds of commands `leave` names; how many that were.
+pub fn leave_out(cmds: Vec<Cmd>, leave: Leave) -> (Vec<Cmd>, u32) {
+    let mut dropped = 0;
+    let out = cmds
+        .into_iter()
+        .filter(|c| {
+            let drop = match c {
+                c if c.runs_shaders() => leave.runs,
+                Cmd::Pipeline { .. } => leave.pipelines,
+                Cmd::RootSignature { .. }
+                | Cmd::Table { .. }
+                | Cmd::Constants { .. }
+                | Cmd::RootView { .. }
+                | Cmd::Heaps { .. } => leave.roots,
+                Cmd::Targets { .. }
+                | Cmd::Viewports { .. }
+                | Cmd::Scissors { .. }
+                | Cmd::BlendFactor { .. }
+                | Cmd::StencilRef { .. }
+                | Cmd::DepthBounds { .. }
+                | Cmd::Topology { .. }
+                | Cmd::IndexBuffer { .. }
+                | Cmd::VertexBuffers { .. } => leave.targets,
+                Cmd::Barriers { .. } => false,
+                // What is left: copies, resolves, clears, discards, immediate writes, queries.
+                _ => leave.copies,
+            };
+            dropped += u32::from(drop);
+            !drop
+        })
+        .collect();
+    (out, dropped)
+}
+
+/// Each command that runs a pipeline of `psos` sent `times` times in a row, so that what one
+/// costs shows `times` as large (of a pass whose result does not depend on what it wrote
+/// itself: a second run then does the same work); how many commands were added.
+pub fn repeat(cmds: Vec<Cmd>, psos: &HashSet<u32>, times: u32) -> (Vec<Cmd>, u32) {
+    let (mut bound, mut added) = (NONE, 0);
+    let mut out = Vec::with_capacity(cmds.len());
+    for c in cmds {
+        if let Cmd::Pipeline { pso } = &c {
+            bound = *pso;
+        }
+        if c.runs_shaders() && psos.contains(&bound) {
+            for _ in 1..times {
+                out.push(c.clone());
+                added += 1;
+            }
+        }
+        out.push(c);
+    }
+    (out, added)
+}
+
+/// Every scissor rectangle empty: draws run their vertex or mesh stage and shade no pixel.
+pub fn no_pixels(cmds: Vec<Cmd>) -> Vec<Cmd> {
+    cmds.into_iter()
+        .map(|c| match c {
+            Cmd::Scissors { all } => Cmd::Scissors { all: vec![[0; 4]; all.len()] },
+            c => c,
+        })
+        .collect()
+}
+
+/// What the one record of an indirect execution runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Record {
+    Draw,
+    DrawIndexed,
+    Dispatch,
+    DispatchMesh,
+}
+
+impl Record {
+    /// Of a command signature's arguments (`D3D12_INDIRECT_ARGUMENT_TYPE` first in each): one
+    /// that is the draw or dispatch alone. With vertex buffers, constants or views beside it
+    /// the record is not one a direct call stands for.
+    pub fn of(args: &[[u32; 4]]) -> Option<Record> {
+        match args {
+            [[0, ..]] => Some(Record::Draw),
+            [[1, ..]] => Some(Record::DrawIndexed),
+            [[2, ..]] => Some(Record::Dispatch),
+            [[10, ..]] => Some(Record::DispatchMesh),
+            _ => None,
+        }
+    }
+
+    pub fn bytes(self) -> u64 {
+        match self {
+            Record::Draw => 16,
+            Record::DrawIndexed => 20,
+            Record::Dispatch | Record::DispatchMesh => 12,
+        }
+    }
+
+    /// The direct call of a record's bytes.
+    pub fn call(self, bytes: &[u8]) -> Option<Cmd> {
+        let w = |i: usize| Some(u32::from_le_bytes(bytes.get(4 * i..4 * i + 4)?.try_into().ok()?));
+        Some(match self {
+            Record::Draw => Cmd::Draw { vertices: w(0)?, instances: w(1)?, first: w(2)?, first_instance: w(3)? },
+            Record::DrawIndexed => Cmd::DrawIndexed {
+                indices: w(0)?,
+                instances: w(1)?,
+                first: w(2)?,
+                base: w(3)? as i32,
+                first_instance: w(4)?,
+            },
+            Record::Dispatch => Cmd::Dispatch { groups: [w(0)?, w(1)?, w(2)?] },
+            Record::DispatchMesh => Cmd::DispatchMesh { groups: [w(0)?, w(1)?, w(2)?] },
+        })
+    }
+}
+
+/// Whether a direct call does nothing: no vertex, instance or group.
+pub fn empty(c: &Cmd) -> bool {
+    match c {
+        Cmd::Draw { vertices: n, instances, .. } | Cmd::DrawIndexed { indices: n, instances, .. } => {
+            *n == 0 || *instances == 0
+        }
+        Cmd::Dispatch { groups } | Cmd::DispatchMesh { groups } => groups.contains(&0),
+        _ => false,
+    }
+}
+
+/// An indirect execution of one record whose record is kept from a first run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Kept {
+    /// The command that executes it.
+    pub at: usize,
+    pub record: Record,
+    /// The buffer it reads the record from, and where.
+    pub args: u32,
+    pub offset: u64,
+    /// Where the record is in [`RESULTS`].
+    pub result: u64,
+}
+
+/// The indirect executions of a list that a direct call can stand for: one record, no count
+/// buffer, a signature of `simple`. They get places in the results from `next` on.
+pub fn find_records(cmds: &[Cmd], simple: &HashMap<u32, Record>, next: &mut u64) -> Vec<Kept> {
+    let mut found = Vec::new();
+    for (at, c) in cmds.iter().enumerate() {
+        if let Cmd::Indirect { signature, most: 1, args, at: offset, count: NONE, .. } = c
+            && let Some(&record) = simple.get(signature)
+        {
+            found.push(Kept { at, record, args: *args, offset: *offset, result: *next });
+            *next += 32;
+        }
+    }
+    found
+}
+
+/// The list with a copy of each kept record into [`RESULTS`] right before its execution.
+/// `states`: the states explicit barriers left buffers in so far in this submission (a buffer
+/// not in it is in the common state and is read without a move).
+pub fn keep_records(cmds: Vec<Cmd>, kept: &[Kept], states: &mut HashMap<u32, i32>) -> Vec<Cmd> {
+    let by_at: HashMap<usize, &Kept> = kept.iter().map(|k| (k.at, k)).collect();
+    let mut out = Vec::with_capacity(cmds.len() + 3 * kept.len());
+    for (at, c) in cmds.into_iter().enumerate() {
+        if let Cmd::Barriers { all } = &c {
+            for b in all {
+                // (the first half of a split move leaves the state as it was)
+                if let Barrier::Transition { flags, res, after, .. } = b
+                    && flags & 1 == 0
+                {
+                    states.insert(*res, *after);
+                }
+            }
+        }
+        if let Some(k) = by_at.get(&at) {
+            let state = states.get(&k.args).copied().unwrap_or(0);
+            let moved = |before, after| Cmd::Barriers {
+                all: vec![Barrier::Transition { flags: 0, res: k.args, sub: ALL, before, after }],
+            };
+            if state != 0 {
+                out.push(moved(state, COPY_SOURCE));
+            }
+            out.push(Cmd::CopyBuffer {
+                dst: RESULTS,
+                dst_at: k.result,
+                src: k.args,
+                src_at: k.offset,
+                len: k.record.bytes(),
+            });
+            if state != 0 {
+                out.push(moved(COPY_SOURCE, state));
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// What [`direct`] made of a list's kept executions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Direct {
+    pub calls: u32,
+    /// Of them, calls that do nothing: a record of no vertex, instance or group.
+    pub empty: u32,
+}
+
+/// The list with direct calls in place of the kept executions, their records read from
+/// `results` (the contents of [`RESULTS`] after the first run). `drop_empty`: a call that does
+/// nothing is left out.
+pub fn direct(cmds: Vec<Cmd>, kept: &[Kept], results: &[u8], drop_empty: bool) -> (Vec<Cmd>, Direct) {
+    let by_at: HashMap<usize, &Kept> = kept.iter().map(|k| (k.at, k)).collect();
+    let mut done = Direct::default();
+    let mut out = Vec::with_capacity(cmds.len());
+    for (at, c) in cmds.into_iter().enumerate() {
+        let call = by_at.get(&at).filter(|_| matches!(c, Cmd::Indirect { .. })).and_then(|k| {
+            let from = usize::try_from(k.result).ok()?;
+            k.record.call(results.get(from..from + k.record.bytes() as usize)?)
+        });
+        match call {
+            Some(call) => {
+                done.calls += 1;
+                let nothing = empty(&call);
+                done.empty += u32::from(nothing);
+                if !(nothing && drop_empty) {
+                    out.push(call);
+                }
+            }
+            None => out.push(c),
+        }
+    }
+    (out, done)
+}
+
+/// The list with the kept executions reading their records from [`RESULTS`].
+pub fn from_results(cmds: Vec<Cmd>, kept: &[Kept]) -> Vec<Cmd> {
+    let by_at: HashMap<usize, &Kept> = kept.iter().map(|k| (k.at, k)).collect();
+    cmds.into_iter()
+        .enumerate()
+        .map(|(at, c)| match (by_at.get(&at), c) {
+            (Some(k), Cmd::Indirect { signature, most, count, count_at, .. }) => {
+                Cmd::Indirect { signature, most, args: RESULTS, at: k.result, count, count_at }
+            }
+            (_, c) => c,
+        })
+        .collect()
+}
+
+/// The list without the clamp passes of the kept executions: the dispatches of `clamps`
+/// (their pipelines), the moves of the buffers the executions read (the clamps' scratch
+/// buffers: nothing else reads them once the executions do not) and the waits made in the same
+/// barrier calls, which are the clamps' too. How many dispatches and barrier calls went.
+pub fn drop_clamps(cmds: Vec<Cmd>, kept: &[Kept], clamps: &HashSet<u32>) -> (Vec<Cmd>, u32, u32) {
+    let scratches: HashSet<u32> = kept.iter().map(|k| k.args).collect();
+    let (mut bound, mut passes, mut calls) = (NONE, 0, 0);
+    let mut out = Vec::with_capacity(cmds.len());
+    for c in cmds {
+        match c {
+            Cmd::Pipeline { pso } => {
+                bound = pso;
+                out.push(c);
+            }
+            Cmd::Dispatch { .. } if clamps.contains(&bound) => passes += 1,
+            Cmd::Barriers { mut all } => {
+                let of_scratch = |b: &Barrier| matches!(b, Barrier::Transition { res, .. } if scratches.contains(res));
+                if all.iter().any(of_scratch) {
+                    all.retain(|b| !of_scratch(b) && !matches!(b, Barrier::Uav { res: NONE, .. }));
+                    calls += 1;
+                }
+                if !all.is_empty() {
+                    out.push(Cmd::Barriers { all });
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    (out, passes, calls)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,7 +1042,173 @@ mod tests {
                 go()
             ]
         );
-        assert_eq!(skip_pipelines(list.clone(), &HashSet::new()), (list, 0));
+        assert_eq!(skip_pipelines(list.clone(), &HashSet::new()), (list.clone(), 0));
+        // Three times each run of pipeline 2: two more of each of its two.
+        let (out, added) = repeat(list.clone(), &HashSet::from([2]), 3);
+        assert_eq!(added, 4);
+        assert_eq!(out[..9], [pso(1), go(), pso(2), go(), go(), go(), go(), go(), go()]);
+        assert_eq!(out.len(), list.len() + 4);
+        assert_eq!(repeat(list.clone(), &HashSet::from([2]), 1), (list, 0));
+    }
+
+    fn indirect(signature: u32, args: u32, at: u64) -> Cmd {
+        Cmd::Indirect { signature, most: 1, args, at, count: NONE, count_at: 0 }
+    }
+
+    #[test]
+    fn work_is_taken_out_and_the_rest_left_in() {
+        let list = vec![
+            pso(1),
+            Cmd::Dispatch { groups: [4, 2, 1] },
+            Cmd::Dispatch { groups: [4, 0, 1] },
+            Cmd::DispatchMesh { groups: [9, 1, 1] },
+            Cmd::Draw { vertices: 3, instances: 7, first: 1, first_instance: 2 },
+            Cmd::DrawIndexed { indices: 6, instances: 0, first: 0, base: -1, first_instance: 0 },
+            barriers(&[uav(0)]),
+            Cmd::Indirect { signature: 5, most: 4000, args: 9, at: 64, count: 8, count_at: 4 },
+        ];
+        assert_eq!(work(list.clone(), Work::Recorded), (list.clone(), 0));
+        let (none, n) = work(list.clone(), Work::None);
+        assert_eq!(n, 6);
+        assert_eq!(
+            none,
+            vec![
+                pso(1),
+                Cmd::Dispatch { groups: [0; 3] },
+                Cmd::Dispatch { groups: [0; 3] },
+                Cmd::DispatchMesh { groups: [0; 3] },
+                Cmd::Draw { vertices: 3, instances: 0, first: 1, first_instance: 2 },
+                Cmd::DrawIndexed { indices: 6, instances: 0, first: 0, base: -1, first_instance: 0 },
+                barriers(&[uav(0)]),
+                Cmd::Indirect { signature: 5, most: 256, args: ZEROS, at: 0, count: NONE, count_at: 0 },
+            ]
+        );
+        let (least, _) = work(list, Work::Least);
+        assert_eq!(least[1], Cmd::Dispatch { groups: [1; 3] });
+        // A dispatch of no group stays one.
+        assert_eq!(least[2], Cmd::Dispatch { groups: [0; 3] });
+        assert_eq!(least[3], Cmd::DispatchMesh { groups: [1; 3] });
+        assert_eq!(least[4], Cmd::Draw { vertices: 3, instances: 1, first: 1, first_instance: 2 });
+        assert!(matches!(least[7], Cmd::Indirect { args: ONES, at: 0, count: NONE, .. }));
+    }
+
+    #[test]
+    fn kinds_of_commands_are_left_out() {
+        let list = vec![
+            Cmd::Heaps { heaps: vec![1] },
+            Cmd::RootSignature { graphics: false, root: 1 },
+            pso(1),
+            Cmd::Constants { graphics: false, param: 0, offset: 0, values: vec![1] },
+            go(),
+            barriers(&[uav(0)]),
+            Cmd::Scissors { all: vec![[0, 0, 8, 8]] },
+            Cmd::CopyResource { dst: 1, src: 2 },
+        ];
+        assert_eq!(Leave::parse(""), Ok(Leave::default()));
+        assert!(Leave::parse("pipelines").is_err());
+        assert!(Leave::parse("runs+nothing").is_err());
+        let runs = Leave::parse("runs").unwrap();
+        let (out, n) = leave_out(list.clone(), runs);
+        assert_eq!((out.len(), n), (7, 1));
+        assert!(!out.contains(&go()));
+        let state = Leave::parse("runs+state").unwrap();
+        assert_eq!(
+            leave_out(list.clone(), state),
+            (vec![barriers(&[uav(0)]), Cmd::CopyResource { dst: 1, src: 2 }], 6)
+        );
+        let all = Leave::parse("runs+state+copies").unwrap();
+        assert_eq!(leave_out(list.clone(), all), (vec![barriers(&[uav(0)])], 7));
+        assert_eq!(
+            no_pixels(list)[6],
+            Cmd::Scissors { all: vec![[0; 4]] }
+        );
+    }
+
+    #[test]
+    fn records_are_kept_and_called_directly() {
+        assert_eq!(Record::of(&[[2, 0, 0, 0]]), Some(Record::Dispatch));
+        assert_eq!(Record::of(&[[10, 0, 0, 0]]), Some(Record::DispatchMesh));
+        // A vertex buffer beside the draw: not a record a direct call stands for.
+        assert_eq!(Record::of(&[[3, 0, 0, 0], [0, 0, 0, 0]]), None);
+        let simple = HashMap::from([(5, Record::Dispatch), (6, Record::DrawIndexed)]);
+        let list = vec![
+            barriers(&[uav(0), moved(9, 8, 0x200)]),
+            pso(1),
+            indirect(5, 9, 64),
+            // Of a buffer no barrier of the submission moved: read as it is.
+            indirect(6, 4, 0),
+            // Not of a simple signature, and one with a count buffer: left as they are.
+            indirect(7, 9, 0),
+            Cmd::Indirect { signature: 5, most: 1, args: 9, at: 0, count: 3, count_at: 0 },
+            pso(2),
+            go(),
+            barriers(&[moved(9, 0x200, 0)]),
+        ];
+        let mut next = 32;
+        let kept = find_records(&list, &simple, &mut next);
+        assert_eq!(next, 96);
+        assert_eq!(
+            kept,
+            vec![
+                Kept { at: 2, record: Record::Dispatch, args: 9, offset: 64, result: 32 },
+                Kept { at: 3, record: Record::DrawIndexed, args: 4, offset: 0, result: 64 },
+            ]
+        );
+        let mut states = HashMap::new();
+        let with_copies = keep_records(list.clone(), &kept, &mut states);
+        assert_eq!(
+            with_copies[2..7],
+            [
+                barriers(&[moved(9, 0x200, 0x800)]),
+                Cmd::CopyBuffer { dst: RESULTS, dst_at: 32, src: 9, src_at: 64, len: 12 },
+                barriers(&[moved(9, 0x800, 0x200)]),
+                indirect(5, 9, 64),
+                Cmd::CopyBuffer { dst: RESULTS, dst_at: 64, src: 4, src_at: 0, len: 20 },
+            ]
+        );
+        assert_eq!(with_copies.len(), list.len() + 4);
+        // (the list's last barrier left the buffer in the common state)
+        assert_eq!(states.get(&9), Some(&0));
+
+        let mut results = vec![0u8; 96];
+        for (i, w) in [3u32, 2, 1].into_iter().enumerate() {
+            results[32 + 4 * i..36 + 4 * i].copy_from_slice(&w.to_le_bytes());
+        }
+        // The draw's record is of no index: a call that does nothing.
+        let (out, done) = direct(list.clone(), &kept, &results, false);
+        assert_eq!(done, Direct { calls: 2, empty: 1 });
+        assert_eq!(out[2], Cmd::Dispatch { groups: [3, 2, 1] });
+        assert_eq!(
+            out[3],
+            Cmd::DrawIndexed { indices: 0, instances: 0, first: 0, base: 0, first_instance: 0 }
+        );
+        assert_eq!(out[4..], list[4..]);
+        let (out, done) = direct(list.clone(), &kept, &results, true);
+        assert_eq!((out.len(), done.empty), (list.len() - 1, 1));
+        // Results that end early leave the execution as it was.
+        let (out, done) = direct(list.clone(), &kept, &results[..40], false);
+        assert_eq!((out, done), (list.clone(), Direct::default()));
+
+        let read = from_results(list.clone(), &kept);
+        assert_eq!(read[2], indirect(5, RESULTS, 32));
+        assert_eq!(read[3], indirect(6, RESULTS, 64));
+        assert_eq!(read[4..], list[4..]);
+
+        // The clamp (pipeline 2) goes with the moves of the buffer it wrote and their wait;
+        // the buffer no kept execution reads keeps its barriers.
+        let (out, passes, calls) = drop_clamps(read, &kept, &HashSet::from([2]));
+        assert_eq!((passes, calls), (1, 2));
+        assert_eq!(
+            out,
+            vec![
+                pso(1),
+                indirect(5, RESULTS, 32),
+                indirect(6, RESULTS, 64),
+                indirect(7, 9, 0),
+                Cmd::Indirect { signature: 5, most: 1, args: 9, at: 0, count: 3, count_at: 0 },
+                pso(2),
+            ]
+        );
     }
 
     #[test]
