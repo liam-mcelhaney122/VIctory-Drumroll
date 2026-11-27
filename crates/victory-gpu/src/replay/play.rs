@@ -2880,7 +2880,11 @@ impl Player {
                         _ => {}
                     }
                 }
-                built.push(self.close(open, &heap, &mut next, stamps, label, runs, cmds.clone())?);
+                let closed = self.close(open, &heap, &mut next, stamps, label.clone(), runs, cmds.clone());
+                match closed {
+                    Ok(b) => built.push(b),
+                    Err(e) => return Err(e.context(self.refused_command(cmds, i, &label))),
+                }
             }
             steps.push((delta, built));
         }
@@ -2959,6 +2963,32 @@ impl Player {
                 list.ResourceBarrier(&[alias(), uav_barrier(None)]);
             }
         }
+    }
+
+    /// Of a list the device refused to close: the first command whose list,
+    /// recorded up to it, the device refuses, found by halving.
+    fn refused_command(&self, cmds: &[Cmd], submit: usize, label: &str) -> String {
+        let closes = |n: usize| -> bool {
+            let Ok((_allocator, list)) = self.plain_list() else {
+                return true;
+            };
+            let _ = self.translate(&list, &cmds[..n], submit, None, false);
+            // SAFETY: an open list.
+            unsafe { list.Close().is_ok() }
+        };
+        if closes(cmds.len()) {
+            return format!("{label}: recorded again alone it closes");
+        }
+        let (mut good, mut bad) = (0usize, cmds.len());
+        while bad - good > 1 {
+            let mid = (good + bad) / 2;
+            if closes(mid) {
+                good = mid;
+            } else {
+                bad = mid;
+            }
+        }
+        format!("{label}: refused from its command {} on: {:?}", bad - 1, cmds.get(bad - 1))
     }
 
     fn plain_list(&self) -> Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
@@ -3601,6 +3631,19 @@ impl Player {
                 before,
                 after,
             } => {
+                // An aliasing barrier takes placed (or reserved) resources only: the
+                // device refuses to close a list that names a committed one. The
+                // recorder takes a reserved texture as a committed one, so such a
+                // side is left out (both left out: no barrier).
+                let placed = |id: &u32| {
+                    *id != 0
+                        && self.frame.resources.iter().any(|r| r.id == *id && matches!(r.place, Place::Placed { .. }))
+                };
+                let (before, after) = (if placed(before) { *before } else { 0 }, if placed(after) { *after } else { 0 });
+                if before == 0 && after == 0 {
+                    return None;
+                }
+                let (before, after) = (&before, &after);
                 let side = |id: &u32| -> std::mem::ManuallyDrop<Option<ID3D12Resource>> {
                     // SAFETY: a borrowed pointer (or none) never released.
                     self.resource(*id)
