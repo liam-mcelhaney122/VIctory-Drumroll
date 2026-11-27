@@ -5915,6 +5915,7 @@ pub(crate) fn table_line(frames: f64) {
         }
     }
     crate::tablecosts::line(frames);
+    crate::viewstore::line(frames);
     crate::tablefill::line(frames);
     crate::tablecosts::places_line(frames);
     crate::listcost::line(frames);
@@ -6300,7 +6301,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> crate::moved::D
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
-    if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+    if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy_after_making(view) {
         #[cfg(feature = "diagnostics")]
         crate::bufmap::reading(crate::bufmap::Read::View);
         shadow.refresh(list, address, len);
