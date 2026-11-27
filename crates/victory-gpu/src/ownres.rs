@@ -496,8 +496,9 @@ impl Life {
         self.objects.get(&object).copied().filter(|s| self.units.get(s).is_some_and(|u| u.object == object))
     }
 
-    /// The title locks its object: not answered until the unlock. Whether a
-    /// final unit was.
+    /// The title locks its object: a buffer or texture it writes through its
+    /// lock is not one written once, and is never answered again (the unlock
+    /// leaves it so). Whether a final unit was.
     pub(crate) fn lock(&mut self, object: u64) -> bool {
         let Some(start) = self.of_object(object) else {
             return false;
@@ -512,8 +513,8 @@ impl Life {
         was
     }
 
-    /// The title unlocks it: final again, at a new generation.
-    pub(crate) fn unlock(&mut self, object: u64, frame: u64) -> bool {
+    /// The title unlocks it: it stays taken back, at a new generation.
+    pub(crate) fn unlock(&mut self, object: u64, _frame: u64) -> bool {
         let Some(start) = self.of_object(object) else {
             return false;
         };
@@ -524,10 +525,15 @@ impl Life {
         if u.state != State::Locked {
             return false;
         }
-        u.state = State::Final;
         u.generation = generation;
-        u.since = frame;
         true
+    }
+
+    /// The start and length of the object's unit.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    fn span_of(&self, object: u64) -> Option<(u64, u64)> {
+        let start = self.of_object(object)?;
+        self.units.get(&start).map(|u| (start, u.len))
     }
 
     /// The title lets the unit at `start` go: its epoch, for its burial.
@@ -1240,8 +1246,19 @@ pub(crate) fn buffer_gone(object: u64, start: u64) {
 /// `crate::port_locks`: the title locked its object `object` (a buffer or
 /// texture): an owned one is not answered until its unlock.
 pub(crate) fn locked(object: usize) {
-    if WORKING.load(Relaxed) && object != 0 && life_mut().lock(object as u64) {
+    if !WORKING.load(Relaxed) || object == 0 {
+        return;
+    }
+    let (was, _span) = {
+        let mut life = life_mut();
+        (life.lock(object as u64), life.span_of(object as u64))
+    };
+    if was {
         count(N_LOCKS, 1);
+        #[cfg(feature = "diagnostics")]
+        if let Some((start, len)) = _span {
+            disarm(start, start + len, false);
+        }
     }
 }
 
@@ -1428,13 +1445,21 @@ mod proof {
     pub(crate) fn checked(from: usize, to: usize, differing: u64) {
         CHECKS[0].fetch_add(1, Relaxed);
         CHECKS[1].fetch_add((to - from) as u64, Relaxed);
+        let card = to_card(from as u64);
+        let lies = with(|life| life.lies(card)).unwrap_or(Lies::Elsewhere) as usize;
+        CHECK_LIES[lies * 3].fetch_add(1, Relaxed);
         if differing != 0 {
             CHECKS[2].fetch_add(1, Relaxed);
             CHECKS[3].fetch_add(differing, Relaxed);
-            let card = to_card(from as u64);
+            CHECK_LIES[lies * 3 + 1].fetch_add(1, Relaxed);
+            CHECK_LIES[lies * 3 + 2].fetch_add(differing, Relaxed);
             life_mut().changed(card, card + (to - from) as u64, true);
         }
     }
+
+    /// Sampled compares by what the piece's first byte lies in: compares,
+    /// those that differed, their differing bytes.
+    static CHECK_LIES: [AtomicU64; 3 * LIES] = [const { AtomicU64::new(0) }; 3 * LIES];
 
     /// The proof hashed an owned texture's memory: whether it differed from
     /// what was detiled.
@@ -1682,6 +1707,17 @@ mod proof {
                 per(checks[4]),
                 per(checks[5]),
             );
+            let by = take(&CHECK_LIES);
+            let text = LIES_NAMES
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| by[i * 3] != 0)
+                .map(|(i, name)| format!("{name}: {} compared, {} differed ({} bytes)", by[i * 3], by[i * 3 + 1], by[i * 3 + 2]))
+                .collect::<Vec<_>>()
+                .join("; ");
+            if !text.is_empty() {
+                tracing::warn!(frames, "own resources proof, sampled compares by what they lie in: {text}");
+            }
         }
     }
 }
@@ -1976,9 +2012,10 @@ mod tests {
         assert_eq!(l.answer(3, (0, u64::MAX), a, a + 0x400), Own::No);
         assert_eq!(l.generation(a, a + 0x400), None);
         assert!(l.unlock(object, 2));
-        assert!(!l.unlock(object, 2));
-        assert!(l.generation(a, a + 0x400).unwrap() > g);
+        assert!(l.unlock(object, 2), "still taken back: every unlock moves it");
+        assert_eq!(l.generation(a, a + 0x400), None, "never answered again");
         assert!(!held(&l, 3, a, a + 0x400));
+        let _ = g;
         assert!(!l.lock(0x1234), "not an owned object");
         let (start, len, epoch) = l.end_object(object).unwrap();
         assert_eq!((start, len), (a, 0x400));
