@@ -606,6 +606,7 @@ pub(crate) fn frame() {
         say(&recs, *frames, began.elapsed().as_secs());
         let subs = SUBS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         say_looked(&recs, &subs, *frames);
+        crate::refreshcut::say_requested(*frames);
         if let Some(file) = file {
             write(&format!("{file}.{}.tsv", n - 1), &recs);
             write_subs(&format!("{file}.{}.big.tsv", n - 1), &subs);

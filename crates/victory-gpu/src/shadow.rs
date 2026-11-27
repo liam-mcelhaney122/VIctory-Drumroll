@@ -4475,6 +4475,10 @@ impl Shadow {
         // A root view's refresh runs to the copy's end: cut at its title
         // buffer object's (`crate::refreshcut`, `VICTORY_CUT_TO_OBJECT`).
         let len = crate::refreshcut::cut(address, len, self.start + self.len);
+        #[cfg(feature = "diagnostics")]
+        if crate::copychanges::on() {
+            crate::refreshcut::requested(crate::bufmap::reading_now(), self.window, address, len);
+        }
         // A card-only copy of this memory (or of another view of its pages)
         // gives its bytes back first (`crate::cardonly`): this copy's refresh
         // would not see what shaders wrote there.

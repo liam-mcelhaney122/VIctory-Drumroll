@@ -144,6 +144,48 @@ pub(crate) fn checked(differing: u64) {
     }
 }
 
+/// Diagnostics, over the copy-changes windows: refresh ranges asked for
+/// where lists are recorded, by the kind of binding (`crate::bufmap::Read`)
+/// and whether the copy is a window: ranges, bytes, and bytes in no title
+/// buffer object (past the object at the range's start, or all of it if
+/// none is there).
+#[cfg(feature = "diagnostics")]
+static ASKED: [[AtomicU64; 3]; 18] = [const { [const { AtomicU64::new(0) }; 3] }; 18];
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn requested(kind: u8, window: bool, address: u64, len: u64) {
+    let row = &ASKED[(kind as usize).min(8) * 2 + usize::from(window)];
+    let end = address.saturating_add(len);
+    let beyond = match crate::port_classes::object_end(address) {
+        Some(object) => end.saturating_sub(object.max(address)),
+        None => len,
+    };
+    row[0].fetch_add(1, Relaxed);
+    row[1].fetch_add(len, Relaxed);
+    row[2].fetch_add(beyond, Relaxed);
+}
+
+/// Diagnostics: [`requested`]'s counts over `frames`, logged and cleared.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn say_requested(frames: u64) {
+    const KINDS: [&str; 9] = ["other", "vertex", "index", "constants", "table view", "root view", "heap view", "indirect", "fill"];
+    let f = frames.max(1) as f64;
+    for (i, row) in ASKED.iter().enumerate() {
+        let n: Vec<u64> = row.iter().map(|n| n.swap(0, Relaxed)).collect();
+        if n[0] == 0 {
+            continue;
+        }
+        tracing::info!(
+            "copy changes: refreshes asked where lists are recorded, {} of {}: {:.0} a frame, {:.1} MB, {:.1} MB of it in no title buffer object",
+            KINDS[i / 2],
+            if i % 2 == 1 { "windows" } else { "buffers" },
+            n[0] as f64 / f,
+            n[1] as f64 / 1048576.0 / f,
+            n[2] as f64 / 1048576.0 / f,
+        );
+    }
+}
+
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
     if !wanted() {
