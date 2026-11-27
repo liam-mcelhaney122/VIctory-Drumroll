@@ -146,6 +146,11 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_in_slot() {
             bytes.extend_from_slice(b" in the slots");
         }
+        // `VICTORY_TABLE_SLOT_WORDS=1`: 16-bit typed accesses through tables
+        // ask for their view's format kind. Only when on, as above.
+        if victory_shader::emit::table_slot_words() {
+            bytes.extend_from_slice(b"VICTORY_TABLE_SLOT_WORDS=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
