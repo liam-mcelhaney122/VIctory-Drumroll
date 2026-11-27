@@ -1130,6 +1130,13 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     // other threads' askings again (0.5 ms a time, run fills-ab3), and no
     // other asking comes between the two parts.
     let _all = Asking::hold_all();
+    // Nothing of another thread's asking ahead goes into this one: `ask_rest`
+    // takes what stands, and where `ask_ahead_held` sets nothing (fewer than
+    // two of these ranges to ask together) that was the other's, which then
+    // stood as the submission's (`kept`) and was answered from, missing the
+    // writes since, until the submission's end. The other thread's ranges are
+    // asked about by `writes` then, as after any asking ahead of another's.
+    journal_mut().ahead.clear();
     ask_ahead_held(ranges, true);
     spent.next("asking: the rest");
     ask_rest(ranges, true);
@@ -4497,6 +4504,11 @@ mod tests {
                 (view, private)
             };
             assert!(view != 0 && private != 0);
+            // As the runtime tells of what it maps and allocates: what was
+            // known of the addresses before (another test's views, at memory
+            // since given up) is forgotten.
+            title_memory_remapped(view, 2 * BLOCK);
+            title_memory_allocated(private, 4 * PAGE);
             let mut answers = Vec::new();
             let mut note = |base: usize, since: u64, got: Option<(u64, Vec<(usize, u64)>)>| {
                 answers.push(got.map_or(vec![usize::MAX], |(_, w)| {
@@ -4578,6 +4590,9 @@ mod tests {
         };
         let run = |off: bool| -> Option<(Vec<Vec<usize>>, u64)> {
             let (one, two) = pair()?;
+            // As the runtime tells of memory it gives the title (see above).
+            title_memory_allocated(one, 4 * PAGE);
+            title_memory_allocated(two, 4 * PAGE);
             CUTS_OFF.set(off);
             let refused = REFUSED_HERE.get();
             let ranges = [(one, one + PAGE), (one + 2 * PAGE, one + 3 * PAGE), (two, two + PAGE), (two + 2 * PAGE, two + 3 * PAGE)];
@@ -4666,6 +4681,34 @@ mod tests {
         };
         ask_once_end();
         assert!(!left, "an asking ahead stood as the submission's");
+        // SAFETY: ours.
+        unsafe {
+            VirtualFree(mine as *mut _, 0, MEM_RELEASE);
+            VirtualFree(submission as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// A submission's asking with nothing to ask ahead (one range) does not
+    /// take another thread's asking ahead in as its own: those ranges do not
+    /// stand as the submission's (`kept`).
+    #[test]
+    fn a_submissions_asking_does_not_take_in_another_asking_ahead() {
+        // SAFETY: write-watched memory of our own, freed at the end.
+        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        let (mine, submission) = (alloc(), alloc());
+        assert!(mine != 0 && submission != 0);
+        if !once() {
+            return;
+        }
+        ask_ahead(&[(mine, mine + PAGE), (mine + 2 * PAGE, mine + 3 * PAGE)]);
+        ask_once(&[(submission, submission + PAGE)]);
+        let left = {
+            let j = journal();
+            j.kept && j.ahead.holds(mine / PAGE, mine / PAGE + 3)
+        };
+        ask_once_end();
+        ask_ahead_done();
+        assert!(!left, "another thread's asking ahead stood as the submission's");
         // SAFETY: ours.
         unsafe {
             VirtualFree(mine as *mut _, 0, MEM_RELEASE);
