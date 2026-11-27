@@ -63,7 +63,7 @@ with the presented one.
 | `--no-barriers` | no unordered-access barriers |
 | `--merge-barriers` | joins barrier calls with no work between them |
 | `--buffers vram` / `sysmem` | all buffers in the card's / the PC's memory |
-| `--only-buffers <what>` | with `--buffers`: only the buffers all of these match: `name=<text>`, `min=<bytes>`, `max=<bytes>`, `seen=No`, `Cached` or `Combined`, `id=<a>..<b>`, `placed` (the buffers placed in heaps: the title's memory in place; a heap moves where all its buffers are meant), or `!` and one of them (repeatable) |
+| `--only-buffers <what>` | with `--buffers`: only the buffers all of these match: `name=<text>`, `min=<bytes>`, `max=<bytes>`, `seen=No`, `Cached` or `Combined`, `id=<a>..<b>`, `placed` (the buffers placed in heaps: the title's memory in place; a heap moves where all its buffers are meant), or `!` and one of them; `|` between words: any of them (repeatable: all terms) |
 | `--listing 3..7` | only writes the frame's buffers and textures and those lists' commands; a texture's line says when the replay has nothing to put into it (`idle: without contents`, `no contents recorded`) or zeros only |
 | `--one-submit` | one `ExecuteCommandLists`, with a full wait between the former ones |
 | `--only 3..7` | runs these lists; of the others only barriers |
@@ -242,3 +242,12 @@ bind as a view in a table (one read at computed offsets) is a root view in the r
 pictures of two sets run each by itself with `--image`, and compare them with
 `tools/bench/picdiff.py <a.png> <b.png>`; two runs of the same set differ too (the title's
 culling gives out places by atomics), so run one set twice for what that is.
+
+## The title's card time split by what ran
+
+With `VICTORY_TIMELINE` (diagnostics builds), `VICTORY_TIMELINE_SPLIT=1` adds timestamp lists on
+the drawing queue where the kind of list changes inside a submission and around what the host
+sends there on its own; the timeline's text report then has "the drawing queue, per frame, by
+what ran": the title's lists, the runs' preludes, the steps, the compare behind the lists, card
+sides brought up to date, the compare ahead, fetches, other lists of ours, and the queue idle.
+`tools/bench/splitsum.py <folders>` puts the reports of runs side by side.
