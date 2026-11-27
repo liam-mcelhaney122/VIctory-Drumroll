@@ -3716,17 +3716,19 @@ impl State {
 
     /// Brings the entry `u` of a table of the title's own slots up to date
     /// for the draw: whether it is a texture's view (one that depends on the
-    /// list's epoch, `crate::listcost`).
-    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) -> bool {
+    /// list's epoch, `crate::listcost`), and the textures its readiness
+    /// depends on (`crate::moved`; none for a buffer's view).
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) -> (bool, crate::moved::Deps) {
+        use crate::moved::Deps;
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return false;
+            return (false, Deps::BOUND);
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
         let Some(heap) = self.heap_of(handle) else {
-            return false;
+            return (false, Deps::BOUND);
         };
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
-            return false;
+            return (false, Deps::BOUND);
         };
         // Gone through before by the list, nothing changed it needs since,
         // and the title's slot still made from the record: only the slot
@@ -3735,37 +3737,65 @@ impl State {
             && let Some(words) = crate::descriptor::record_at(handle)
         {
             if host.quick_shows(index, crate::listcost::key_of(words))
-                && let Some(texture) = known_ready(&self.known, list, u.kind, words)
+                && let Some((texture, deps)) = known_ready(&self.known, list, u.kind, words, || crate::descriptor::view(handle))
             {
                 if texture {
                     host.texture_slot_tabled(index, true);
                 } else {
                     host.slot_tabled(index);
                 }
-                return texture;
+                return (texture, deps);
             }
             let Some(view) = host.mirror(index, handle, true) else {
-                return false;
+                return (false, Deps::BOUND);
             };
-            readable_noted(&mut self.known, list, u.kind, words, &view);
+            let deps = readable_noted(&mut self.known, list, u.kind, words, &view);
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
             } else {
                 host.slot_tabled(index);
             }
-            return texture_class(&view);
+            return (texture_class(&view), deps);
         }
         let Some(view) = host.mirror(index, handle, true) else {
-            return false;
+            return (false, Deps::BOUND);
         };
-        readable(list, u.kind, &view);
+        let deps = class_deps(&view, readable(list, u.kind, &view));
         // Up to date by this draw: not the texture pass's to make.
         if crate::descriptor::host::is_texture_view(&view) {
             host.texture_slot_tabled(index, true);
         } else {
             host.slot_tabled(index);
         }
-        texture_class(&view)
+        (texture_class(&view), deps)
+    }
+
+    /// For the census of `crate::moved`: every entry `group` reads of the
+    /// table at `table` gone through whole, as before a table was kept;
+    /// whether that changed anything in the list.
+    #[cfg(feature = "diagnostics")]
+    fn census_table(&self, list: &HostList, group: &TableGroup, table: u64) -> bool {
+        let Some(heap) = self.heap_of(table) else {
+            return false;
+        };
+        let Some(host) = heap.host() else {
+            return false;
+        };
+        let tested = TESTED_DEPTH.get();
+        let before = list.census_state();
+        for u in &group.entries {
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            if let Some(index) = heap.index(handle)
+                && let Some(view) = host.mirror(index, handle, true)
+            {
+                readable(list, u.kind, &view);
+            }
+        }
+        TESTED_DEPTH.set(tested);
+        let changed = list.census_state() != before;
+        crate::moved::count(crate::moved::Count::CensusTables, 1);
+        crate::moved::count(crate::moved::Count::CensusTablesChanged, u64::from(changed));
+        changed
     }
 
     /// Of the table at `table` as `group` reads it in the title's own slots:
@@ -4002,7 +4032,7 @@ impl State {
         // gone through below (`noted`: root parameter, key, whether a view
         // of the tested depth target was read).
         let mut ready = [0u64; 4];
-        let mut noted: Few<(u8, (u64, usize, u64), bool, bool, u64), 8> = Few::default();
+        let mut noted: Few<(u8, (u64, usize, u64), bool, bool, u64, crate::moved::TableDeps), 8> = Few::default();
         let buffer_tables = crate::listcost::buffer_tables_on();
         // Tables the title's fill noted (`crate::tablefill`): one of the same
         // views this reader brought up to date at the list's present epoch
@@ -4061,7 +4091,27 @@ impl State {
                 table_count(TableCount::OwnAsked, 1);
                 // (Of buffer views alone: until the list writes title memory.)
                 let buffers_ready = || buffer_tables && self.buffer_tables.ready(&key, &known_now(list), reader);
-                match self.own_tables.ready(&key, list.epoch(), reader).or_else(|| buffers_ready().then_some(false)).filter(|_| shown) {
+                // (At another epoch, kept while none of its textures moved
+                // and the list wrote no title memory, `crate::moved`.)
+                let own = match self.own_tables.ready(&key, &known_now(list), reader, |life, at, keys| list.unmoved(life, at, keys)) {
+                    OwnReady::Ready(depth) => Some(depth),
+                    OwnReady::Kept(depth) => {
+                        if shown {
+                            crate::moved::count(crate::moved::Count::TablesKept, 1);
+                            #[cfg(feature = "diagnostics")]
+                            if crate::moved::census() {
+                                self.census_table(list, group, table);
+                            }
+                        }
+                        Some(depth)
+                    }
+                    OwnReady::Moved => {
+                        crate::moved::count(crate::moved::Count::TablesMoved, 1);
+                        None
+                    }
+                    OwnReady::No => None,
+                };
+                match own.or_else(|| buffers_ready().then_some(false)).filter(|_| shown) {
                     Some(depth) => {
                         if depth {
                             TESTED_DEPTH.set((reader.3, true));
@@ -4070,7 +4120,7 @@ impl State {
                         table_count(TableCount::OwnAgain, 1);
                     }
                     None => {
-                        noted.push((slot, key, false, false, 0));
+                        noted.push((slot, key, false, false, 0, crate::moved::TableDeps::default()));
                         // (Its texture entries are known once gone through:
                         // a mask of 64 entries at most.)
                         if let Some((note, index)) = filled
@@ -4091,10 +4141,11 @@ impl State {
                 Some(note) => {
                     let before = TESTED_DEPTH.get();
                     TESTED_DEPTH.set((before.0, false));
-                    let texture = self.table_entry(list, &group.entries[e], compute);
+                    let (texture, deps) = self.table_entry(list, &group.entries[e], compute);
                     let depth = TESTED_DEPTH.get().1;
                     note.2 |= depth;
                     note.3 |= texture;
+                    note.5.add(deps);
                     if e < 64 {
                         note.4 |= u64::from(texture) << e;
                     }
@@ -4107,8 +4158,8 @@ impl State {
         }
         // (At the epoch as it is now: what going through them changed itself
         // need not be done again.)
-        for &(slot, key, depth, texture, textures) in noted.iter() {
-            self.own_tables.note(key, list.epoch(), reader, depth);
+        for &(slot, key, depth, texture, textures, deps) in noted.iter() {
+            self.own_tables.note(key, &known_now(list), reader, depth, deps);
             if buffer_tables && !texture && !depth {
                 self.buffer_tables.note(key, &known_now(list), reader);
             }
@@ -4261,7 +4312,7 @@ impl State {
                     } else if crate::listcost::on()
                         && let Some(words) = crate::descriptor::record_at(handle)
                     {
-                        if known_ready(&self.known, list, u.kind, words).is_none()
+                        if known_ready(&self.known, list, u.kind, words, || crate::descriptor::view(handle)).is_none()
                             && let Some(view) = crate::descriptor::view(handle)
                         {
                             readable_noted(&mut self.known, list, u.kind, words, &view);
@@ -4414,15 +4465,17 @@ impl State {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
-                        } else if reads_once && known_ready(&self.known, list, kind, words).is_some() {
+                        } else if reads_once
+                            && known_ready(&self.known, list, kind, words, || crate::descriptor::host::listed_view(recording, words)).is_some()
+                        {
                             // Gone through before, nothing changed it needs.
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
                             TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view);
+                            let deps = readable(list, kind, &view);
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             if reads_once {
-                                note_known(&mut self.known, list, kind, words, &view, depth);
+                                note_known(&mut self.known, list, kind, words, &view, depth, deps);
                             }
                             if kind == ResourceType::Srv {
                                 listed.ready = (list.epoch(), tested.0, depth);
@@ -5414,6 +5467,7 @@ pub(crate) fn table_line(frames: f64) {
     crate::tablefill::line(frames);
     crate::tablecosts::places_line(frames);
     crate::listcost::line(frames);
+    crate::moved::line(frames);
     if at(TableCount::OwnAsked) > 0.0 {
         tracing::info!(
             "tables of the title's own slots per frame (VICTORY_OWN_TABLES_ONCE=1): {:.0} read by draws, {:.0} of them left as they \
@@ -5462,27 +5516,73 @@ type Reader = (usize, usize, bool, usize);
 /// What a list knows of the tables of the title's own slots it read: by
 /// (table, the group of entries read, hash of their records), the list's epoch
 /// at which they were brought up to date and for which readers, each with
-/// whether it read a view of the tested depth target.
+/// whether it read a view of the tested depth target; and what keeps them at
+/// a later epoch (`crate::moved`).
 #[derive(Default)]
-struct OwnTables(std::collections::HashMap<(u64, usize, u64), (u64, Vec<(Reader, bool)>), std::hash::BuildHasherDefault<crate::host::AddressHash>>);
+struct OwnTables(std::collections::HashMap<(u64, usize, u64), OwnNote, std::hash::BuildHasherDefault<crate::host::AddressHash>>);
+
+#[derive(Default)]
+struct OwnNote {
+    at: u64,
+    readers: Vec<(Reader, bool)>,
+    /// The textures of its views (`crate::moved`).
+    deps: crate::moved::TableDeps,
+    /// The list's life, its writes of title memory and the card-only count
+    /// at `at` (`crate::listcost::Now`).
+    life: u64,
+    writes: u64,
+    cards: u64,
+}
+
+/// What [`OwnTables::ready`] finds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OwnReady {
+    /// Brought up to date by the reader at this epoch; whether it read the
+    /// tested depth target.
+    Ready(bool),
+    /// At an earlier epoch, and nothing it depends on moved since.
+    Kept(bool),
+    /// At an earlier epoch, and not kept.
+    Moved,
+    /// Not by this reader.
+    No,
+}
 
 impl OwnTables {
-    /// Whether `reader` had the table brought up to date at `epoch`: then
-    /// whether it read the tested depth target.
-    fn ready(&self, key: &(u64, usize, u64), epoch: u64, reader: Reader) -> Option<bool> {
-        let (at, readers) = self.0.get(key)?;
-        (*at == epoch).then(|| readers.iter().find(|(r, _)| *r == reader).map(|&(_, depth)| depth)).flatten()
+    /// Whether `reader` had the table brought up to date with nothing changed
+    /// since that it depends on (`unmoved(life, at, textures)`: whether none
+    /// of `textures` moved in the list since epoch `at` of its life `life`).
+    fn ready(&self, key: &(u64, usize, u64), now: &crate::listcost::Now, reader: Reader, unmoved: impl FnOnce(u64, u64, &[usize]) -> bool) -> OwnReady {
+        let Some(note) = self.0.get(key) else {
+            return OwnReady::No;
+        };
+        let Some(depth) = note.readers.iter().find(|(r, _)| *r == reader).map(|&(_, depth)| depth) else {
+            return OwnReady::No;
+        };
+        if note.at == now.epoch {
+            return OwnReady::Ready(depth);
+        }
+        if now.moved
+            && !note.deps.bound()
+            && (note.writes, note.cards) == (now.writes, now.cards)
+            && unmoved(note.life, note.at, note.deps.keys())
+        {
+            return OwnReady::Kept(depth);
+        }
+        OwnReady::Moved
     }
 
-    /// `reader` brought the table up to date; the list's epoch is `epoch` now.
-    fn note(&mut self, key: (u64, usize, u64), epoch: u64, reader: Reader, depth: bool) {
-        let (at, readers) = self.0.entry(key).or_default();
-        if *at != epoch {
-            *at = epoch;
-            readers.clear();
+    /// `reader` brought the table up to date, its views depending on the
+    /// textures `deps`; `now` is the list as it is after that.
+    fn note(&mut self, key: (u64, usize, u64), now: &crate::listcost::Now, reader: Reader, depth: bool, deps: crate::moved::TableDeps) {
+        let note = self.0.entry(key).or_default();
+        if note.at != now.epoch || note.readers.is_empty() {
+            *note = OwnNote { at: now.epoch, readers: Vec::new(), deps, life: now.life, writes: now.writes, cards: now.cards };
+        } else {
+            note.deps.join(&deps);
         }
-        if readers.len() < 16 && !readers.iter().any(|(r, _)| *r == reader) {
-            readers.push((reader, depth));
+        if note.readers.len() < 16 && !note.readers.iter().any(|(r, _)| *r == reader) {
+            note.readers.push((reader, depth));
         }
     }
 }
@@ -5565,6 +5665,8 @@ fn known_now(list: &HostList) -> crate::listcost::Now {
         cards: crate::cardonly::promotions(),
         tested: TESTED_DEPTH.get().0,
         textures: crate::listcost::textures_on(),
+        moved: crate::moved::used(),
+        life: list.life(),
     }
 }
 
@@ -5573,15 +5675,48 @@ fn known_now(list: &HostList) -> crate::listcost::Now {
 /// `crate::listcost`): then whether it is a texture's view (as
 /// `crate::descriptor::host::is_texture_view` says). A view of the tested
 /// depth target marks it read, as [`readable`] does.
-fn known_ready(known: &crate::listcost::Known, list: &HostList, kind: ResourceType, words: [u32; 3]) -> Option<bool> {
+///
+/// With it, the textures its readiness depends on (`crate::moved`). `view`:
+/// the view, for the census of `crate::moved`.
+fn known_ready(
+    known: &crate::listcost::Known,
+    list: &HostList,
+    kind: ResourceType,
+    words: [u32; 3],
+    view: impl FnOnce() -> Option<View>,
+) -> Option<(bool, crate::moved::Deps)> {
     let now = known_now(list);
-    let found = known.ready(crate::listcost::key_of(words), crate::listcost::use_code(kind, STORES.get()), &now);
-    let (depth, texture) = found?;
-    if depth {
+    let held = known.ready(crate::listcost::key_of(words), crate::listcost::use_code(kind, STORES.get()), &now, |life, at, keys| {
+        list.unmoved(life, at, keys)
+    })?;
+    if held.by_moves {
+        crate::moved::count(crate::moved::Count::ViewsKept, 1);
+        #[cfg(feature = "diagnostics")]
+        if crate::moved::census()
+            && let Some(view) = view()
+        {
+            let tested = TESTED_DEPTH.get();
+            let before = list.census_state();
+            readable(list, kind, &view);
+            TESTED_DEPTH.set(tested);
+            let changed = list.census_state() != before;
+            crate::moved::count(crate::moved::Count::CensusViews, 1);
+            crate::moved::count(crate::moved::Count::CensusViewsChanged, u64::from(changed));
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = view;
+    if held.depth {
         TESTED_DEPTH.set((now.tested, true));
     }
-    crate::listcost::count(texture, true);
-    Some(texture)
+    crate::listcost::count(held.texture, true);
+    Some((held.texture, held.deps))
+}
+
+/// Of what [`readable`] says `view` depends on, what a mark keeps: none for
+/// a view of the buffer class (`crate::listcost::Class`).
+fn class_deps(view: &View, deps: crate::moved::Deps) -> crate::moved::Deps {
+    if texture_class(view) { deps } else { crate::moved::Deps::NONE }
 }
 
 /// Whether what [`readable`] does for `view` depends on the list's epoch: a
@@ -5594,13 +5729,15 @@ fn texture_class(view: &View) -> bool {
 
 /// [`readable`] of `view` (named by the record `words`) read as `kind`, and
 /// noted as gone through ([`note_known`]).
-fn readable_noted(known: &mut crate::listcost::Known, list: &HostList, kind: ResourceType, words: [u32; 3], view: &View) {
+/// What the view depends on, as a mark keeps it ([`class_deps`]).
+fn readable_noted(known: &mut crate::listcost::Known, list: &HostList, kind: ResourceType, words: [u32; 3], view: &View) -> crate::moved::Deps {
     let tested = TESTED_DEPTH.get();
     TESTED_DEPTH.set((tested.0, false));
-    readable(list, kind, view);
+    let deps = readable(list, kind, view);
     let depth = TESTED_DEPTH.get().1;
     TESTED_DEPTH.set((tested.0, tested.1 || depth));
-    note_known(known, list, kind, words, view, depth);
+    note_known(known, list, kind, words, view, depth, deps);
+    class_deps(view, deps)
 }
 
 /// `view` (named by the record `words`) was gone through as `kind`
@@ -5608,13 +5745,21 @@ fn readable_noted(known: &mut crate::listcost::Known, list: &HostList, kind: Res
 /// What it needs again depends on what it is: textures, those the title
 /// placed among them, by the list's epoch; everything else (buffers,
 /// constant buffers, samplers) by the list's writes of title memory.
-fn note_known(known: &mut crate::listcost::Known, list: &HostList, kind: ResourceType, words: [u32; 3], view: &View, depth: bool) {
+fn note_known(
+    known: &mut crate::listcost::Known,
+    list: &HostList,
+    kind: ResourceType,
+    words: [u32; 3],
+    view: &View,
+    depth: bool,
+    deps: crate::moved::Deps,
+) {
     use crate::listcost::Class;
     let texture = crate::descriptor::host::is_texture_view(view);
     let class = if texture_class(view) { Class::Texture } else { Class::Buffer };
     crate::listcost::count(class == Class::Texture, false);
     let code = crate::listcost::use_code(kind, STORES.get());
-    known.note(crate::listcost::key_of(words), code, class, &known_now(list), depth, texture);
+    known.note(crate::listcost::key_of(words), code, class, &known_now(list), depth, texture, class_deps(view, deps));
 }
 
 /// For the census: whether title slot `index`, made from the record at
@@ -5675,8 +5820,15 @@ impl RecordHash {
     }
 }
 
-fn readable(list: &HostList, kind: ResourceType, view: &View) {
+///
+/// Returns the textures (host copies, as the list's states key them) what it
+/// did depends on (`crate::moved`): of a texture read as a shader resource,
+/// the texture and a cast's source; `BOUND` where that is not known (a view
+/// placed over another texture, unordered access); for a buffer's view the
+/// caller takes none ([`class_deps`]).
+fn readable(list: &HostList, kind: ResourceType, view: &View) -> crate::moved::Deps {
     const UNORDERED_ACCESS: u32 = 0x8;
+    let mut deps = crate::moved::Deps::NONE;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
@@ -5709,14 +5861,14 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // Where every descriptor of the view shows that texture itself
             // (`crate::resource::read_cast`), it is read as it is: no copy.
             let cast = crate::resource::read_cast(*resource as This);
+            let mut source_key = 0;
             if let Some(source) = cast {
-                crate::list::ensure_state(list, source, SHADER_RESOURCE);
+                source_key = crate::list::ensure_state_keyed(list, source, SHADER_RESOURCE);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::AliasCast, 1);
             }
-            let aliased = cast.is_some()
-                || crate::resource::alias_of(*resource as This)
-                    .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            let alias = if cast.is_none() { crate::resource::alias_of(*resource as This) } else { None };
+            let aliased = cast.is_some() || alias.is_some_and(|source| crate::texture::alias(list, *resource as This, source));
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0
@@ -5741,7 +5893,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::ensure_state(list, *resource as This, state);
+            let key = crate::list::ensure_state_keyed(list, *resource as This, state);
+            deps = if alias.is_some() { crate::moved::Deps::BOUND } else { crate::moved::Deps::of(key).with(source_key) };
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(t) = crate::resource::host_resource(*resource as This)
@@ -5766,9 +5919,11 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
             }
+            deps = crate::moved::Deps::BOUND;
         }
         _ => {}
     }
+    deps
 }
 
 /// The pixel shaders whose draws get their slots listed
@@ -6074,23 +6229,61 @@ mod in_place_tests {
         let mut tables = OwnTables::default();
         let (key, other) = ((0x1000, 7, 0xabcd), (0x1000, 7, 0xabce));
         let (vertex, pixel): (Reader, Reader) = ((1, 4, false, 0), (2, 6, true, 0x40));
-        assert_eq!(tables.ready(&key, 5, vertex), None);
-        tables.note(key, 5, vertex, false);
-        tables.note(key, 5, pixel, true);
-        assert_eq!(tables.ready(&key, 5, vertex), Some(false));
-        assert_eq!(tables.ready(&key, 5, pixel), Some(true));
+        let at = |epoch: u64| crate::listcost::Now { epoch, writes: 1, cards: 0, tested: 0, textures: true, moved: false, life: 1 };
+        let ready = |tables: &OwnTables, key, epoch, reader| match tables.ready(key, &at(epoch), reader, |_, _, _| true) {
+            OwnReady::Ready(depth) => Some(depth),
+            _ => None,
+        };
+        let none = crate::moved::TableDeps::default();
+        assert_eq!(ready(&tables, &key, 5, vertex), None);
+        tables.note(key, &at(5), vertex, false, none);
+        tables.note(key, &at(5), pixel, true, none);
+        assert_eq!(ready(&tables, &key, 5, vertex), Some(false));
+        assert_eq!(ready(&tables, &key, 5, pixel), Some(true));
         // Other records at the table, another depth target, another epoch: not.
-        assert_eq!(tables.ready(&other, 5, vertex), None);
-        assert_eq!(tables.ready(&key, 5, (2, 6, true, 0x80)), None);
-        assert_eq!(tables.ready(&key, 6, vertex), None);
+        assert_eq!(ready(&tables, &other, 5, vertex), None);
+        assert_eq!(ready(&tables, &key, 5, (2, 6, true, 0x80)), None);
+        assert_eq!(ready(&tables, &key, 6, vertex), None);
+        // (Without `crate::moved`, another epoch is not kept whatever moved.)
+        assert_eq!(tables.ready(&key, &at(6), vertex, |_, _, _| true), OwnReady::Moved);
         // Read again at the new epoch by one reader: the other's is forgotten.
-        tables.note(key, 6, vertex, false);
-        assert_eq!(tables.ready(&key, 6, vertex), Some(false));
-        assert_eq!(tables.ready(&key, 6, pixel), None);
-        assert_eq!(tables.ready(&key, 5, vertex), None);
+        tables.note(key, &at(6), vertex, false, none);
+        assert_eq!(ready(&tables, &key, 6, vertex), Some(false));
+        assert_eq!(ready(&tables, &key, 6, pixel), None);
+        assert_eq!(ready(&tables, &key, 5, vertex), None);
         // (Noted twice: once.)
-        tables.note(key, 6, vertex, false);
-        assert_eq!(tables.0[&key].1.len(), 1);
+        tables.note(key, &at(6), vertex, false, none);
+        assert_eq!(tables.0[&key].readers.len(), 1);
+    }
+
+    /// With `crate::moved`, a table read at an earlier epoch is kept while
+    /// none of its views' textures moved and the list wrote no title memory.
+    #[test]
+    fn a_table_of_the_titles_slots_is_kept_while_its_textures_do_not_move() {
+        use crate::moved::{Deps, TableDeps};
+        let mut tables = OwnTables::default();
+        let key = (0x1000, 7, 0xabcd);
+        let reader: Reader = (1, 4, false, 0);
+        let now = |epoch: u64, writes: u64| crate::listcost::Now { epoch, writes, cards: 0, tested: 0, textures: true, moved: true, life: 3 };
+        let mut deps = TableDeps::default();
+        deps.add(Deps::of(0x50));
+        deps.add(Deps::NONE);
+        tables.note(key, &now(5, 1), reader, true, deps);
+        let mut asked = None;
+        let found = tables.ready(&key, &now(9, 1), reader, |life, at, keys| {
+            asked = Some((life, at, keys.to_vec()));
+            true
+        });
+        assert_eq!(found, OwnReady::Kept(true));
+        assert_eq!(asked, Some((3, 5, vec![0x50])));
+        // Its texture moved; the list wrote title memory; a card-only copy: not.
+        assert_eq!(tables.ready(&key, &now(9, 1), reader, |_, _, _| false), OwnReady::Moved);
+        assert_eq!(tables.ready(&key, &now(9, 2), reader, |_, _, _| true), OwnReady::Moved);
+        assert_eq!(tables.ready(&key, &crate::listcost::Now { cards: 1, ..now(9, 1) }, reader, |_, _, _| true), OwnReady::Moved);
+        // Of textures not known: by the epoch alone.
+        tables.note(key, &now(10, 1), reader, false, TableDeps::BOUND);
+        assert_eq!(tables.ready(&key, &now(11, 1), reader, |_, _, _| true), OwnReady::Moved);
+        assert_eq!(tables.ready(&key, &now(10, 1), reader, |_, _, _| true), OwnReady::Ready(false));
     }
 
     /// The records a group reads of a table are hashed where they lie, and a

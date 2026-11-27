@@ -132,6 +132,8 @@ mod stamps;
 #[cfg(windows)]
 mod listcost;
 #[cfg(windows)]
+mod moved;
+#[cfg(windows)]
 mod tablecensus;
 #[cfg(windows)]
 mod tablecosts;
