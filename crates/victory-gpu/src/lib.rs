@@ -86,6 +86,8 @@ pub mod tablefill;
 #[cfg(windows)]
 pub mod port_alloc;
 #[cfg(windows)]
+pub mod ownbuf;
+#[cfg(windows)]
 mod pool_cpu;
 mod refreshcut;
 #[cfg(windows)]

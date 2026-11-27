@@ -4378,6 +4378,7 @@ fn late_line(frames: f64) {
     crate::port::log(frames);
     crate::port_alloc::log(frames);
     crate::port_alloc::log_heap(frames);
+    crate::ownbuf::log(frames);
     crate::pool_cpu::log(frames);
     ask_cut_log(frames);
     crate::port_cbv::log(frames);
@@ -6642,6 +6643,18 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // The owned buffer (`crate::ownbuf`): what the title told since the
+        // last submission goes into it first, on this queue, in a submission
+        // of its own; the fence after this one's first lists says it ran.
+        stage.next("submit: copies into the owned buffer");
+        // SAFETY: a plain query.
+        if let Some(batch) = crate::ownbuf::take_batch(&self.device, unsafe { self.fence.GetCompletedValue() }, runs) {
+            if let Ok(copies) = batch.list.cast::<ID3D12CommandList>() {
+                // SAFETY: a closed list of ours; live buffers.
+                unsafe { self.queue.ExecuteCommandLists(&[Some(copies)]) };
+            }
+            crate::ownbuf::sent(batch, *submitted + 1);
+        }
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
@@ -8694,6 +8707,7 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     crate::bufmap::copied(dst, src, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    crate::ownbuf::cpu_copied(dst, src, len);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although

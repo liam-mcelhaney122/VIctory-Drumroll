@@ -860,6 +860,9 @@ impl Written {
                 at.cast::<u64>().write_unaligned(value);
             }
         }
+        // Into the owned buffer (`crate::ownbuf`): the card's side too.
+        #[cfg(windows)]
+        crate::ownbuf::cpu_wrote(at as usize, bytes);
     }
 }
 
@@ -1081,6 +1084,7 @@ fn frame_ends() {
     crate::readsites::frame();
     crate::writers::frame();
     crate::port_alloc::frame();
+    crate::ownbuf::frame();
     crate::copychanges::frame();
     crate::port_locks::frame();
     crate::bufmap::frame();

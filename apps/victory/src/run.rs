@@ -324,6 +324,48 @@ pub fn run(
             Err(what) => println!("allocator census: not read, the title's bytes differ at {what} (another build?)"),
         }
     }
+    // The owned graphics buffer (VICTORY_OWN_BUFFER=1): the title's
+    // give-backs and write-back tell the layer, and where its buffer lies is
+    // read from its globals. Needs the pool's description just above.
+    #[cfg(windows)]
+    if execute && victory_hle::ownbuf::wanted() {
+        use victory_loader::own_buffer::{GIVE_BACK, GIVE_BACK_2, Hooked, WRITE_BACK, apply, find};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped.
+        match unsafe { find(image.base(), size) } {
+            Ok(g) => {
+                let at = |offset: usize| image.base() + offset;
+                victory_hle::ownbuf::found(victory_hle::ownbuf::Globals {
+                    pool_base: at(g.pool_base),
+                    pool_size: at(g.pool_size),
+                    p4_base: at(g.p4_base),
+                    p4_size: at(g.p4_size),
+                    p5_base: at(g.p5_base),
+                    p5_size: at(g.p5_size),
+                    slices: at(g.slices),
+                    slice_bytes: at(g.slice_bytes),
+                    slice_counts: at(g.slice_counts),
+                    current: at(g.current),
+                    packed: at(g.packed),
+                    tail: at(g.tail),
+                    tail_bytes: at(g.tail_bytes),
+                });
+                // SAFETY: the image stays mapped, nothing of it has run yet,
+                // and the hooks are the layer's.
+                let (give, give_2, back) = unsafe {
+                    (
+                        apply(image.base(), size, victory_hle::ownbuf::give_back_hook(), &GIVE_BACK) == Hooked::Done,
+                        apply(image.base(), size, victory_hle::ownbuf::give_back_2_hook(), &GIVE_BACK_2) == Hooked::Done,
+                        apply(image.base(), size, victory_hle::ownbuf::write_back_hook(), &WRITE_BACK) == Hooked::Done,
+                    )
+                };
+                let said = |done: bool| if done { "patched" } else { "not patched" };
+                println!("own buffer: the give-backs {} and {}, the write-back {}", said(give), said(give_2), said(back));
+                victory_hle::ownbuf::hooked(give, give_2, back);
+            }
+            Err(what) => println!("own buffer: not owned, the title's bytes differ at {what} (another build?)"),
+        }
+    }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS

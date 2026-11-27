@@ -75,7 +75,7 @@ pub const KEPT: [&str; 15] = ["r15", "r14", "r13", "r12", "rdi", "rsi", "rbp", "
 /// `back`: `hook(the kept registers, the stack pointer as it was)` is
 /// called, the registers put back, then the instructions, then the jump
 /// back.
-fn stub(to: usize, hook: usize, taken: &[u8], back: usize, even: bool) -> Option<Vec<u8>> {
+pub(crate) fn stub(to: usize, hook: usize, taken: &[u8], back: usize, even: bool) -> Option<Vec<u8>> {
     // What makes the stack even at the call: fifteen pushes are 120 bytes.
     let room: u8 = if even { 0x28 } else { 0x20 };
     let mut code = vec![

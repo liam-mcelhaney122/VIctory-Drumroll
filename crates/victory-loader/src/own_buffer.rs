@@ -1,0 +1,395 @@
+//! The title's 174 MB graphics buffer owned by the layer
+//! (`victory_gpu::ownbuf`, `VICTORY_OWN_BUFFER=1`): the places of the
+//! title's code that say when bytes of it are for the card, and the globals
+//! that say where it and its parts lie.
+//!
+//! Read in the title's image (game_scarlett_master.exe 1.0.2.1, image
+//! offsets; `tools/title/dis.py`, `riprefs.py`; notes
+//! `re_notes/writers-buffer.md`, `re_notes/ownbuffer.md`):
+//!
+//! - title+0x24749d0 and title+0x1f75eb0 give a submitted list's frame blocks
+//!   back to the pool (ecx the queue, rdx the list's blocks still held, next
+//!   at +0x30, r8 its retired blocks, next at +0x38, r9 the submission's
+//!   fence), under the pool's lock, before the title's submission of that
+//!   list reaches the layer. +0x24749d0 puts the fence on every retired
+//!   block; +0x1f75eb0 only on those whose +0x54 bit 0 is set and frees the
+//!   others at once (read).
+//! - title+0x4e4b670(address rcx, size rdx) is a `clwb` loop over the range,
+//!   a leaf of two arguments; the title calls it for the bottom ends of
+//!   arenas 1-3 and its slab tail once a frame (from title+0x2678250, a job
+//!   queued by title+0x624cb0) and for the top-end users of the arenas right
+//!   after they write (read).
+//! - title+0x1e86440 makes the buffer: the pool at [title+0x75df140] (also
+//!   [title+0x75df138]), then the fourth placeholder at [title+0x75df148] and
+//!   the fifth at [title+0x75df150]; the shutdown routine title+0x2473090
+//!   reads their sizes at [title+0x75df168], [title+0x75df170],
+//!   [title+0x75df178] (read; the sizes come from settings at run time).
+//! - title+0x26784b0 moves each arena to its next slice: slice bases at
+//!   title+0x77ae1d0 (three qwords an arena), slice bytes at title+0x77ae260
+//!   (a dword an arena), slice counts at title+0x77ae280, the current base at
+//!   title+0x77ae310, bottom and top packed at title+0x77ae340 (read);
+//!   title+0x2678250 names the slab tail at [title+0x77ae390] of
+//!   [title+0x77ae398] bytes.
+//!
+//! The patches are entry hooks in the form of `crate::buffer_hook`: whole
+//! instructions that read no address of their own go to a stub that keeps
+//! every general register, tells the layer (the kept registers, the stack
+//! pointer as it was: its first word is the return address), puts them back,
+//! runs the instructions and jumps back. Every site's bytes are compared
+//! before anything is written; a site that differs is left alone and said
+//! so. The globals are only read, after the instructions that name them
+//! were found as expected.
+
+pub use crate::descriptor_sites::Hooked;
+pub use crate::buffer_hook::Entry;
+
+/// The give-back of a submitted list's blocks: `push r14` / `push rsi` /
+/// `push rdi` / `push rbp` (taken) / `push rbx` / `sub rsp, 0x20`.
+pub const GIVE_BACK: Entry =
+    Entry { at: 0x24749d0, bytes: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x20], taken: 5, what: "the give-back of a list's frame blocks", even: false };
+
+/// The other give-back: `push r15` / `push r14` / `push rsi` (taken) /
+/// `push rdi` / `push rbx` / `sub rsp, 0x20`.
+pub const GIVE_BACK_2: Entry = Entry {
+    at: 0x1f75eb0,
+    bytes: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20],
+    taken: 5,
+    what: "the other give-back of a list's frame blocks",
+    even: false,
+};
+
+/// The write-back: `lea rax, [rdx+rcx-1]` (taken) / `and rcx, -0x40` /
+/// `nop` / `clwb [rcx]`.
+pub const WRITE_BACK: Entry = Entry {
+    at: 0x4e4b670,
+    bytes: &[0x48, 0x8d, 0x44, 0x0a, 0xff, 0x48, 0x83, 0xe1, 0xc0, 0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00, 0x66, 0x0f, 0xae, 0x31],
+    taken: 5,
+    what: "the write-back of a range for the card (clwb)",
+    even: false,
+};
+
+/// The routine that queues nothing but is queued once a frame: the bulk
+/// write-back (its return addresses tell a bulk telling from another).
+pub const BULK: std::ops::Range<usize> = 0x2678250..0x26782a9;
+
+/// Bytes of the title's that name globals: where they are, the bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct Site {
+    pub at: usize,
+    pub bytes: &'static [u8],
+    pub what: &'static str,
+}
+
+/// In the shutdown routine (title+0x2473090): `mov rsi, [the fifth's ..]` /
+/// `test` / `je` / `mov r14, [P5 size]` / `mov rbx, [..]` / `mov rdi, [pool
+/// size]` / `mov r15, [P4 size]` / `mov rcx, [P5 base]` / `xor` / four
+/// shifts / `mov rdx, r14` / `call` / `mov rcx, [P4 base]` / `mov rdx, r15`
+/// / `xor` / `call` / `mov rcx, [pool base]`.
+pub const EXTENT: Site = Site {
+    at: 0x24730a0,
+    bytes: &[
+        0x48, 0x8b, 0x35, 0xd9, 0xc0, 0x16, 0x05, 0x48, 0x85, 0xf6, 0x0f, 0x84, 0x90, 0x00, 0x00, 0x00, 0x4c, 0x8b, 0x35, 0xc1, 0xc0, 0x16, 0x05, 0x48, 0x8b, 0x1d,
+        0xd2, 0xc0, 0x16, 0x05, 0x48, 0x8b, 0x3d, 0xa3, 0xc0, 0x16, 0x05, 0x4c, 0x8b, 0x3d, 0xa4, 0xc0, 0x16, 0x05, 0x48, 0x8b, 0x0d, 0x7d, 0xc0, 0x16, 0x05, 0x45,
+        0x31, 0xc0, 0x49, 0xc1, 0xee, 0x10, 0x48, 0xc1, 0xeb, 0x10, 0x48, 0xc1, 0xef, 0x10, 0x49, 0xc1, 0xef, 0x10, 0x4c, 0x89, 0xf2, 0xe8, 0xf2, 0xcb, 0xac, 0x03,
+        0x48, 0x8b, 0x0d, 0x53, 0xc0, 0x16, 0x05, 0x4c, 0x89, 0xfa, 0x45, 0x31, 0xc0, 0xe8, 0xe0, 0xcb, 0xac, 0x03, 0x48, 0x8b, 0x0d, 0x39, 0xc0, 0x16, 0x05,
+    ],
+    what: "the buffer's parts named at its shutdown",
+};
+
+/// The bulk write-back (title+0x2678250), whole: the bottom of arena 1 and
+/// its base, of arenas 2 and 3, the slab tail's bytes and base, each written
+/// back by a call of title+0x4e4b670.
+pub const BULK_SITE: Site = Site {
+    at: 0x2678250,
+    bytes: &[
+        0x48, 0x83, 0xec, 0x28, 0x8b, 0x15, 0xee, 0x60, 0x13, 0x05, 0x48, 0x8b, 0x0d, 0xb7, 0x60, 0x13, 0x05, 0xe8, 0x0a, 0x34, 0x7d, 0x02, 0x8b, 0x15, 0xe4, 0x60,
+        0x13, 0x05, 0x48, 0x8b, 0x0d, 0xad, 0x60, 0x13, 0x05, 0xe8, 0xf8, 0x33, 0x7d, 0x02, 0x8b, 0x15, 0xda, 0x60, 0x13, 0x05, 0x48, 0x8b, 0x0d, 0xa3, 0x60, 0x13,
+        0x05, 0xe8, 0xe6, 0x33, 0x7d, 0x02, 0x48, 0x8b, 0x15, 0x07, 0x61, 0x13, 0x05, 0x48, 0x8b, 0x0d, 0xf8, 0x60, 0x13, 0x05, 0xe8, 0xd3, 0x33, 0x7d, 0x02, 0xe8,
+        0xfe, 0x33, 0xdd, 0xfd, 0xb0, 0x01, 0x48, 0x83, 0xc4, 0x28, 0xc3,
+    ],
+    what: "the bulk write-back",
+};
+
+/// The arenas' move to their next slice (title+0x26784b0), its first 160
+/// bytes: the slice index, the slice bases, the counts, the current base,
+/// then (arenas 1-3) the sizes and the packed bottom and top.
+pub const RESET: Site = Site {
+    at: 0x26784b0,
+    bytes: &[
+        0x0f, 0xb6, 0x05, 0x4d, 0x5e, 0x13, 0x05, 0x31, 0xd2, 0x48, 0x8d, 0x0d, 0x10, 0x5d, 0x13, 0x05, 0xff, 0xc0, 0xf7, 0x35, 0xb8, 0x5d, 0x13, 0x05, 0x88, 0x15,
+        0x36, 0x5e, 0x13, 0x05, 0x81, 0xe2, 0xff, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x04, 0xd1, 0x31, 0xd2, 0x48, 0x89, 0x05, 0x2f, 0x5e, 0x13, 0x05, 0x0f, 0xb6, 0x05,
+        0x1d, 0x5e, 0x13, 0x05, 0xff, 0xc0, 0xf7, 0x35, 0x94, 0x5d, 0x13, 0x05, 0x88, 0x15, 0x0f, 0x5e, 0x13, 0x05, 0x81, 0xe2, 0xff, 0x00, 0x00, 0x00, 0x48, 0x8b,
+        0x44, 0xd1, 0x18, 0x31, 0xd2, 0x48, 0x89, 0x05, 0x0e, 0x5e, 0x13, 0x05, 0x0f, 0xb6, 0x05, 0xf5, 0x5d, 0x13, 0x05, 0xff, 0xc0, 0xf7, 0x35, 0x6f, 0x5d, 0x13,
+        0x05, 0xc4, 0xe2, 0x7d, 0x35, 0x05, 0x3e, 0x5d, 0x13, 0x05, 0x88, 0x15, 0xde, 0x5d, 0x13, 0x05, 0x81, 0xe2, 0xff, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x44, 0xd1,
+        0x30, 0x31, 0xd2, 0x48, 0x89, 0x05, 0xe4, 0x5d, 0x13, 0x05, 0x0f, 0xb6, 0x05, 0xc4, 0x5d, 0x13, 0x05, 0xc5, 0xfd, 0x73, 0xf0, 0x20, 0xc5, 0xfd, 0x7f, 0x05,
+        0xf0, 0x5d, 0x13, 0x05,
+    ],
+    what: "the arenas' move to their next slice",
+};
+
+pub const SITES: [Site; 3] = [EXTENT, BULK_SITE, RESET];
+
+/// Where the facts lie, as image offsets (each a qword unless said).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Globals {
+    pub pool_base: usize,
+    pub pool_size: usize,
+    pub p4_base: usize,
+    pub p4_size: usize,
+    pub p5_base: usize,
+    pub p5_size: usize,
+    /// Arena slice bases: three qwords for each of the six arenas.
+    pub slices: usize,
+    /// Slice bytes, slice counts: a dword for each arena.
+    pub slice_bytes: usize,
+    pub slice_counts: usize,
+    /// The current slice's base, a qword for each arena.
+    pub current: usize,
+    /// Bottom (low dword) and top (high dword), from the current base, a
+    /// qword for each arena.
+    pub packed: usize,
+    /// The slab tail: its base and its bytes.
+    pub tail: usize,
+    pub tail_bytes: usize,
+}
+
+/// What the instructions of [`SITES`] name (the test works each out from the
+/// bytes).
+pub const GLOBALS: Globals = Globals {
+    pool_base: 0x75df140,
+    pool_size: 0x75df168,
+    p4_base: 0x75df148,
+    p4_size: 0x75df170,
+    p5_base: 0x75df150,
+    p5_size: 0x75df178,
+    slices: 0x77ae1d0,
+    slice_bytes: 0x77ae260,
+    slice_counts: 0x77ae280,
+    current: 0x77ae310,
+    packed: 0x77ae340,
+    tail: 0x77ae390,
+    tail_bytes: 0x77ae398,
+};
+
+/// The globals' image offsets in the image of `size` bytes at `base`, if
+/// every site holds the bytes expected; else what differs.
+///
+/// # Safety
+/// `base` is the mapped image.
+pub unsafe fn find(base: usize, size: usize) -> Result<Globals, &'static str> {
+    for site in &SITES {
+        if site.at.checked_add(site.bytes.len()).is_none_or(|end| end > size) {
+            return Err(site.what);
+        }
+        // SAFETY: inside the mapped image (checked above).
+        let there = unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, site.bytes.len()) };
+        if there != site.bytes {
+            return Err(site.what);
+        }
+    }
+    let g = GLOBALS;
+    let last = [g.pool_base, g.pool_size, g.p4_base, g.p4_size, g.p5_base, g.p5_size, g.slices + 6 * 0x18, g.slice_bytes + 0x18, g.slice_counts + 0x18, g.current + 0x30, g.packed + 0x30, g.tail, g.tail_bytes];
+    if last.iter().any(|&at| at.checked_add(8).is_none_or(|end| end > size)) {
+        return Err("a global past the image's end");
+    }
+    Ok(g)
+}
+
+/// Makes the place `entry` of the image of `size` bytes at `base` tell
+/// `hook` (`extern "system" fn(*const [usize; 15], usize)`, the kept
+/// registers in `crate::buffer_hook::KEPT`'s order and the stack pointer at
+/// the place), if its bytes are the ones expected.
+///
+/// # Safety
+/// `base` is the mapped image, nothing of which runs yet; `hook` stays
+/// loaded.
+pub unsafe fn apply(base: usize, size: usize, hook: usize, entry: &Entry) -> Hooked {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let done = (|| {
+        if entry.at.checked_add(entry.bytes.len()).is_none_or(|end| end > size) || entry.taken < 5 || entry.taken > entry.bytes.len() {
+            return Hooked::Failed("outside the image");
+        }
+        let at = base + entry.at;
+        // SAFETY: inside the mapped image (checked above).
+        let there = unsafe { std::slice::from_raw_parts(at as *const u8, entry.bytes.len()) };
+        if there != entry.bytes {
+            return Hooked::Differs;
+        }
+        let Some(to) = crate::console_insn::near(at) else {
+            return Hooked::Failed("no room for code near the title's");
+        };
+        let (Some(body), Some(jump)) = (crate::buffer_hook::stub(to, hook, &entry.bytes[..entry.taken], at + entry.taken, entry.even), crate::console_insn::jump(at, to)) else {
+            return Hooked::Failed("out of reach");
+        };
+        let mut old = 0;
+        // SAFETY: our own code memory, which nothing runs yet; then the
+        // place's first bytes, whose page is made writable for them and put
+        // back, and which nothing runs either.
+        unsafe {
+            std::ptr::copy_nonoverlapping(body.as_ptr(), to as *mut u8, body.len());
+            if VirtualProtect(at as *const _, entry.taken, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                return Hooked::Failed("Windows would not make it writable");
+            }
+            std::ptr::copy_nonoverlapping(jump.as_ptr(), at as *mut u8, 5);
+            std::ptr::write_bytes((at + 5) as *mut u8, 0x90, entry.taken - 5);
+            VirtualProtect(at as *const _, entry.taken, old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), at as *const _, entry.taken);
+        }
+        Hooked::Done
+    })();
+    let offset = format_args!("{:#x}", entry.at);
+    match done {
+        Hooked::Done => tracing::info!(site = %offset, what = entry.what, "own buffer: the title's code at title+site tells the layer (VICTORY_OWN_BUFFER)"),
+        Hooked::Differs => tracing::warn!(site = %offset, what = entry.what, "own buffer: not patched, the title's bytes there are not the ones expected (another build?)"),
+        Hooked::Failed(why) => tracing::warn!(site = %offset, what = entry.what, why, "own buffer: not patched"),
+    }
+    done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+
+    /// Where an instruction of `site`, `len` bytes from `skip` on, with its
+    /// displacement `tail` bytes before its end, points.
+    fn named(site: &Site, skip: usize, len: usize, tail: usize) -> usize {
+        let end = skip + len;
+        let disp = i32::from_le_bytes(site.bytes[end - tail - 4..end - tail].try_into().unwrap());
+        (site.at + end).wrapping_add_signed(disp as isize)
+    }
+
+    /// Where the `call rel32` at `skip` of `site` goes.
+    fn called(site: &Site, skip: usize) -> usize {
+        assert_eq!(site.bytes[skip], 0xe8);
+        named(site, skip, 5, 0)
+    }
+
+    /// The offsets in [`GLOBALS`] are what the checked instructions name.
+    #[test]
+    fn the_globals_are_the_ones_the_instructions_name() {
+        // mov r14, [P5 size] (16..23), mov rdi, [pool size] (30..37), mov r15,
+        // [P4 size] (37..44), mov rcx, [P5 base] (44..51), mov rcx, [P4 base]
+        // (78..85), mov rcx, [pool base] (96..103).
+        assert_eq!(named(&EXTENT, 16, 7, 0), GLOBALS.p5_size);
+        assert_eq!(named(&EXTENT, 30, 7, 0), GLOBALS.pool_size);
+        assert_eq!(named(&EXTENT, 37, 7, 0), GLOBALS.p4_size);
+        assert_eq!(named(&EXTENT, 44, 7, 0), GLOBALS.p5_base);
+        assert_eq!(named(&EXTENT, 78, 7, 0), GLOBALS.p4_base);
+        assert_eq!(named(&EXTENT, 96, 7, 0), GLOBALS.pool_base);
+        // The bulk write-back: mov edx, [arena 1's packed] (4..10), mov rcx,
+        // [arena 1's base] (10..17), the same for arenas 2 and 3, then mov
+        // rdx, [tail bytes] (58..65), mov rcx, [tail] (65..72); each a call
+        // of the write-back.
+        assert_eq!(named(&BULK_SITE, 4, 6, 0), GLOBALS.packed + 8);
+        assert_eq!(named(&BULK_SITE, 10, 7, 0), GLOBALS.current + 8);
+        assert_eq!(named(&BULK_SITE, 22, 6, 0), GLOBALS.packed + 0x10);
+        assert_eq!(named(&BULK_SITE, 28, 7, 0), GLOBALS.current + 0x10);
+        assert_eq!(named(&BULK_SITE, 40, 6, 0), GLOBALS.packed + 0x18);
+        assert_eq!(named(&BULK_SITE, 46, 7, 0), GLOBALS.current + 0x18);
+        assert_eq!(named(&BULK_SITE, 58, 7, 0), GLOBALS.tail_bytes);
+        assert_eq!(named(&BULK_SITE, 65, 7, 0), GLOBALS.tail);
+        for call in [17, 35, 53, 72] {
+            assert_eq!(called(&BULK_SITE, call), WRITE_BACK.at);
+        }
+        assert_eq!(BULK.start, BULK_SITE.at);
+        assert_eq!(BULK.end, BULK_SITE.at + BULK_SITE.bytes.len());
+        // The reset: lea rcx, [slices] (9..16), div [counts] (18..24),
+        // mov [current], rax (42..49), vpmovzxdq ymm0, [sizes] (105..114),
+        // vmovdqa [packed], ymm0 (152..160).
+        assert_eq!(named(&RESET, 9, 7, 0), GLOBALS.slices);
+        assert_eq!(named(&RESET, 18, 6, 0), GLOBALS.slice_counts);
+        assert_eq!(named(&RESET, 42, 7, 0), GLOBALS.current);
+        assert_eq!(named(&RESET, 105, 9, 0), GLOBALS.slice_bytes);
+        assert_eq!(named(&RESET, 152, 8, 0), GLOBALS.packed);
+    }
+
+    /// Whole instructions are taken, five bytes or more, none reads an
+    /// address of its own.
+    #[test]
+    fn the_instructions_taken_are_whole_and_stand_anywhere() {
+        // push r14 (2) / push rsi / push rdi / push rbp; push rbx follows.
+        assert_eq!(&GIVE_BACK.bytes[..GIVE_BACK.taken], &[0x41, 0x56, 0x56, 0x57, 0x55]);
+        assert_eq!(GIVE_BACK.bytes[GIVE_BACK.taken], 0x53);
+        // push r15 (2) / push r14 (2) / push rsi; push rdi follows.
+        assert_eq!(&GIVE_BACK_2.bytes[..GIVE_BACK_2.taken], &[0x41, 0x57, 0x41, 0x56, 0x56]);
+        assert_eq!(GIVE_BACK_2.bytes[GIVE_BACK_2.taken], 0x57);
+        // lea rax, [rdx+rcx-1] (5: REX.W 8d, SIB, disp8 -1); and rcx, -0x40 follows.
+        assert_eq!(&WRITE_BACK.bytes[..WRITE_BACK.taken], &[0x48, 0x8d, 0x44, 0x0a, 0xff]);
+        assert_eq!(&WRITE_BACK.bytes[WRITE_BACK.taken..WRITE_BACK.taken + 4], &[0x48, 0x83, 0xe1, 0xc0]);
+        // clwb [rcx].
+        assert_eq!(&WRITE_BACK.bytes[16..20], &[0x66, 0x0f, 0xae, 0x31]);
+        assert!([GIVE_BACK, GIVE_BACK_2, WRITE_BACK].iter().all(|e| !e.even));
+    }
+
+    /// An image that holds the bytes is found; one byte off, and it is not.
+    #[test]
+    fn the_sites_are_compared_before_anything_is_believed() {
+        let size = 0x77b0000;
+        let mut image = vec![0u8; size];
+        for site in &SITES {
+            image[site.at..site.at + site.bytes.len()].copy_from_slice(site.bytes);
+        }
+        // SAFETY: the vector stands for the image.
+        unsafe {
+            assert_eq!(find(image.as_ptr() as usize, size), Ok(GLOBALS));
+            assert_eq!(find(image.as_ptr() as usize, 0x1000), Err(EXTENT.what), "past the image's end");
+            image[RESET.at + 13] ^= 1;
+            assert_eq!(find(image.as_ptr() as usize, size), Err(RESET.what), "another build");
+        }
+    }
+
+    static SEEN: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+    extern "system" fn seen(kept: *const [usize; 15], stack: usize) {
+        // SAFETY: the stub's kept registers, and the stack at the place.
+        let (kept, back) = unsafe { (*kept, *(stack as *const usize)) };
+        SEEN[0].fetch_add(1, Relaxed);
+        SEEN[1].store(kept[13], Relaxed); // rcx
+        SEEN[2].store(kept[12], Relaxed); // rdx
+        SEEN[3].store(kept[11], Relaxed); // r8
+        SEEN[4].store(kept[10], Relaxed); // r9
+        SEEN[5].store(back, Relaxed);
+    }
+
+    /// The write-back as the title has it, and a give-back's first bytes
+    /// with a body: patched, each tells the layer its arguments and the
+    /// return address first, and then does what it did; a wrong image is
+    /// left alone.
+    #[test]
+    fn a_patched_routine_tells_then_does_what_it_did() {
+        // SAFETY: (all of the test) code of its own in memory of its own.
+        unsafe {
+            let image = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(image, 0);
+            // The write-back at +0x100 (clwb and all, then ret: it returns rax).
+            let mut code = WRITE_BACK.bytes.to_vec();
+            code.extend([0x48, 0x83, 0xc1, 0x40, 0x48, 0x39, 0xc1, 0x76, 0xf3, 0xc3]); // add rcx,0x40 / cmp rcx,rax / jbe clwb (29 - 13 = 16) / ret
+            std::ptr::copy_nonoverlapping(code.as_ptr(), (image + 0x100) as *mut u8, code.len());
+            // A give-back at +0x300: its pushes and frame, rax = r9 + r8 + rdx + ecx, the frame undone, ret.
+            let mut give: Vec<u8> = GIVE_BACK.bytes.to_vec();
+            give.extend([0x4c, 0x89, 0xc8, 0x4c, 0x01, 0xc0, 0x48, 0x01, 0xd0, 0x01, 0xc8]); // mov rax,r9 / add rax,r8 / add rax,rdx / add eax,ecx
+            give.extend([0x48, 0x83, 0xc4, 0x20, 0x5b, 0x5d, 0x5f, 0x5e, 0x41, 0x5e, 0xc3]);
+            std::ptr::copy_nonoverlapping(give.as_ptr(), (image + 0x300) as *mut u8, give.len());
+            let hook = seen as *const () as usize;
+            let other = Entry { at: 0x100, bytes: &[0x48, 0x8d, 0x44, 0x0a, 0xfe, 0x48], ..WRITE_BACK };
+            assert_eq!(apply(image, 0x1000, hook, &other), Hooked::Differs);
+            assert_eq!(std::slice::from_raw_parts((image + 0x100) as *const u8, code.len()), &code[..], "left as it was");
+            assert_eq!(apply(image, 0x1000, hook, &Entry { at: 0x100, ..WRITE_BACK }), Hooked::Done);
+            assert_eq!(apply(image, 0x1000, hook, &Entry { at: 0x300, ..GIVE_BACK }), Hooked::Done);
+            let line = [0u8; 256];
+            let write_back: extern "system" fn(usize, usize) -> usize = std::mem::transmute(image + 0x100);
+            let address = line.as_ptr() as usize + 64;
+            assert_eq!(write_back(address, 100), address + 99, "the loop's end, as before");
+            assert_eq!(SEEN[0].load(Relaxed), 1);
+            assert_eq!([SEEN[1].load(Relaxed), SEEN[2].load(Relaxed)], [address, 100]);
+            assert_ne!(SEEN[5].load(Relaxed), 0, "the return address");
+            let give_back: extern "system" fn(u32, usize, usize, usize) -> usize = std::mem::transmute(image + 0x300);
+            assert_eq!(give_back(3, 0x10, 0x200, 0x4000) & 0xffff_ffff, 0x4213);
+            assert_eq!(SEEN[0].load(Relaxed), 2);
+            assert_eq!([SEEN[1].load(Relaxed) & 0xffff_ffff, SEEN[2].load(Relaxed), SEEN[3].load(Relaxed), SEEN[4].load(Relaxed)], [3, 0x10, 0x200, 0x4000]);
+        }
+    }
+}

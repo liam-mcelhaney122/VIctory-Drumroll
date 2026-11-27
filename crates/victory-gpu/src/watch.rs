@@ -1348,6 +1348,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    crate::ownbuf::watch_asked(start, end);
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
@@ -4276,6 +4277,7 @@ pub(crate) fn install() {
                     crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
                     crate::writers::guarded(at, r.ExceptionAddress as usize);
                     crate::port_alloc::faulted(at, r.ExceptionAddress as usize);
+                    crate::ownbuf::faulted(at, r.ExceptionAddress as usize);
                     crate::bufmap::faulted(r.ExceptionAddress as usize, at);
                     crate::port_classes::census_fault(at);
                 }

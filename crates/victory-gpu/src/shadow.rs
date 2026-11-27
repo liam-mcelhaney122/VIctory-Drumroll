@@ -4615,9 +4615,25 @@ impl Shadow {
         shadow
     }
 
+    /// The title's graphics buffer as a buffer of ours (`crate::ownbuf`):
+    /// shaped as memory in place, so that nothing copies, watches or lands
+    /// anything for it.
+    pub(crate) fn owned(placed: crate::inplace::Placed, start: u64, len: u64) -> Shadow {
+        Shadow::placed(placed, start, len, false)
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // The title's graphics buffer, owned (`crate::ownbuf`): its bytes go
+        // up when the title says, ahead of the submission; nothing to do
+        // here, and it stands for good.
+        if crate::ownbuf::is_owned(self.id) {
+            // (The check notes what the list reads, to compare at its
+            // submission.)
+            crate::ownbuf::read_by(list, address, len);
+            return;
+        }
         let len = len.min(self.start + self.len - address);
         // A root view's refresh runs to the copy's end: cut at its title
         // buffer object's (`crate::refreshcut`, `VICTORY_CUT_TO_OBJECT`).
@@ -7115,11 +7131,19 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    // The title's graphics buffer, owned (`crate::ownbuf`).
+    if let Some(owned) = crate::ownbuf::lookup(address, len) {
+        return Some(owned);
+    }
     let end = address.checked_add(len.max(1))?;
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    // The title's graphics buffer, owned (`crate::ownbuf`): one range test.
+    if let Some(owned) = crate::ownbuf::lookup(address, len) {
+        return Some(owned);
+    }
     let quick = quick_find();
     if quick {
         let answer = found(address, len);
@@ -7681,6 +7705,7 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// for it, more than they worked: profile of 2026-11-25). A copy's buffer
 /// is made outside the lock.
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    crate::ownbuf::exact_asked(address, len);
     /// Copies kept before the idle ones are looked for, and the askings an
     /// idle one stays for.
     const MANY: usize = 256;
