@@ -8656,6 +8656,9 @@ impl HostList {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
+            // What it touches of the refreshes in front, if they are being
+            // done beside the steps (`front_beside`).
+            batch.front_before(front_wait(step));
             let (started, copied) = match step {
                 &Step::Copy(dst, src, len) => {
                     let started = std::time::Instant::now();
@@ -8889,6 +8892,30 @@ static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::
 /// rest; and the flushes refreshed on the submitting thread alone.
 #[cfg(feature = "diagnostics")]
 static FRONT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Since the last frame-rate line, with [`front_beside`]: refreshes in front
+/// started beside the steps, of them those all done when the steps were,
+/// microseconds the submitting thread then waited for the rest, and
+/// microseconds it waited inside the steps for one copy's and for the
+/// textures'.
+static FRONT_BESIDE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// For the frame-rate line: [`FRONT_BESIDE`] per frame.
+fn front_beside_line(frames: f64) {
+    let f: Vec<u64> = FRONT_BESIDE.iter().map(|n| n.swap(0, Ordering::Relaxed)).collect();
+    if f[0] == 0 {
+        return;
+    }
+    tracing::info!(
+        "refreshes in front beside the steps (VICTORY_FRONT_BESIDE), per frame: {:.1} submissions, {:.1} of them done when the steps were; \
+         the submitting thread waited {:.2} ms for the rest after the steps, {:.2} ms inside them for a copy's, {:.2} ms for the textures'",
+        f[0] as f64 / frames,
+        f[1] as f64 / frames,
+        f[2] as f64 / 1e3 / frames,
+        f[3] as f64 / 1e3 / frames,
+        f[4] as f64 / 1e3 / frames,
+    );
+}
 
 /// Since the last frame-rate line, nanoseconds of the submitting thread's
 /// time for copies in the card's memory, in the order it goes: flights
@@ -9147,6 +9174,112 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+    /// The refreshes in front, while the kept threads do them beside the
+    /// steps ([`front_beside`]).
+    beside: Option<FrontBeside>,
+}
+
+/// Whether the refreshes in front of a submission's steps
+/// ([`Batch::refresh_front`]) are left to the kept threads while the
+/// submitting thread goes through the steps (`VICTORY_FRONT_BESIDE=1`; off by
+/// default; with `VICTORY_AB` naming it, on and off while the title runs).
+///
+/// Without it the submitting thread hands them out, takes its share and
+/// waits for the last (a texture of 3 ms often stands alone at the end), and
+/// only then goes through the steps: in run `next-b` (`VICTORY_PORT_CONSTANTS=0`)
+/// 16.4 ms a frame of refreshes, then 10 ms of steps, one after the other.
+///
+/// Why a step may run before the refreshes in front are done. They write
+/// host copies' CPU sides and textures' staging buffers, and read title
+/// memory; the steps that touch neither go on beside them:
+/// - a refresh step only notes a range (`Batch::add`, against `ahead`, which
+///   is filled before the refreshes start);
+/// - a fill reads title memory and writes upload memory of ours, which no
+///   refresh writes;
+/// - a texture step notes a staging buffer, which a refresh in front holds
+///   or the last flush does.
+///
+/// A step that touches what they write waits ([`Batch::front_for`],
+/// [`Batch::front_textures`], [`Batch::front_done`]):
+/// - shaders' writes declared for a copy (`Step::GpuWrite`): that copy's
+///   refreshes in front first (its snapshot and its pending ranges);
+/// - work of ours (`Step::Host`): every texture's (what a list's upload put
+///   is read from the staging buffer, `Staging::note_held`); none reads a
+///   copy's CPU side, a classed buffer's take (`port_classes::took`) is told
+///   of a refresh that may not be done yet: the rotating check that lists
+///   make while they are recorded may then find the copy behind and take it
+///   anew (work, not a wrong byte: no submission is prepared before this
+///   one's refreshes are all done);
+/// - a step that writes title memory or runs code of ours that may
+///   (`Step::Copy`, `Step::Placed`, `Step::Run`), and every flush: all of
+///   them.
+/// Before anything leaves the steps (the last flush, the snapshots, the
+/// copies in the card's memory, the sending) all of them are done.
+fn front_beside() -> bool {
+    crate::opted!("VICTORY_FRONT_BESIDE")
+}
+
+/// What a step waits for of the refreshes in front when they are done beside
+/// the steps ([`front_beside`], which says why).
+#[derive(Debug, PartialEq, Eq)]
+enum FrontWait {
+    Nothing,
+    /// The refreshes of the copy at this address.
+    Copy(usize),
+    /// Every texture's.
+    Textures,
+    /// All of them.
+    All,
+}
+
+/// The rule of [`front_beside`], step by step.
+fn front_wait(step: &Step) -> FrontWait {
+    match step {
+        // A range noted, title memory read into upload memory of ours, a
+        // staging buffer noted.
+        Step::Refresh(..) | Step::Fill(..) | Step::Texture(_) => FrontWait::Nothing,
+        // Its snapshot and pending ranges, and the refresh flushed for it.
+        Step::GpuWrite(shadow, ..) => FrontWait::Copy(std::sync::Arc::as_ptr(shadow) as usize),
+        // What a list's upload put is read from the staging buffer.
+        Step::Host(..) => FrontWait::Textures,
+        // Title memory written, a copy read, or code that may do either.
+        Step::Copy(..) | Step::Placed(_) | Step::Run(_) => FrontWait::All,
+    }
+}
+
+#[cfg(test)]
+mod front_beside_tests {
+    use super::{FrontWait, Step, front_wait};
+
+    /// The steps that write title memory or run code that may wait for all
+    /// the refreshes in front; work of ours that writes host memory only,
+    /// for the textures'; a fill (title memory into upload memory of ours)
+    /// for none.
+    #[test]
+    fn what_each_step_waits_for_of_the_refreshes_beside() {
+        assert_eq!(front_wait(&Step::Copy(0x1000, 0x2000, 16)), FrontWait::All);
+        assert_eq!(front_wait(&Step::Run(Box::new(|| {}))), FrontWait::All);
+        assert_eq!(front_wait(&Step::Host(Box::new(|| {}), (0, 0))), FrontWait::Textures);
+        assert_eq!(front_wait(&Step::Host(Box::new(|| {}), (0x1000, 0x1100))), FrontWait::Textures);
+        assert_eq!(front_wait(&Step::Fill(0x1000, 0x2000, 16, None)), FrontWait::Nothing);
+    }
+}
+
+/// The refreshes in front of a submission's steps started beside them
+/// ([`front_beside`]).
+struct FrontBeside {
+    work: crate::shadow::Beside,
+    /// The numbers (in `work`) of each copy's refreshes, by its address.
+    of: ByCopy<Vec<usize>>,
+    /// The numbers below this are textures.
+    textures: usize,
+    /// The write watch was asked ahead for them ([`crate::watch::ask_ahead`]).
+    ahead: bool,
+    started: std::time::Instant,
+    /// [`PREPARING`] 0 and 2 when they started.
+    before: [u64; 2],
+    #[cfg(feature = "diagnostics")]
+    told: std::time::Instant,
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -9561,6 +9694,7 @@ impl Batch {
     /// Before shaders are given a range of `shadow`'s copy: its pending
     /// refresh is done, the others stay pending.
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        self.front_for(std::sync::Arc::as_ptr(shadow) as usize);
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
         if !self.front {
@@ -9617,6 +9751,7 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+        self.front_done();
         // (From here to the refreshes: the frame line's time gathering them.)
         let gathering = std::time::Instant::now();
         let mut planning = crate::timeline::span("refreshes in front: the steps gathered");
@@ -9751,6 +9886,15 @@ impl Batch {
         #[cfg(feature = "diagnostics")]
         FRONT[3].fetch_add(u64::from(alone), Ordering::Relaxed);
         let n = spans.len() + due.len();
+        let textures = due.len();
+        // With `VICTORY_FRONT_BESIDE`: which numbers are which copy's.
+        let beside = !alone && n > 0 && front_beside();
+        let mut of: ByCopy<Vec<usize>> = ByCopy::default();
+        if beside {
+            for (k, (shadow, ..)) in spans.iter().enumerate() {
+                of.entry(std::sync::Arc::as_ptr(shadow) as usize).or_default().push(textures + k);
+            }
+        }
         let each = move |i: usize| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
@@ -9765,17 +9909,43 @@ impl Batch {
             }
             Self::update(shadow, *from, *to);
         };
+        if beside {
+            // Left to the kept threads; the rest of this is done by
+            // `front_done`.
+            FRONT_BESIDE[0].fetch_add(1, Ordering::Relaxed);
+            self.beside = Some(FrontBeside {
+                work: crate::shadow::wide_each_beside(n, each),
+                of,
+                textures,
+                ahead,
+                started,
+                before,
+                #[cfg(feature = "diagnostics")]
+                told,
+            });
+            return;
+        }
         if alone {
             (0..n).for_each(each);
         } else {
             crate::shadow::wide_each(n, each);
         }
+        #[cfg(feature = "diagnostics")]
+        Self::front_counted(ahead, started, before, told);
+        #[cfg(not(feature = "diagnostics"))]
+        Self::front_counted(ahead, started, before);
+    }
+
+    /// The end of the refreshes in front: the asking ahead ends, and their
+    /// time is counted as the time they took, not the threads' sum (with
+    /// [`front_beside`]: from their start to the moment they were all done,
+    /// which the steps overlap).
+    fn front_counted(ahead: bool, started: std::time::Instant, before: [u64; 2], #[cfg(feature = "diagnostics")] told: std::time::Instant) {
         if ahead {
             crate::watch::ask_ahead_done();
         }
         #[cfg(feature = "diagnostics")]
         FRONT[2].fetch_add(told.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
         let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
         PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
@@ -9783,6 +9953,61 @@ impl Batch {
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// With [`front_beside`]: the refreshes in front are all done (and
+    /// counted). Before anything that may touch any copy, staging buffer or
+    /// title memory, and before the submission leaves its steps.
+    fn front_done(&mut self) {
+        let Some(front) = self.beside.take() else {
+            return;
+        };
+        let waiting = std::time::Instant::now();
+        let ready = front.work.done();
+        front.work.finish();
+        FRONT_BESIDE[1].fetch_add(u64::from(ready), Ordering::Relaxed);
+        FRONT_BESIDE[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        Self::front_counted(front.ahead, front.started, front.before, front.told);
+        #[cfg(not(feature = "diagnostics"))]
+        Self::front_counted(front.ahead, front.started, front.before);
+    }
+
+    /// With [`front_beside`]: what `wait` names is done.
+    fn front_before(&mut self, wait: FrontWait) {
+        match wait {
+            FrontWait::Nothing => {}
+            FrontWait::Copy(copy) => self.front_for(copy),
+            FrontWait::Textures => self.front_textures(),
+            FrontWait::All => self.front_done(),
+        }
+    }
+
+    /// With [`front_beside`]: the refreshes in front of the copy at `copy`
+    /// (its address) are done.
+    fn front_for(&self, copy: usize) {
+        let Some(front) = &self.beside else {
+            return;
+        };
+        if let Some(items) = front.of.get(&copy) {
+            let waiting = std::time::Instant::now();
+            front.work.wait_for(items);
+            FRONT_BESIDE[3].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// With [`front_beside`]: every texture's refresh in front is done.
+    fn front_textures(&self) {
+        let Some(front) = &self.beside else {
+            return;
+        };
+        if front.textures == 0 {
+            return;
+        }
+        let waiting = std::time::Instant::now();
+        let items: Vec<usize> = (0..front.textures).collect();
+        front.work.wait_for(&items);
+        FRONT_BESIDE[4].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
@@ -9882,6 +10107,7 @@ impl Batch {
     }
 
     fn flush(&mut self) {
+        self.front_done();
         self.refresh_textures();
         self.index.clear();
         if self.refreshes.is_empty() {
@@ -10810,6 +11036,8 @@ impl Meter {
             crate::shadow::back_line(frames);
             #[cfg(feature = "diagnostics")]
             split_line(frames);
+            front_beside_line(frames);
+            crate::list::closed_ahead_line(frames);
             {
                 let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 if passes + compares > 0.0 {

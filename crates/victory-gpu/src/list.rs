@@ -408,7 +408,7 @@ fn trim_idle(most: usize) {
 pub(crate) fn relieve() -> usize {
     let n = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
     trim_idle(0);
-    n
+    n + drop_closed()
 }
 
 /// Whether host lists that have run are used again (on by default;
@@ -437,6 +437,8 @@ static POOL_WORK: std::sync::Condvar = std::sync::Condvar::new();
 /// before the pool's lock: it may let idle lists go under it).
 #[cfg(windows)]
 fn fits(most: usize, count: usize, bytes: u64, kept: u64, pooled: u64, weight: u64) -> bool {
+    // (Those closed ahead count as idle: they are, but closed.)
+    let count = count + CLOSED_COUNT.load(std::sync::atomic::Ordering::Relaxed);
     count < most.min(IDLE_MOST.0) && bytes + kept <= IDLE_MOST.1 && pooled.saturating_add(weight) <= idle_weight_most()
 }
 
@@ -498,13 +500,160 @@ fn pool_thread() -> bool {
                     {
                         let waiting = TO_REOPEN.lock().unwrap_or_else(|e| e.into_inner());
                         // Woken for work, or once a second to free idle lists.
-                        let _ = POOL_WORK.wait_timeout_while(waiting, std::time::Duration::from_secs(1), |w| w.is_empty());
+                        let _ = POOL_WORK.wait_timeout_while(waiting, std::time::Duration::from_secs(1), |w| {
+                            w.is_empty() && !CLOSED_WANTED.load(std::sync::atomic::Ordering::Acquire)
+                        });
                     }
                     settle_pool(crate::host::now_ms());
+                    fill_closed();
                 }
             })
             .is_ok()
     })
+}
+
+/// Whether the host lists that `detach` and `detach_parts` give a title's
+/// list for its next recording are closed ahead by the pool's thread
+/// (`VICTORY_CLOSED_AHEAD=1`; off by default; with `VICTORY_AB` naming it, on
+/// and off while the title runs).
+///
+/// Each submitted list gets a fresh host list, which was opened (reset) by
+/// the pool's thread and closed by the submitting thread when the
+/// submission was taken out of the line: in run `next-b` some 270 closes a
+/// frame, 3.3-3.7 ms of the thread whose work the frame follows. The close
+/// of a list that recorded nothing records nothing (`HostList::close`: no
+/// twin, no texture to copy back, no indirect or batch buffer left readable,
+/// no budget zeroed: the reset cleared all of it), and what it holds is
+/// thrown away by the reset the title's next call on the list makes; so it
+/// can be closed earlier, by another thread, with the same result. A list
+/// closed ahead is one of the pool's (it counts against the pool's bounds,
+/// `fits`) until it is taken.
+#[cfg(windows)]
+fn closed_ahead() -> bool {
+    crate::opted!("VICTORY_CLOSED_AHEAD")
+}
+
+/// Fresh host lists closed ahead ([`closed_ahead`]), each with what the pool
+/// counts for it (upload memory kept, and in the place of the time, weight).
+#[cfg(windows)]
+static CLOSED: std::sync::Mutex<Vec<Idle>> = std::sync::Mutex::new(Vec::new());
+/// How many are in [`CLOSED`].
+#[cfg(windows)]
+static CLOSED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The pool's thread is asked to close more.
+#[cfg(windows)]
+static CLOSED_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How many are kept closed ahead: the lists of a few submissions (a frame
+/// takes some 270 in the busiest stretch, a submission up to a few dozen),
+/// few enough that what they hold of the PC's memory shared with the card
+/// (2-3 MB each) stays small, and they count against the pool's bounds.
+#[cfg(windows)]
+const CLOSED_MOST: usize = 48;
+
+/// Since the last frame-rate line: lists given closed ahead, and lists
+/// closed on the spot with the switch on (none was ready).
+#[cfg(windows)]
+static CLOSED_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A fresh host list, closed: one closed ahead if there is one
+/// ([`closed_ahead`]), else one from [`fresh_list`] closed here.
+#[cfg(windows)]
+fn fresh_closed() -> Option<crate::host::HostList> {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    if closed_ahead() {
+        let taken = take_closed();
+        if CLOSED_COUNT.load(Relaxed) < CLOSED_MOST / 2 && !CLOSED_WANTED.swap(true, AcqRel) && pool_thread() {
+            // (Under the lock the pool's thread waits with: the word is not lost.)
+            let _waiting = TO_REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+            POOL_WORK.notify_one();
+        }
+        if taken.is_some() {
+            CLOSED_STATS[0].fetch_add(1, Relaxed);
+            return taken;
+        }
+        CLOSED_STATS[1].fetch_add(1, Relaxed);
+    }
+    let fresh = fresh_list()?;
+    fresh.close();
+    Some(fresh)
+}
+
+/// The last list closed ahead, if any; what the pool counted for it goes, as
+/// when [`fresh_list`] takes an idle one.
+#[cfg(windows)]
+fn take_closed() -> Option<crate::host::HostList> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Idle(list, bytes, weight) = {
+        let mut closed = CLOSED.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = closed.pop()?;
+        CLOSED_COUNT.fetch_sub(1, Relaxed);
+        taken
+    };
+    IDLE.lock().unwrap_or_else(|e| e.into_inner()).1 -= bytes;
+    WEIGHT.fetch_sub(weight, Relaxed);
+    Some(list)
+}
+
+/// An idle list (open, nothing recorded), closed and kept closed ahead. Its
+/// upload memory and weight stay counted in the pool's while it waits.
+#[cfg(windows)]
+fn close_ahead(Idle(list, bytes, _): Idle) {
+    let weight = list.recorded_peak();
+    list.close();
+    CLOSED.lock().unwrap_or_else(|e| e.into_inner()).push(Idle(list, bytes, weight));
+    CLOSED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// On the pool's thread: idle lists are closed ahead until [`CLOSED_MOST`]
+/// are ([`closed_ahead`]). Only lists the pool holds open already; none is
+/// made for it.
+#[cfg(windows)]
+fn fill_closed() {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    CLOSED_WANTED.store(false, Release);
+    if !closed_ahead() {
+        // (Switched off while the title runs: what is there waits for the
+        // switch, or goes with the idle lists when the host is short.)
+        return;
+    }
+    while CLOSED_COUNT.load(Relaxed) < CLOSED_MOST {
+        let taken = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.pop();
+        let Some(idle) = taken else {
+            return;
+        };
+        close_ahead(idle);
+    }
+}
+
+/// The lists closed ahead go (the host is short of memory); how many.
+#[cfg(windows)]
+fn drop_closed() -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    let gone: Vec<Idle> = {
+        let mut closed = CLOSED.lock().unwrap_or_else(|e| e.into_inner());
+        CLOSED_COUNT.fetch_sub(closed.len(), Relaxed);
+        std::mem::take(&mut *closed)
+    };
+    let (bytes, weight) = gone.iter().fold((0, 0), |s, g| (s.0 + g.1, s.1 + g.2));
+    IDLE.lock().unwrap_or_else(|e| e.into_inner()).1 -= bytes;
+    WEIGHT.fetch_sub(weight, Relaxed);
+    let n = gone.len();
+    drop(gone);
+    n
+}
+
+/// For the frame-rate line: [`CLOSED_STATS`] per frame.
+#[cfg(windows)]
+pub(crate) fn closed_ahead_line(frames: f64) {
+    let [given, closed] = [0, 1].map(|i| CLOSED_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if given + closed == 0 {
+        return;
+    }
+    tracing::info!(
+        "fresh host lists for submitted lists (VICTORY_CLOSED_AHEAD), per frame: {:.1} closed ahead by the pool's thread, {:.1} closed on the spot (none ready)",
+        given as f64 / frames,
+        closed as f64 / frames,
+    );
 }
 
 /// A host list open for recording: one that has run, as a title's list is
@@ -691,12 +840,11 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        // A new host list, closed: the title's next call on its list is a
+        // reset, which wants it so.
+        let Some(fresh) = fresh_closed() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -763,12 +911,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        // A new host list, closed: the title's next call on its list is a
+        // reset, which wants it so.
+        let Some(fresh) = fresh_closed() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
@@ -2838,6 +2985,43 @@ mod tests {
             settle_pool(now + idle_ms());
             assert!(!IDLE.lock().unwrap().0.iter().any(|Idle(l, _, _)| [a, b].contains(&(l.list.as_raw() as usize))));
         }
+    }
+
+    /// On the card: a list closed ahead by the pool's thread
+    /// (`VICTORY_CLOSED_AHEAD`) is given back closed, as `detach` closed one
+    /// on the spot before, and the title's next reset reopens it for
+    /// recording; what the pool counted for it goes when it is taken.
+    #[cfg(windows)]
+    #[test]
+    fn a_list_closed_ahead_is_given_closed_and_reset_like_one_closed_on_the_spot() {
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else { return };
+        // An idle list of the pool's: reset, open, nothing recorded.
+        let list = host.new_list().unwrap();
+        let raw = list.list.as_raw() as usize;
+        // Counted in the pool's weight, as `settle_pool` counts what it keeps.
+        WEIGHT.fetch_add(list.recorded_peak(), std::sync::atomic::Ordering::Relaxed);
+        let weight = WEIGHT.load(std::sync::atomic::Ordering::Relaxed);
+        close_ahead(Idle(list, 0, 0));
+        // (Other tests may take lists closed ahead too: it is ours we look for.)
+        let mut taken = Vec::new();
+        let mut ours = None;
+        while let Some(list) = take_closed() {
+            if list.list.as_raw() as usize == raw {
+                ours = Some(list);
+                break;
+            }
+            taken.push(list);
+        }
+        let ours = ours.expect("given back");
+        // What was counted for it went when it was taken.
+        assert!(WEIGHT.load(std::sync::atomic::Ordering::Relaxed) < weight || weight == 0);
+        drop(taken);
+        // Closed: a reset (the title's next call) succeeds, and it records
+        // and closes again.
+        // (A list that does not reset or close ends the process: `fail`.)
+        ours.reset();
+        ours.close();
     }
 
     /// A list of ours parked past the thin recorder's bound gives its host
