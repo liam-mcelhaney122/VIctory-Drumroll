@@ -364,9 +364,314 @@ pub const SITES: &[Site] = &[
     },
 ];
 
+/// More places of game_scarlett_master.exe 1.0.2.1 that make buffers only
+/// shaders write, read for the buffer classes: used with
+/// `VICTORY_PORT_CLASSES=1` only (with `VICTORY_PORT_BUFFERS` alone the table
+/// is [`SITES`], as before), and acted on as [`SITES`]' rows are.
+pub const SITES_CLASSES: &[Site] = &[
+    // +0xcd3b40 (the function that makes the lighting passes' buffers, 14 KB):
+    // per index r14, `[+0x6b4dd78] * n` elements of the bytes of format 2Ah
+    // (+0x4d9f3c0), no initial data, usage 88h, tag 2Ah; kept in the array at
+    // +0x876c790, its view in the one at +0x876c7a0.
+    Site {
+        returns: 0xcd43e1,
+        // mov al, 2Ah ; mov ecx, 88h ; mov edx, esi ; mov r8b, 1 ; xor r9d, r9d ; mov [rsp+40h], r15 ;
+        // mov [rsp+38h], al ; mov al, 0FFh ; mov [rsp+20h], ecx ; mov ecx, edi ; mov [rsp+30h], al ;
+        // xor eax, eax ; mov [rsp+28h], al ; call +0x6ebaa0
+        window: (
+            0xcd43b2,
+            &[
+                0xb0, 0x2a, 0xb9, 0x88, 0x00, 0x00, 0x00, 0x89, 0xf2, 0x41, 0xb0, 0x01, 0x45, 0x31, 0xc9, 0x4c, 0x89, 0x7c, 0x24, 0x40, 0x88, 0x44, 0x24, 0x38, 0xb0, 0xff, 0x89, 0x4c,
+                0x24, 0x20, 0x89, 0xf9, 0x88, 0x44, 0x24, 0x30, 0x31, 0xc0, 0x88, 0x44, 0x24, 0x28, 0xe8, 0xbf, 0x76, 0xa1, 0xff,
+            ],
+        ),
+        len: 0,
+        usage: 0x88,
+        kind: Kind::ShadersOnly,
+        sure: true,
+        what: "the buffers kept in the array at +0x876c790 (two of 0xa0000 bytes at this console model's size)",
+        evidence: "read: made without initial data, shader resource and unordered access; every use of the array in the image (8 references and the callers of its \
+                   accessor +0x50d16f0, 11 calls) reads the object's index for state tracking (+0x12), its view record to bind it (+0x28), hands it to a context \
+                   method with a state code, or releases it: none takes the object's CPU address (+0x18) and none locks it. Runs: fetched only (0.96 MB a frame, \
+                   nothing sent up: creators-0); with every shader-written copy guarded the title read none of this size in 400 frames (readers-auto). Sure as far \
+                   as that goes: not proven for code that reaches the memory otherwise.",
+    },
+    // The same function, right after: `[+0x6b4dd78] * n` elements of
+    // `[rbp+24h]` bytes, no initial data, usage 88h, tag 3Eh; kept in the
+    // array at +0x876c920.
+    Site {
+        returns: 0xcd4469,
+        // mov r13d, 88h ; mov r8b, 1 ; xor r9d, r9d ; mov [rsp+38h], al ; mov al, 0FFh ; mov [rsp+20h], r13d ;
+        // mov [rsp+30h], al ; xor eax, eax ; mov [rsp+28h], al ; mov edx, edi ; call +0x6ebaa0
+        window: (
+            0xcd4441,
+            &[
+                0x41, 0xbd, 0x88, 0x00, 0x00, 0x00, 0x41, 0xb0, 0x01, 0x45, 0x31, 0xc9, 0x88, 0x44, 0x24, 0x38, 0xb0, 0xff, 0x44, 0x89, 0x6c, 0x24, 0x20, 0x88, 0x44, 0x24, 0x30, 0x31,
+                0xc0, 0x88, 0x44, 0x24, 0x28, 0x89, 0xfa, 0xe8, 0x37, 0x76, 0xa1, 0xff,
+            ],
+        ),
+        len: 0,
+        usage: 0x88,
+        kind: Kind::ShadersOnly,
+        sure: true,
+        what: "the buffers kept in the array at +0x876c920 (two of 0x28000 bytes at this console model's size)",
+        evidence: "read: as the row before (7 references and the callers of its accessor +0x53bbad0, 9 calls: the index, the view record, a context method with a \
+                   state code, the release). Runs: fetched only (0.49 MB a frame: creators-0); none of this size read by the title in 400 guarded frames \
+                   (readers-auto). Sure as the row before.",
+    },
+    // +0xccad00: `tiles * 64` elements of 4 bytes (tiles: the screen's width
+    // and height in 32-pixel tiles, +0x7b4dc0 and +0x7b4d80), no initial
+    // data, usage 88h, tag 2Dh; kept at +0x876f750, its view at +0x876f758.
+    Site {
+        returns: 0xccb6c9,
+        // mov byte [rsp+30h], 2Dh ; mov dword [rsp+20h], 88h ; shl edi, 6 ; mov ecx, edi ; mov [rsp+40h], rax ; call +0x6ebaa0
+        window: (
+            0xccb6ad,
+            &[
+                0xc6, 0x44, 0x24, 0x30, 0x2d, 0xc7, 0x44, 0x24, 0x20, 0x88, 0x00, 0x00, 0x00, 0xc1, 0xe7, 0x06, 0x89, 0xf9, 0x48, 0x89, 0x44, 0x24, 0x40, 0xe8, 0xd7, 0x03, 0xa2, 0xff,
+            ],
+        ),
+        len: 0,
+        usage: 0x88,
+        kind: Kind::ShadersOnly,
+        sure: true,
+        what: "a list of 64 words for each 32-pixel screen tile (0x39800 bytes at this console model's size), kept at +0x876f750",
+        evidence: "read: made without initial data, shader resource and unordered access; the 6 references to its pointer in the image make it, release it, read \
+                   its view record (+0x28) and its index. Runs: fetched only (0.43-0.46 MB a frame: creators-0, combined-s-1). Sure as the rows before.",
+    },
+    // +0xcd0da0, third buffer: 384,000 elements of 4 bytes, no initial data,
+    // usage 88h, tag 2Ah; kept at +0x8d422d8, its view at +0x8d422e0.
+    Site {
+        returns: 0xcd369d,
+        // mov r12d, 88h ; mov ecx, 5DC00h ; mov edx, 4 ; mov r8b, 1 ; xor r9d, r9d ; mov [rsp+40h], rax ;
+        // mov byte [rsp+38h], 2Ah ; mov [rsp+30h], bl ; mov [rsp+28h], r15b ; mov [rsp+20h], r12d ; call +0x6ebaa0
+        window: (
+            0xcd366a,
+            &[
+                0x41, 0xbc, 0x88, 0x00, 0x00, 0x00, 0xb9, 0x00, 0xdc, 0x05, 0x00, 0xba, 0x04, 0x00, 0x00, 0x00, 0x41, 0xb0, 0x01, 0x45, 0x31, 0xc9, 0x48, 0x89, 0x44, 0x24, 0x40, 0xc6,
+                0x44, 0x24, 0x38, 0x2a, 0x88, 0x5c, 0x24, 0x30, 0x44, 0x88, 0x7c, 0x24, 0x28, 0x44, 0x89, 0x64, 0x24, 0x20, 0xe8, 0x03, 0x84, 0xa1, 0xff,
+            ],
+        ),
+        len: 0,
+        usage: 0x88,
+        kind: Kind::ShadersOnly,
+        sure: true,
+        what: "the buffer of 384,000 words kept at +0x8d422d8 (0x177000 bytes)",
+        evidence: "read: made without initial data, shader resource and unordered access; the 29 references to its pointer in the image take its view record \
+                   (+0x28) to bind it, read its index, or release it: none takes the CPU address. Runs: 0.74-0.77 MB a frame fetched; the 0.02-0.04 MB a frame \
+                   sent up lie in the pages it shares with its neighbours (it is not page-aligned); no title instruction read its pages in 400 + 400 frames \
+                   (readers-1, readers-auto). Sure as the rows before.",
+    },
+    // +0x5b03cb0: two buffers of 0x80000 elements of the bytes of a format,
+    // usage 88h (r15d, set at +0x5b03d18), through the wrapper +0x1d47da0,
+    // which takes the same arguments to +0x6ebaa0 (no initial data) unless
+    // +0x127e8b0 says to make it through +0x2496d00; kept at +0x84062d0 and
+    // +0x84062d8.
+    Site {
+        returns: 0x5b03f6e,
+        // xor ecx, ecx ; mov edx, 80000h ; mov r8d, esi ; mov r9b, 2Ah ; mov [+0x84062c0], ax ; mov [rsp+28h], bpl ;
+        // mov [rsp+20h], r15d ; mov [rsp+30h], r10 ; call +0x1d47da0
+        window: (
+            0x5b03f46,
+            &[
+                0x31, 0xc9, 0xba, 0x00, 0x00, 0x08, 0x00, 0x41, 0x89, 0xf0, 0x41, 0xb1, 0x2a, 0x66, 0x89, 0x05, 0x66, 0x23, 0x90, 0x02, 0x40, 0x88, 0x6c, 0x24, 0x28, 0x44, 0x89, 0x7c,
+                0x24, 0x20, 0x4c, 0x89, 0x54, 0x24, 0x30, 0xe8, 0x32, 0x3e, 0x24, 0xfc,
+            ],
+        ),
+        len: 0,
+        usage: 0x88,
+        kind: Kind::ShadersOnly,
+        sure: true,
+        what: "the first of two buffers of 524,288 words kept at +0x84062d0 (2 MB each)",
+        evidence: "read: usage 88h, no initial data on the wrapper's path to +0x6ebaa0; the references to the two pointers in the image release them, read \
+                   their index, and take the view record's descriptor slot (`([view+18h] - base) >> 5`, a slot number handed to +0x4da1140): none takes the \
+                   object's CPU address. Runs: one of them was card-only with its pages closed for a whole run and nothing touched it (readers-auto, \
+                   0x95d8a0000+0x200000); 0.28-0.30 MB a frame fetched, nothing sent up. Sure as the rows before.",
+    },
+    Site {
+        returns: 0x5b03fc1,
+        // xor ecx, ecx ; mov edx, 80000h ; mov r8d, esi ; mov r9b, 2Ah ; mov [+0x84062e0], rax ; mov [rsp+28h], bpl ;
+        // mov [rsp+20h], r15d ; mov [rsp+30h], r10 ; call +0x1d47da0
+        window: (
+            0x5b03f99,
+            &[
+                0x31, 0xc9, 0xba, 0x00, 0x00, 0x08, 0x00, 0x41, 0x89, 0xf0, 0x41, 0xb1, 0x2a, 0x48, 0x89, 0x05, 0x33, 0x23, 0x90, 0x02, 0x40, 0x88, 0x6c, 0x24, 0x28, 0x44, 0x89, 0x7c,
+                0x24, 0x20, 0x4c, 0x89, 0x54, 0x24, 0x30, 0xe8, 0xdf, 0x3d, 0x24, 0xfc,
+            ],
+        ),
+        len: 0,
+        usage: 0x88,
+        kind: Kind::ShadersOnly,
+        sure: true,
+        what: "the second of the two, kept at +0x84062d8",
+        evidence: "read: as the first, made right after it by the same code. Sure as the first.",
+    },
+];
+
+/// The constructor of a buffer object that came in a loaded resource
+/// (title+0x4ec5430): it fixes the object's pointers up (title+0x4ec5580),
+/// and hands the creation an initialiser whose memory is the object's own
+/// (`[rsp+0x30] = [rsi+0x18]`), with no bytes to copy in: the buffer's bytes
+/// are the resource's, read from the file. The creation returns to
+/// [`Placed::returns`].
+#[derive(Clone, Copy, Debug)]
+pub struct Placed {
+    pub returns: usize,
+    pub window: Window,
+}
+
+/// mov rcx, rsi ; mov [rsp+38h], rax ; mov dword [rsp+40h], 0 ; mov byte [rsp+44h], 0 ; call +0x4ec54f0
+pub const PLACED: Placed = Placed {
+    returns: 0x4ec5496,
+    window: (
+        0x4ec547c,
+        &[0x48, 0x89, 0xf1, 0x48, 0x89, 0x44, 0x24, 0x38, 0xc7, 0x44, 0x24, 0x40, 0x00, 0x00, 0x00, 0x00, 0xc6, 0x44, 0x24, 0x44, 0x00, 0xe8, 0x5a, 0x00, 0x00, 0x00],
+    ),
+};
+
+/// Where the creation reads the three words it translates addresses with
+/// (memory in `[first, first + second)` is handed to the card at `address -
+/// first + third`): `mov rax, [first]`, `mov rdx, [second]`, `add rdx,
+/// [third]` at title+0x6dd27, +0x6dd33, +0x6dd48, and the image offset of the
+/// first word they name.
+pub const TRANSLATION: (usize, [Window; 3]) = (
+    0x9e1_dac0,
+    [
+        (0x6dd27, &[0x48, 0x8b, 0x05, 0x92, 0xfd, 0xda, 0x09]),
+        (0x6dd33, &[0x48, 0x8b, 0x15, 0x8e, 0xfd, 0xda, 0x09]),
+        (0x6dd48, &[0x48, 0x03, 0x15, 0x81, 0xfd, 0xda, 0x09]),
+    ],
+);
+
+/// A place of the title whose buffers have a class the creation alone does
+/// not say (`victory_gpu::port_classes::Class`, by its number: 1 card-only,
+/// 3 dynamic, 4 read back), with the bytes compared as a [`Site`]'s are.
+#[derive(Clone, Copy, Debug)]
+pub struct ClassSite {
+    pub returns: usize,
+    pub window: Window,
+    /// The bits the usage word must have (0: not asked).
+    pub usage: u16,
+    pub class: u8,
+    pub what: &'static str,
+    pub evidence: &'static str,
+}
+
+/// What [`classes`] found.
+#[derive(Clone, Debug, Default)]
+pub struct Classes {
+    /// Where the creation returns to in the constructor of loaded buffers,
+    /// if that code is as expected.
+    pub placed: Option<usize>,
+    /// The image offset of the translation's three words, if the creation
+    /// reads them where expected.
+    pub translation: Option<usize>,
+    /// The rows that are the image's: place, usage bits, class.
+    pub rows: Vec<(usize, u16, u8)>,
+}
+
+/// [`classes`] over the image's bytes.
+pub fn classes_in(image: &[u8], placed: &Placed, translation: &(usize, [Window; 3]), sites: &[ClassSite]) -> Classes {
+    let ends = placed.window.0.checked_add(placed.window.1.len());
+    let placed_same = ends == Some(placed.returns) && window_in(image, placed.window) == Checked::Same;
+    // Each of the three instructions names the word it is expected to: the
+    // displacement is from the instruction's end.
+    let named = |i: usize, (at, bytes): Window| {
+        let Some(rel) = bytes.get(3..7).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(i32::from_le_bytes) else {
+            return false;
+        };
+        (at + bytes.len()).checked_add_signed(rel as isize) == Some(translation.0 + 8 * i) && window_in(image, (at, bytes)) == Checked::Same
+    };
+    let translated = translation.1.iter().enumerate().all(|(i, &w)| named(i, w)) && translation.0 + 24 <= image.len();
+    let rows = sites
+        .iter()
+        .filter(|s| s.window.0.checked_add(s.window.1.len()) == Some(s.returns) && window_in(image, s.window) == Checked::Same)
+        .map(|s| (s.returns, s.usage, s.class))
+        .collect();
+    Classes { placed: placed_same.then_some(placed.returns), translation: translated.then_some(translation.0), rows }
+}
+
+/// Compares what the buffer classes rest on with the image of `size` bytes
+/// mapped at `base`, and says what became of each.
+///
+/// # Safety
+/// The image is mapped at `base` for `size` bytes, readable.
+pub unsafe fn classes(base: usize, size: usize) -> Classes {
+    // SAFETY: the caller's mapped image.
+    let image = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
+    let found = classes_in(image, &PLACED, &TRANSLATION, CLASS_SITES);
+    match found.placed {
+        Some(at) => tracing::info!(returns = format_args!("{at:#x}"), "buffer classes: the constructor of buffers that come in loaded resources is as expected (VICTORY_PORT_CLASSES)"),
+        None => tracing::warn!("buffer classes: the constructor of buffers that come in loaded resources is not the code expected (another build?): no buffer is taken as loaded"),
+    }
+    if found.translation.is_none() {
+        tracing::warn!("buffer classes: the creation does not read its translation words where expected (another build?): buffers are kept at the processor's addresses");
+    }
+    if found.rows.len() != CLASS_SITES.len() {
+        tracing::warn!(same = found.rows.len(), of = CLASS_SITES.len(), "buffer classes: places of the table left out, the title's bytes there are not the ones expected");
+    }
+    found
+}
+
+/// The places of game_scarlett_master.exe 1.0.2.1 whose buffers have a class
+/// the creation alone does not say. Filled from the census and the reading
+/// in `re_notes/classes.md`.
+pub const CLASS_SITES: &[ClassSite] = &[];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the classes rest on is handed over only where the image holds
+    /// the bytes expected: the loaded buffers' constructor, the three
+    /// instructions that read the translation's words (each naming its
+    /// word), and each row.
+    #[test]
+    fn what_the_classes_rest_on_is_checked() {
+        // An image with the call at 0x100 (returning to 0x105) and the three reads of words at 0x800.
+        let mut image = vec![0x90u8; 0x1000];
+        image[0x100..0x105].copy_from_slice(&[0xe8, 0x5a, 0x00, 0x00, 0x00]);
+        let read = |at: usize, op: [u8; 3], word: usize| {
+            let rel = (word as i64 - (at as i64 + 7)) as i32;
+            let mut bytes = op.to_vec();
+            bytes.extend(rel.to_le_bytes());
+            bytes
+        };
+        let reads = [read(0x200, [0x48, 0x8b, 0x05], 0x800), read(0x210, [0x48, 0x8b, 0x15], 0x808), read(0x220, [0x48, 0x03, 0x15], 0x810)];
+        for (i, bytes) in reads.iter().enumerate() {
+            image[0x200 + 0x10 * i..0x207 + 0x10 * i].copy_from_slice(bytes);
+        }
+        let leaked: Vec<&'static [u8]> = reads.iter().map(|b| &*Box::leak(b.clone().into_boxed_slice())).collect();
+        let placed = Placed { returns: 0x105, window: (0x100, &[0xe8, 0x5a, 0x00, 0x00, 0x00]) };
+        let translation = (0x800, [(0x200, leaked[0]), (0x210, leaked[1]), (0x220, leaked[2])]);
+        let row = ClassSite { returns: 0x105, window: (0x100, &[0xe8, 0x5a, 0x00, 0x00, 0x00]), usage: 0x88, class: 1, what: "a test's", evidence: "none" };
+        let other = ClassSite { returns: 0x305, window: (0x300, &[0xe8, 0x5a, 0x00, 0x00, 0x00]), ..row };
+        let found = classes_in(&image, &placed, &translation, &[row, other]);
+        assert_eq!((found.placed, found.translation), (Some(0x105), Some(0x800)));
+        assert_eq!(found.rows, [(0x105, 0x88, 1)]);
+        // Another build: the call differs, and one of the reads names another word.
+        image[0x101] = 0x5b;
+        image[0x213] ^= 1;
+        let found = classes_in(&image, &placed, &translation, &[row]);
+        assert_eq!((found.placed, found.translation, found.rows.len()), (None, None, 0));
+        // A read that is the image's but names another word than the table says.
+        image[0x213] ^= 1;
+        assert_eq!(classes_in(&image, &placed, &(0x808, translation.1), &[]).translation, None);
+        // The table's own: the window ends where the creation returns, with a call of the creation's thunk.
+        let (at, bytes) = PLACED.window;
+        assert_eq!(at + bytes.len(), PLACED.returns);
+        assert_eq!(bytes[bytes.len() - 5], 0xe8);
+        let rel = i32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+        assert_eq!((PLACED.returns as i64 + i64::from(rel)) as usize, 0x4ec54f0);
+        for (i, (at, bytes)) in TRANSLATION.1.iter().enumerate() {
+            let rel = i32::from_le_bytes(bytes[3..7].try_into().unwrap());
+            assert_eq!((at + 7).wrapping_add_signed(rel as isize), TRANSLATION.0 + 8 * i);
+        }
+        for s in CLASS_SITES {
+            assert_eq!(s.window.0 + s.window.1.len(), s.returns, "{:#x}", s.returns);
+            assert!(matches!(s.class, 1 | 3 | 4) && !s.what.is_empty() && !s.evidence.is_empty(), "{:#x}", s.returns);
+        }
+    }
 
     fn site(returns: usize, window: usize, bytes: &'static [u8]) -> Site {
         Site { returns, window: (window, bytes), len: 0, usage: 0, kind: Kind::ShadersOnly, sure: true, what: "a test's", evidence: "none" }
@@ -448,8 +753,10 @@ mod tests {
     fn the_table_is_well_formed() {
         // The factories (image offsets): +0x6ebaa0, +0xad0ad0, +0xb69420, +0x2477fe0, and +0x131a270,
         // which makes a texture or a buffer from an object (the transient placer's call).
-        const FACTORIES: [usize; 5] = [0x6ebaa0, 0xad0ad0, 0xb69420, 0x2477fe0, 0x131a270];
-        for (i, s) in SITES.iter().enumerate() {
+        // +0x1d47da0 hands its arguments on to +0x6ebaa0.
+        const FACTORIES: [usize; 6] = [0x6ebaa0, 0xad0ad0, 0xb69420, 0x2477fe0, 0x131a270, 0x1d47da0];
+        let all: Vec<&Site> = SITES.iter().chain(SITES_CLASSES).collect();
+        for (i, s) in all.iter().enumerate() {
             let (at, bytes) = s.window;
             assert_eq!(at + bytes.len(), s.returns, "{:#x}", s.returns);
             // `call rel32`: E8 and the distance from the return address.
@@ -461,7 +768,8 @@ mod tests {
             if s.kind == Kind::ShadersOnly {
                 assert!(s.usage & 0x80 != 0, "{:#x}: shaders cannot write a buffer made without unordered access", s.returns);
             }
-            assert!(SITES[..i].iter().all(|o| (o.returns, o.len) != (s.returns, s.len)), "{:#x} twice", s.returns);
+            assert!(all[..i].iter().all(|o| (o.returns, o.len) != (s.returns, s.len)), "{:#x} twice", s.returns);
+            assert!(s.sure || !SITES_CLASSES.iter().any(|o| o.returns == s.returns), "{:#x}: a row of the classes is sure or not there", s.returns);
         }
         for (i, n) in NAMES.iter().enumerate() {
             assert!(!n.name.is_empty() && !n.what.is_empty() && !n.evidence.is_empty());

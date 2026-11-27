@@ -40,6 +40,8 @@ mod copystat;
 mod faultbook;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod bufsites;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod texsites;
 #[cfg(windows)]
 pub mod callers;
 #[cfg(windows)]
@@ -71,6 +73,8 @@ mod inplace;
 mod port;
 #[cfg(windows)]
 pub mod port_buffers;
+#[cfg(windows)]
+pub mod port_classes;
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]

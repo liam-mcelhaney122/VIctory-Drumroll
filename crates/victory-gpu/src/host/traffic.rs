@@ -78,6 +78,9 @@ pub(super) fn line(frames: f64) {
     // of creation, and each copy named here says its own.
     crate::bufsites::traffic(frames, all.iter().map(|(span, m)| (*span, m.bytes[0], m.bytes[1])));
     crate::port_buffers::log(frames, all.iter().map(|(span, m)| (*span, m.bytes[0], m.bytes[1])));
+    for (span, m) in &all {
+        crate::port_classes::census_moved(*span, m.bytes[0], m.bytes[1]);
+    }
     for ((start, len), m) in all.into_iter().take(8) {
         let both = m.pieces[0].intersection(&m.pieces[1]).count();
         tracing::info!(
