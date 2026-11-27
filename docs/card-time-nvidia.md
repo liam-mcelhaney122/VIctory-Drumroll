@@ -30,33 +30,82 @@ smaller console model: run `20261126-201303-cardfloor-record`, capture
 
 ### Where the 23.3 ms go
 
-The first three rows add up to the frame (each is a difference of two runs of one ladder,
-turn by turn, 8 loops each); the rows under them say what is inside those three.
+Each figure is a difference between two runs of one ladder (`--variant`: the frame unchanged and
+as each variant says, turn by turn, 8 loops each; two runs of the same frame differ by 0.1-0.3
+ms). The first block splits the frame in two halves and each half in what was measured of it;
+the second lists what is inside those rows and could be taken out.
 
 | cause | ms | the experiment and its figures | how sure | what would remove it |
 |---|---|---|---|---|
-| **The commands themselves**, with nothing run through them | 2.2 | `work=none`: every draw, dispatch and indirect execution of nothing, every bind, root argument and barrier left in: 2.21 against 23.33 | measured | of it 0.96 the frame's copies, clears and resolves (`leave=runs+state` 0.98 against barriers alone 0.02), 0.47 its 2,531 pipeline binds, 0.65 its 5,815 executions of nothing, 0.11 root arguments and targets, 0.02 its 1,977 barrier calls. Nothing worth removing |
-| **Starting the 3,519 passes that do something**: each with one group or one instance, the 2,296 of nothing left empty | 12.6 | `records=direct,work=least` 14.81 against `work=none` 2.21 | measured (what a pass of one group still computes is in it: see below) | fewer passes, or passes that start cheaper: see "What stands in the way" |
-| **What the passes do beyond their first group** | 8.4 | unchanged 23.23 against `records=direct,work=least` 14.81 | measured | faster shader code, fewer pixels |
-| in it: the argument clamps of ours | 1.2 | `records=kept,drop-clamps` 21.96 against `records=kept` 23.11; `records=direct,drop-clamps` 22.02 against `records=direct` 22.66 (168 passes, 402 barrier calls of their scratch buffers) | measured | no clamp where the arguments cannot be wild, or a clamp that needs no wait of its own |
-| in it: the title's own syncs as full waits | 1.4 | `--no-barriers` (993 unordered-access barriers of no resource): lists 22.45 against 23.86 | measured; **not a change one can make as it is** (the morning: without them hair and exposure break) | a narrower wait where the title's flags allow one |
-| in it: 66 submissions instead of one | 1.0 | `--one-submit`: lists 23.18 against 24.14 | measured | more lists a submission |
-| in it: the hash and compare passes of ours | 0.1-0.2 | `--skip-hash-passes` (404 dispatches): 23.36 against 23.59 | inside what two runs differ by | - |
+| **The compute passes** (1,360 dispatches and 964 indirect ones of the title, 572 of ours), run alone | **13.3** | `records=direct,leave=draws`: 13.34, 13.35 against 23.2-23.7 | measured | |
+| of them: the title's compute shader code | 8.4 | the same with an empty shader in place of each of 657 compute pipelines (`tools/bench/handwritten/empty.py`): 4.91 | measured | faster code for the same work: see "translated against hand-written" and "what stands in the way" |
+| ... of that, the first thread group of each pass | 3.7 | one group each, real shaders 7.55, empty ones 3.86 | measured: 2.8 microseconds for each of about 1,300 passes that do something | fewer passes; nothing of ours |
+| ... of that, their other groups | 4.7 | 13.35 - 7.55 less 4.91 - 3.86 | derived | faster code |
+| of them: compute that kept its code in that run | 2.2 | timestamps: the title's upscaler `22f4971293b8fdcc` 0.58 (one dispatch over 1920x1080), an unnamed pass 0.28, programs not in the title's files, our clamps 0.9 and hash passes 0.3 | timestamps (sums) | the clamps: below |
+| of them: starting about 1,300 passes with nothing in them, and the title's syncs between them | 1.1 | 4.91 less 2.2 and the 1.6 below; without the syncs 0.4 less (4.52) | derived | - |
+| of them: the frame's commands, copies, clears | 1.6 | `leave=runs`: 1.56 (barriers alone 0.02; the 2,531 pipeline binds 0.47) | measured | - |
+| **The draws** (556 direct ones, 2,363 indirect; 1,468 of them draw something) | **9.4-10.4** | the frame less the compute passes alone (the draws alone cannot be run: without the compute passes they work on what the frame before left and take 24.7 ms) | derived | |
+| of them: pixels | 3.4-4.4 | `no-pixels` (every scissor rectangle one texel): 19.36 against 22.78 with direct calls, 23.71 unchanged; in the least-work frame 12.33 against 15.96 | measured (what follows the draws then works on empty targets) | fewer pixels: the render size is the title's |
+| of them: starting the draws and their vertex and mesh stages | 4.2 | the draws of the least-work frame without pixels: 4.15 ms by timestamps, 2.8 microseconds for each draw that draws something | timestamps (sums) | (the mesh draws started with empty mesh shaders: to be measured) |
+| of them: their other groups and instances | 1.2 | draws 8.63 ms in the frame, 7.39 with one group each (timestamps) | timestamps (sums) | - |
+
+Inside those rows:
+
+| cause | ms | the experiment and its figures | how sure | what would remove it |
+|---|---|---|---|---|
+| the argument clamps of ours | 1.2 | `records=kept,drop-clamps` 21.96 against `records=kept` 23.11; `records=direct,drop-clamps` 22.02 against 22.66 (168 passes, 402 barrier calls of their scratch buffers) | measured | no clamp where arguments cannot be wild (not knowable today: 116-158 draws a frame are dropped for want of a pipeline, and what they would have written stays as it was), or a clamp that is not a pass with two waits of its own |
+| the title's own syncs, as full waits | 1.45 | `no-barriers` (825): 21.33 against 22.78; in the least-work frame 1.96, between empty passes 0.4 | measured; **not a change one can make**: the picture differs without them (39.7 dB) | nothing: a wait costs what is still running when it is reached |
+| 66 submissions instead of one | 1.0 | `--one-submit`: 23.18 against 24.14 | measured | more lists a submission (`VICTORY_JOIN_PARTS`, the processor side's) |
+| our moves of resources between shader states (963: unordered access to shader resource and back) | 0.4 | `no-shader-moves`: 22.39 against 22.78, **the picture unchanged**; in the least-work frame with the syncs out 1.5 | measured | textures that shaders both read and write kept in one layout (enhanced barriers); the driver reads what was written without the moves, which the old barrier model does not promise |
+| the hash and compare passes of ours | 0.1-0.2 | `--skip-hash-passes` (404 dispatches): 23.36 against 23.59 | inside what two runs differ by | - |
+| everything of ours and the title's syncs together | 3.5 | `records=live,drop-clamps,no-barriers,skip-hash-passes,one-submit`: **20.20** against 23.71 | measured (picture 39.6 dB: the syncs) | - |
 | indirect executions in place of direct calls | 0.0-0.5 | `records=direct` 22.66 against `records=kept` 23.11; with the clamps out 22.02 against 21.96 | measured: nothing | - |
 | the 2,296 executions of nothing (845 of 964 indirect dispatches, 339 of 443 indirect draws, 1,112 of 1,920 indirect mesh dispatches) | 0.1 | `records=live,drop-clamps` 21.90 against `records=direct,drop-clamps` 22.02 | measured: nothing | - |
+| the commands themselves with nothing run through them | 2.2 | `work=none` 2.21: of it 0.96 copies, clears and resolves, 0.65 the 5,815 executions of nothing, 0.47 pipeline binds, 0.11 root arguments and targets, 0.02 the 1,977 barrier calls | measured | - |
 | the card's clocks | 0 | P0, 1,965 MHz in every sample of 60 loops, as with the frames back to back; `--awake` 23.90 against 23.70 | measured | - |
 | the driver compiling in the background | 0 | the replay's process uses 0.3-0.6 of a core while the frame loops | measured | - |
 
-So the frame is not what a frame of a few heavy passes would be. A third of it is arithmetic
-that a faster card or better shader code would shorten; more than half is the price of starting
-three and a half thousand passes, 3.6 microseconds each on average, which neither shortens.
-The card says the same from outside: it runs the frame in its top power state at full clocks
-and draws 180 W, about half of what it draws when its shader cores are full (the card's
-rating, **assumed**, not measured here).
+**Reading it.** The frame is 5,815 passes, 3,519 of which do something, and the card's time
+is the sum of what each takes to run through, one after another: a pass with a single thread
+group still costs 2-3 microseconds (the same pass sent again right behind itself costs 0.1 to
+0.3: `repeat`), and the title waits between most of them. That is why a card with several
+times the console's arithmetic does not draw the frame several times faster: more shader
+cores shorten a pass that has many groups, not a pass that has one, and two thirds of the
+frame's passes are small. The card says the same from outside: it runs the frame in its top
+power state at full clocks and draws 180 W, about half of what it draws when its shader cores
+are full (the card's rating: **assumed**, not measured here).
 
-(More rows follow from the ladders still to run: the passes started with empty shaders, the
-least-work frame by kind, pixels, moves between shader states, translated against
-hand-written.)
+What is ours in the frame is 3 ms at the most (clamps 1.2, the submissions 1.0, state moves
+0.4, hash passes 0.2); with all of it gone the frame is 21 ms.
+
+#### Translated against hand-written
+
+Six of the title's simplest compute passes written by hand in HLSL from what their translations
+do (`tools/bench/handwritten/*.hlsl`, bound the same way), each sent 400 times in place of once
+(`repeat=<hash>*400`), translated and by hand turn by turn; what the 399 more runs add, ms:
+
+| pass | what it does | translated | by hand | ratio |
+|---|---|---|---|---|
+| `4763147331717b20` | alpha to a power, in place (1 dispatch a frame) | 10.17 | 10.17 | 1.00 |
+| `53bf43a0abccda0e` | the largest of four texels, 1920x1080 (1) | 5.02 | 3.46 | 1.45 |
+| `947b28df8f05e62f` | a mip level copied (18) | 2.40 | 2.19 | 1.10 |
+| `9146291b38ea9ce1` | record heads of a buffer set (39) | 1.84 | 1.43 | 1.29 |
+| `2c3592e9bbad543f` | a texture copied inside a size (5) | 4.68 | 4.58 | 1.02 |
+| `5741294cf872ffb9` | a flag for each tile through group-shared memory (1) | 3.88 | 4.03 | 0.96 |
+
+The translation of such a pass is what one would write: the same loads and stores, the view
+taken from the heap by the same index (with a clamp to the null slot, one `umin`), no loop
+added. What it adds is the console's exact float forms: a product that is zero where a factor
+is (two compares and a select beside the multiply), maxima and minima that keep the sign of
+zero (an or, an and, a compare and a select beside each): the pass that is three maxima and
+little else is the one at 1.45. Over the 150 costliest pipelines of the morning's frame the
+host's own forms in their place gained 0.3 ms of 32. So for passes whose job is plain,
+translated work does not cost several times native work; it costs the same.
+
+(Passes not looked at this way: the large ones, 3,000 to 44,000 instructions, where a
+hand-written version is not a matter of an evening. For them the translation's clean-up passes
+are the measure: the frame with shaders translated without them, 21 million instructions in
+place of 12, is the batch still to run.)
 
 ### By the size a pass scales with
 
