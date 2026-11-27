@@ -1353,8 +1353,9 @@ mod tests {
     #[test]
     fn ranges_named_by_length_are_the_copies_of_that_length() {
         let n = named("0x1000+0x2000, *+0x1412200,*+4096,*+0x1412200,*nonsense,*+0");
-        assert_eq!(n, Named { fixed: vec![(0x1000, 0x3000)], lengths: vec![0x141_2200, 4096], written: false });
-        assert_eq!(named("Written, 0x1000+0x2000"), Named { fixed: vec![(0x1000, 0x3000)], lengths: Vec::new(), written: true });
+        assert_eq!(n, Named { fixed: vec![(0x1000, 0x3000)], lengths: vec![0x141_2200, 4096], written: false, owned: false });
+        assert_eq!(named("Written, 0x1000+0x2000"), Named { fixed: vec![(0x1000, 0x3000)], lengths: Vec::new(), written: true, owned: false });
+        assert!(named("owned").owned);
         // The pages of what shaders wrote, without what is named already.
         let mut ranges = vec![(0x1000, 0x3000), (0x9000, 0xa800)];
         with_pages_of(&mut ranges, &[(0x2800, 0x1900), (0x4100, 0x10), (0x4ff0, 0x20), (0x8000, 0x4000), (0x2_0000, 1)]);

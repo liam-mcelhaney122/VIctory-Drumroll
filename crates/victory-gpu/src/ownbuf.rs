@@ -850,20 +850,40 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// The runs of lines of `now` that differ from `mirror` (the same length,
 /// whole lines but perhaps the last), as `(offset from base, bytes)`, runs
 /// nearer than `gap` bytes joined; the mirror takes the lines that differ.
-pub(crate) fn changed_runs(now: &[u8], mirror: &mut [u8], base: usize, gap: usize, out: &mut Vec<(usize, usize)>) {
+pub(crate) fn changed_runs(now: &[u8], mirror: &mut [u8], base: usize, unit: usize, gap: usize, out: &mut Vec<(usize, usize)>) {
     debug_assert_eq!(now.len(), mirror.len());
+    let unit = unit.clamp(1, LINE);
     let mut at = 0;
     while at < now.len() {
         let n = LINE.min(now.len() - at);
         if now[at..at + n] != mirror[at..at + n] {
-            mirror[at..at + n].copy_from_slice(&now[at..at + n]);
-            match out.last_mut() {
-                Some(last) if last.0 + last.1 + gap >= base + at => last.1 = base + at + n - last.0,
-                _ => out.push((base + at, n)),
+            // The units of the line that differ.
+            let mut k = 0;
+            while k < n {
+                let m = unit.min(n - k);
+                let (a, b) = (at + k, at + k + m);
+                if now[a..b] != mirror[a..b] {
+                    mirror[a..b].copy_from_slice(&now[a..b]);
+                    match out.last_mut() {
+                        Some(last) if last.0 + last.1 + gap >= base + a => last.1 = base + b - last.0,
+                        _ => out.push((base + a, m)),
+                    }
+                }
+                k += m;
             }
         }
         at += n;
     }
+}
+
+/// The unit a telling sends at `off` of the buffer: in its write-combined
+/// parts (the pool and the fourth placeholder: protection 0x8404 and 0x2404,
+/// read in title+0x1e86440) the processor's stores reach memory as they are,
+/// so only the dwords that differ go up, and a shader's bytes beside them in
+/// the same line stay; in the fifth (cached, written back by `clwb` a whole
+/// line at a time) the line.
+fn unit_at(off: u64, e: &Extent) -> usize {
+    if off < e.p5 - e.start { 4 } else { LINE }
 }
 
 /// The title's bytes `[at, at + len)` are the card's now: what of them
@@ -897,7 +917,7 @@ pub(crate) fn tell(at: u64, len: u64, kind: Kind) -> (u64, u64) {
         // that holds `n`; a page that is not there fails the copy.
         let read = crate::safecopy::on() && unsafe { crate::safecopy::copy(scratch.as_mut_ptr(), (e.start as usize + off) as *const u8, n) };
         if read {
-            changed_runs(&scratch[..n], &mut mirror[off..off + n], off, gap(), &mut runs);
+            changed_runs(&scratch[..n], &mut mirror[off..off + n], off, unit_at(off as u64, &e), gap(), &mut runs);
         } else {
             UNREAD.fetch_add(n as u64, Relaxed);
         }
@@ -1816,19 +1836,30 @@ mod tests {
         now[3 * LINE] = 3; // line 3
         now[4 * LINE + 9] = 4; // the short last line
         let mut runs = Vec::new();
-        changed_runs(&now, &mut mirror, 0x1000, 0, &mut runs);
+        changed_runs(&now, &mut mirror, 0x1000, LINE, 0, &mut runs);
         assert_eq!(runs, [(0x1000, 2 * LINE), (0x1000 + 3 * LINE, LINE + 10)]);
         assert_eq!(mirror, now);
         // Told again with nothing changed: nothing goes up (written back
         // twice in a frame, the second time is free).
         runs.clear();
-        changed_runs(&now, &mut mirror, 0x1000, 0, &mut runs);
+        changed_runs(&now, &mut mirror, 0x1000, LINE, 0, &mut runs);
         assert!(runs.is_empty());
         // With a gap of a line two runs are one.
         now[0] = 9;
         now[2 * LINE] = 9;
-        changed_runs(&now, &mut mirror, 0, LINE, &mut runs);
+        changed_runs(&now, &mut mirror, 0, LINE, LINE, &mut runs);
         assert_eq!(runs, [(0, 3 * LINE)]);
+        // By dwords (write-combined memory): only the dwords that differ.
+        let mut mirror = vec![0u8; 2 * LINE];
+        let mut now = mirror.clone();
+        now[5] = 1;
+        now[6] = 1;
+        now[60] = 2;
+        now[64] = 3;
+        runs.clear();
+        changed_runs(&now, &mut mirror, 0, 4, 0, &mut runs);
+        assert_eq!(runs, [(4, 4), (60, 8)]);
+        assert_eq!(mirror, now);
     }
 
     fn p(chunk: usize, at: usize, to: u64, len: usize) -> Piece {
@@ -1877,7 +1908,7 @@ mod tests {
         impl Model {
             fn tell(&mut self, at: usize, len: usize) {
                 let mut runs = Vec::new();
-                changed_runs(&self.title[at..at + len], &mut self.mirror[at..at + len], at, 0, &mut runs);
+                changed_runs(&self.title[at..at + len], &mut self.mirror[at..at + len], at, LINE, 0, &mut runs);
                 for (off, n) in runs {
                     self.pending.push((off, self.mirror[off..off + n].to_vec()));
                 }
