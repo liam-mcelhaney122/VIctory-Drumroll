@@ -42,6 +42,17 @@ pub(crate) fn on() -> bool {
     crate::opted!("VICTORY_READS_ONCE")
 }
 
+/// Whether, with [`on`], texture views are skipped too (`VICTORY_READS_TEXTURES`:
+/// on unless `0`; with `VICTORY_AB`). Off, only buffer views (and constant
+/// buffers', samplers') are: what a texture view needs again goes by rules
+/// the layer already had for tables made afresh (`Listed::ready`), but a frame
+/// of run `lc-ab3` with both on showed a credit with letters missing (notes,
+/// `re_notes/listcost.md`); this leaves the buffer half alone if that ever
+/// turns out to be this.
+pub(crate) fn textures_on() -> bool {
+    crate::toggled!("VICTORY_READS_TEXTURES")
+}
+
 /// Whether a table of the title's own slots that holds no texture view is
 /// left as it is until the list writes title memory (`VICTORY_OWN_BUFFERS_ONCE=1`;
 /// off by default; with `VICTORY_AB`), not only until the list's epoch
@@ -123,6 +134,8 @@ pub(crate) struct Now {
     pub(crate) cards: u64,
     /// The depth target the draw only tests (0: none).
     pub(crate) tested: usize,
+    /// Whether texture views may be skipped ([`textures_on`]).
+    pub(crate) textures: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -156,7 +169,7 @@ impl Known {
         let mark = self.0.get(&(key, code))?;
         let holds = match mark.class {
             Class::Buffer => mark.at == now.writes && mark.cards == now.cards,
-            Class::Texture => mark.at == now.epoch && mark.tested == now.tested,
+            Class::Texture => now.textures && mark.at == now.epoch && mark.tested == now.tested,
         };
         holds.then_some((mark.depth, mark.texture))
     }
@@ -220,8 +233,9 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     tracing::info!(
-        "views of tables gone through by draws per frame (VICTORY_READS_ONCE now {}): {:.0} buffer views, {:.0} of them skipped; {:.0} texture views, {:.0} of them skipped",
+        "views of tables gone through by draws per frame (VICTORY_READS_ONCE now {}, VICTORY_READS_TEXTURES now {}): {:.0} buffer views, {:.0} of them skipped; {:.0} texture views, {:.0} of them skipped",
         if on() { "on" } else { "off" },
+        if textures_on() { "on" } else { "off" },
         n[0],
         n[1],
         n[2],
@@ -235,7 +249,7 @@ mod tests {
     use victory_shader::native::ResourceType;
 
     fn now(epoch: u64, writes: u64) -> Now {
-        Now { epoch, writes, cards: 0, tested: 0 }
+        Now { epoch, writes, cards: 0, tested: 0, textures: true }
     }
 
     #[test]
@@ -268,6 +282,8 @@ mod tests {
         assert_eq!(known.ready(9, srv, &Now { writes: 11, ..tested }), Some((true, true)));
         assert_eq!(known.ready(9, srv, &Now { epoch: 4, ..tested }), None);
         assert_eq!(known.ready(9, srv, &Now { tested: 0, ..tested }), None);
+        // Texture views not skipped at all (`VICTORY_READS_TEXTURES=0`).
+        assert_eq!(known.ready(9, srv, &Now { textures: false, ..tested }), None);
         // Written through unordered access: never skipped.
         let uav = use_code(ResourceType::Uav, true);
         known.note(9, uav, Class::Texture, &tested, false, true);

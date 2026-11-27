@@ -5444,6 +5444,7 @@ fn known_now(list: &HostList) -> crate::listcost::Now {
         writes: list.writes(),
         cards: crate::cardonly::promotions(),
         tested: TESTED_DEPTH.get().0,
+        textures: crate::listcost::textures_on(),
     }
 }
 
