@@ -1578,6 +1578,30 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
     }
 }
 
+/// Whether each of the records `keys` (index, and generation above bit 32:
+/// `crate::listcost::key_of`) names a view now, as [`view_at`] would find:
+/// under one read lock for them all.
+pub(crate) fn records_live(keys: &[u64]) -> Vec<bool> {
+    let mut views = None;
+    keys.iter()
+        .map(|&key| {
+            let (i, generation) = (key as u32, (key >> 32) as u32);
+            match generation >> KIND_SHIFT {
+                CONSTANT => true,
+                kind @ (0 | PLACED) => {
+                    let views = views.get_or_insert_with(views_read);
+                    if kind == 0 {
+                        views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
+                    } else {
+                        views.shapes.get((payload(i, generation) >> PLACED_ADDRESS_BITS) as usize).is_some()
+                    }
+                }
+                _ => false,
+            }
+        })
+        .collect()
+}
+
 /// The words of the record at `handle`, if they are a view's.
 pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {
