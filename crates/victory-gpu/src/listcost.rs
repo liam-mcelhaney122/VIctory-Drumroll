@@ -136,13 +136,32 @@ pub(crate) struct Now {
     pub(crate) tested: usize,
     /// Whether texture views may be skipped ([`textures_on`]).
     pub(crate) textures: bool,
+    /// Whether a texture view is kept while its own textures did not move
+    /// (`crate::moved::used`), not only at the same epoch.
+    pub(crate) moved: bool,
+    /// [`crate::host::HostList::life`].
+    pub(crate) life: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+/// What a mark that holds says.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Held {
+    /// Whether it was a view of the tested depth target.
+    pub(crate) depth: bool,
+    /// Whether a texture's view (`is_texture_view`).
+    pub(crate) texture: bool,
+    /// The textures its readiness depends on (texture class), or none.
+    pub(crate) deps: crate::moved::Deps,
+    /// Kept by the moves (`crate::moved`) where the epoch alone would not.
+    pub(crate) by_moves: bool,
+}
+
+#[derive(Clone, Debug)]
 struct Mark {
     class: Class,
-    /// The epoch (a texture) or the writes (a buffer) it was gone through at.
-    at: u64,
+    /// The epoch (a texture) or the writes (a buffer) it was gone through at
+    /// (or, a texture's, kept at by the moves).
+    at: std::cell::Cell<u64>,
     cards: u64,
     tested: usize,
     /// Whether it was a view of the tested depth target.
@@ -150,6 +169,10 @@ struct Mark {
     /// Whether it is a texture's view as `crate::descriptor::host::is_texture_view`
     /// says (what the title's slot of it is marked as).
     texture: bool,
+    /// Of the texture class: the textures making it readable depends on.
+    deps: crate::moved::Deps,
+    /// The list's life it was gone through in.
+    life: u64,
 }
 
 /// The views a list went through, by record (its two words that name the
@@ -162,22 +185,37 @@ pub(crate) struct Known(std::collections::HashMap<(u64, u8), Mark, std::hash::Bu
 const MOST: usize = 1 << 14;
 
 impl Known {
-    /// Whether the record `key` read as `code` needs nothing done now: then
-    /// whether it is a view of the tested depth target, and whether a
-    /// texture's view.
-    pub(crate) fn ready(&self, key: u64, code: u8, now: &Now) -> Option<(bool, bool)> {
+    /// Whether the record `key` read as `code` needs nothing done now
+    /// (`unmoved(life, at, textures)`: whether none of `textures` moved in
+    /// the list since epoch `at` of its life `life`, `crate::moved`).
+    ///
+    /// A mark kept by the moves is stamped with the present epoch: what held
+    /// at its old one holds now (nothing it depends on moved between).
+    pub(crate) fn ready(&self, key: u64, code: u8, now: &Now, unmoved: impl FnOnce(u64, u64, &[usize]) -> bool) -> Option<Held> {
         let mark = self.0.get(&(key, code))?;
-        let holds = match mark.class {
-            Class::Buffer => mark.at == now.writes && mark.cards == now.cards,
-            Class::Texture => now.textures && mark.at == now.epoch && mark.tested == now.tested,
+        let at = mark.at.get();
+        let (holds, by_moves) = match mark.class {
+            Class::Buffer => (at == now.writes && mark.cards == now.cards, false),
+            Class::Texture if !now.textures || mark.tested != now.tested => (false, false),
+            Class::Texture if at == now.epoch => (true, false),
+            Class::Texture => {
+                let kept = now.moved && !mark.deps.bound() && unmoved(mark.life, at, &mark.deps.slice());
+                if kept {
+                    mark.at.set(now.epoch);
+                }
+                (kept, kept)
+            }
         };
-        holds.then_some((mark.depth, mark.texture))
+        let deps = if mark.class == Class::Texture { mark.deps } else { crate::moved::Deps::NONE };
+        holds.then_some(Held { depth: mark.depth, texture: mark.texture, deps, by_moves })
     }
 
     /// The record `key`, a view of `class`, was gone through as `code`; `now`
     /// is the list as it is after that. Textures written through unordered
     /// access are not remembered.
-    pub(crate) fn note(&mut self, key: u64, code: u8, class: Class, now: &Now, depth: bool, texture: bool) {
+    /// `deps`: of the texture class, the textures it depends on
+    /// (`crate::moved`).
+    pub(crate) fn note(&mut self, key: u64, code: u8, class: Class, now: &Now, depth: bool, texture: bool, deps: crate::moved::Deps) {
         if class == Class::Texture && code != 0 {
             return;
         }
@@ -188,7 +226,7 @@ impl Known {
             Class::Buffer => now.writes,
             Class::Texture => now.epoch,
         };
-        self.0.insert((key, code), Mark { class, at, cards: now.cards, tested: now.tested, depth, texture });
+        self.0.insert((key, code), Mark { class, at: std::cell::Cell::new(at), cards: now.cards, tested: now.tested, depth, texture, deps, life: now.life });
     }
 
     pub(crate) fn clear(&mut self) {
@@ -248,28 +286,39 @@ mod tests {
     use super::*;
     use victory_shader::native::ResourceType;
 
+    use crate::moved::Deps;
+
     fn now(epoch: u64, writes: u64) -> Now {
-        Now { epoch, writes, cards: 0, tested: 0, textures: true }
+        Now { epoch, writes, cards: 0, tested: 0, textures: true, moved: false, life: 1 }
+    }
+
+    /// Nothing moved.
+    fn still(_: u64, _: u64, _: &[usize]) -> bool {
+        true
+    }
+
+    fn ready(known: &Known, key: u64, code: u8, now: &Now) -> Option<(bool, bool)> {
+        known.ready(key, code, now, still).map(|h| (h.depth, h.texture))
     }
 
     #[test]
     fn a_buffer_view_lasts_until_the_list_writes_title_memory() {
         let mut known = Known::default();
         let srv = use_code(ResourceType::Srv, false);
-        known.note(7, srv, Class::Buffer, &now(1, 10), false, false);
-        assert_eq!(known.ready(7, srv, &now(1, 10)), Some((false, false)));
+        known.note(7, srv, Class::Buffer, &now(1, 10), false, false, Deps::NONE);
+        assert_eq!(ready(&known, 7, srv, &now(1, 10)), Some((false, false)));
         // A texture's state changed: a buffer view needs nothing.
-        assert_eq!(known.ready(7, srv, &now(2, 10)), Some((false, false)));
+        assert_eq!(ready(&known, 7, srv, &now(2, 10)), Some((false, false)));
         // The list wrote title memory, or a copy went card-only: again.
-        assert_eq!(known.ready(7, srv, &now(2, 11)), None);
-        assert_eq!(known.ready(7, srv, &Now { cards: 1, ..now(1, 10) }), None);
+        assert_eq!(ready(&known, 7, srv, &now(2, 11)), None);
+        assert_eq!(ready(&known, 7, srv, &Now { cards: 1, ..now(1, 10) }), None);
         // Another use, another record: not known.
-        assert_eq!(known.ready(7, use_code(ResourceType::Uav, true), &now(1, 10)), None);
-        assert_eq!(known.ready(8, srv, &now(1, 10)), None);
+        assert_eq!(ready(&known, 7, use_code(ResourceType::Uav, true), &now(1, 10)), None);
+        assert_eq!(ready(&known, 8, srv, &now(1, 10)), None);
         // A shader that stores declares writes one that does not left out.
-        known.note(7, use_code(ResourceType::Uav, false), Class::Buffer, &now(1, 10), false, false);
-        assert_eq!(known.ready(7, use_code(ResourceType::Uav, true), &now(1, 10)), None);
-        assert_eq!(known.ready(7, use_code(ResourceType::Uav, false), &now(1, 10)), Some((false, false)));
+        known.note(7, use_code(ResourceType::Uav, false), Class::Buffer, &now(1, 10), false, false, Deps::NONE);
+        assert_eq!(ready(&known, 7, use_code(ResourceType::Uav, true), &now(1, 10)), None);
+        assert_eq!(ready(&known, 7, use_code(ResourceType::Uav, false), &now(1, 10)), Some((false, false)));
     }
 
     #[test]
@@ -277,17 +326,17 @@ mod tests {
         let mut known = Known::default();
         let srv = use_code(ResourceType::Srv, false);
         let tested = Now { tested: 5, ..now(3, 10) };
-        known.note(9, srv, Class::Texture, &tested, true, true);
-        assert_eq!(known.ready(9, srv, &tested), Some((true, true)));
-        assert_eq!(known.ready(9, srv, &Now { writes: 11, ..tested }), Some((true, true)));
-        assert_eq!(known.ready(9, srv, &Now { epoch: 4, ..tested }), None);
-        assert_eq!(known.ready(9, srv, &Now { tested: 0, ..tested }), None);
+        known.note(9, srv, Class::Texture, &tested, true, true, Deps::NONE);
+        assert_eq!(ready(&known, 9, srv, &tested), Some((true, true)));
+        assert_eq!(ready(&known, 9, srv, &Now { writes: 11, ..tested }), Some((true, true)));
+        assert_eq!(ready(&known, 9, srv, &Now { epoch: 4, ..tested }), None);
+        assert_eq!(ready(&known, 9, srv, &Now { tested: 0, ..tested }), None);
         // Texture views not skipped at all (`VICTORY_READS_TEXTURES=0`).
-        assert_eq!(known.ready(9, srv, &Now { textures: false, ..tested }), None);
+        assert_eq!(ready(&known, 9, srv, &Now { textures: false, ..tested }), None);
         // Written through unordered access: never skipped.
         let uav = use_code(ResourceType::Uav, true);
-        known.note(9, uav, Class::Texture, &tested, false, true);
-        assert_eq!(known.ready(9, uav, &tested), None);
+        known.note(9, uav, Class::Texture, &tested, false, true, Deps::NONE);
+        assert_eq!(ready(&known, 9, uav, &tested), None);
     }
 
     #[test]
@@ -312,14 +361,50 @@ mod tests {
     }
 
     #[test]
+    fn a_texture_view_lasts_while_its_own_textures_do_not_move() {
+        let mut known = Known::default();
+        let srv = use_code(ResourceType::Srv, false);
+        let at = Now { moved: true, ..now(3, 10) };
+        known.note(9, srv, Class::Texture, &at, false, true, Deps::of(0x50).with(0x60));
+        let later = Now { epoch: 7, ..at };
+        // Asked about its own textures since epoch 3 of life 1.
+        let mut asked = None;
+        let held = known.ready(9, srv, &later, |life, since, keys| {
+            asked = Some((life, since, keys.to_vec()));
+            true
+        });
+        assert_eq!(asked, Some((1, 3, vec![0x50, 0x60])));
+        let held = held.unwrap();
+        assert!(held.by_moves && held.texture);
+        assert_eq!(held.deps, Deps::of(0x50).with(0x60));
+        // Stamped with the epoch it was kept at: held there without asking.
+        let same = known.ready(9, srv, &later, |_, _, _| panic!("not asked")).unwrap();
+        assert!(!same.by_moves);
+        let after = Now { epoch: 8, ..later };
+        // One of them moved: gone through again.
+        assert_eq!(known.ready(9, srv, &after, |_, _, _| false), None);
+        // Without the switch: by the epoch alone, as before.
+        assert_eq!(known.ready(9, srv, &Now { moved: false, ..after }, still), None);
+        // Another depth target tested: again, whatever moved.
+        assert_eq!(known.ready(9, srv, &Now { tested: 4, ..after }, still), None);
+        // Textures not known (no host copy, a placed view's alias): by the epoch.
+        known.note(10, srv, Class::Texture, &at, false, true, Deps::BOUND);
+        assert_eq!(known.ready(10, srv, &later, still), None);
+        assert!(known.ready(10, srv, &at, still).is_some());
+        // A buffer view says it depends on no texture.
+        known.note(11, srv, Class::Buffer, &at, false, false, Deps::of(0x50));
+        assert_eq!(known.ready(11, srv, &later, still).unwrap().deps, Deps::NONE);
+    }
+
+    #[test]
     fn records_are_keyed_by_the_view_they_name() {
         assert_eq!(key_of([0xdead, 3, 2]), 2 << 32 | 3);
         let mut known = Known::default();
         for k in 0..(MOST as u64 + 1) {
-            known.note(k, 0, Class::Buffer, &now(1, 1), false, false);
+            known.note(k, 0, Class::Buffer, &now(1, 1), false, false, Deps::NONE);
         }
         // Started over at the bound.
         assert!(known.0.len() <= MOST);
-        assert_eq!(known.ready(MOST as u64, 0, &now(1, 1)), Some((false, false)));
+        assert_eq!(ready(&known, MOST as u64, 0, &now(1, 1)), Some((false, false)));
     }
 }

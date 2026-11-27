@@ -1111,14 +1111,23 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// Moves a title texture's host copy to `state` in the list, if needed.
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
+    ensure_state_keyed(list, resource, state);
+}
+
+/// [`ensure_state`], and the key of the texture's host copy in the list's
+/// states (0: none), what `crate::moved` knows it by.
+#[cfg(windows)]
+pub(crate) fn ensure_state_keyed(list: &crate::host::HostList, resource: This, state: u32) -> usize {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-    if let Some((texture, before)) = list.transition(resource, state) {
+    let (moved, key) = list.transition_keyed(resource, state);
+    if let Some((texture, before)) = moved {
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture (the list's states hold
         // it).
         unsafe { list.list.barriers(&[barrier]) };
     }
+    key
 }
 
 #[cfg(windows)]

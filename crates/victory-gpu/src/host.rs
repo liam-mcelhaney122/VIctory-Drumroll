@@ -1661,6 +1661,15 @@ pub(crate) struct HostList {
     /// Another number each time the list writes title memory or is reset
     /// ([`HostList::writes`]); no two lists have the same.
     writes: std::sync::atomic::AtomicU64,
+    /// The stamp of each texture's last move since the list's life began
+    /// (`crate::moved`), kept while [`crate::moved::wanted`].
+    moves: Mutex<crate::moved::Moves>,
+    /// The stamp of the last move `moves` holds (0: none): a view made
+    /// readable after it needs no look at `moves`.
+    moved_at: std::sync::atomic::AtomicU64,
+    /// A number of the epoch counter, another at every reset: what the list's
+    /// readiness was kept in ([`HostList::life`]).
+    life: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// Its `Close` was refused for lack of memory: it is not sent, and is
@@ -4838,6 +4847,9 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 writes: std::sync::atomic::AtomicU64::new(next_epoch()),
+                moves: Mutex::default(),
+                moved_at: std::sync::atomic::AtomicU64::new(0),
+                life: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
                 broken: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "diagnostics")]
@@ -7355,7 +7367,14 @@ impl HostList {
     /// list stays closed until [`HostList::reopen`].
     pub(crate) fn release(&self) {
         self.broken.store(false, Ordering::Relaxed);
-        self.changed_something();
+        // (A new life: nothing kept by the moves of the last one holds.)
+        let stamp = next_epoch();
+        self.epoch.store(stamp, Ordering::Relaxed);
+        self.life.store(stamp, Ordering::Relaxed);
+        if crate::moved::wanted() {
+            self.moves.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.moved_at.store(0, Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -7423,6 +7442,58 @@ impl HostList {
     /// refreshed.
     pub(crate) fn changed_something(&self) {
         self.epoch.store(next_epoch(), Ordering::Relaxed);
+        if crate::moved::wanted() {
+            crate::moved::count(crate::moved::Count::MovedNone, 1);
+        }
+    }
+
+    /// [`HostList::changed_something`], by a move of texture `key` (its host
+    /// copy, as `states` keys it): what was made readable of other textures
+    /// is not concerned (`crate::moved`).
+    fn texture_moved(&self, key: usize) {
+        let stamp = next_epoch();
+        self.epoch.store(stamp, Ordering::Relaxed);
+        if crate::moved::wanted() {
+            self.moves.lock().unwrap_or_else(|e| e.into_inner()).moved(key, stamp);
+            self.moved_at.store(stamp, Ordering::Relaxed);
+            crate::moved::count(crate::moved::Count::MovedOne, 1);
+        }
+    }
+
+    /// [`HostList::changed_something`], by a move that concerns every
+    /// texture (`crate::moved`).
+    fn textures_moved(&self) {
+        let stamp = next_epoch();
+        self.epoch.store(stamp, Ordering::Relaxed);
+        if crate::moved::wanted() {
+            self.moves.lock().unwrap_or_else(|e| e.into_inner()).all_moved(stamp);
+            self.moved_at.store(stamp, Ordering::Relaxed);
+            crate::moved::count(crate::moved::Count::MovedAll, 1);
+        }
+    }
+
+    /// The list's life: another at every reset (`crate::moved`).
+    pub(crate) fn life(&self) -> u64 {
+        self.life.load(Ordering::Relaxed)
+    }
+
+    /// Whether, in the list's life `life`, none of the textures `keys` moved
+    /// after epoch `at` (`crate::moved`; false if the list does not keep its
+    /// moves).
+    pub(crate) fn unmoved(&self, life: u64, at: u64, keys: &[usize]) -> bool {
+        crate::moved::wanted()
+            && life == self.life()
+            && (self.moved_at.load(Ordering::Relaxed) <= at
+                || self.moves.lock().unwrap_or_else(|e| e.into_inner()).unmoved(at, keys))
+    }
+
+    /// For the census of `crate::moved`: the list's epoch and what it holds
+    /// of refreshed and shader-written ranges, which going through a view
+    /// that needs nothing leaves as they are.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn census_state(&self) -> (u64, usize, usize) {
+        let deferred = self.deferred();
+        (self.epoch(), deferred.refreshed.len(), deferred.gpu_written.len())
     }
 
     /// See [`HostList::changed_something`].
@@ -7454,26 +7525,42 @@ impl HostList {
         resource: crate::object::This,
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
-        let copy = crate::resource::host_copy(resource)?;
+        self.transition_keyed(resource, wanted).0
+    }
+
+    /// [`HostList::transition`], and the key of the host copy in the list's
+    /// states (0: none).
+    pub(crate) fn transition_keyed(
+        &self,
+        resource: crate::object::This,
+        wanted: u32,
+    ) -> (Option<(&'static ID3D12Resource, u32)>, usize) {
+        let Some(copy) = crate::resource::host_copy(resource) else {
+            return (None, 0);
+        };
+        let key = std::sync::Arc::as_ptr(&copy) as usize;
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+        let moved = match states.entry(key) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
+                // (Its first use in the list: nothing made readable before
+                // depends on it, `crate::moved`.)
                 self.changed_something();
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
-                    self.changed_something();
+                    self.texture_moved(key);
                 }
                 (before != wanted).then_some((texture, before))
             }
-        }
+        };
+        (moved, key)
     }
 
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
@@ -7482,7 +7569,7 @@ impl HostList {
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
-        self.changed_something();
+        self.textures_moved();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -7564,7 +7651,7 @@ impl HostList {
             (false, _) => {}
         }
         if was != (u.needs, u.behind, u.writing) || copy || colour {
-            self.changed_something();
+            self.texture_moved(std::sync::Arc::as_ptr(&depth) as usize);
         }
         // shortcut: the depth plane's twin is not drawn into the plane
         // here: the pass sets a pipeline and a target of ours, which a list
@@ -7699,7 +7786,7 @@ impl HostList {
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
-            self.changed_something();
+            self.texture_moved(std::sync::Arc::as_ptr(&u.depth) as usize);
         }
     }
 
