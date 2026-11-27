@@ -198,6 +198,9 @@ class Flashes(unittest.TestCase):
             self.assertLess(a["plain"]["chance"], 0.13)
             self.assertEqual((b["plain"]["on"], b["plain"]["off"]), (1, 2))
             self.assertEqual(a["all"], a["plain"])
+            # Every one of them is a block of whole tiles: square.
+            self.assertEqual(a["square"], a["plain"])
+            self.assertTrue(all(v["square"] for v in result["events"]))
             self.assertEqual(result["broken"], {"stretches": 1, "found": 1})
             self.assertTrue((folder / "out" / by_frame[1074]["picture"]).is_file())
             self.assertTrue((folder / "out" / "flashes.json").is_file())

@@ -33,9 +33,11 @@ Every finding is listed with its frame, its second since the world's first frame
 1920x1080 picture, how far it jumped, how square it is (`grid`: how much more the change's edges lie
 on the tile grid than off it; about 1 for a moving thing or a lamp of the scene, well above 1 for a
 block of screen-space data) and the A/B phase it was shown under. Findings are counted per switch of
-`VICTORY_AB`, on against off, without each phase's first `--settle` seconds: first the plain ones
-(not at a cut, not moving), then all. The frames around each of the `--top` strongest are saved side
-by side: before, the flash, after, and the change four times as strong.
+`VICTORY_AB`, on against off, without each phase's first `--settle` seconds: the plain ones (not at
+a cut, not moving), of those the square ones (`grid` of `--square` or more: a lamp of the scene
+lights the picture softly, a tile of screen-space data has edges), and all. The frames around each
+of the `--top` strongest, and of the `--top` strongest square ones, are saved side by side: before,
+the flash, after, and the change four times as strong.
 
 What it does not see: anything smaller than about a third of a tile, a change that stays (a texture
 that arrives: that is a step, not a flash), a flash while the tile's picture moves fast, and whether a
@@ -433,7 +435,7 @@ def seconds_of(f: Frame) -> float:
 
 
 def report(stream: Stream, events: list[Event], counts: np.ndarray, tile: int, out: Path | None, top: int, near: int,
-           min_tiles: int, lines=print):
+           min_tiles: int, lines=print, square: float = 2.5):
     frames = stream.frames
     if not frames:
         lines("no frame in the stream")
@@ -457,18 +459,28 @@ def report(stream: Stream, events: list[Event], counts: np.ndarray, tile: int, o
             "on": bits_text(f.bits, stream.switches), "counts": bool(counts[e.i:last].all()),
             "broken": bool(any(frames[k].flags & BROKEN for k in range(e.i, last))), "plain": e.plain, "score": round(e.score, 1),
         }
-    strongest = sorted(events, key=lambda e: -e.score)[:top]
     if out is not None:
         out.mkdir(parents=True, exist_ok=True)
-    for e in strongest:
+    pictures = {}
+    for e in events:
         picture, change = strip(stream, e, tile)
         f = frames[e.i]
         e.grid = grid_score(change, tile, box_of(e, tile, f.width, f.height))
         e.info["grid"] = round(e.grid, 2)
+        e.info["square"] = bool(e.grid >= square)
+        pictures[id(e)] = picture if len(events) <= 4 * top else None
+    strongest = sorted(events, key=lambda e: -e.score)[:top]
+    for e in sorted((e for e in events if e.grid >= square), key=lambda e: -e.score)[:top]:
+        if not any(e is s for s in strongest):
+            strongest.append(e)
+    for e in strongest:
         if out is not None:
+            f = frames[e.i]
             name = f"flash-{f.frame:06d}-{e.d}{ {'after cut': 'c', 'flicker': 'f'}.get(e.kind, '') }.png"
-            write_png(out / name, picture)
+            picture = pictures[id(e)]
+            write_png(out / name, picture if picture is not None else strip(stream, e, tile)[0])
             e.info["picture"] = name
+    del pictures
     clusters_of(events, frames, near)
     lines("")
     lines(f"{'frame':>7} {'s':>7} {'n':>2} {'kind':24} {'tiles':>5} {'jump':>5} {'max':>5} {'light':>6} {'col':>5} {'grid':>5}  "
@@ -510,20 +522,23 @@ def report(stream: Stream, events: list[Event], counts: np.ndarray, tile: int, o
     # Per switch, on against off: clusters of findings in frames that count.
     counted = [e for e in events if e.info["counts"]]
     plain = [e for e in counted if e.plain]
+    squares = [e for e in plain if e.grid >= square]
     lines("")
     lines(f"in the {int(counts.sum())} frames that count (of {len(frames)}): {len(plain)} plain findings (flashes and flickers, not at a cut, "
-          f"not moving) in {len({e.cluster for e in plain})} clusters; {len(counted)} findings of every kind in {len({e.cluster for e in counted})} clusters")
+          f"not moving) in {len({e.cluster for e in plain})} clusters, {len(squares)} of them square (grid {square} or more) in "
+          f"{len({e.cluster for e in squares})} clusters; {len(counted)} findings of every kind in {len({e.cluster for e in counted})} clusters")
     if stream.switches and frames[0].bits != NO_AB:
         bits = np.array([f.bits for f in frames], dtype=np.int64)
         table = []
         lines("")
-        lines(f"{'switch':28} {'frames on':>9} {'off':>7} {'clusters on':>11} {'off':>5} {'per 1000 on':>11} {'off':>7} {'chance':>7}   | the same of every kind")
+        lines(f"{'switch':28} {'frames on':>9} {'off':>7} | plain: {'on':>4} {'off':>4} {'/1000 on':>8} {'off':>6} {'chance':>6} | "
+              f"square: {'on':>4} {'off':>4} {'/1000 on':>8} {'off':>6} {'chance':>6} | every kind: {'on':>4} {'off':>4} {'chance':>6}")
         for n, switch in enumerate(stream.switches):
             on = (bits >> n & 1).astype(bool)
             frames_on, frames_off = int((counts & on).sum()), int((counts & ~on).sum())
             row = {"switch": switch, "frames_on": frames_on, "frames_off": frames_off}
             cells = []
-            for name, group in (("plain", plain), ("all", counted)):
+            for name, group in (("plain", plain), ("square", squares), ("all", counted)):
                 where: dict[int, bool] = {}
                 for e in group:
                     where.setdefault(e.cluster, bool(frames[e.i].bits >> n & 1))
@@ -532,27 +547,28 @@ def report(stream: Stream, events: list[Event], counts: np.ndarray, tile: int, o
                 share = frames_on / max(1, frames_on + frames_off)
                 chance = binomial_tail(k_on, k_on + k_off, share) if k_on + k_off else 1.0
                 row[name] = {"on": k_on, "off": k_off, "chance": round(chance, 4)}
-                cells.append(f"{k_on:>11} {k_off:>5} {1000 * k_on / max(1, frames_on):>11.2f} {1000 * k_off / max(1, frames_off):>7.2f} {chance:>7.3f}")
-            lines(f"{switch.removeprefix('VICTORY_'):28} {frames_on:>9} {frames_off:>7} {cells[0]}   |{cells[1]}")
+                rates = "" if name == "all" else f" {1000 * k_on / max(1, frames_on):>8.2f} {1000 * k_off / max(1, frames_off):>6.2f}"
+                cells.append(f"{k_on:>4} {k_off:>4}{rates} {chance:>6.3f}")
+            lines(f"{switch.removeprefix('VICTORY_')[:28]:28} {frames_on:>9} {frames_off:>7} |        {cells[0]} |         {cells[1]} |             {cells[2]}")
             table.append(row)
-        lines("(chance: of so many or more of the clusters falling in the switch's on-phases if the switch had nothing to do with them)")
+        lines("(counted are clusters; chance: of so many or more of them falling in the switch's on-phases if the switch had nothing to do with them)")
         result["switches"] = table
         by_bits: dict[int, list[int]] = {}
         for i, f in enumerate(frames):
             if counts[i]:
-                by_bits.setdefault(f.bits, [0, 0, 0])[0] += 1
-        seen: set[tuple[int, int, bool]] = set()
+                by_bits.setdefault(f.bits, [0, 0, 0, 0])[0] += 1
+        seen: set[tuple[int, int, int]] = set()
         for e in counted:
             b = frames[e.i].bits
-            by_bits.setdefault(b, [0, 0, 0])
-            for column, wanted in ((1, e.plain), (2, True)):
+            by_bits.setdefault(b, [0, 0, 0, 0])
+            for column, wanted in ((1, e.plain), (2, e.plain and e.grid >= square), (3, True)):
                 if wanted and (b, e.cluster, column) not in seen:
                     seen.add((b, e.cluster, column))
                     by_bits[b][column] += 1
         lines("")
-        lines("by set of switches on: frames that count, clusters of plain findings, clusters of every kind")
-        for b, (n_frames, n_plain, n_all) in sorted(by_bits.items()):
-            lines(f"  {b:>3} {n_frames:>6} {n_plain:>4} {n_all:>4}  {bits_text(b, stream.switches)}")
+        lines("by set of switches on: frames that count, clusters of plain findings, of square ones, of every kind")
+        for b, (n_frames, n_plain, n_square, n_all) in sorted(by_bits.items()):
+            lines(f"  {b:>3} {n_frames:>6} {n_plain:>4} {n_square:>4} {n_all:>4}  {bits_text(b, stream.switches)}")
         result["by_bits"] = {str(b): v for b, v in sorted(by_bits.items())}
     if out is not None:
         (out / "flashes.json").write_text(json.dumps(result, indent=1), encoding="utf-8")
@@ -607,6 +623,7 @@ def main() -> int:
     parser.add_argument("--settle", type=float, default=1.5, help="seconds of each A/B phase left out at its beginning")
     parser.add_argument("--near", type=int, default=20, help="frames within which findings are one cluster")
     parser.add_argument("--top", type=int, default=40, help="how many of the strongest are listed and saved")
+    parser.add_argument("--square", type=float, default=2.5, help="the grid figure from which a finding counts as square")
     parser.add_argument("--frames", metavar="FROM-TO", help="save those frames as PNG files and stop")
     parser.add_argument("--sheet", metavar="FROM-TO:STEP", help="save a sheet of those frames at half size and stop")
     args = parser.parse_args()
@@ -620,7 +637,7 @@ def main() -> int:
         return 0
     _, events, counts = analyse(stream, args.tile, args.settle, args.near, jump=args.jump, back=args.back, steady=args.steady,
                                 longest=args.longest)
-    report(stream, events, counts, args.tile, out, args.top, args.near, args.min_tiles)
+    report(stream, events, counts, args.tile, out, args.top, args.near, args.min_tiles, square=args.square)
     return 0
 
 
