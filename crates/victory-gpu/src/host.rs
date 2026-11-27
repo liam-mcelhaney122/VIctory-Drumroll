@@ -4420,7 +4420,7 @@ mod card_steps;
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
-mod place;
+pub(crate) mod place;
 pub(crate) mod resting;
 pub(crate) mod rec;
 mod send;
@@ -7293,6 +7293,16 @@ impl Drop for HostList {
         }
     }
 }
+impl HostList {
+    /// A number that names the list while it lives, wherever the value is
+    /// moved to (its command allocator's address): for `crate::ownbuf`'s
+    /// check, which notes reads while the list is recorded and compares them
+    /// when it is submitted.
+    pub(crate) fn key(&self) -> usize {
+        windows::core::Interface::as_raw(&self.allocator) as usize
+    }
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]

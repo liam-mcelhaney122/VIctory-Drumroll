@@ -103,8 +103,15 @@ pub(crate) fn check() -> bool {
     })
 }
 
-/// The arenas compared at each submission (`VICTORY_OWN_BUFFER_AT_SUBMIT`:
-/// a list such as `4,5`, or `none`; `4,5` unless set), a bit each.
+/// What is compared at each submission (`VICTORY_OWN_BUFFER_AT_SUBMIT`: a
+/// list of arenas and `tail`, such as `1,2,3,4,5,tail`, or `none`; that list
+/// unless set), a bit each (bit 6 the slab tail).
+///
+/// Why arenas 1-3 and the tail too: the bulk write-back that names them
+/// (title+0x2678250) is a job that nothing waits for (`writers-open.md` 5.2;
+/// measured in run `ownbuf-check`: it came after 1.4-2.5 of a frame's 19
+/// submissions); the submission is the moment the title's own contract gives
+/// (the bytes a list reads are written before it is submitted).
 fn at_submit() -> u8 {
     static ARENAS: OnceLock<u8> = OnceLock::new();
     *ARENAS.get_or_init(|| arenas_named(std::env::var("VICTORY_OWN_BUFFER_AT_SUBMIT").ok().as_deref()))
@@ -113,11 +120,15 @@ fn at_submit() -> u8 {
 /// The arenas a setting names, a bit each (unset: 4 and 5).
 fn arenas_named(setting: Option<&str>) -> u8 {
     match setting.map(str::trim) {
-        None => 0b11_0000,
+        None => 0b111_1110,
         // (`0` alone is off, as for the other switches: arena 0 is the
         // processor's own.)
         Some("none" | "" | "0") => 0,
-        Some(list) => list.split(',').filter_map(|a| a.trim().parse::<u8>().ok()).filter(|&a| a < 6).fold(0, |m, a| m | 1 << a),
+        Some(list) => list
+            .split(',')
+            .map(str::trim)
+            .filter_map(|a| if a == "tail" { Some(6) } else { a.parse::<u8>().ok().filter(|&a| a < 6) })
+            .fold(0, |m, a| m | 1 << a),
     }
 }
 
@@ -480,10 +491,42 @@ fn before_made(address: u64, len: u64) -> Option<Arc<Shadow>> {
 pub(crate) fn read_by(list: &crate::host::HostList, address: u64, len: u64) {
     #[cfg(feature = "diagnostics")]
     if check() {
-        checking::read_by(std::ptr::from_ref(list) as usize, address, len);
+        checking::read_by(list.key(), address, len);
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = (list, address, len);
+}
+
+/// A copy other than `B` over memory of the buffer (an exact copy of a view's
+/// bytes, `crate::shadow::exact`) is asked to be current for `list`: its
+/// bytes are copied from `B` on the card at this place of the list (once a
+/// list), what the title's memory does not have (shader writes) included.
+/// False: not the buffer's memory, or `B` not made; the caller goes on.
+pub(crate) fn from_owned(copy: &Arc<Shadow>, list: &crate::host::HostList, address: u64, len: u64) -> bool {
+    if !inside(address, 1) {
+        return false;
+    }
+    let (Some(o), Some(host)) = (OWNED.get(), crate::host::host()) else {
+        return false;
+    };
+    let Some(at) = copy.offset_in(address) else {
+        return false;
+    };
+    let n = len.max(1).min(copy.left(address)).min(o.extent.end - address);
+    if !list.refresh_new(copy, address as usize, n as usize) {
+        return true;
+    }
+    list.keep_copy(copy);
+    let _ = at;
+    // SAFETY: an open list; live buffers (the list keeps the copy, `B` stands
+    // for good), both ranges inside them.
+    unsafe {
+        crate::host::place::wait_for_all(host, &list.list);
+        list.list.CopyBufferRegion(&copy.buffer, copy.offset(address), &o.buffer, address - o.extent.start, n);
+        crate::host::place::wait_for_all(host, &list.list);
+    }
+    ASKS[5].fetch_add(1, Relaxed);
+    true
 }
 
 /// Whether the copy numbered `id` is `B`'s: its refresh is left out.
@@ -792,6 +835,59 @@ pub(crate) fn last_told(pieces: &[Piece]) -> Vec<Piece> {
     map.into_iter().map(|(to, (end, chunk, at))| Piece { chunk, at, to, len: (end - to) as usize }).collect()
 }
 
+/// What each arena had handed out at the last two submissions: its slice's
+/// base, then (bottom, top) at the one before last and at the last.
+static HANDED: Mutex<[(u64, [(u64, u64); 2]); 6]> = Mutex::new([(0, [(0, 0); 2]); 6]);
+
+/// The ranges of an arena to compare at a submission: what it handed out
+/// since the submission before the last one (a range handed out just before
+/// the last submission may be written only after it), the whole of what it
+/// handed out when its slice changed; and what to keep.
+pub(crate) fn since(a: &Arena, kept: (u64, [(u64, u64); 2])) -> ([(u64, u64); 2], (u64, [(u64, u64); 2])) {
+    let [(from, to), (top, end)] = a.handed_out();
+    if from == 0 && to == 0 && top == 0 && end == 0 {
+        return ([(0, 0); 2], kept);
+    }
+    let (bottom, top_now) = (a.bottom, a.top);
+    let (base, [older, last]) = kept;
+    let (was_bottom, was_top) = if base == a.current && older.0 <= bottom && older.1 >= top_now { older } else { (0, a.bytes) };
+    let ranges = [(a.current + was_bottom, a.current + bottom), (a.current + top_now, a.current + was_top)];
+    let last = if base == a.current { last } else { (0, a.bytes) };
+    (ranges, (a.current, [last, (bottom, top_now)]))
+}
+
+/// The arenas and the slab tail compared at a submission ([`at_submit`]).
+fn at_submission() {
+    let which = at_submit();
+    if which == 0 {
+        return;
+    }
+    if which & 0x3f != 0
+        && let Some(all) = arenas_now()
+    {
+        let mut handed = HANDED.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, a) in all.iter().enumerate() {
+            if which >> i & 1 == 0 {
+                continue;
+            }
+            let (ranges, keep) = since(a, handed[i]);
+            handed[i] = keep;
+            for (from, to) in ranges {
+                if from < to {
+                    tell(from, to - from, Kind::AtSubmit);
+                }
+            }
+        }
+    }
+    if which & 1 << 6 != 0
+        && let Some((tail, bytes)) = tail_now()
+        && tail != 0
+        && bytes <= 1 << 30
+    {
+        tell(tail, bytes, Kind::AtSubmit);
+    }
+}
+
 /// A batch of copies into `B` for one submission.
 pub(crate) struct Batch {
     pub(crate) list: ID3D12GraphicsCommandList,
@@ -820,20 +916,7 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
     SUBMISSIONS_IN_FRAME.fetch_add(1, Relaxed);
     let o = owned()?;
     let began = std::time::Instant::now();
-    let arenas = at_submit();
-    if arenas != 0
-        && let Some(all) = arenas_now()
-    {
-        for (i, a) in all.iter().enumerate() {
-            if arenas >> i & 1 != 0 {
-                for (from, to) in a.handed_out() {
-                    if from < to {
-                        tell(from, to - from, Kind::AtSubmit);
-                    }
-                }
-            }
-        }
-    }
+    at_submission();
     #[cfg(feature = "diagnostics")]
     if check() {
         checking::reads(o, runs);
@@ -1130,7 +1213,7 @@ mod checking {
         let taken: Vec<(u64, u64)> = {
             let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
             let Some(reads) = reads.as_mut() else { return };
-            runs.iter().filter_map(|l| reads.remove(&(std::ptr::from_ref(*l) as usize))).flatten().collect()
+            runs.iter().filter_map(|l| reads.remove(&l.key())).flatten().collect()
         };
         if taken.is_empty() {
             return;
@@ -1248,7 +1331,9 @@ mod checking {
                 record_at(p, p.records + block * size_of::<crate::port_alloc::Record>())
             });
             return match held {
-                Some((_, r)) if r.state == crate::port_alloc::IN_USE => Where::PoolHeld,
+                // Held: taken (an owner, set at the take before the state
+                // is), or retired and not given back yet (still in use).
+                Some((_, r)) if r.state == crate::port_alloc::IN_USE || r.owner != 0 => Where::PoolHeld,
                 _ => Where::PoolGivenBack,
             };
         }
@@ -1433,8 +1518,8 @@ pub(crate) fn log(frames: f64) {
         "own buffer (VICTORY_OWN_BUFFER) per frame: {:.0} lookups answered by B, {:.0} refreshes of B left out, {:.1} asks across its end, {:.1} asks before it was made; \
          told [{by_kind}]; {:.1} give-backs ({:.1} the other one) naming {:.1} held and {:.1} retired blocks ({:.1} freed at once), {:.2} records not the pool's; \
          {:.1} batches of {:.0} copies, {:.2} MB, {:.2} MB told twice before a submission (sent once), {:.2} ms on the submitting thread, {:.1} submissions; \
-         write-backs outside the buffer {:.1} ({:.2} MB); the write watch asked about {:.2} MB of the buffer (and {:.2} MB by the check); {:.2} exact copies and \
-         {:.2} CPU copies out of its memory; tellings dropped before B {:.1}, unread {:.1} KB, no upload memory {:.1} KB; upload pieces made {made}, held {chunks}",
+         write-backs outside the buffer {:.1} ({:.2} MB); the write watch asked about {:.2} MB of the buffer (and {:.2} MB by the check); {:.2} exact copies ({:.1} of them taken from B on the card) \
+         and {:.2} CPU copies out of its memory; tellings dropped before B {:.1}, unread {:.1} KB, no upload memory {:.1} KB; upload pieces made {made}, held {chunks}",
         lookups as f64 / f,
         asks[2] as f64 / f,
         asks[0] as f64 / f,
@@ -1456,6 +1541,7 @@ pub(crate) fn log(frames: f64) {
         mb(watch[0]),
         mb(watch[1]),
         asks[3] as f64 / f,
+        asks[5] as f64 / f,
         asks[4] as f64 / f,
         dropped as f64 / f,
         unread as f64 / 1024.0 / f,
@@ -1521,9 +1607,37 @@ mod tests {
         assert!(!Arena { slices: [0x4000_0000, 0x4100_0000, 0x5000_0000], ..a }.holds(0x5000_0000));
     }
 
+    /// At each submission an arena is compared over what it handed out
+    /// since the submission before the last; all of it when its slice
+    /// changed.
+    #[test]
+    fn an_arena_is_compared_over_what_it_handed_out_lately() {
+        let a = |current, bottom, top| Arena { slices: [0x100_0000, 0x200_0000, 0], count: 2, bytes: 0x10_0000, current, bottom, top };
+        let kept = (0, [(0, 0); 2]);
+        // First look: everything handed out.
+        let (r, kept) = since(&a(0x100_0000, 0x1000, 0xf_0000), kept);
+        assert_eq!(r, [(0x100_0000, 0x100_1000), (0x10f_0000, 0x110_0000)]);
+        // Next: from the first look's start (two submissions back: the start).
+        let (r, kept) = since(&a(0x100_0000, 0x3000, 0xe_0000), kept);
+        assert_eq!(r, [(0x100_0000, 0x100_3000), (0x10e_0000, 0x110_0000)]);
+        // Next: from what was handed out at the first look.
+        let (r, kept) = since(&a(0x100_0000, 0x5000, 0xe_0000), kept);
+        assert_eq!(r, [(0x100_1000, 0x100_5000), (0x10e_0000, 0x10f_0000)]);
+        // The slice moved on: all of the new one, from its start.
+        let (r, kept) = since(&a(0x200_0000, 0x800, 0x10_0000), kept);
+        assert_eq!(r, [(0x200_0000, 0x200_0800), (0x210_0000, 0x210_0000)]);
+        let (r, _) = since(&a(0x200_0000, 0x900, 0x10_0000), kept);
+        assert_eq!(r[0], (0x200_0000, 0x200_0900), "two submissions back is still the slice's start");
+        // Words not plausible: nothing, and what was kept stays.
+        let (r, k) = since(&a(0x200_0000, 0x20_0000, 0x10_0000), (5, [(1, 2); 2]));
+        assert_eq!((r, k), ([(0, 0); 2], (5, [(1, 2); 2])));
+    }
+
     #[test]
     fn the_arenas_compared_at_submission_are_the_ones_named() {
-        assert_eq!(arenas_named(None), 0b11_0000);
+        assert_eq!(arenas_named(None), 0b111_1110);
+        assert_eq!(arenas_named(Some("4,5")), 0b11_0000);
+        assert_eq!(arenas_named(Some("1, tail")), 0b100_0010);
         assert_eq!(arenas_named(Some("none")), 0);
         assert_eq!(arenas_named(Some("0")), 0);
         assert_eq!(arenas_named(Some("1, 2,3")), 0b1110);

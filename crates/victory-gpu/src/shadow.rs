@@ -4634,6 +4634,12 @@ impl Shadow {
             crate::ownbuf::read_by(list, address, len);
             return;
         }
+        // Another copy of the owned buffer's memory (a view's own bytes,
+        // `exact`): taken from `B` on the card at this place of the list, not
+        // from the title's memory, which lacks what shaders wrote.
+        if crate::ownbuf::from_owned(self, list, address, len) {
+            return;
+        }
         let len = len.min(self.start + self.len - address);
         // A root view's refresh runs to the copy's end: cut at its title
         // buffer object's (`crate::refreshcut`, `VICTORY_CUT_TO_OBJECT`).
