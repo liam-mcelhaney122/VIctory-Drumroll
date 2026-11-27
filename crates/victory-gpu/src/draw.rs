@@ -514,6 +514,9 @@ pub(crate) struct State {
     /// The tables of the title's own slots it went through that hold no
     /// texture view (`crate::listcost::buffer_tables_on`).
     buffer_tables: crate::listcost::BufferTables<Reader>,
+    /// The tables of the title's own slots it brought up to date, by their
+    /// views as the title's fill noted them (`crate::tablefill`).
+    by_views: crate::tablefill::ByViews<Reader>,
     /// The dynamic slots of tables made in one go
     /// (`crate::descriptor::host::table_batch`): title heap, first, count;
     /// made to read nothing when they are given back.
@@ -594,6 +597,7 @@ impl State {
         self.own_tables.0.clear();
         self.known.clear();
         self.buffer_tables.clear();
+        self.by_views.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -3652,6 +3656,56 @@ impl State {
         }
     }
 
+    /// The note the title's fill left of the table at `table` read by
+    /// `group` (`crate::tablefill`), and the table's title slot: `None`
+    /// without one, or if the group reads past what was filled.
+    fn filled_note(&self, group: &TableGroup, table: u64) -> Option<(crate::tablefill::Note, u32)> {
+        let heap = self.heap_of(table)?;
+        let index = heap.index(table)?;
+        let note = crate::tablefill::note(heap.start, index, table)?;
+        if group.max_dword / 8 >= note.slots {
+            crate::tablefill::count(crate::tablefill::Count::Short, 1);
+            return None;
+        }
+        Some((note, index))
+    }
+
+    /// Whether the title's own host slots of the entries `group` reads of the
+    /// table at title slot `first` (in the heap of `table`) still show their
+    /// records: what [`State::own_table`] asks of a table left as it is (a
+    /// slot a pass made null or holds back since is gone through again).
+    fn still_shown(&self, group: &TableGroup, table: u64, first: u32) -> bool {
+        let Some(heap) = self.heap_of(table) else {
+            return false;
+        };
+        let Some(host) = heap.host() else {
+            return false;
+        };
+        let at = heap.start + u64::from(first) * 32;
+        group.entries.iter().all(|u| {
+            let index = first + u.table_offset_dwords / 8;
+            // SAFETY: a slot of a table of the bound heap, in title memory.
+            let words = unsafe { ((at + u64::from(u.table_offset_dwords) * 4) as *const [u32; 3]).read_unaligned() };
+            if words[0] == crate::descriptor::VIEW_TAG {
+                host.quick_shows(index, crate::listcost::key_of(words))
+            } else {
+                host.shows_none(index)
+            }
+        })
+    }
+
+    /// What the title's fill noted of the views of the table of `n` slots at
+    /// `table` in `heap` (`crate::tablefill`), if it covers them all.
+    fn fresh_note(&self, heap: &crate::descriptor::Heap, table: u64, n: u32) -> Option<u64> {
+        let index = heap.index(table)?;
+        let note = crate::tablefill::note(heap.start, index, table)?;
+        if n > note.slots {
+            crate::tablefill::count(crate::tablefill::Count::Short, 1);
+            return None;
+        }
+        Some(note.views)
+    }
+
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
         if compute {
             &self.compute
@@ -3948,8 +4002,16 @@ impl State {
         // gone through below (`noted`: root parameter, key, whether a view
         // of the tested depth target was read).
         let mut ready = [0u64; 4];
-        let mut noted: Few<(u8, (u64, usize, u64), bool, bool), 8> = Few::default();
+        let mut noted: Few<(u8, (u64, usize, u64), bool, bool, u64), 8> = Few::default();
         let buffer_tables = crate::listcost::buffer_tables_on();
+        // Tables the title's fill noted (`crate::tablefill`): one of the same
+        // views this reader brought up to date at the list's present epoch
+        // is bound in its place (`redirected`: root parameter, its byte
+        // offset); the others, once brought up to date below, are noted by
+        // their views (`learn`: root parameter, note, title slot).
+        let fill = crate::tablefill::used() && plan.rooted;
+        let mut redirected: Few<(u8, u32), 8> = Few::default();
+        let mut learn: Few<(u8, crate::tablefill::Note, u32), 8> = Few::default();
         if own_tables_once() {
             for group in &plan.groups {
                 let slot = group.slot;
@@ -3960,6 +4022,38 @@ impl State {
                 let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                     continue;
                 };
+                // (A shader that picks slots by index reads past what it
+                // names: its table is its own.)
+                let filled = if fill && group.indexed.is_empty() { self.filled_note(group, table) } else { None };
+                if let Some((note, index)) = filled
+                    && let Some((first, depth, textures)) = self.by_views.ready(note, std::ptr::from_ref(group) as usize, list.epoch(), reader)
+                    && self.still_shown(group, table, first)
+                {
+                    if depth {
+                        TESTED_DEPTH.set((reader.3, true));
+                    }
+                    // Its own slots are a table's as `table_entry` marks them:
+                    // a texture's out of the queue of those picked by index
+                    // (the draw brought that texture up to date through the
+                    // other table), the others as a table's lately.
+                    if let Some(host) = self.heap_of(table).and_then(|heap| heap.host()) {
+                        for (e, u) in group.entries.iter().enumerate() {
+                            let at = index + u.table_offset_dwords / 8;
+                            if textures >> e & 1 != 0 {
+                                host.texture_slot_tabled(at, true);
+                            } else {
+                                host.slot_tabled(at);
+                            }
+                        }
+                    }
+                    ready[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                    redirected.push((slot, first * 32));
+                    table_count(TableCount::OwnAsked, 1);
+                    table_count(TableCount::OwnAgain, 1);
+                    crate::tablefill::count(crate::tablefill::Count::Redirected, 1);
+                    crate::tablefill::count(crate::tablefill::Count::Same, u64::from(first == index));
+                    continue;
+                }
                 let Some((hash, shown)) = self.own_table(group, table) else {
                     continue;
                 };
@@ -3975,7 +4069,16 @@ impl State {
                         ready[usize::from(slot / 64)] |= 1u64 << (slot % 64);
                         table_count(TableCount::OwnAgain, 1);
                     }
-                    None => noted.push((slot, key, false, false)),
+                    None => {
+                        noted.push((slot, key, false, false, 0));
+                        // (Its texture entries are known once gone through:
+                        // a mask of 64 entries at most.)
+                        if let Some((note, index)) = filled
+                            && group.entries.len() <= 64
+                        {
+                            learn.push((slot, note, index));
+                        }
+                    }
                 }
             }
         }
@@ -3992,6 +4095,9 @@ impl State {
                     let depth = TESTED_DEPTH.get().1;
                     note.2 |= depth;
                     note.3 |= texture;
+                    if e < 64 {
+                        note.4 |= u64::from(texture) << e;
+                    }
                     TESTED_DEPTH.set((before.0, before.1 || depth));
                 }
                 None => {
@@ -4001,14 +4107,22 @@ impl State {
         }
         // (At the epoch as it is now: what going through them changed itself
         // need not be done again.)
-        for &(_, key, depth, texture) in noted.iter() {
+        for &(slot, key, depth, texture, textures) in noted.iter() {
             self.own_tables.note(key, list.epoch(), reader, depth);
             if buffer_tables && !texture && !depth {
                 self.buffer_tables.note(key, &known_now(list), reader);
             }
+            if let Some(&(_, note, index)) = learn.iter().find(|l| l.0 == slot) {
+                // (`key.1` is the group of entries read.)
+                self.by_views.note(note, key.1, index, list.epoch(), reader, depth, textures);
+                crate::tablefill::count(crate::tablefill::Count::Learnt, 1);
+            }
         }
         clock.lap(Part::Own);
         let mut made = Few::default();
+        for &r in redirected.iter() {
+            made.push(r);
+        }
         for group in &plan.groups {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
@@ -4062,8 +4176,13 @@ impl State {
             let rooted = plan.rooted && !group.has_cbv;
             let anywhere =
                 rooted && (crate::rootcb::fresh_on() || heap.index(table).is_none_or(|first| first + n > host.count()));
-            // The table and what its entries hold (record words).
-            let key = {
+            // The table and what its entries hold (record words); of one the
+            // title's fill noted, what the note says of its views.
+            let noted_views = if anywhere && crate::tablefill::used() { self.fresh_note(heap, table, n) } else { None };
+            let key = if let Some(views) = noted_views {
+                crate::tablefill::count(crate::tablefill::Count::FreshKeyed, 1);
+                (0, n, views ^ FILL_KEY)
+            } else {
                 let mut h = RecordHash::default();
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
@@ -5292,6 +5411,7 @@ pub(crate) fn table_line(frames: f64) {
         }
     }
     crate::tablecosts::line(frames);
+    crate::tablefill::line(frames);
     crate::tablecosts::places_line(frames);
     crate::listcost::line(frames);
     if at(TableCount::OwnAsked) > 0.0 {
@@ -5533,6 +5653,10 @@ fn claimer(recording: u64) -> u32 {
 fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
 }
+
+/// Told apart from [`RecordHash`]es: the key of a table made afresh known
+/// by the title's fill's note (`crate::tablefill`).
+const FILL_KEY: u64 = 0x5f1e_7ab1_e000_0001;
 
 /// A hash of records' words: 64 bits, two multiplications a record. (The
 /// standard library's took 3 % of the recording threads' time.)

@@ -82,6 +82,8 @@ mod rootcb;
 #[cfg(windows)]
 pub mod port_descriptors;
 #[cfg(windows)]
+pub mod tablefill;
+#[cfg(windows)]
 pub mod port_alloc;
 #[cfg(windows)]
 pub mod port_locks;

@@ -212,6 +212,21 @@ pub fn run(
         println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
         victory_hle::port_descriptors::hooked(image.base(), size, patched);
     }
+    // The table fill (VICTORY_TABLE_FILL): the title's calls of its
+    // descriptor table filler tell the layer what they filled.
+    #[cfg(windows)]
+    if execute && victory_hle::tablefill::wanted() {
+        use victory_loader::table_fill::{Hooked, SITES, apply};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // hook is the layer's.
+        let patched = SITES
+            .iter()
+            .filter(|site| unsafe { apply(image.base(), size, victory_hle::tablefill::hook(), site) } == Hooked::Done)
+            .count();
+        println!("table fill: {patched} of {} calls of the title's table filler patched", SITES.len());
+        victory_hle::tablefill::hooked(image.base(), patched, SITES.len());
+    }
     // The renderer port for writes (VICTORY_PORT_WRITES=1): the title's copy
     // of its table into its locked buffer copies only the pages that differ.
     #[cfg(windows)]
