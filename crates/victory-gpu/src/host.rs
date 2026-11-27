@@ -4276,6 +4276,7 @@ fn late_line(frames: f64) {
     }
     card_steps::log(frames);
     crate::port::log(frames);
+    crate::port_alloc::log(frames);
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
     crate::port_journal::line(frames);
@@ -7799,6 +7800,9 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
+        if fill_early(dst, src, len) {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         crate::port_alloc::deferred_fill(dst as usize, src as usize, len);
         self.deferred()
@@ -7824,6 +7828,9 @@ impl HostList {
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
     /// title heap's address, and the slot) shows.
     pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
+        if fill_early(dst, src, len) {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         crate::port_alloc::deferred_fill(dst as usize, src as usize, len);
         self.deferred()
@@ -7834,6 +7841,9 @@ impl HostList {
     /// As [`HostList::defer_fill`], for the beginning of a buffer
     /// [`HostList::upload`] made.
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
+        if fill_early(dst, src, len) {
+            return;
+        }
         let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone()));
         #[cfg(feature = "diagnostics")]
         crate::port_alloc::deferred_fill(dst as usize, src as usize, len);
@@ -9409,6 +9419,8 @@ impl Batch {
             return;
         }
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let fills = self.fills.len();
         if self.fills.len() < FEW {
             for (dst, src, len) in self.fills.drain(..) {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
@@ -9425,6 +9437,8 @@ impl Batch {
         PREPARING[0].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         SPLIT[7].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::port_alloc::fill_batch(took.as_nanos() as u64, fills);
     }
 
     /// The textures due are brought up to date.
@@ -9532,6 +9546,18 @@ impl Batch {
             crate::watch::ask_ahead_done();
         }
     }
+}
+
+/// A fill of upload memory out of the title's pool of frame blocks, done now,
+/// when it is recorded (`VICTORY_ALLOC_FILLS`, [`crate::port_alloc::early`]):
+/// true if it was, and the list needs no step for it.
+fn fill_early(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    if !crate::port_alloc::early(src as usize, len) {
+        return false;
+    }
+    copy_mapped(dst, src, len, false);
+    crate::port_alloc::filled_early(len);
+    true
 }
 
 /// Copies title memory at submission. The ranges were checked against their

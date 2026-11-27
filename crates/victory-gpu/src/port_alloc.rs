@@ -27,6 +27,18 @@
 //!
 //! Nothing the title or the card sees changes: nothing of the title is
 //! patched, its records are only read.
+//!
+//! What is built on it (`VICTORY_ALLOC_FILLS=1`, off by default; with
+//! `VICTORY_AB` naming it, on and off while the title runs): a fill of upload
+//! memory whose source lies in the pool is done when it is recorded, on the
+//! thread that translates the list, and not as a step of the submission
+//! ([`early`]). The title copied those bytes into the block before it wrote
+//! the view that names them, and the block is not taken again before the
+//! card has passed the fence of the submission that carries the list, so
+//! they are the same bytes then as at the submission; the census counts
+//! whether that held for every fill of a window.
+
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// A block's record in the title's array (read in the title's code at
 /// title+0x247ac20, +0x5c280, +0x49b0, +0x4da9f80, +0x24749d0).
@@ -74,21 +86,106 @@ pub struct Globals {
     pub card_base: usize,
 }
 
-/// Whether the launcher is to look for the pool's description.
+/// Whether the launcher is to look for the pool's description: the census,
+/// or the fills done when they are recorded.
 pub fn wanted() -> bool {
     #[cfg(feature = "diagnostics")]
-    return census::asked();
-    #[cfg(not(feature = "diagnostics"))]
-    false
+    if census::asked() || crate::ab::bit("VICTORY_ALLOC_FILLS").is_some() {
+        return true;
+    }
+    crate::switch::on("VICTORY_ALLOC_FILLS")
 }
+
+/// Where the pool's description lies (addresses; the first 0: not told).
+static GLOBALS: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+/// The records' array whose first record was read and named the pool's base.
+static CHECKED: AtomicUsize = AtomicUsize::new(0);
 
 /// Told by the launcher: where the pool's description lies (the image's
 /// bytes were the ones expected).
 pub fn found(globals: Globals) {
+    for (cell, v) in GLOBALS.iter().zip([globals.base, globals.records, globals.blocks, globals.block_bytes, globals.card_base]) {
+        cell.store(v, Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
-    census::found(globals);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = globals;
+    census::found(globals.base != 0);
+}
+
+/// Copies `len` bytes of title memory; false if a page of them is not there.
+///
+/// # Safety
+/// `dst` holds `len` bytes and no reference covers it.
+unsafe fn read_into(dst: *mut u8, src: usize, len: usize) -> bool {
+    // SAFETY: the caller's; a fault in the source fails the copy.
+    crate::safecopy::on() && unsafe { crate::safecopy::copy(dst, src as *const u8, len) }
+}
+
+/// What the globals at `g` say, if it is a pool ([`plausible`]).
+///
+/// # Safety
+/// The five addresses are readable words.
+pub unsafe fn read(g: &Globals) -> Option<Pool> {
+    // SAFETY: the caller's.
+    unsafe {
+        plausible(
+            (g.base as *const usize).read_unaligned(),
+            (g.card_base as *const usize).read_unaligned(),
+            (g.blocks as *const u32).read_unaligned(),
+            (g.block_bytes as *const u32).read_unaligned(),
+            (g.records as *const usize).read_unaligned(),
+        )
+    }
+}
+
+/// The title's pool as its globals say now: `None` until the launcher told
+/// where they lie and the title has set the pool up.
+pub(crate) fn pool() -> Option<Pool> {
+    let at = |i: usize| GLOBALS[i].load(Relaxed);
+    if at(0) == 0 {
+        return None;
+    }
+    let g = Globals { base: at(0), records: at(1), blocks: at(2), block_bytes: at(3), card_base: at(4) };
+    // SAFETY: the title's own globals in its mapped image, whose places the
+    // launcher checked; plain words.
+    let pool = unsafe { read(&g) }?;
+    if CHECKED.load(Relaxed) != pool.records {
+        let mut first = Record::default();
+        // SAFETY: a record of the title's array into one of ours.
+        if !unsafe { read_into((&raw mut first).cast(), pool.records, size_of::<Record>()) } || first.memory != pool.base {
+            return None;
+        }
+        CHECKED.store(pool.records, Relaxed);
+    }
+    Some(pool)
+}
+
+/// Whether a fill of `len` bytes of title memory at `src` is done when it is
+/// recorded (`VICTORY_ALLOC_FILLS`): the bytes lie wholly in the title's pool
+/// of frame blocks.
+pub(crate) fn early(src: usize, len: usize) -> bool {
+    crate::opted!("VICTORY_ALLOC_FILLS") && pool().is_some_and(|pool| pool.holds(src, len))
+}
+
+/// Since the last line: fills done when they were recorded, and their bytes.
+static EARLY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A fill of `len` bytes was done when it was recorded.
+pub(crate) fn filled_early(len: usize) {
+    EARLY[0].fetch_add(1, Relaxed);
+    EARLY[1].fetch_add(len as u64, Relaxed);
+}
+
+/// For the frame-rate line.
+pub(crate) fn log(frames: f64) {
+    let (fills, bytes) = (EARLY[0].swap(0, Relaxed), EARLY[1].swap(0, Relaxed));
+    if GLOBALS[0].load(Relaxed) == 0 || !(fills != 0 || crate::switch::on("VICTORY_ALLOC_FILLS")) {
+        return;
+    }
+    tracing::info!(
+        "fills out of the title's frame blocks done when recorded (VICTORY_ALLOC_FILLS) per frame: {:.0} fills of {:.1} KB, no step of the submission",
+        fills as f64 / frames.max(1e-9),
+        bytes as f64 / 1024.0 / frames.max(1e-9),
+    );
 }
 
 /// The pool as the title set it up.
@@ -112,6 +209,12 @@ impl Pool {
     pub fn block_of(&self, at: usize, len: usize) -> Option<usize> {
         let _ = len;
         [self.base, self.card].iter().find_map(|&base| (at >= base && at - base < self.bytes()).then(|| (at - base) / self.block_bytes))
+    }
+
+    /// Whether all of `[at, at + len)` lies in the pool, at either address.
+    pub fn holds(&self, at: usize, len: usize) -> bool {
+        let bytes = self.bytes();
+        len != 0 && [self.base, self.card].iter().any(|&base| at >= base && at - base < bytes && len <= bytes - (at - base))
     }
 
     /// Whether `[at, at + len)` touches the pool at either address.
@@ -173,11 +276,11 @@ pub fn mix(bytes: &[u8]) -> u64 {
 }
 
 #[cfg(feature = "diagnostics")]
-pub(crate) use census::{deferred_fill, faulted, filled, frame, guard_asked, refresh_step, say};
+pub(crate) use census::{deferred_fill, faulted, fill_batch, filled, frame, guard_asked, refresh_step, say};
 
 #[cfg(feature = "diagnostics")]
 mod census {
-    use super::{FREE, Globals, IN_USE, Over, Pool, Record, mix, over, plausible};
+    use super::{FREE, IN_USE, Over, Pool, Record, mix, over, pool, read_into};
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
     use std::sync::{Mutex, OnceLock};
@@ -206,43 +309,14 @@ mod census {
     }
 
     static ON_NOW: AtomicBool = AtomicBool::new(false);
-    static GLOBALS: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
 
-    pub(super) fn found(g: Globals) {
-        for (cell, v) in GLOBALS.iter().zip([g.base, g.records, g.blocks, g.block_bytes, g.card_base]) {
-            cell.store(v, Relaxed);
-        }
-        ON_NOW.store(asked() && g.base != 0, Relaxed);
+    pub(super) fn found(found: bool) {
+        ON_NOW.store(asked() && found, Relaxed);
     }
 
     #[inline]
     fn on() -> bool {
         ON_NOW.load(Relaxed)
-    }
-
-    /// The pool as the title's globals say now (None until it is set up).
-    fn pool() -> Option<Pool> {
-        let at = |i: usize| GLOBALS[i].load(Relaxed);
-        if at(0) == 0 {
-            return None;
-        }
-        // SAFETY: the title's own globals in its mapped image, whose places
-        // the launcher checked; plain words that are set once.
-        let (base, records, blocks, block_bytes, card) = unsafe {
-            (
-                (at(0) as *const usize).read_unaligned(),
-                (at(1) as *const usize).read_unaligned(),
-                (at(2) as *const u32).read_unaligned(),
-                (at(3) as *const u32).read_unaligned(),
-                (at(4) as *const usize).read_unaligned(),
-            )
-        };
-        let pool = plausible(base, card, blocks, block_bytes, records)?;
-        let mut first = Record::default();
-        // SAFETY: a record of the title's array, read through the copy that
-        // survives a page that is not there.
-        let read = unsafe { crate::safecopy::copy((&raw mut first).cast(), records as *const u8, size_of::<Record>()) };
-        (read && first.memory == base).then_some(pool)
     }
 
     /// The pool known at the last present, for the paths that run thousands
@@ -258,14 +332,14 @@ mod census {
         let mut out = vec![Record::default(); pool.blocks];
         // SAFETY: the title's array of `blocks` records, into a vector of as
         // many; a page that is not there fails the copy.
-        let read = unsafe { crate::safecopy::copy(out.as_mut_ptr().cast(), pool.records as *const u8, pool.blocks * size_of::<Record>()) };
+        let read = unsafe { read_into(out.as_mut_ptr().cast(), pool.records, pool.blocks * size_of::<Record>()) };
         read.then_some(out)
     }
 
     fn record(pool: &Pool, block: usize) -> Option<Record> {
         let mut out = Record::default();
         // SAFETY: as in [`records`], one record.
-        let read = unsafe { crate::safecopy::copy((&raw mut out).cast(), (pool.records + block * size_of::<Record>()) as *const u8, size_of::<Record>()) };
+        let read = unsafe { read_into((&raw mut out).cast(), pool.records + block * size_of::<Record>(), size_of::<Record>()) };
         read.then_some(out)
     }
 
@@ -401,7 +475,7 @@ mod census {
         let mut block = vec![0u8; pool.block_bytes];
         for i in 0..pool.blocks {
             // SAFETY: a block of the title's pool into a vector as long.
-            if !unsafe { crate::safecopy::copy(block.as_mut_ptr(), (pool.base + i * pool.block_bytes) as *const u8, pool.block_bytes) } {
+            if !unsafe { read_into(block.as_mut_ptr(), pool.base + i * pool.block_bytes, pool.block_bytes) } {
                 return None;
             }
             out.extend(block.chunks_exact(line).map(|l| mix(l) as u32));
@@ -414,6 +488,7 @@ mod census {
         if !on() {
             return;
         }
+        BATCHES[2].fetch_add(1, Relaxed);
         let Some(pool) = pool() else { return };
         for (cell, v) in QUICK.iter().zip([pool.base, pool.card, pool.bytes(), pool.block_bytes, pool.records]) {
             cell.store(v, Relaxed);
@@ -448,7 +523,7 @@ mod census {
         while done < len {
             let n = (len - done).min(buffer.len());
             // SAFETY: title memory into a buffer of ours that holds `n`.
-            if !unsafe { crate::safecopy::copy(buffer.as_mut_ptr(), (src + done) as *const u8, n) } {
+            if !unsafe { read_into(buffer.as_mut_ptr(), src + done, n) } {
                 return None;
             }
             h = h.rotate_left(17) ^ mix(&buffer[..n]);
@@ -512,6 +587,18 @@ mod census {
             _ => {
                 COUNTS[6].fetch_add(1, Relaxed);
             }
+        }
+    }
+
+    /// Since the last window's end: nanoseconds the submitting thread spent
+    /// in its batches of fills, the fills in them, and the presents.
+    static BATCHES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+    /// A batch of `fills` fills of a submission took `ns`.
+    pub(crate) fn fill_batch(ns: u64, fills: usize) {
+        if on() {
+            BATCHES[0].fetch_add(ns, Relaxed);
+            BATCHES[1].fetch_add(fills as u64, Relaxed);
         }
     }
 
@@ -645,6 +732,14 @@ mod census {
             w.refresh_steps[0] as f64 / all,
             w.refresh_steps[1] as f64 / all,
             faults.iter().map(|f| f.1).sum::<u64>() as f64 / all,
+        );
+        let batches: Vec<u64> = BATCHES.iter().map(|c| c.swap(0, Relaxed)).collect();
+        let presents = batches[2].max(1) as f64;
+        tracing::warn!(
+            "allocator census: since the window before this one ({} presents) the submitting thread's batches of fills took {:.2} ms a frame for {:.0} fills a frame",
+            batches[2],
+            batches[0] as f64 / 1e6 / presents,
+            batches[1] as f64 / presents,
         );
         let image = crate::callers::title();
         let site = |ip: usize| match image {
@@ -783,6 +878,32 @@ mod tests {
         assert!(plausible(0x3461_0000, 0, 0, 0x4_0000, 0x1_0000).is_none());
         assert!(plausible(0x3461_0000, 0, 32, 0x1234, 0x1_0000).is_none());
         assert!(plausible(0x3461_0000, 0, 32, 0x4_0000, 0).is_none());
+    }
+
+    /// Globals as the title's image holds them, and what is read of them;
+    /// only a range wholly in the pool is the pool's.
+    #[test]
+    fn the_pool_is_read_from_the_titles_words_and_holds_only_what_lies_in_it() {
+        let (base, card, records, blocks, block_bytes) = (0x3461_0000usize, 0x1_3461_0000usize, 0x7000_0000usize, 108u32, 0x4_0000u32);
+        let g = Globals {
+            base: &raw const base as usize,
+            records: &raw const records as usize,
+            blocks: &raw const blocks as usize,
+            block_bytes: &raw const block_bytes as usize,
+            card_base: &raw const card as usize,
+        };
+        // SAFETY: the five words above.
+        let pool = unsafe { read(&g) }.unwrap();
+        assert_eq!(pool, Pool { base, card, blocks: 108, block_bytes: 0x4_0000, records });
+        assert_eq!(pool.bytes(), 27 << 20);
+        let end = base + pool.bytes();
+        assert!(pool.holds(base, 16) && pool.holds(end - 16, 16) && pool.holds(card + 0x1234, 0x230));
+        assert!(!pool.holds(end - 16, 17), "past the pool's end");
+        assert!(!pool.holds(base - 1, 16) && !pool.holds(end, 1) && !pool.holds(base, 0));
+        assert!(!pool.holds(base, usize::MAX));
+        let nothing = 0usize;
+        // SAFETY: as above, with a base that is not set yet.
+        assert!(unsafe { read(&Globals { base: &raw const nothing as usize, ..g }) }.is_none());
     }
 
     #[test]
