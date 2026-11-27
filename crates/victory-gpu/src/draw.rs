@@ -1470,6 +1470,7 @@ impl State {
                 read[usize::from(u.slot) / 64] |= 1 << (u.slot % 64);
             }
         }
+        let pixel = stage.shader.stage == "pixel";
         for slot in (0..=255u8).filter(|&s| read[usize::from(s) / 64] >> (s % 64) & 1 != 0) {
             let mut room = [0u32; crate::rootlayout::ROOT_DWORDS as usize];
             let values: &[u32] = match layout.title.get(usize::from(slot)) {
@@ -1495,7 +1496,7 @@ impl State {
                 // (`Layout::fits` let no other through.)
                 _ => continue,
             };
-            self.send_constants(list, compute, u32::from(slot), values);
+            self.send_constants(list, compute, layout.title_param(slot, pixel), values);
         }
         if let Some((param, words)) = stage.user_data {
             let mut room = [0u32; crate::rootlayout::HOST_WORDS_MOST as usize];

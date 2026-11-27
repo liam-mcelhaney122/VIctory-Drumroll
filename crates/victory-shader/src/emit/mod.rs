@@ -126,7 +126,7 @@ pub use shader::{
     constants_in_slot, constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 pub use shader::{TABLE_CBV_SPACE, table_constants_form, table_constants_raw, table_constants_root};
-pub use shader::{HOST_WORD_SPACE, TITLE_ROOT_SPACE, USER_SAMPLER, host_word_register, title_roots, title_roots_switch, with_title_roots};
+pub use shader::{HOST_WORD_SPACE, TITLE_PIXEL_TABLE_SPACE, TITLE_ROOT_SPACE, USER_SAMPLER, host_word_register, title_roots, title_roots_switch, with_title_roots};
 
 /// The most constant buffers of tables one program reads through registers of their own
 /// ([`table_constants_root`]); a further one is read through the heap. (A register is a byte in
@@ -1685,7 +1685,7 @@ mod tests {
     }
 
     /// The title-roots form (`re_notes/rootlayout.md`): the table's offset is read by its slot
-    /// from `b0 space 3`, the samplers from the heap at host words 0 and 1 (`b1 space 4`, a
+    /// from `b0 space 5` (a pixel program's tables), the samplers from the heap at host words 0 and 1 (`b1 space 4`, a
     /// pixel program's), and no static sampler or user-data block is declared; the module
     /// validates.
     #[test]

@@ -3307,7 +3307,13 @@ impl<'a> Lower<'a> {
                     dword,
                 },
             );
-            let h = self.s.title_cb_handle(rp.slot, dword);
+            // (A pixel program's tables apart: `TITLE_PIXEL_TABLE_SPACE`.)
+            let space = if rp.root == RootType::Table && self.s.pixel {
+                super::shader::TITLE_PIXEL_TABLE_SPACE
+            } else {
+                super::shader::TITLE_ROOT_SPACE
+            };
+            let h = self.s.title_cb_handle(rp.slot, dword, space);
             return Val::I32(self.cb_dword(h, dword));
         }
         let index = u32::from(rp.user_data) + dword - self.user_first();

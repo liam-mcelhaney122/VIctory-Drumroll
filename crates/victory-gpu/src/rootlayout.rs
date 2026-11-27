@@ -17,6 +17,9 @@
 //! | root CBV | root CBV `b<i> space 1` (a raw root SRV `t<i>` with `VICTORY_PORT_CBV=1`) | 2 |
 //! | root SRV, UAV | one-view table `t<i>`/`u<i> space 1` (root descriptor with `VICTORY_ROOT_SRV_DIRECT=1`) | 1 (2) |
 //!
+//! and for each descriptor table a second parameter, root constants `b<i> space 5` (1), the
+//! pixel stage's offset of it: `State::tables` may give each stage a copy of a table as long as
+//! that stage reads, so the stages cannot share one offset (run `rl-runB` hung on that);
 //! then ours: the host words of the first stage (`b0 space 4`) and of the pixel stage (`b1 space
 //! 4`), the strides `t255`, the memory directory `t254` and its faults `u253` where room is left.
 //! Static samplers: none; immediate samplers are heap samplers in a block at the top of every
@@ -29,7 +32,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use victory_shader::RootType;
 use victory_shader::emit::{
     HOST_WORD_SPACE, HostShader, ROOT_CBV_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, StaticSampler,
-    TITLE_ROOT_SPACE,
+    TITLE_PIXEL_TABLE_SPACE, TITLE_ROOT_SPACE,
 };
 
 /// `VICTORY_TITLE_ROOTS=1`.
@@ -144,6 +147,8 @@ pub(crate) struct Layout {
     /// Host parameters: the title's first (title parameter `i` is host parameter `i`), then ours.
     pub(crate) params: Vec<HostParam>,
     pub(crate) title: Vec<TitleParam>,
+    /// By title slot: the host parameter of a table's offset as the pixel stage reads it.
+    pub(crate) pixel_tables: Vec<Option<u32>>,
     /// The host parameters of the host words of the first stage and the pixel stage, and their
     /// dwords (the same for both).
     pub(crate) host_words: ([u32; 2], u32),
@@ -176,6 +181,14 @@ impl Layout {
                 return Err("a constants parameter of no values");
             }
             params.push(HostParam { kind, register, space, visibility });
+        }
+        // The pixel stage's table offsets (`TITLE_PIXEL_TABLE_SPACE`).
+        let mut pixel_tables = vec![None; title.params.len()];
+        for (i, &(p, visibility)) in title.params.iter().enumerate() {
+            if p == TitleParam::Table {
+                pixel_tables[i] = Some(params.len() as u32);
+                params.push(HostParam { kind: HostKind::Constants(1), register: i as u32, space: TITLE_PIXEL_TABLE_SPACE, visibility });
+            }
         }
         let used: u32 = params.iter().map(|p| p.kind.dwords()).sum();
         let mut room = ROOT_DWORDS.checked_sub(used).ok_or("no room")?;
@@ -210,6 +223,7 @@ impl Layout {
         let layout = Layout {
             params,
             title: title.params.iter().map(|p| p.0).collect(),
+            pixel_tables,
             host_words,
             strides,
             memory,
@@ -222,6 +236,15 @@ impl Layout {
     /// The dwords of the whole host signature.
     pub(crate) fn dwords(&self) -> u32 {
         self.params.iter().map(|p| p.kind.dwords()).sum()
+    }
+
+    /// The host parameter a stage reads title parameter `slot` from: a table's offset of the
+    /// pixel stage has one of its own.
+    pub(crate) fn title_param(&self, slot: u8, pixel: bool) -> u32 {
+        match self.pixel_tables.get(usize::from(slot)) {
+            Some(&Some(param)) if pixel => param,
+            _ => u32::from(slot),
+        }
     }
 
     /// The host parameter of a stage's host words.
@@ -816,15 +839,19 @@ mod tests {
                 p(HostKind::UavTable, 4, ROOT_CBV_SPACE, ALL),
             ]
         );
-        // Title: 3 + 1 + 2 + 1 + 1 = 8; ours: strides 2, memory and faults 4, host words
-        // 2 x 16 (all the room they may take).
-        assert_eq!(l.host_words, ([5, 6], HOST_WORDS_MOST));
-        assert_eq!(l.params[5], p(HostKind::Constants(16), 0, HOST_WORD_SPACE, ALL));
-        assert_eq!(l.params[6], p(HostKind::Constants(16), 1, HOST_WORD_SPACE, ALL));
-        assert_eq!((l.strides, l.memory, l.faults), (Some(7), Some(8), Some(9)));
-        assert_eq!(l.params[7], p(HostKind::Srv, 255, ROOT_CBV_SPACE, ALL));
-        assert_eq!(l.params[9], p(HostKind::Uav, 253, ROOT_CBV_SPACE, ALL));
-        assert_eq!(l.dwords(), 8 + 32 + 6);
+        // The pixel stage's offset of the table: a parameter of its own.
+        assert_eq!(l.params[5], p(HostKind::Constants(1), 1, TITLE_PIXEL_TABLE_SPACE, PIXEL));
+        assert_eq!(l.pixel_tables, [None, Some(5), None, None, None]);
+        assert_eq!((l.title_param(1, false), l.title_param(1, true), l.title_param(0, true)), (1, 5, 0));
+        // Title: 3 + 1 + 2 + 1 + 1 = 8, and 1 for the pixel table; ours: strides 2, memory and
+        // faults 4, host words 2 x 16 (all the room they may take).
+        assert_eq!(l.host_words, ([6, 7], HOST_WORDS_MOST));
+        assert_eq!(l.params[6], p(HostKind::Constants(16), 0, HOST_WORD_SPACE, ALL));
+        assert_eq!(l.params[7], p(HostKind::Constants(16), 1, HOST_WORD_SPACE, ALL));
+        assert_eq!((l.strides, l.memory, l.faults), (Some(8), Some(9), Some(10)));
+        assert_eq!(l.params[8], p(HostKind::Srv, 255, ROOT_CBV_SPACE, ALL));
+        assert_eq!(l.params[10], p(HostKind::Uav, 253, ROOT_CBV_SPACE, ALL));
+        assert_eq!(l.dwords(), 9 + 32 + 6);
         // Root descriptors where asked, raw CBVs as SRVs.
         let direct = Layout::new(&every_kind(), Options { bounded_views: false, raw_cbvs: true }).unwrap();
         let kinds: Vec<HostKind> = direct.params[..5].iter().map(|p| p.kind).collect();
@@ -920,7 +947,7 @@ mod tests {
         let tight = Layout::new(&tight, BOUNDED).unwrap();
         assert_eq!(tight.fits(&shader(vec![], vec![], vec![SLOT_STRIDES], vec![])), Err("ours"));
         assert_eq!(tight.view_param(SLOT_STRIDES), None);
-        assert_eq!(l.view_param(SLOT_FAULTS), Some(9));
+        assert_eq!(l.view_param(SLOT_FAULTS), Some(10));
         assert_eq!(l.view_param(3), Some(3));
         assert_eq!(l.view_param(5), None);
     }
@@ -1095,7 +1122,7 @@ mod device_tests {
              float4 main(uint id : SV_VertexID) : SV_Position { return float4(c.x + w + id, c.y, c.z, 1); }",
             "vs_6_6",
         );
-        // Parameter 1 (the table's offset, pixel), parameter 3 (a root SRV as a one-view table),
+        // Parameter 1 (the table's offset as the pixel stage reads it), parameter 3 (a root SRV as a one-view table),
         // the pixel stage's host words with a heap sampler's slot.
         let ps = |name: &str, extra: &str| {
             compile(
@@ -1103,7 +1130,7 @@ mod device_tests {
                 dir.path(),
                 name,
                 &format!(
-                    "cbuffer T1 : register(b1, space3) {{ uint table; }};
+                    "cbuffer T1 : register(b1, space5) {{ uint table; }};
                      cbuffer W : register(b1, space4) {{ uint sampler_slot; }};
                      ByteAddressBuffer v : register(t3, space1);
                      {extra}

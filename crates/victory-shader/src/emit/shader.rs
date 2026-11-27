@@ -116,6 +116,10 @@ pub const USER_SAMPLER: u32 = 0x108;
 /// constant buffer per parameter: a constants parameter's values, or a table's byte offset in its
 /// heap (dword 0).
 pub const TITLE_ROOT_SPACE: u32 = 3;
+/// [`title_roots`]: where a pixel program reads a descriptor table's offset, `b<parameter> space
+/// 5`. The host may give each stage a copy of a table of its own (one as long as that stage
+/// reads), so the vertex or mesh stage and the pixel stage cannot share one offset.
+pub const TITLE_PIXEL_TABLE_SPACE: u32 = 5;
 /// [`title_roots`]: where the host words (`RootType::Other`) are read: `b0 space 4` for a vertex,
 /// mesh or compute program, `b1 space 4` for a pixel program ([`host_word_register`]).
 pub const HOST_WORD_SPACE: u32 = 4;
@@ -383,8 +387,8 @@ pub(crate) struct Shader {
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
     /// [`title_roots`]: the constant buffers of title root parameters read: slot, handle, dwords
-    /// read (one past the last).
-    pub title_cbs: Vec<(u8, V, u32)>,
+    /// read (one past the last), space.
+    pub title_cbs: Vec<(u8, V, u32, u32)>,
     /// [`title_roots`]: the host words' block (handle) and its dwords read.
     pub host_words: Option<(V, u32)>,
     /// A compute shader with this thread-group size.
@@ -527,13 +531,14 @@ impl Shader {
 
     /// [`title_roots`]: the handle of root parameter `slot`'s constant buffer, which is read up
     /// to dword `dword`.
-    pub fn title_cb_handle(&mut self, slot: u8, dword: u32) -> V {
-        if let Some(cb) = self.title_cbs.iter_mut().find(|c| c.0 == slot) {
+    pub fn title_cb_handle(&mut self, slot: u8, dword: u32, space: u32) -> V {
+        if let Some(cb) = self.title_cbs.iter_mut().find(|c| c.0 == slot && c.3 == space) {
             cb.2 = cb.2.max(dword + 1);
             return cb.1;
         }
-        let h = self.cb_handle(u32::from(slot), TITLE_ROOT_SPACE, TITLE_SIZE_PLACEHOLDER + u32::from(slot));
-        self.title_cbs.push((slot, h, dword + 1));
+        let placeholder = TITLE_SIZE_PLACEHOLDER + u32::from(slot) + if space == TITLE_ROOT_SPACE { 0 } else { 256 };
+        let h = self.cb_handle(u32::from(slot), space, placeholder);
+        self.title_cbs.push((slot, h, dword + 1, space));
         h
     }
 
@@ -794,8 +799,9 @@ impl Shader {
         self.fix_user_data_size(ud_size);
         // The title-roots form's blocks, of the bytes read (a root parameter of one constant is
         // a block of 4 bytes: the host's parameter must be as large, `victory-gpu` `rootlayout`).
-        for (slot, _, n) in self.title_cbs.clone() {
-            self.fix_cb_size(TITLE_SIZE_PLACEHOLDER + u32::from(slot), n * 4);
+        for (slot, _, n, space) in self.title_cbs.clone() {
+            let placeholder = TITLE_SIZE_PLACEHOLDER + u32::from(slot) + if space == TITLE_ROOT_SPACE { 0 } else { 256 };
+            self.fix_cb_size(placeholder, n * 4);
         }
         if let Some((_, n)) = self.host_words {
             self.fix_cb_size(HOST_SIZE_PLACEHOLDER, n * 4);
@@ -871,7 +877,7 @@ impl Shader {
             }
             // The title-roots form's blocks ([`title_roots`]).
             let mut own: Vec<(u32, u32, u32)> =
-                self.title_cbs.iter().map(|&(slot, _, n)| (TITLE_ROOT_SPACE, u32::from(slot), n)).collect();
+                self.title_cbs.iter().map(|&(slot, _, n, space)| (space, u32::from(slot), n)).collect();
             if let Some((_, n)) = self.host_words {
                 own.push((HOST_WORD_SPACE, host_word_register(self.pixel), n));
             }

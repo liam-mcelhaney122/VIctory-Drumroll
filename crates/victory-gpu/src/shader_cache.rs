@@ -220,7 +220,8 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let key = if victory_shader::emit::title_roots() {
         let mut h = blake3::Hasher::new();
         h.update(&key);
-        h.update(b"title-roots form");
+        // (2: a pixel program's tables in a space of their own.)
+        h.update(b"title-roots form 2");
         *h.finalize().as_bytes()
     } else {
         key
