@@ -204,7 +204,17 @@ pub(crate) struct Store<O> {
     step: usize,
     per: u32,
     stripes: Box<[Mutex<Stripe<O>>]>,
+    /// Whether places are copied as plain bytes: 0 not yet known, 1 yes, 2
+    /// no. Learnt from the first [`PROBES`] entries kept: each is copied by
+    /// the device (`CopyDescriptorsSimple`) and its bytes compared with the
+    /// made descriptor's; all the same, and the places are plain memory a
+    /// descriptor is all of (the step's bytes), as the device copies them.
+    raw: std::sync::atomic::AtomicU8,
+    probes: std::sync::atomic::AtomicU32,
 }
+
+/// Entries kept by the device's copy and compared before copies are plain.
+const PROBES: u32 = 256;
 
 // SAFETY: descriptor heaps and the device are free-threaded; the places are
 // written and read under their stripe's lock only.
@@ -241,7 +251,8 @@ impl<O> Store<O> {
                 })
             })
             .collect();
-        Some(Store { device: device.clone(), _heap: heap, start, step, per, stripes })
+        let raw = std::sync::atomic::AtomicU8::new(if raw_wanted() && step <= 64 { 0 } else { 2 });
+        Some(Store { device: device.clone(), _heap: heap, start, step, per, stripes, raw, probes: std::sync::atomic::AtomicU32::new(0) })
     }
 
     fn stripe(&self, key: &Key) -> (usize, std::sync::MutexGuard<'_, Stripe<O>>) {
@@ -255,10 +266,43 @@ impl<O> Store<O> {
     }
 
     fn copy(&self, to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        if self.raw.load(Relaxed) == 1 {
+            // SAFETY: as below; the places are plain memory of `step` bytes
+            // a descriptor (learnt, `raw`).
+            unsafe { std::ptr::copy_nonoverlapping(from.ptr as *const u8, to.ptr as *mut u8, self.step) };
+            return;
+        }
         // SAFETY: both are places in heaps the card does not see (the
         // caller's are this thread's own, `staged`), and the store's are
         // under their stripe's lock.
         unsafe { self.device.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    }
+
+    /// While copies are not known to be plain: whether the device's copy of
+    /// `from` at `to` is its bytes.
+    fn probe(&self, to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        if self.raw.load(Relaxed) != 0 {
+            return;
+        }
+        let mut a = [0u8; 64];
+        let mut b = [0u8; 64];
+        let n = self.step;
+        let same = crate::host::read_into(to.ptr as *const u8, &mut a[..n])
+            && crate::host::read_into(from.ptr as *const u8, &mut b[..n])
+            && a[..n] == b[..n]
+            && a[..n].iter().any(|&x| x != 0);
+        if !same {
+            self.raw.store(2, Relaxed);
+            tracing::info!("store of buffer views: the device's copy is not the descriptor's bytes; copied by the device");
+        } else if self.probes.fetch_add(1, Relaxed) + 1 == PROBES {
+            let _ = self.raw.compare_exchange(0, 1, Relaxed, Relaxed);
+            tracing::info!(probes = PROBES, step = self.step, "store of buffer views: descriptors are copied as their bytes from here on");
+        }
+    }
+
+    /// Whether places are copied as plain bytes now.
+    pub(crate) fn raw(&self) -> bool {
+        self.raw.load(Relaxed) == 1
     }
 
     /// If `key` is stored (made on `owner`), copies its view to `at` and its
@@ -305,8 +349,10 @@ impl<O> Store<O> {
             put = if old.owner.strong_count() > 0 { Put::Live } else { Put::Dead };
         }
         self.copy(self.place(s, local, 0), at);
+        self.probe(self.place(s, local, 0), at);
         if let Some(twin) = twin {
             self.copy(self.place(s, local, 1), twin);
+            self.probe(self.place(s, local, 1), twin);
         }
         stripe.places[local as usize] = Some(Entry { key: *key, owner: Arc::downgrade(owner), made: frame, used: frame });
         stripe.map.insert(*key, local);
@@ -356,6 +402,14 @@ pub(crate) enum Put {
     Dead,
 }
 
+/// Whether the store may copy descriptors as their bytes once it has seen
+/// that the device's copies are just that (`VICTORY_VIEW_STORE_RAW=0`: always
+/// by the device).
+fn raw_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_STORE_RAW").is_none_or(|v| v != "0"))
+}
+
 /// The store of the host's buffer views, made at the first ask with the store on.
 pub(crate) fn store() -> Option<&'static Store<crate::shadow::Shadow>> {
     static STORE: OnceLock<Option<Store<crate::shadow::Shadow>>> = OnceLock::new();
@@ -394,9 +448,15 @@ pub(crate) enum Count {
     ServedCycles,
     /// Buffer views made where the store cannot serve (not made beside the heap).
     NotStaged,
+    /// `VICTORY_ONE_LOOKUP`: copies taken from the slot's making, copies
+    /// looked up (none to take), and the census: compared, differed.
+    HomeUsed,
+    HomeLookedUp,
+    HomeCompared,
+    HomeDiffered,
 }
 
-const COUNTS: usize = 13;
+const COUNTS: usize = 17;
 static COUNTED: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 pub(crate) fn count(what: Count, n: u64) {
@@ -477,7 +537,7 @@ fn per_ns() -> f64 {
 
 /// With the frame line.
 pub(crate) fn line(frames: f64) {
-    if !wanted() {
+    if !wanted() && !crate::descriptor::host::one_lookup_named() {
         if parts() {
             parts_line(frames, per_ns());
         }
@@ -494,7 +554,8 @@ pub(crate) fn line(frames: f64) {
         "store of buffer views per frame (VICTORY_VIEW_STORE now {}): {:.0} asked, {:.0} served ({:.0} made in the same frame, {:.0} \
          earlier), {:.0} missed; kept {:.0} in free places, {:.0} over live entries, {:.0} over dead ones; {} held; made by the driver \
          {:.0} ({:.2} ms, {:.0} ns each), served {:.2} ms ({:.0} ns each); not beside the heap {:.0}; census (VICTORY_VIEW_STORE_CHECK) \
-         {:.0} compared, {} differed",
+         {:.0} compared, {} differed; readying's copy (VICTORY_ONE_LOOKUP now {}): {:.0} taken from the making, {:.0} looked up, \
+         census (VICTORY_ONE_LOOKUP_CHECK) {:.0} compared, {} differed",
         if on() { "on" } else { "off" },
         f(c[Count::Asked as usize]),
         f(served),
@@ -513,6 +574,11 @@ pub(crate) fn line(frames: f64) {
         f(c[Count::NotStaged as usize]),
         f(c[Count::Compared as usize]),
         c[Count::Differed as usize],
+        if crate::descriptor::host::one_lookup() { "on" } else { "off" },
+        f(c[Count::HomeUsed as usize]),
+        f(c[Count::HomeLookedUp as usize]),
+        f(c[Count::HomeCompared as usize]),
+        c[Count::HomeDiffered as usize],
     );
 }
 
@@ -716,6 +782,20 @@ mod tests {
         assert_eq!(store.keep(&key, &a, at(0), Some(at(1)), 10), Put::Live);
         assert_eq!(store.keep(&same_stripe[0], &a, at(0), Some(at(1)), 10), Put::Dead);
         assert!(store.len() >= 2);
+        // Once the device's copies were seen to be the bytes, copies are plain
+        // and give the same bytes.
+        let mut first = 1000;
+        while !store.raw() && first < 200_000 {
+            let k = key_of(&a, &srv(first, 64, 0, 42, 0), 1);
+            make(&a, &srv(first, 64, 0, 42, 0), at(0));
+            make(&a, &twin, at(1));
+            store.keep(&k, &a, at(0), Some(at(1)), 11);
+            first += 1;
+        }
+        assert!(store.raw() || !raw_wanted());
+        let k = key_of(&a, &srv(first - 1, 64, 0, 42, 0), 1);
+        assert_eq!(store.serve(&k, &a, at(2), Some(at(3)), 11), Found::Served { this_frame: true });
+        assert_eq!((bytes(at(2)), bytes(at(3))), (bytes(at(0)), bytes(at(1))));
         drop(heap);
         // SAFETY: a plain query.
         assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());

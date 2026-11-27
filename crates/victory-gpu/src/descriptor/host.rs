@@ -3838,6 +3838,7 @@ impl HostHeap {
             return Some(view);
         }
         let mut clock = crate::viewstore::Clock::start(for_draw && !self.sampler);
+        forget_home();
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
@@ -4415,21 +4416,114 @@ fn view_extent() -> bool {
 /// buffer object. The slot then showed a copy nothing brought up to date,
 /// and what shaders wrote through it was looked for in the other copy.
 pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    copy_of(view, false)
+}
+
+/// [`buffer_copy`] for the readying of a view whose slot may just have been
+/// made on this thread (`crate::draw::readable`): with `VICTORY_ONE_LOOKUP`,
+/// the copy that making found.
+pub(crate) fn buffer_copy_after_making(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    copy_of(view, one_lookup())
+}
+
+fn copy_of(view: &View, one: bool) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
     }
+    // (`one`: the copy the making of this view's slot found just now, by the
+    // same two steps with the same arguments, `VICTORY_ONE_LOOKUP`.)
     if view_extent()
         && let Some((base, width)) = buffer_extent(view)
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::find(base, width)
     {
-        return Some((view_home(shadow, address, len, view_elements(view)?), address, len));
+        let kind = view_elements(view)?;
+        if one && let Some(home) = take_home(base, width, address, len, kind) {
+            use crate::viewstore::{Count, count};
+            count(Count::HomeUsed, 1);
+            if one_lookup_check() {
+                let fresh = crate::shadow::find(base, width).map(|shadow| view_home(shadow, address, len, kind));
+                count(Count::HomeCompared, 1);
+                if !fresh.as_ref().is_some_and(|f| std::sync::Arc::ptr_eq(f, &home)) {
+                    count(Count::HomeDiffered, 1);
+                }
+            }
+            return Some((home, address, len));
+        }
+        if one {
+            crate::viewstore::count(crate::viewstore::Count::HomeLookedUp, 1);
+        }
+        if let Some(shadow) = crate::shadow::find(base, width) {
+            return Some((view_home(shadow, address, len, kind), address, len));
+        }
     }
     let shadow = crate::shadow::find(address, len)?;
     Some((view_home(shadow, address, len, view_elements(view)?), address, len))
+}
+
+/// Whether [`buffer_copy`] takes the copy the making of the view's slot found
+/// just now on this thread instead of looking it up again
+/// (`VICTORY_ONE_LOOKUP=1`; off by default; with `VICTORY_AB` on and off while
+/// the title runs).
+pub(crate) fn one_lookup() -> bool {
+    crate::opted!("VICTORY_ONE_LOOKUP")
+}
+
+/// Whether `VICTORY_ONE_LOOKUP` is set or named in `VICTORY_AB` (then the
+/// makings note what they found in both phases).
+pub(crate) fn one_lookup_named() -> bool {
+    one_lookup_wanted()
+}
+
+fn one_lookup_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::switch::on("VICTORY_ONE_LOOKUP")
+            || std::env::var("VICTORY_AB").is_ok_and(|ab| ab.split([',', '+']).any(|s| s.trim() == "VICTORY_ONE_LOOKUP"))
+    })
+}
+
+/// The census of `VICTORY_ONE_LOOKUP` (`VICTORY_ONE_LOOKUP_CHECK=1`,
+/// diagnostics): each copy taken is looked up again all the same and the two
+/// compared.
+fn one_lookup_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_ONE_LOOKUP_CHECK"))
+}
+
+/// What a buffer view's making found last on this thread: the buffer it looked
+/// up (address, bytes), the view's range (address, bytes) and elements, and
+/// the copy it was made on. Taken once ([`take_home`]), and forgotten when
+/// a slot's making begins ([`HostHeap::mirror`]), so that it lives from a
+/// slot's making to the readying of that view right after it.
+type Home = (u64, u64, u64, u64, (u32, bool, u32), std::sync::Arc<crate::shadow::Shadow>);
+
+thread_local! {
+    static MADE_HOME: std::cell::RefCell<Option<Home>> = const { std::cell::RefCell::new(None) };
+}
+
+fn made_home(base: u64, width: u64, start: u64, len: u64, kind: (u32, bool, u32), home: &std::sync::Arc<crate::shadow::Shadow>) {
+    if one_lookup_wanted() || cfg!(test) {
+        MADE_HOME.with(|m| *m.borrow_mut() = Some((base, width, start, len, kind, home.clone())));
+    }
+}
+
+fn forget_home() {
+    if one_lookup_wanted() || cfg!(test) {
+        MADE_HOME.with(|m| m.borrow_mut().take());
+    }
+}
+
+fn take_home(base: u64, width: u64, start: u64, len: u64, kind: (u32, bool, u32)) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    MADE_HOME.with(|m| {
+        let mut m = m.borrow_mut();
+        match m.as_ref() {
+            Some(h) if (h.0, h.1, h.2, h.3, h.4) == (base, width, start, len, kind) => m.take().map(|h| h.5),
+            _ => None,
+        }
+    })
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -4712,6 +4806,7 @@ fn buffer_srv(
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
     let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    made_home(address, len, start, u64::from(own.NumElements) * unit, kind, &home);
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, offset) = (home, 0);
@@ -4836,6 +4931,7 @@ fn buffer_uav(
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
     let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    made_home(address, len, start, u64::from(own.NumElements) * unit, kind, &home);
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
@@ -6829,6 +6925,49 @@ void main() {
             // SAFETY: a live buffer.
             assert_eq!(width(&v), unsafe { copy.buffer.GetDesc() }.Width);
         }
+    }
+
+    /// `VICTORY_ONE_LOOKUP`: the readying right after a buffer view's making
+    /// takes the copy the making found, which is the one a lookup finds; once,
+    /// for that view only; forgotten when a slot's making begins.
+    #[test]
+    fn the_readying_takes_the_copy_the_making_found() {
+        if host().is_none() {
+            return; // no host GPU here
+        }
+        let start = crate::shadow::own_window_cells(1 << 16) as u64;
+        // SAFETY: a plain CPU-side heap of one view.
+        let cpu: ID3D12DescriptorHeap = unsafe {
+            host().unwrap().device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                ..Default::default()
+            })
+        }
+        .unwrap();
+        // SAFETY: a live heap.
+        let at = unsafe { cpu.GetCPUDescriptorHandleForHeapStart() };
+        let view = |address: u64, first: u32| {
+            let resource: [u32; 14] = [1, 0, 0, 0, 4096, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+            let mut desc = [0u32; 16];
+            desc[..10].copy_from_slice(&[39, 1, 5768, 0, first, 0, 32, 0, 1, 0]);
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, resource, desc)
+        };
+        let (a, b) = (view(start, 4), view(start, 8));
+        forget_home();
+        assert!(make(&a, at).is_some());
+        // Another view: not taken, and what the making found stays.
+        let fresh_b = buffer_copy(&b).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&copy_of(&b, true).unwrap().0, &fresh_b.0));
+        let (taken, address, bytes) = copy_of(&a, true).unwrap();
+        let (fresh, fa, fb) = buffer_copy(&a).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&taken, &fresh));
+        assert_eq!((address, bytes), (fa, fb));
+        assert!(MADE_HOME.with(|m| m.borrow().is_none()), "taken once");
+        assert!(make(&a, at).is_some());
+        forget_home();
+        assert!(MADE_HOME.with(|m| m.borrow().is_none()), "forgotten at a slot's making");
     }
 
     /// The queue of textures picked by index serves the slots looked at
