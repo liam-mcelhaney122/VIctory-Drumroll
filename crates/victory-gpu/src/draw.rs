@@ -1413,7 +1413,7 @@ impl State {
     /// root signature is the one they were sent under.
     fn sent_holds(&self, compute: bool) -> bool {
         let c = usize::from(compute);
-        self.sent[c].root != 0 && self.sent[c].root == self.host_roots[c]
+        !crate::rootlayout::resend() && self.sent[c].root != 0 && self.sent[c].root == self.host_roots[c]
     }
 
     /// Whether a view or table `value` must go to host parameter `param`: always, except under

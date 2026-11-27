@@ -37,6 +37,14 @@ pub(crate) fn on() -> bool {
     victory_shader::emit::title_roots_switch()
 }
 
+/// `VICTORY_TITLE_ROOTS_RESEND=1` (diagnostics): the fixed layouts, but every root argument sent
+/// at every bind as before, so that a fault can be told apart between the layout (and its
+/// translations) and the leaving out of what the host list has.
+pub(crate) fn resend() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TITLE_ROOTS_RESEND").is_some_and(|v| v == "1"))
+}
+
 /// A root signature's dwords (D3D12).
 pub(crate) const ROOT_DWORDS: u32 = 64;
 /// The least host words a stage gets, and the most.
