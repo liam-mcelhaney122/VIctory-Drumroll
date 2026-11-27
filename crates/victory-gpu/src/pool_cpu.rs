@@ -283,6 +283,8 @@ pub(crate) fn read(copy: (u64, u64), address: usize, len: usize) {
     if !touches(span, start, start + copy.1 as usize) {
         return;
     }
+    HEAP[0].store(start, Relaxed);
+    HEAP[1].store(copy.1 as usize, Relaxed);
     let end = address.saturating_add(len);
     let rest: usize = outside(address, end, &holes(span, 0, false)).iter().map(|p| p.1 - p.0).sum();
     let i = if rest == 0 {
@@ -328,6 +330,9 @@ pub(crate) fn early(src: usize, len: usize) -> bool {
     if early_asked() {
         EARLY_COUNTS[if pooled { 0 } else { 1 }].fetch_add(1, Relaxed);
         EARLY_COUNTS[if pooled { 2 } else { 3 }].fetch_add(len as u64, Relaxed);
+        if !pooled {
+            BANDS[band(src, HEAP[0].load(Relaxed), HEAP[1].load(Relaxed))].fetch_add(1, Relaxed);
+        }
     }
     pooled && crate::opted!("VICTORY_POOL_EARLY")
 }
@@ -373,6 +378,25 @@ pub(crate) fn early_checked(copy: usize, title: usize, len: usize) {
     }
 }
 
+/// The copy that holds the pool (start, bytes; 0: not seen yet), as its
+/// refreshes name it.
+static HEAP: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// Bands of [`BANDS`]: one per MiB of that copy, and the last for memory
+/// outside it.
+const OUTSIDE: usize = 192;
+
+/// Root constants' copies not out of the pool, by where their source lies.
+static BANDS: [AtomicU64; OUTSIDE + 1] = [const { AtomicU64::new(0) }; OUTSIDE + 1];
+
+/// The band of a source at `src`, for the copy at `start` of `len` bytes.
+fn band(src: usize, start: usize, len: usize) -> usize {
+    if len == 0 || src < start || src - start >= len {
+        return OUTSIDE;
+    }
+    ((src - start) >> 20).min(OUTSIDE - 1)
+}
+
 /// Root constants' copies: out of the pool, not, their bytes; copies made
 /// early since the start (the check's turn); compared at submission, of
 /// them other bytes, title memory not there.
@@ -394,6 +418,19 @@ pub(crate) fn log(frames: f64) {
             e[4] as f64 / frames.max(1e-9),
             e[5] as f64 / frames.max(1e-9),
             e[6] as f64 / frames.max(1e-9),
+        );
+    }
+    if early_asked() {
+        let b: Vec<u64> = BANDS.iter().map(|n| n.swap(0, Relaxed)).collect();
+        let mut top: Vec<(u64, usize)> = b[..OUTSIDE].iter().enumerate().filter(|&(_, &n)| n > 0).map(|(i, &n)| (n, i)).collect();
+        top.sort_unstable_by(|a, b| b.cmp(a));
+        let named: Vec<String> =
+            top.iter().take(12).map(|&(n, i)| format!("+{:#x}: {:.0}", i << 20, n as f64 / frames.max(1e-9))).collect();
+        tracing::info!(
+            "root constants not out of the pool, per frame, by where their source lies (VICTORY_POOL_EARLY's census): {:.0} outside the copy that holds the pool, {:.0} in it past the pool; by MiB of that copy: {}",
+            b[OUTSIDE] as f64 / frames.max(1e-9),
+            b[..OUTSIDE].iter().sum::<u64>() as f64 / frames.max(1e-9),
+            named.join(", "),
         );
     }
     if !asked() {
@@ -503,6 +540,15 @@ mod tests {
         assert!(!holds(POOL, base - 16, 256));
         assert!(!holds(POOL, base, 0));
         assert!(!holds(POOL, base + bytes, 16));
+    }
+
+    #[test]
+    fn sources_fall_in_their_mib_or_outside() {
+        assert_eq!(band(0x1000_0000, 0x1000_0000, 0xae0_0000), 0);
+        assert_eq!(band(0x1000_0000 + (5 << 20) + 7, 0x1000_0000, 0xae0_0000), 5);
+        assert_eq!(band(0x1000_0000 + 0xae0_0000, 0x1000_0000, 0xae0_0000), OUTSIDE);
+        assert_eq!(band(0x0fff_ffff, 0x1000_0000, 0xae0_0000), OUTSIDE);
+        assert_eq!(band(0x1000_0000, 0, 0), OUTSIDE);
     }
 
     #[test]
