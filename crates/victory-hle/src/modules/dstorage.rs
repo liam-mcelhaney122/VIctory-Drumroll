@@ -148,8 +148,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let identity = store::identity(&file).map(|(size, modified)| (kept.clone(), size, modified));
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files, identity });
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -276,6 +277,9 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// The title's path of the file, its size and modified time, for the
+    /// store's keys (`store::Key`); `None` if they could not be read.
+    identity: Option<(String, u64, u64)>,
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -776,6 +780,25 @@ pub(crate) mod stream_log {
         }
     }
 
+    /// The `T` line of a request, after its `R` line: where its destination
+    /// went (0 an address, 1 pages in one view, 2 pages written apart), the
+    /// zlib output size between the stages, the worker's wall and cycle
+    /// count for the whole request, and nanoseconds of each step
+    /// ([`super::steps`]).
+    pub(super) fn steps(job: &Job, wall: std::time::Duration, cycles: u64, steps: [u64; super::steps::N], path: u8) {
+        if !on() {
+            return;
+        }
+        let [read, inflate, bcpack, fill, dest, scatter] = steps;
+        line(format_args!(
+            "T\t{}\t{}\t{path}\t{}\t{}\t{cycles}\t{read}\t{inflate}\t{bcpack}\t{fill}\t{dest}\t{scatter}",
+            job.lane,
+            job.seq,
+            job.request.intermediate_size,
+            wall.as_nanos() as u64,
+        ));
+    }
+
     pub(super) fn request(job: &Job, started: std::time::Instant, result: &Result<(), HRESULT>) {
         if !on() {
             return;
@@ -800,6 +823,75 @@ pub(crate) mod stream_log {
     }
 }
 
+/// What a worker spent on each step of the request under way, for the
+/// streaming log's `T` lines (only timed while the log is on). Steps nest:
+/// `FILL` (what produces the destination's bytes) holds the read, inflate
+/// or unpack that runs inside it, and `DEST` (all of [`into_destination`])
+/// holds `FILL` and `SCATTER`.
+mod steps {
+    use std::cell::Cell;
+
+    pub(super) const READ: usize = 0;
+    pub(super) const INFLATE: usize = 1;
+    pub(super) const BCPACK: usize = 2;
+    pub(super) const FILL: usize = 3;
+    pub(super) const DEST: usize = 4;
+    /// [`super::write_scattered`]: the copy into pages not in one view and
+    /// the telling of the write watch.
+    pub(super) const SCATTER: usize = 5;
+    pub(super) const N: usize = 6;
+
+    thread_local! {
+        static NS: Cell<[u64; N]> = const { Cell::new([0; N]) };
+        static PATH: Cell<u8> = const { Cell::new(0) };
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+    }
+
+    /// The calling thread's cycle count (0 unless the log is on).
+    pub(super) fn cycles() -> u64 {
+        if !super::stream_log::on() {
+            return 0;
+        }
+        let mut cycles = 0;
+        // SAFETY: the pseudo handle of this thread and a place for the count.
+        unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+        cycles
+    }
+
+    /// Runs `f`, adding its time to `step` while the log is on.
+    #[inline]
+    pub(super) fn timed<R>(step: usize, f: impl FnOnce() -> R) -> R {
+        if !super::stream_log::on() {
+            return f();
+        }
+        let started = std::time::Instant::now();
+        let done = f();
+        let ns = started.elapsed().as_nanos() as u64;
+        NS.with(|c| {
+            let mut v = c.get();
+            v[step] += ns;
+            c.set(v);
+        });
+        done
+    }
+
+    /// Where the destination went: 0 an address, 1 pages in one view, 2
+    /// pages written apart.
+    pub(super) fn path(kind: u8) {
+        PATH.with(|c| c.set(kind));
+    }
+
+    /// The request's times and path, cleared for the next.
+    pub(super) fn take() -> ([u64; N], u8) {
+        (NS.with(|c| c.replace([0; N])), PATH.with(|c| c.replace(0)))
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
@@ -811,11 +903,18 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
+        let cycles = steps::cycles();
         let reading = victory_gpu::timeline::span("streaming: a request");
         let result = execute(&job.request);
         reading.end();
+        if stream_log::on() {
+            let wall = started.elapsed();
+            let cycles = steps::cycles().wrapping_sub(cycles);
+            let (times, path) = steps::take();
+            stream_log::request(&job, started, &result);
+            stream_log::steps(&job, wall, cycles, times, path);
+        }
         walls_request(&job.request, &result, started);
-        stream_log::request(&job, started, &result);
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
@@ -1434,6 +1533,25 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
+    // The store of unpacked pieces: a piece stored is read straight into
+    // the destination, as an uncompressed request is.
+    let stored = store::store().and_then(|store| Some((store, key_of(request)?)));
+    if let Some((store, (key, hash))) = &stored
+        && let Some(found) = store.find(key, hash)
+    {
+        if store.check {
+            check_piece(request, store, hash, &found);
+        }
+        let read = into_destination(request, size, |out| steps::timed(steps::READ, || store.read(hash, &found, out)));
+        if read.is_ok() {
+            return Ok(());
+        }
+    }
+    let offer = |out: &[u8]| {
+        if let Some((store, (_, hash))) = &stored {
+            store.offer(hash, out);
+        }
+    };
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let from_file = if options & MEMORY_SOURCE == 0 { request.source_size as usize } else { 0 };
     let both = bc != 0 && options & ZLIB != 0;
@@ -1447,11 +1565,15 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             } else {
                 source
             };
-            into_destination(request, size, |out| match tables {
-                Some(tables) => bcpack::decode(bc, source, out, tables)
-                    .map(|()| out.len())
-                    .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-                None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+            into_destination(request, size, |out| {
+                let n = match tables {
+                    Some(tables) => steps::timed(steps::BCPACK, || unpack(bc, source, out, tables))
+                        .map(|()| out.len())
+                        .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+                    None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+                }?;
+                offer(&out[..n]);
+                Ok(n)
             })
         })
     })?;
@@ -1464,11 +1586,79 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     Ok(())
 }
 
+/// The store's key of a packed request from a file, and its hash.
+fn key_of(request: &Request) -> Option<(store::Key, store::Hash)> {
+    if request.options & MEMORY_SOURCE != 0 || request.options & (ZLIB | BCPACK) == 0 {
+        return None;
+    }
+    // SAFETY: a file object we created; the title keeps it open.
+    let (path, size, modified) = unsafe { &*request.source.cast::<Instance<File>>() }.state.identity.clone()?;
+    let key = store::Key {
+        path,
+        size,
+        modified,
+        offset: request.offset,
+        packed: request.source_size,
+        intermediate: if request.options & ZLIB != 0 && request.options & BCPACK != 0 { request.intermediate_size } else { 0 },
+        unpacked: request.destination_size,
+        codec: request.options & (ZLIB | BCPACK),
+    };
+    let hash = key.hash();
+    Some((key, hash))
+}
+
+/// `VICTORY_UNPACKED_STORE_CHECK=1`: a piece answered from the store is
+/// also decoded the old way from the game file, and the two compared.
+fn check_piece(request: &Request, store: &store::Store, hash: &store::Hash, found: &(store::Entry, std::sync::Arc<store::Segment>)) {
+    let size = request.destination_size as usize;
+    let mut piece = vec![0u8; size];
+    let Ok(n) = store.read(hash, found, &mut piece) else {
+        return;
+    };
+    let mut source = vec![0u8; request.source_size as usize];
+    let decoded = bcpack_tables().and_then(|tables| {
+        read_into(request, &mut source)?;
+        let mut out = vec![0u8; size];
+        let m = unpack_bytes(request.options, request.intermediate_size, &source, &mut out, tables)?;
+        out.truncate(m);
+        Ok(out)
+    });
+    let same = decoded.as_ref().is_ok_and(|d| d[..] == piece[..n]);
+    let c = &store.counts;
+    c.compared.fetch_add(1, Ordering::Relaxed);
+    c.compared_bytes.fetch_add(n as u64, Ordering::Relaxed);
+    if !same {
+        c.differed.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(offset = request.offset, size, "dstorage store check: a stored piece differs from its decode");
+    }
+}
+
+/// Unpacks `source` by the request options' codec (zlib, BCPack, both, or
+/// none) into `out`; the bytes produced. For the store's check and its
+/// conditioning.
+fn unpack_bytes(options: u64, intermediate: u32, source: &[u8], out: &mut [u8], tables: &Tables) -> Result<usize, HRESULT> {
+    let bc = ((options & BCPACK) >> 1) as u8;
+    let bcpack = |packed: &[u8], out: &mut [u8]| bcpack::decode(bc, packed, out, tables).map(|()| out.len()).map_err(|_| INVALID_DATA);
+    match (options & ZLIB != 0, bc != 0) {
+        (true, true) => with_scratch(Scratch::Packed, intermediate as usize, |mid| {
+            let n = inflate(source, mid)?;
+            bcpack(&mid[..n], out)
+        }),
+        (false, true) => bcpack(source, out),
+        (true, false) => inflate(source, out),
+        (false, false) => {
+            let n = source.len().min(out.len());
+            out[..n].copy_from_slice(&source[..n]);
+            Ok(n)
+        }
+    }
+}
+
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    inflate_with(inflater(), source, out)
+    steps::timed(steps::INFLATE, || inflate_with(inflater(), source, out))
 }
 
 /// Which inflater [`inflate`] uses (`VICTORY_INFLATE`): `libdeflate`
@@ -1555,6 +1745,57 @@ fn inflate_zlib_rs(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             }
         }
     })
+}
+
+/// A switch that is off unless its variable is set and not `0`, read once;
+/// in diagnostics builds `VICTORY_AB` can turn it on and off while the title
+/// runs (`victory_gpu::switched`).
+fn opted(name: &str, once: &'static OnceLock<bool>) -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = victory_gpu::switched(name) {
+        return on;
+    }
+    *once.get_or_init(|| std::env::var_os(name).is_some_and(|v| v != "0"))
+}
+
+/// Which BCPack decoder unpacks (`VICTORY_BCPACK_FAST=1`: `decode_fast`,
+/// the same bytes with less work; off by default, and with `VICTORY_AB`).
+/// With `VICTORY_DSTORAGE_CHECK=1` both run on every request and their bytes
+/// are compared (the one chosen is what the title gets).
+fn unpack(bc: u8, source: &[u8], out: &mut [u8], tables: &Tables) -> Result<(), bcpack::Error> {
+    static FAST: OnceLock<bool> = OnceLock::new();
+    static CHECK: OnceLock<bool> = OnceLock::new();
+    let fast = opted("VICTORY_BCPACK_FAST", &FAST);
+    if !*CHECK.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_CHECK").is_some_and(|v| v != "0")) {
+        return if fast { bcpack::decode_fast(bc, source, out, tables) } else { bcpack::decode(bc, source, out, tables) };
+    }
+    let done = if fast { bcpack::decode_fast(bc, source, out, tables) } else { bcpack::decode(bc, source, out, tables) };
+    let mut other = vec![0u8; out.len()];
+    let again = if fast { bcpack::decode(bc, source, &mut other, tables) } else { bcpack::decode_fast(bc, source, &mut other, tables) };
+    check::count(bc, out.len(), done == again && (done.is_err() || other[..] == out[..]));
+    done
+}
+
+/// The counts of `VICTORY_DSTORAGE_CHECK`: requests and bytes compared and
+/// how many differed, a line every 2,000 requests and on every difference.
+mod check {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static COMPARED: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static DIFFERED: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn count(bc: u8, len: usize, same: bool) {
+        let n = COMPARED.fetch_add(1, Relaxed) + 1;
+        let bytes = BYTES.fetch_add(len as u64, Relaxed) + len as u64;
+        let differed = DIFFERED.fetch_add(u64::from(!same), Relaxed) + u64::from(!same);
+        if !same {
+            tracing::warn!(bc, len, "dstorage check: the BCPack decoders differ on a request");
+        }
+        if !same || n.is_multiple_of(2000) {
+            tracing::info!(compared = n, bytes, differed, "dstorage check: BCPack decoders compared");
+        }
+    }
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If
@@ -1654,6 +1895,10 @@ const READ_RETRIES: u32 = 8;
 
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+    steps::timed(steps::READ, || read_into_now(request, out))
+}
+
+fn read_into_now(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
@@ -1706,6 +1951,15 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 /// physical pages are too when they are consecutive pages of one
 /// allocation, and otherwise go through a buffer.
 fn into_destination(
+    request: &Request,
+    len: usize,
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    let fill = |out: &mut [u8]| steps::timed(steps::FILL, || fill(out));
+    steps::timed(steps::DEST, || into_destination_now(request, len, fill))
+}
+
+fn into_destination_now(
     request: &Request,
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
@@ -1768,13 +2022,15 @@ fn into_pages(
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+        steps::path(1);
         let filled = fill(window.bytes()).map(drop);
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
+    steps::path(2);
     with_scratch(Scratch::Out, len, |data| {
         let n = fill(data)?;
-        write_scattered(pages, offset, len, &data[..n])
+        steps::timed(steps::SCATTER, || write_scattered(pages, offset, len, &data[..n]))
     })
 }
 
@@ -2828,3 +3084,12 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "dstorage_census.rs"]
+mod census_bench;
+
+#[path = "dstorage_store.rs"]
+mod store;
+
+pub use store::condition;
