@@ -106,6 +106,64 @@ pub const USER_VIEW_BIAS: u32 = 0x103;
 /// has no size, and the host's copy of what it names may end in the middle of
 /// it (a structure of megabytes crosses the 4 MiB windows).
 pub const USER_ROOT_ADDRESS: u32 = 0x104;
+/// `RootType::Other` code of a host word in [`title_roots`] form: the slot in the bound sampler
+/// heap of immediate sampler `dword` (the position in [`super::HostShader::samplers`]), which the
+/// host keeps among its own samplers there. (In that form a program has no static samplers: a
+/// root signature fixed by the title's cannot hold each program's own list.)
+pub const USER_SAMPLER: u32 = 0x108;
+
+/// [`title_roots`]: where the title's root parameters are read, `b<parameter> space 3`, one
+/// constant buffer per parameter: a constants parameter's values, or a table's byte offset in its
+/// heap (dword 0).
+pub const TITLE_ROOT_SPACE: u32 = 3;
+/// [`title_roots`]: where the host words (`RootType::Other`) are read: `b0 space 4` for a vertex,
+/// mesh or compute program, `b1 space 4` for a pixel program ([`host_word_register`]).
+pub const HOST_WORD_SPACE: u32 = 4;
+
+/// The register of a program's host words in [`HOST_WORD_SPACE`].
+pub const fn host_word_register(pixel: bool) -> u32 {
+    if pixel { 1 } else { 0 }
+}
+
+/// `VICTORY_TITLE_ROOTS=1` (off by default): whether the run binds by root layouts made from the
+/// title's root signatures (`victory-gpu` `rootlayout`). The process-wide switch; [`title_roots`]
+/// is the form of the translation running on this thread.
+pub fn title_roots_switch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TITLE_ROOTS").is_ok_and(|v| v.trim() == "1"))
+}
+
+thread_local! {
+    /// The form of the translation running on this thread, where its caller named one
+    /// ([`with_title_roots`]).
+    static TITLE_ROOTS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the translation on this thread is of the title-roots form (`re_notes/rootlayout.md`):
+/// the title's root parameters read by their slot from `b<slot>` in [`TITLE_ROOT_SPACE`], the host
+/// words from their own block in [`HOST_WORD_SPACE`], immediate samplers from the sampler heap at
+/// a host word ([`USER_SAMPLER`]); so a program reads nothing whose place depends on the console
+/// program's own layout, and a host root signature made from the title's alone fits every
+/// program of it. Root views stay `b`/`t`/`u<slot>` in [`ROOT_CBV_SPACE`] as in the other form.
+/// Off unless the caller asks ([`with_title_roots`]). Part of the translation: the shader cache
+/// keys on it.
+pub fn title_roots() -> bool {
+    TITLE_ROOTS_HERE.get().unwrap_or(false)
+}
+
+/// Runs `f` (a translation) in the title-roots form or not ([`title_roots`]).
+pub fn with_title_roots<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = TITLE_ROOTS_HERE.replace(Some(on));
+    let out = f();
+    TITLE_ROOTS_HERE.set(was);
+    out
+}
+
+/// The placeholder size of the title constant buffer of `slot` until `finish` knows it.
+const TITLE_SIZE_PLACEHOLDER: u32 = 0xfffe_0000;
+/// The same for the host words' block.
+const HOST_SIZE_PLACEHOLDER: u32 = 0xfffd_0000;
+
 /// `RootType::Other` code of a user-data dword the host sets at a dispatch
 /// counted in threads (the console's `DispatchX`): how many of the threads
 /// numbered along X run (0: all of every group). The metadata's `dword` is
@@ -248,6 +306,11 @@ pub fn table_constants_form() -> u8 {
     if let Some(form) = TABLE_CONSTANTS_ROOT_HERE.get() {
         return form;
     }
+    // Their registers are numbered per program: no root signature fixed by the title's holds
+    // them (`re_notes/rootlayout.md` 2).
+    if title_roots_switch() {
+        return 0;
+    }
     static FORM: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *FORM.get_or_init(|| match std::env::var("VICTORY_ROOT_CONSTANTS").ok().as_deref().map(str::trim) {
         Some("1") => 1,
@@ -319,6 +382,11 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// [`title_roots`]: the constant buffers of title root parameters read: slot, handle, dwords
+    /// read (one past the last).
+    pub title_cbs: Vec<(u8, V, u32)>,
+    /// [`title_roots`]: the host words' block (handle) and its dwords read.
+    pub host_words: Option<(V, u32)>,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -377,6 +445,8 @@ impl Shader {
             heap_cbv_tables: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            title_cbs: Vec::new(),
+            host_words: None,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -441,6 +511,41 @@ impl Shader {
         );
         // The size is known in `finish`, which fixes this placeholder.
         self.annotate(block, h, 13, u32::MAX)
+    }
+
+    /// A constant buffer handle bound at `register` in `space`, made in the entry block, its size
+    /// a placeholder `finish` fixes.
+    fn cb_handle(&mut self, register: u32, space: u32, placeholder: u32) -> V {
+        let r = self.m.i32(register);
+        let bind = [r, r, self.m.i32(space), self.m.i8(2)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let block = self.entry;
+        let f = self.m.bool(false);
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        self.annotate(block, h, 13, placeholder)
+    }
+
+    /// [`title_roots`]: the handle of root parameter `slot`'s constant buffer, which is read up
+    /// to dword `dword`.
+    pub fn title_cb_handle(&mut self, slot: u8, dword: u32) -> V {
+        if let Some(cb) = self.title_cbs.iter_mut().find(|c| c.0 == slot) {
+            cb.2 = cb.2.max(dword + 1);
+            return cb.1;
+        }
+        let h = self.cb_handle(u32::from(slot), TITLE_ROOT_SPACE, TITLE_SIZE_PLACEHOLDER + u32::from(slot));
+        self.title_cbs.push((slot, h, dword + 1));
+        h
+    }
+
+    /// [`title_roots`]: the handle of the host words' block, which is read up to dword `index`.
+    pub fn host_words_handle(&mut self, index: u32) -> V {
+        if let Some((h, n)) = &mut self.host_words {
+            *n = (*n).max(index + 1);
+            return *h;
+        }
+        let h = self.cb_handle(host_word_register(self.pixel), HOST_WORD_SPACE, HOST_SIZE_PLACEHOLDER);
+        self.host_words = Some((h, index + 1));
+        h
     }
 
     /// The handle of the root CBV of root parameter `slot`, made in the
@@ -687,6 +792,14 @@ impl Shader {
         }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // The title-roots form's blocks, of the bytes read (a root parameter of one constant is
+        // a block of 4 bytes: the host's parameter must be as large, `victory-gpu` `rootlayout`).
+        for (slot, _, n) in self.title_cbs.clone() {
+            self.fix_cb_size(TITLE_SIZE_PLACEHOLDER + u32::from(slot), n * 4);
+        }
+        if let Some((_, n)) = self.host_words {
+            self.fix_cb_size(HOST_SIZE_PLACEHOLDER, n * 4);
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
@@ -722,6 +835,8 @@ impl Shader {
             s.m.md_value(c)
         };
         if self.user_data > 0
+            || !self.title_cbs.is_empty()
+            || self.host_words.is_some()
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
             || !self.table_cbvs.is_empty()
@@ -753,6 +868,30 @@ impl Shader {
                     register: 0,
                     dxil_kind: 13,
                 });
+            }
+            // The title-roots form's blocks ([`title_roots`]).
+            let mut own: Vec<(u32, u32, u32)> =
+                self.title_cbs.iter().map(|&(slot, _, n)| (TITLE_ROOT_SPACE, u32::from(slot), n)).collect();
+            if let Some((_, n)) = self.host_words {
+                own.push((HOST_WORD_SPACE, host_word_register(self.pixel), n));
+            }
+            for (k, (space, register, n)) in own.into_iter().enumerate() {
+                let arr = self.m.array(n, self.t.i32);
+                let ty = self.m.named_struct(&format!("Roots{k}"), vec![arr]);
+                let p = self.m.ptr(ty);
+                let u = self.m.undef(p);
+                let ops = vec![
+                    Some(i32c(&mut self, cbv_list.len() as u32)),
+                    Some(self.m.md_value(u)),
+                    Some(empty),
+                    Some(i32c(&mut self, space)),
+                    Some(i32c(&mut self, register)),
+                    Some(i32c(&mut self, 1)),
+                    Some(i32c(&mut self, n * 4)),
+                    None,
+                ];
+                cbv_list.push(Some(self.m.md_node(ops)));
+                bindings.push(Binding { kind: 2, space, register, dxil_kind: 13 });
             }
             let blob = self.m.array(16384, self.t.i32);
             let ty = self.m.named_struct("RootCbv", vec![blob]);
@@ -1144,6 +1283,14 @@ impl Shader {
     }
 
     /// The user-data buffer's annotation carries its size, known only now.
+    fn fix_cb_size(&mut self, placeholder: u32, size: u32) {
+        let old = [self.m.i32(13), self.m.i32(placeholder)];
+        let old = self.m.aggregate(self.t.props, &old);
+        let new = [self.m.i32(13), self.m.i32(size)];
+        let new = self.m.aggregate(self.t.props, &new);
+        self.m.replace_const(old, new);
+    }
+
     fn fix_user_data_size(&mut self, size: u32) {
         let old = [self.m.i32(13), self.m.i32(u32::MAX)];
         let old = self.m.aggregate(self.t.props, &old);

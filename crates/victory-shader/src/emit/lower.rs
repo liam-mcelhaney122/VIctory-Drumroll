@@ -297,6 +297,9 @@ struct Lower<'a> {
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// The title-roots form's reads of title root parameters, by slot and dword
+    /// (`super::shader::title_roots`).
+    title_reads: BTreeMap<(u8, u32), UserData>,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
@@ -2113,6 +2116,7 @@ impl<'a> Lower<'a> {
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             user_reads: BTreeMap::new(),
+            title_reads: BTreeMap::new(),
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -2903,8 +2907,9 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
-        let user_data = self.user_reads.values().copied().collect();
-        self.s.samplers = self.samplers.len() as u32;
+        let user_data = self.user_reads.values().chain(self.title_reads.values()).copied().collect();
+        // (In the title-roots form they are heap samplers: no static ones are declared.)
+        self.s.samplers = if super::shader::title_roots() { 0 } else { self.samplers.len() as u32 };
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
@@ -3291,6 +3296,20 @@ impl<'a> Lower<'a> {
             RootType::Constants | RootType::Table => {}
             _ => return Val::Missing("a root descriptor"),
         }
+        if super::shader::title_roots() {
+            // By the slot, not by the console program's own layout.
+            self.title_reads.insert(
+                (rp.slot, dword),
+                UserData {
+                    index: dword,
+                    slot: rp.slot,
+                    root: rp.root,
+                    dword,
+                },
+            );
+            let h = self.s.title_cb_handle(rp.slot, dword);
+            return Val::I32(self.cb_dword(h, dword));
+        }
         let index = u32::from(rp.user_data) + dword - self.user_first();
         self.user_reads.insert(
             index,
@@ -3330,14 +3349,19 @@ impl<'a> Lower<'a> {
         let index = match known {
             Some(index) => index,
             None => {
-                let first = self.user_first();
-                let layout = &self.x.native.layout;
-                let mut index = layout
-                    .iter()
-                    .map(|e| u32::from(e.user_data) + e.sgprs)
-                    .max()
-                    .unwrap_or(0)
-                    .saturating_sub(first);
+                // In the title-roots form the host words have a block of their own, from 0.
+                let mut index = if super::shader::title_roots() {
+                    0
+                } else {
+                    let first = self.user_first();
+                    let layout = &self.x.native.layout;
+                    layout
+                        .iter()
+                        .map(|e| u32::from(e.user_data) + e.sgprs)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_sub(first)
+                };
                 while self.user_reads.contains_key(&index) {
                     index += 1;
                 }
@@ -3353,7 +3377,30 @@ impl<'a> Lower<'a> {
                 index
             }
         };
+        if super::shader::title_roots() {
+            let h = self.s.host_words_handle(index);
+            return self.cb_dword(h, index);
+        }
         self.user_at(index)
+    }
+
+    /// Dword `index` of the constant buffer `h`, loaded in the entry block.
+    fn cb_dword(&mut self, h: V, index: u32) -> V {
+        let entry = self.s.entry;
+        let row = self.s.m.i32(index / 4);
+        let r = self.s.op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, row]);
+        self.s.m.extract(entry, r, index % 4)
+    }
+
+    /// The handle of immediate sampler `n`: a static sampler, or in the title-roots form the
+    /// host's heap sampler at the slot a host word gives ([`super::shader::USER_SAMPLER`]).
+    fn sampler_at(&mut self, block: usize, n: u32) -> V {
+        if !super::shader::title_roots() {
+            return self.s.sampler_handle(block, n);
+        }
+        let index = self.host_word(RootType::Other(super::shader::USER_SAMPLER), 0, n);
+        let cmp = if self.s.cmp_samplers >> n & 1 != 0 { 0x8000 } else { 0 };
+        self.s.heap_handle_at(block, index, true, false, (14 | cmp, 0), true)
     }
 
     /// User-data dword `index`, loaded in the entry block.
@@ -8065,7 +8112,7 @@ impl<'a> Lower<'a> {
             }
             Source::Constant(words) if sampler => {
                 let n = self.register_sampler(words, props.0 & 0x8000 != 0)?;
-                Ok(self.s.sampler_handle(self.cur, n))
+                Ok(self.sampler_at(self.cur, n))
             }
             Source::Constant(_) => Err("a constant resource descriptor"),
             Source::Built { .. } if self.root_copy.is_some() => self.root_copy.ok_or("no copy"),
@@ -11905,9 +11952,9 @@ impl<'a> Lower<'a> {
             let sh = match ss {
                 Source::Phi { block, args } => {
                     match self.sampler_phi_choice(*block, args, cmp, 8) {
-                        Ok((None, regs)) => self.s.sampler_handle(self.cur, regs[0]),
+                        Ok((None, regs)) => self.sampler_at(self.cur, regs[0]),
                         Ok((Some(idx), regs)) => {
-                            let first = self.s.sampler_handle(self.cur, regs[0]);
+                            let first = self.sampler_at(self.cur, regs[0]);
                             sampler_choice = Some((idx, regs));
                             first
                         }
@@ -12054,7 +12101,7 @@ impl<'a> Lower<'a> {
                         arm
                     };
                     let mut arm_args = args.to_vec();
-                    arm_args[1] = l.s.sampler_handle(arm, reg);
+                    arm_args[1] = l.sampler_at(arm, reg);
                     let r_i = l.s.op(
                         arm,
                         intrinsic,
