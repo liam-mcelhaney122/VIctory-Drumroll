@@ -240,3 +240,29 @@ otherwise.
    from the order of 8,000 a frame towards the number of title constant sets.
 5. **Picture**: B's saved frames against A's at the same times; a wrong word shows as wrong
    geometry or colours, a wrong heap sampler as wrong filtering or wrapping.
+
+## 6. First runs (2026-11-27, interim; binary `00f5fe668` staged at `bench\rootlayout-exe`, caches of its own)
+
+- `rl-bookB` (switch on, fresh cache): 40 title root signatures met, **every one with a fixed
+  layout**, no pipeline kept per-pipeline. **Device hung** (0x887A0006) at 198 s.
+- `rl-bookA` (switch off, fresh cache): normal end, no removal.
+- `rl-runA` / `rl-runB` (warmed; `VICTORY_ROOT_CONSTANTS=0`; frames saved): B met **64 title
+  signatures, all fixed** (title dwords 0-10, no root CBV or UAV parameters, up to 24 static
+  samplers each), 0 pipelines kept per-pipeline, and **hung again** at 183 s. Neither run is clean:
+  both still made pipelines in the world (0.3-8 draws a frame "being made"), and A's driver
+  background threads took 156 ms a frame.
+- `rl-runB-resend` (`VICTORY_TITLE_ROOTS_RESEND=1`: every argument sent at every bind): hung at 74 s,
+  so **the sent-filter is not the cause**; the layout is.
+- Root arguments per frame in the world (median of the per-second lines), A -> B: title sets
+  17,700 -> 18,195; host constants calls 8,402 -> 14,355; views and one-view tables 5,536 -> 2,591;
+  root signatures 1,363 -> 581; left out as unchanged 0 -> 15,079. Total host root calls
+  15,301 -> 17,527: one call per title parameter costs more calls than one block per stage, even
+  with the filter.
+- Picture (`picruns.py`, sheet looked at): **B is wrong**: characters' faces and skin black, and a
+  credits card with letters missing; A's same shots are normal.
+- **Cause found** (by reading, after the runs): a title table is one host parameter shared by the
+  vertex/mesh and pixel stages, but `State::tables` makes a copy per stage as long as that stage
+  reads, so the pixel stage's offset (sent last) is what the vertex/mesh stage reads: past the end
+  of a shorter copy, into other tables' slots. Fixed in `e7070b637`: a pixel program reads its
+  tables from `b<i> space 5`, a host parameter of its own (store key "title-roots form 2").
+  Unit and device tests pass; **not yet run on the title**.
