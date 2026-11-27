@@ -93,6 +93,66 @@ pub(crate) struct Rec {
     /// in one it unlocked in the three frames before, in a resource mapped
     /// in the last two frames, in one mapped for longer.
     pub(crate) under: [u64; 4],
+    /// The refreshes' census: refreshes that were looked at (not answered
+    /// with nothing asked), those of them that found bytes written or
+    /// differing, those that took bytes for the first time, and their
+    /// nanoseconds; the looked-at ones by the seal's bar the copy met then
+    /// ([`BARS`]).
+    pub(crate) looked: u64,
+    pub(crate) found: u64,
+    pub(crate) firsts: u64,
+    pub(crate) looked_ns: u64,
+    pub(crate) bars: [u64; BARS.len()],
+    /// The title's buffer object at the copy's start (`crate::port_classes`):
+    /// its way of making, its class, its start and length ("" if none).
+    pub(crate) way: String,
+    pub(crate) class: &'static str,
+    pub(crate) buffer: (u64, u64),
+}
+
+/// Why a copy was not sealed when a refresh of it was looked at
+/// (`Shadow::seal_bar`).
+pub(crate) const BARS: [&str; 10] = [
+    "sealed",
+    "could be (not quiet long enough)",
+    "in place",
+    "not watched",
+    "guarded",
+    "watch not known",
+    "sent as changes only",
+    "a window, windows left alone",
+    "shader writes wait to be landed",
+    "more refreshed than a seal holds",
+];
+
+/// The refreshes' census of a big copy (`VICTORY_COPY_CHANGES` windows), by
+/// the MiB its refreshes begin in.
+#[derive(Default, Clone, Debug)]
+pub(crate) struct Sub {
+    pub(crate) refreshes: u64,
+    pub(crate) known: u64,
+    pub(crate) looked: u64,
+    pub(crate) found: u64,
+    pub(crate) written: u64,
+    pub(crate) differed: u64,
+    pub(crate) ns: u64,
+    pub(crate) bytes: u64,
+}
+
+/// Copies at least this long get [`Sub`]s.
+const BIG: usize = 16 << 20;
+static SUBS: Mutex<Option<HashMap<(u64, u64), Sub>>> = Mutex::new(None);
+
+fn sub(copy: &crate::shadow::Shadow, from: usize, to: usize, f: impl FnOnce(&mut Sub)) {
+    let (start, len) = copy.span();
+    if (len as usize) < BIG {
+        return;
+    }
+    let mut subs = SUBS.lock().unwrap_or_else(|e| e.into_inner());
+    let s = subs.get_or_insert_with(HashMap::new).entry((start, (from as u64).saturating_sub(start) >> 20)).or_default();
+    s.refreshes += 1;
+    s.bytes += to.saturating_sub(from) as u64;
+    f(s);
 }
 
 impl Rec {
@@ -139,7 +199,11 @@ fn with<R>(copy: &crate::shadow::Shadow, f: impl FnOnce(&mut Rec, u64) -> R) -> 
     let mut recs = RECS[id as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
     let rec = recs.get_or_insert_with(HashMap::new).entry(id).or_insert_with(|| {
         let (start, len) = copy.span();
-        Rec { id, start: start as usize, len: len as usize, lo: usize::MAX, ..Rec::default() }
+        let (way, class, buffer) = match crate::port_classes::way_at(start) {
+            Some((way, class, at, n)) => (way, class, (at, n)),
+            None => (String::new(), "", (0, 0)),
+        };
+        Rec { id, start: start as usize, len: len as usize, lo: usize::MAX, way, class, buffer, ..Rec::default() }
     });
     // (What it is may change: shaders are declared to write it, the watch is
     // found out.)
@@ -168,6 +232,10 @@ pub(crate) fn nothing_new(copy: &crate::shadow::Shadow, from: usize, to: usize, 
             rec.known += 1;
         }
         rec.kind
+    });
+    sub(copy, from, to, |s| {
+        s.known += 1;
+        s.ns += ns;
     });
     // By the title buffer the range lies in (`crate::port_classes`).
     crate::port_classes::census(from, to, kind & WINDOW != 0, crate::port_classes::Seen { known: !sealed, sealed, shaders: kind & SHADERS != 0, ns, ..Default::default() });
@@ -208,6 +276,15 @@ pub(crate) struct Found {
 /// A refresh of `[from, to)` of `copy` was done.
 pub(crate) fn refreshed(copy: &crate::shadow::Shadow, from: usize, to: usize, found: Found) {
     let kind = copy.kind_bits();
+    let bar = copy.seal_bar() as usize;
+    let any = found.written != 0 || found.differed != 0;
+    sub(copy, from, to, |s| {
+        s.looked += 1;
+        s.found += u64::from(any);
+        s.written += found.written;
+        s.differed += found.differed;
+        s.ns += found.ns;
+    });
     crate::port_classes::census(
         from,
         to,
@@ -223,6 +300,11 @@ pub(crate) fn refreshed(copy: &crate::shadow::Shadow, from: usize, to: usize, fo
         rec.first += found.first;
         rec.own_asks += found.asks.0;
         rec.own_kib += found.asks.1;
+        rec.looked += 1;
+        rec.found += u64::from(any);
+        rec.firsts += u64::from(found.first != 0);
+        rec.looked_ns += found.ns;
+        rec.bars[bar.min(BARS.len() - 1)] += 1;
         for (to, from) in rec.under.iter_mut().zip(found.under) {
             *to += from;
         }
@@ -522,8 +604,11 @@ pub(crate) fn frame() {
         let recs = take();
         let n = MADE.load(Relaxed);
         say(&recs, *frames, began.elapsed().as_secs());
+        let subs = SUBS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        say_looked(&recs, &subs, *frames);
         if let Some(file) = file {
             write(&format!("{file}.{}.tsv", n - 1), &recs);
+            write_subs(&format!("{file}.{}.big.tsv", n - 1), &subs);
         }
         crate::port_locks::say(*frames, file.as_ref().map(|file| format!("{file}.{}", n - 1)).as_deref());
         crate::port_alloc::say(*frames, file.as_ref().map(|file| format!("{file}.{}", n - 1)).as_deref());
@@ -537,6 +622,7 @@ pub(crate) fn frame() {
     } else if times.get(MADE.load(Relaxed)).is_some_and(|&t| began.elapsed().as_secs() >= t) {
         MADE.fetch_add(1, Relaxed);
         drop(take());
+        SUBS.lock().unwrap_or_else(|e| e.into_inner()).take();
         FRAME.store(0, Relaxed);
         LEFT.store(*frames, Relaxed);
         ACTIVE.store(true, Relaxed);
@@ -632,16 +718,68 @@ fn say(recs: &[Rec], frames: u64, at: u64) {
     }
 }
 
+/// The refreshes' census of a window, logged: the refreshes looked at, by
+/// what they found and by the seal's bar; and the big copies by MiB.
+fn say_looked(recs: &[Rec], subs: &HashMap<(u64, u64), Sub>, frames: u64) {
+    let f = frames.max(1) as f64;
+    let (mut looked, mut found, mut firsts, mut ns) = (0u64, 0u64, 0u64, 0u64);
+    let mut bars = [0u64; BARS.len()];
+    for r in recs {
+        looked += r.looked;
+        found += r.found;
+        firsts += r.firsts;
+        ns += r.looked_ns;
+        bars.iter_mut().zip(r.bars).for_each(|(a, b)| *a += b);
+    }
+    tracing::info!(
+        "copy changes: refreshes looked at a frame {:.1} in {:.2} ms (threads summed), {:.1} of them found bytes written or differing, {:.1} took bytes first; by why the copy was not sealed: {}",
+        looked as f64 / f,
+        ns as f64 / 1e6 / f,
+        found as f64 / f,
+        firsts as f64 / f,
+        BARS.iter().zip(bars).map(|(name, n)| format!("{name} {:.1}", n as f64 / f)).collect::<Vec<_>>().join(", "),
+    );
+    let mut big: Vec<(&(u64, u64), &Sub)> = subs.iter().collect();
+    big.sort_unstable_by_key(|(_, s)| std::cmp::Reverse(s.ns));
+    for ((start, mib), s) in big.into_iter().take(24) {
+        tracing::info!(
+            "copy changes: big copy {start:#x} MiB {mib:#x}: {:.1} refreshes a frame begin there ({:.1} known, {:.1} looked at, {:.1} found something) over {:.1} MB, {:.3} ms, {:.1} KB written, {:.1} KB differing",
+            s.refreshes as f64 / f,
+            s.known as f64 / f,
+            s.looked as f64 / f,
+            s.found as f64 / f,
+            s.bytes as f64 / 1048576.0 / f,
+            s.ns as f64 / 1e6 / f,
+            s.written as f64 / 1024.0 / f,
+            s.differed as f64 / 1024.0 / f,
+        );
+    }
+}
+
+/// The big copies' rows by MiB.
+fn write_subs(file: &str, subs: &HashMap<(u64, u64), Sub>) {
+    use std::fmt::Write;
+    let mut out = String::from("copy_start\tmib\trefreshes\tknown\tlooked\tfound\twritten\tdiffered\tns\tbytes\n");
+    let mut rows: Vec<_> = subs.iter().collect();
+    rows.sort_unstable_by_key(|(k, _)| **k);
+    for ((start, mib), s) in rows {
+        let _ = writeln!(out, "{start:#x}\t{mib}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", s.refreshes, s.known, s.looked, s.found, s.written, s.differed, s.ns, s.bytes);
+    }
+    if let Err(e) = std::fs::write(file, out) {
+        tracing::warn!(file, %e, "copy changes: the big copies' rows were not written");
+    }
+}
+
 /// Every copy's row.
 fn write(file: &str, recs: &[Rec]) {
     use std::fmt::Write;
     let mut out = String::from(
-        "start\tlen\tkind\twhat\trefreshed_from\trefreshed_len\tframes\trefreshes\tknown\tsealed\twritten_frames\tdiffered_frames\twritten\tdiffered\tfirst\tns\tcomparing_ns\tahead_asks\tahead_bytes\town_asks\town_kib\tunder_unlocked\tunder_unlocked_before\tunder_mapped\tunder_mapped_long\n",
+        "start\tlen\tkind\twhat\trefreshed_from\trefreshed_len\tframes\trefreshes\tknown\tsealed\twritten_frames\tdiffered_frames\twritten\tdiffered\tfirst\tns\tcomparing_ns\tahead_asks\tahead_bytes\town_asks\town_kib\tunder_unlocked\tunder_unlocked_before\tunder_mapped\tunder_mapped_long\tlooked\tfound\tfirsts\tlooked_ns\tbars\tclass\tbuffer_start\tbuffer_len\tway\n",
     );
     for r in recs.iter().filter(|r| r.refreshes != 0) {
         let _ = writeln!(
             out,
-            "{:#x}\t{:#x}\t{}\t{}\t{:#x}\t{:#x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{:#x}\t{:#x}\t{}\t{}\t{:#x}\t{:#x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:#x}\t{:#x}\t{}",
             r.start,
             r.len,
             r.kind,
@@ -667,6 +805,15 @@ fn write(file: &str, recs: &[Rec]) {
             r.under[1],
             r.under[2],
             r.under[3],
+            r.looked,
+            r.found,
+            r.firsts,
+            r.looked_ns,
+            r.bars.iter().map(u64::to_string).collect::<Vec<_>>().join(","),
+            r.class,
+            r.buffer.0,
+            r.buffer.1,
+            r.way,
         );
     }
     match std::fs::write(file, out) {

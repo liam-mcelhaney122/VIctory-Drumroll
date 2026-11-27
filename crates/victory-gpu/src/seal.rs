@@ -845,6 +845,15 @@ impl Seal {
     }
 }
 
+/// Diagnostics (the refreshes' census): whether `seal` is closed (sealed
+/// or being sealed), the hull of what is refreshed of its copy, and the
+/// most a seal holds and whether windows are sealed.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn census_of(seal: &Seal) -> (bool, usize, usize, bool) {
+    let s = settings();
+    (seal.closed(), seal.hi.load(Relaxed).saturating_sub(seal.lo.load(Relaxed)), s.most, s.windows)
+}
+
 /// A refresh was answered by a seal (for the line).
 #[inline]
 pub(crate) fn answered() {

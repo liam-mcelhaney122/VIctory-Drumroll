@@ -4288,6 +4288,43 @@ impl Shadow {
         *self.ranged.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
     }
 
+    /// Diagnostics (the refreshes' census, `crate::copychanges`): why the
+    /// copy is not sealed now, by the first of the seal's bars it meets
+    /// ([`crate::copychanges::BARS`]): 0 sealed, 1 it could be (quiet time
+    /// not reached, or written), 2 in place, 3 not watched, 4 guarded, 5
+    /// watch not known, 6 sent as changes only, 7 a window while windows
+    /// are left alone, 8 ranges shaders wrote wait to be landed, 9 what is
+    /// refreshed of it is more than a seal holds.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn seal_bar(&self) -> u8 {
+        let (closed, hull, most, windows) = crate::seal::census_of(&self.seal);
+        if closed {
+            return 0;
+        }
+        if self.place.is_some() {
+            return 2;
+        }
+        match self.watched.load(Ordering::Relaxed) {
+            1 => {}
+            NOT_WATCHED => return 3,
+            GUARDED => return 4,
+            _ => return 5,
+        }
+        if self.changes_only.load(Ordering::Relaxed) {
+            return 6;
+        }
+        if self.window && !windows {
+            return 7;
+        }
+        if !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return 8;
+        }
+        if hull > most {
+            return 9;
+        }
+        1
+    }
+
     /// What the copy is, as `crate::copychanges` keeps it.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn kind_bits(&self) -> u8 {

@@ -1221,6 +1221,21 @@ pub(crate) fn class_at(at: u64) -> Option<Class> {
     with(|table| table.at(at).map(|(_, e)| class_now(table, e))).flatten()
 }
 
+/// Diagnostics (the refreshes' census, `crate::copychanges`): the way of
+/// making and the class of the buffer object that holds `at`, as the log
+/// says them; and its start and length.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn way_at(at: u64) -> Option<(String, &'static str, u64, u64)> {
+    if !WORKING.load(Relaxed) {
+        return None;
+    }
+    with(|table| {
+        let (start, entry) = table.at(at)?;
+        Some((said(&table.kinds[entry.kind as usize].made), class_now(table, entry).name(), start, u64::from(entry.len)))
+    })
+    .flatten()
+}
+
 /// Diagnostics: what a refresh of `[from, to)` was, for the census of the
 /// copy-changes windows.
 #[cfg(feature = "diagnostics")]
