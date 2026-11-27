@@ -1,0 +1,1042 @@
+//! Host descriptors made where the title fills a table, and bound as a run
+//! (`VICTORY_BIND_HOLDERS=1`; off by default; precondition P3 of
+//! `re_notes/direct.md`; design and results in `re_notes/bindholders.md`).
+//!
+//! What the title does (read in game_scarlett_master.exe 1.0.2.1, image
+//! offsets; `re_notes/drawcensus.md` 2, `re_notes/tablefill.md` 1): every
+//! table a draw or dispatch takes is filled by one of three calls of the
+//! filler (`+0x4d9efd0` graphics, `+0x4eec8e0` compute), whose return
+//! `victory_loader::table_fill` hooks (`crate::tablefill`). The filler copies,
+//! for each entry of the table's layout, the 32-byte record its holder points
+//! at: three runs of entries (counts at `layout+0xb`, `+0xd`, `+0xf`, entries
+//! as dwords from `layout+0x18`: slot `e & 0x7ff`, byte offset `(e >> 11) &
+//! 0x7fe0`), holders at `ctx+0x40`, `+0x39c0`, `+0x5540` (8 bytes a slot),
+//! the record pointer at the holder's `+0x18`, `+0x18`, `+0x38`; a null holder
+//! takes one of the title's fixed default records. The compute filler reads
+//! the same arrays of the same context (read: `+0x4eec92a..+0x4eeca61`, its
+//! `rcx` is the context plus 0x12300). A holder outside the context kept its
+//! record for its whole life in two census runs; the context's own holders
+//! (`[ctx, ctx + 0x50000)`) get a new record whenever the title makes their
+//! constants or views anew, written in place at the holder's fixed record.
+//!
+//! Here, at the hook, each slot of the table is looked up by (its holder, the
+//! 32 bytes the filler wrote) in a store of host descriptors made once in a
+//! heap of ours the card does not see; one not there is made now from the
+//! record. The table's run (the store's place for each slot, what each
+//! shows) is kept by the table's address ([`run`]). A draw that binds the
+//! table (`crate::draw::State::tables`) copies the run into dynamic slots of
+//! its list's heap with one `CopyDescriptors` and points the table's offset
+//! there, instead of making each slot from its record. What a draw still does
+//! per slot is the readiness of what the view shows in its list (buffer
+//! copies brought up to date, textures uploaded and put in the read state):
+//! that is P1 and P2.
+//!
+//! A stored descriptor shows what a making now would show while (a) the
+//! record names the same view (a released resource's views get another
+//! generation: [`crate::descriptor::forgets`] says one was released, and the
+//! entry is checked against the views then) and (b) the host copy behind it
+//! is the one a making would find (the entry holds what it shows, so that copy
+//! is not let go; any copy let go or placed texture shown at other levels
+//! moves [`crate::host::copies_gone`], and the entry is made again in a new
+//! place). The check (`VICTORY_BIND_HOLDERS_CHECK=1`, diagnostics) makes
+//! every bound slot again the old way and compares the bytes.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::{Arc, Mutex};
+use windows::Win32::Graphics::Direct3D12::*;
+
+use crate::descriptor::View;
+
+/// Whether the switch is set at start (any value, or named in
+/// `VICTORY_AB`): the fill hook is then installed and runs are made in both
+/// phases of an A/B, so a phase that turns the use on finds them.
+pub fn wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::switch::on("VICTORY_BIND_HOLDERS")
+            || std::env::var("VICTORY_AB").is_ok_and(|ab| ab.split([',', '+']).any(|s| s.trim() == "VICTORY_BIND_HOLDERS"))
+    })
+}
+
+/// Whether draws bind runs (with `VICTORY_AB` on and off in a run).
+pub(crate) fn used() -> bool {
+    WORKING.load(Relaxed) && crate::opted!("VICTORY_BIND_HOLDERS")
+}
+
+/// Whether every bound run is checked against the old making
+/// (`VICTORY_BIND_HOLDERS_CHECK=1`; diagnostics builds).
+pub(crate) fn check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_BIND_HOLDERS_CHECK"))
+}
+
+static WORKING: AtomicBool = AtomicBool::new(false);
+
+/// Told by `crate::tablefill::hooked`: whether all three filler calls tell
+/// the layer (a table of a call not patched would have no run, which only
+/// sends it the old way, but a run left at its address by an earlier fill
+/// would be taken if its records matched: all or nothing).
+pub(crate) fn hooked(all: bool) {
+    WORKING.store(all && wanted(), Relaxed);
+    if wanted() {
+        if all {
+            tracing::info!("bind holders: host descriptors made at the title's table fill, keyed by holder and record (VICTORY_BIND_HOLDERS)");
+        } else {
+            tracing::warn!("bind holders: not working, not every call of the title's table filler is patched");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The title's side (read; provenance in the header and `re_notes/drawcensus.md`).
+
+/// The three runs of a layout: holder array in the context, the holder's
+/// field that points at its record.
+const RUNS: [(u64, u64); 3] = [(0x40, 0x18), (0x39c0, 0x18), (0x5540, 0x38)];
+
+/// The context's own holders lie in this span from the context (measured by
+/// the census as the holders the filler points at inside the context: its
+/// constant buffers at `+0x321a0`, its views at `+0x7440`).
+const CONTEXT_SPAN: u64 = 0x5_0000;
+
+/// The most slots of a table taken (the title's largest seen: 185).
+const MOST: usize = 256;
+
+fn plausible(address: u64, align: u64) -> bool {
+    (0x1_0000..1 << 47).contains(&address) && address % align == 0
+}
+
+// ---------------------------------------------------------------------------
+// The store.
+
+/// What a stored descriptor shows, held while anything keeps it: the view
+/// its record named, the record, what the descriptor names (held), its word
+/// in the table of element strides.
+pub(crate) struct Side {
+    pub(crate) view: View,
+    pub(crate) words: [u32; 3],
+    kept: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    pub(crate) word: u32,
+    pub(crate) texture: bool,
+}
+
+impl Drop for Side {
+    fn drop(&mut self) {
+        // (A list recorded and not yet sent may name it: the host's rule.)
+        if let Some(kept) = self.kept.take() {
+            crate::host::retire_resource(kept);
+        }
+    }
+}
+
+/// Who holds a slot's record: a holder outside the context, the context's
+/// own, none (a default record), or nothing to show (a slot that is no
+/// view, a constant buffer bound as a root view).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum Holder {
+    Outside,
+    Own,
+    Default,
+    Nothing,
+}
+
+/// One slot of a run.
+#[derive(Clone)]
+pub(crate) struct RunSlot {
+    place: u32,
+    stamp: u32,
+    pub(crate) holder: Holder,
+    /// The record words the filler wrote.
+    pub(crate) words: [u32; 3],
+    pub(crate) side: Option<Arc<Side>>,
+}
+
+/// A table as the fill left it: per slot the store's place and what it shows.
+pub(crate) struct Run {
+    table: u64,
+    frame: u64,
+    /// Whether a slot holds a constant buffer's record (it reads nothing
+    /// through the run: such a table is bound so only where constant buffers
+    /// are root views, `crate::rootcb`).
+    pub(crate) constants: bool,
+    pub(crate) slots: Vec<RunSlot>,
+}
+
+impl Run {
+    /// Whether the table's first `n` records are still those of the run: the
+    /// first and the last always, every one in the check.
+    pub(crate) fn current(&self, n: u32) -> (bool, u32) {
+        let n = (n as usize).min(self.slots.len());
+        if n == 0 {
+            return (false, 0);
+        }
+        let read = |k: usize| {
+            // SAFETY: a slot of the table the title filled (the run's), in its
+            // frame memory, which the title takes again only after the lists
+            // recorded from it have run.
+            unsafe { ((self.table + k as u64 * 32) as *const [u32; 3]).read_unaligned() }
+        };
+        if check() {
+            let changed = (0..n).filter(|&k| read(k) != self.slots[k].words).count() as u32;
+            return (changed == 0, changed);
+        }
+        let same = read(0) == self.slots[0].words && read(n - 1) == self.slots[n - 1].words;
+        (same, u32::from(!same))
+    }
+}
+
+/// The store's places and what is known of each.
+struct Store {
+    heap: ID3D12DescriptorHeap,
+    start: usize,
+    step: usize,
+    places: u32,
+    /// Per place: even while its descriptor stands, odd while it is written.
+    stamps: Box<[AtomicU32]>,
+    next: AtomicU32,
+    free: Mutex<Vec<u32>>,
+    stripes: Box<[Mutex<Stripe>]>,
+}
+
+// SAFETY: the heap is a COM object the device made; its descriptors are
+// written only under the place's generation (above), and the object itself is
+// only read after it is made.
+unsafe impl Send for Store {}
+// SAFETY: as above.
+unsafe impl Sync for Store {}
+
+type Key = (u64, [u64; 4]);
+
+struct Entry {
+    place: u32,
+    stamp: u32,
+    side: Arc<Side>,
+    seen: u64,
+    forgets: u64,
+    gone: u64,
+}
+
+#[derive(Default)]
+struct Stripe {
+    map: std::collections::HashMap<Key, Entry, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// The context's own holders' latest record (their earlier ones never
+    /// come again: a constant made anew lies at a new address).
+    own: std::collections::HashMap<u64, [u64; 4], std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    swept: u64,
+}
+
+const STRIPES: usize = 256;
+/// An entry not seen for this many frames gives its place back.
+const AGE: u64 = 240;
+/// A stripe looks for such entries at most this often.
+const SWEEP_EVERY: u64 = 32;
+/// Place 0: a null view.
+const NULL_PLACE: u32 = 0;
+
+fn places_wanted() -> u32 {
+    std::env::var("VICTORY_BIND_HOLDERS_PLACES").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 16).clamp(1 << 10, 1 << 20)
+}
+
+static STORE: std::sync::OnceLock<Option<Store>> = std::sync::OnceLock::new();
+
+fn store() -> Option<&'static Store> {
+    STORE
+        .get_or_init(|| {
+            let host = crate::host::host()?;
+            let places = places_wanted();
+            // SAFETY: plain object creation and queries.
+            let (heap, start, step) = unsafe {
+                let heap: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: places, ..Default::default() })
+                    .ok()?;
+                let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+                let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                (heap, start, step)
+            };
+            crate::descriptor::host::null_beside(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start });
+            tracing::info!(places, bytes = places as usize * step, "bind holders: store of host descriptors made");
+            Some(Store {
+                heap,
+                start,
+                step,
+                places,
+                stamps: (0..places).map(|_| AtomicU32::new(0)).collect(),
+                next: AtomicU32::new(1),
+                free: Mutex::new(Vec::new()),
+                stripes: (0..STRIPES).map(|_| Mutex::new(Stripe::default())).collect(),
+            })
+        })
+        .as_ref()
+}
+
+impl Store {
+    fn at(&self, place: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        debug_assert!(place < self.places && !windows::core::Interface::as_raw(&self.heap).is_null());
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + place as usize * self.step }
+    }
+
+    fn take_place(&self) -> Option<u32> {
+        if let Some(place) = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(place);
+        }
+        let place = self.next.fetch_add(1, Relaxed);
+        (place < self.places).then_some(place)
+    }
+
+    fn give_place(&self, place: u32) {
+        if place != NULL_PLACE {
+            self.free.lock().unwrap_or_else(|e| e.into_inner()).push(place);
+        }
+    }
+
+    /// Makes `view`'s descriptor in a place of its own: (place, its
+    /// generation, what it shows). `None`: the store is full.
+    fn make(&self, view: View, words: [u32; 3]) -> Option<(u32, u32, Arc<Side>)> {
+        let place = self.take_place()?;
+        let stamp = &self.stamps[place as usize];
+        let odd = stamp.load(Relaxed).wrapping_add(1) | 1;
+        stamp.store(odd, Release);
+        std::sync::atomic::fence(Release);
+        let (kept, word) = crate::descriptor::host::make_beside(&view, self.at(place));
+        let even = odd.wrapping_add(1);
+        stamp.store(even, Release);
+        MADE.fetch_add(1, Relaxed);
+        let texture = crate::descriptor::host::is_texture_view(&view);
+        Some((place, even, Arc::new(Side { view, words, kept, word, texture })))
+    }
+
+    fn stripe(&self, holder: u64) -> &Mutex<Stripe> {
+        let h = holder.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        &self.stripes[(h >> 56) as usize % STRIPES]
+    }
+
+    /// Entries of `stripe` not seen for [`AGE`] frames give their places back.
+    fn sweep(&self, stripe: &mut Stripe, now: u64) {
+        if stripe.swept + SWEEP_EVERY > now {
+            return;
+        }
+        stripe.swept = now;
+        let mut gone = 0u64;
+        stripe.map.retain(|_, e| {
+            let keep = e.seen + AGE >= now;
+            if !keep {
+                self.give_place(e.place);
+                gone += 1;
+            }
+            keep
+        });
+        if gone > 0 {
+            count(Count::Evicted, gone);
+        }
+    }
+}
+
+thread_local! {
+    /// This thread's last answers: (key, place, generation, what it shows,
+    /// the frame, and the two counts it was valid at).
+    static FRONT: std::cell::RefCell<Vec<Option<(Key, u32, u32, Arc<Side>, u64, u64, u64)>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+const FRONT_SLOTS: usize = 4096;
+
+fn front_slot(key: &Key) -> usize {
+    let mut h = key.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for w in key.1 {
+        h = (h ^ w).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    }
+    (h >> 40) as usize % FRONT_SLOTS
+}
+
+/// What the store gives for a slot whose holder is `holder` (0: none) and
+/// whose 32 record bytes are `record`, read in the table at `handle`.
+fn slot_of(store: &Store, holder: u64, own: bool, record: [u64; 4], handle: u64, now: u64) -> Result<(u32, u32, Arc<Side>), Count> {
+    let key: Key = (holder, record);
+    let (forgets, gone) = (crate::descriptor::forgets(), crate::host::copies_gone());
+    let slot = front_slot(&key);
+    // This thread's answer, if it still stands.
+    let front = FRONT.with(|f| {
+        let f = f.borrow();
+        match f.get(slot) {
+            Some(Some((k, place, stamp, side, frame, fg, gn))) if *k == key && *frame == now && *fg == forgets && *gn == gone && store.stamps[*place as usize].load(Acquire) == *stamp => {
+                Some((*place, *stamp, side.clone()))
+            }
+            _ => None,
+        }
+    });
+    if let Some(found) = front {
+        return Ok(found);
+    }
+    let words = [record[0] as u32, (record[0] >> 32) as u32, record[1] as u32];
+    let mut stripe = store.stripe(holder).lock().unwrap_or_else(|e| e.into_inner());
+    store.sweep(&mut stripe, now);
+    let mut why = if holder == 0 {
+        Count::DefaultMade
+    } else if own {
+        Count::OwnMade
+    } else {
+        Count::OutsideMade
+    };
+    if let Some(e) = stripe.map.get_mut(&key) {
+        let mut valid = e.gone == gone && store.stamps[e.place as usize].load(Acquire) == e.stamp;
+        if valid && e.forgets != forgets {
+            // A resource was released: is this record's view still its own?
+            if crate::descriptor::view(handle).as_ref() == Some(&e.side.view) {
+                e.forgets = forgets;
+            } else {
+                valid = false;
+                why = Count::RemadeForgotten;
+            }
+        } else if !valid {
+            why = Count::RemadeCopiesGone;
+        }
+        if valid {
+            e.seen = now;
+            let found = (e.place, e.stamp, e.side.clone());
+            drop(stripe);
+            FRONT.with(|f| {
+                let mut f = f.borrow_mut();
+                if f.is_empty() {
+                    f.resize(FRONT_SLOTS, None);
+                }
+                f[slot] = Some((key, found.0, found.1, found.2.clone(), now, forgets, gone));
+            });
+            return Ok(found);
+        }
+        // (Made again in a new place: runs made before may still copy the old
+        // one until it is aged out.)
+        if let Some(old) = stripe.map.remove(&key) {
+            store.give_place_later(old.place);
+        }
+    }
+    // Not there (or no more): made now from the record.
+    let Some(view) = crate::descriptor::view(handle) else {
+        return Err(Count::DeadView);
+    };
+    if matches!(view, View::Constant(..)) {
+        return Err(Count::ConstantSlot);
+    }
+    if own && let Some(last) = stripe.own.insert(holder, record)
+        && last != record
+        && let Some(old) = stripe.map.remove(&(holder, last))
+    {
+        store.give_place_later(old.place);
+    }
+    let Some((place, stamp, side)) = store.make(view, words) else {
+        return Err(Count::Full);
+    };
+    stripe.map.insert(key, Entry { place, stamp, side: side.clone(), seen: now, forgets, gone });
+    drop(stripe);
+    count(why, 1);
+    Ok((place, stamp, side))
+}
+
+impl Store {
+    /// A place an entry no longer uses: runs made before may still copy it
+    /// (they check its generation), so it is given back only when a sweep of
+    /// the evicted would have: [`AGE`] frames on.
+    fn give_place_later(&self, place: u32) {
+        static LATER: Mutex<std::collections::VecDeque<(u64, u32)>> = Mutex::new(std::collections::VecDeque::new());
+        let now = crate::frame::current();
+        let mut later = LATER.lock().unwrap_or_else(|e| e.into_inner());
+        later.push_back((now, place));
+        while let Some(&(at, p)) = later.front() {
+            if at + AGE > now {
+                break;
+            }
+            later.pop_front();
+            self.give_place(p);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The runs, by table.
+
+const RUN_STRIPES: usize = 64;
+/// A run is kept this many frames (a table is bound within a frame or two of
+/// its fill).
+const RUN_FRAMES: u64 = 8;
+
+#[derive(Default)]
+struct Runs {
+    map: std::collections::HashMap<u64, Arc<Run>, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    order: std::collections::VecDeque<(u64, u64)>,
+}
+
+static RUN_MAP: std::sync::LazyLock<Box<[Mutex<Runs>]>> = std::sync::LazyLock::new(|| (0..RUN_STRIPES).map(|_| Mutex::new(Runs::default())).collect());
+
+fn runs_of(table: u64) -> &'static Mutex<Runs> {
+    &RUN_MAP[((table >> 5).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize % RUN_STRIPES]
+}
+
+fn keep_run(run: Run) {
+    let (table, frame) = (run.table, run.frame);
+    let mut runs = runs_of(table).lock().unwrap_or_else(|e| e.into_inner());
+    runs.map.insert(table, Arc::new(run));
+    runs.order.push_back((table, frame));
+    while let Some(&(t, f)) = runs.order.front() {
+        if f + RUN_FRAMES > frame {
+            break;
+        }
+        runs.order.pop_front();
+        if runs.map.get(&t).is_some_and(|r| r.frame == f) {
+            runs.map.remove(&t);
+        }
+    }
+}
+
+/// The run the fill left at `table`, if it is recent.
+pub(crate) fn run(table: u64) -> Option<Arc<Run>> {
+    let run = runs_of(table).lock().unwrap_or_else(|e| e.into_inner()).map.get(&table).cloned()?;
+    (run.frame + RUN_FRAMES > crate::frame::current()).then_some(run)
+}
+
+// ---------------------------------------------------------------------------
+// The fill.
+
+/// The title filled the table at `table` by `layout` in `context` (graphics:
+/// `kind` 0, compute: 1); called on the title's thread from
+/// `crate::tablefill`'s hook, right after the filler returned.
+pub(crate) fn filled(table: u64, layout: u64, context: u64, kind: u32) {
+    if !WORKING.load(Relaxed) || !plausible(table, 32) || !plausible(layout, 4) || !plausible(context, 8) || !crate::tablefill::descriptor_size_ok() {
+        return;
+    }
+    fill_now(table, layout, context, kind);
+}
+
+/// A fill of a table in a test's memory, as the hook makes it (without the
+/// title's image to ask for its descriptor size).
+#[cfg(test)]
+pub(crate) fn filled_for_test(table: u64, layout: u64, context: u64) {
+    fill_now(table, layout, context, 0);
+}
+
+fn fill_now(table: u64, layout: u64, context: u64, kind: u32) {
+    let Some(store) = store() else { return };
+    let began = cycles();
+    count(if kind == 0 { Count::Graphics } else { Count::Compute }, 1);
+    // SAFETY: the layout the filler has just read (its slot count at +8, the
+    // three runs' counts, the entries).
+    let (slots, counts) = unsafe { (usize::from(((layout + 8) as *const u16).read_unaligned()), [0xb, 0xd, 0xf].map(|o| usize::from(((layout + o) as *const u8).read()))) };
+    if slots == 0 || slots > MOST {
+        count(Count::TooLong, 1);
+        return;
+    }
+    // Each slot's holder, from the layout's entries (0: none named).
+    let mut holders = [(0u64, false); MOST];
+    let mut e = layout + 0x18;
+    for (run, &n) in counts.iter().enumerate() {
+        for _ in 0..n {
+            // SAFETY: an entry of the layout the filler has just read.
+            let entry = unsafe { (e as *const u32).read_unaligned() };
+            e += 4;
+            let n = u64::from(entry & 0x7ff);
+            let k = ((entry >> 11) & 0x7fe0) as usize / 32;
+            // SAFETY: the context's holder slot the filler has just read.
+            let holder = unsafe { ((context + RUNS[run].0 + n * 8) as *const u64).read() };
+            if k < slots {
+                let own = holder >= context && holder < context + CONTEXT_SPAN;
+                holders[k] = (holder, own);
+                #[cfg(feature = "diagnostics")]
+                if own && check() && holder != 0 {
+                    own_record_seen(holder, RUNS[run].1, kind);
+                }
+            }
+        }
+    }
+    let now = crate::frame::current();
+    let mut run = Run { table, frame: now, constants: false, slots: Vec::with_capacity(slots) };
+    let mut complete = true;
+    for (k, &(holder, own)) in holders.iter().enumerate().take(slots) {
+        let handle = table + k as u64 * 32;
+        // SAFETY: a slot of the table the filler has just written.
+        let record = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+        let words = [record[0] as u32, (record[0] >> 32) as u32, record[1] as u32];
+        let class = if holder == 0 {
+            Holder::Default
+        } else if own {
+            Holder::Own
+        } else {
+            Holder::Outside
+        };
+        let nothing = |run: &mut Run, holder| run.slots.push(RunSlot { place: NULL_PLACE, stamp: 0, holder, words, side: None });
+        if words[0] != crate::descriptor::VIEW_TAG {
+            count(Count::NullSlot, 1);
+            nothing(&mut run, Holder::Nothing);
+            continue;
+        }
+        if crate::descriptor::constant_record(words).is_some() {
+            count(Count::ConstantSlot, 1);
+            run.constants = true;
+            nothing(&mut run, Holder::Nothing);
+            continue;
+        }
+        match slot_of(store, holder, own, record, handle, now) {
+            Ok((place, stamp, side)) => {
+                count(
+                    match class {
+                        Holder::Default => Count::DefaultSlot,
+                        Holder::Own => Count::OwnSlot,
+                        _ => Count::OutsideSlot,
+                    },
+                    1,
+                );
+                run.slots.push(RunSlot { place, stamp, holder: class, words, side: Some(side) });
+            }
+            Err(Count::ConstantSlot) => {
+                count(Count::ConstantSlot, 1);
+                run.constants = true;
+                nothing(&mut run, Holder::Nothing);
+            }
+            Err(Count::DeadView) => {
+                count(Count::DeadView, 1);
+                nothing(&mut run, Holder::Nothing);
+            }
+            Err(why) => {
+                count(why, 1);
+                complete = false;
+                break;
+            }
+        }
+    }
+    if complete {
+        count(Count::Slots, slots as u64);
+        keep_run(run);
+        count(Count::Runs, 1);
+    } else {
+        count(Count::Incomplete, 1);
+    }
+    count(Count::FillCycles, cycles().wrapping_sub(began));
+}
+
+// ---------------------------------------------------------------------------
+// The bind (on a list thread; `crate::draw::State::tables`).
+
+/// Copies the first `n` slots of `run` into the dynamic slots from `first`
+/// on in `host`. `false`: a place was made again since the fill (nothing the
+/// caller can trust was written; it makes the slots itself).
+pub(crate) fn put(host: &crate::descriptor::host::HostHeap, first: u32, run: &Run, n: u32) -> bool {
+    let Some(store) = store() else { return false };
+    let n = n as usize;
+    let mut from = [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; MOST];
+    let mut words = [0u32; MOST];
+    for (k, slot) in run.slots.iter().enumerate().take(n) {
+        from[k] = store.at(slot.place);
+        words[k] = slot.side.as_ref().map_or(0, |s| s.word);
+    }
+    let stamps_now = || run.slots.iter().take(n).all(|s| s.place == NULL_PLACE || store.stamps[s.place as usize].load(Acquire) == s.stamp);
+    if !stamps_now() || !host.put_run(first, &from[..n], &words[..n]) {
+        return false;
+    }
+    // (Read again after the copy: a place written meanwhile is not trusted.)
+    std::sync::atomic::fence(Acquire);
+    stamps_now()
+}
+
+/// The check of a bound run: every slot of the first `n` made again from the
+/// table's record now, as the old way makes it, and the bytes compared with
+/// the store's. Counted by who holds the slot's record.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn check_run(run: &Run, n: u32) {
+    let Some(store) = store() else { return };
+    thread_local! {
+        static SCRATCH: Option<(ID3D12DescriptorHeap, usize)> = {
+            let host = crate::host::host();
+            host.and_then(|host| {
+                // SAFETY: plain object creation and a query.
+                unsafe {
+                    let heap: ID3D12DescriptorHeap = host
+                        .device
+                        .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default() })
+                        .ok()?;
+                    let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+                    Some((heap, start))
+                }
+            })
+        };
+    }
+    let step = store.step.min(64);
+    for (k, slot) in run.slots.iter().enumerate().take(n as usize) {
+        let handle = run.table + k as u64 * 32;
+        let Some(now) = crate::descriptor::record_at(handle) else {
+            if slot.side.is_some() {
+                count(Count::CheckStale, 1);
+            }
+            continue;
+        };
+        if now != slot.words {
+            count(Count::CheckStale, 1);
+            continue;
+        }
+        let Some(side) = &slot.side else { continue };
+        if store.stamps[slot.place as usize].load(Acquire) != slot.stamp {
+            continue;
+        }
+        let Some(view) = crate::descriptor::view(handle) else {
+            count_differ(slot.holder, Differ::Gone);
+            continue;
+        };
+        if view != side.view {
+            count_differ(slot.holder, Differ::View);
+            continue;
+        }
+        SCRATCH.with(|scratch| {
+            let Some((_, at)) = scratch else { return };
+            let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: *at };
+            let (_kept, word) = crate::descriptor::host::make_beside(&view, at);
+            let (mut made, mut stored) = ([0u8; 64], [0u8; 64]);
+            let read = crate::host::read_into(at.ptr as *const u8, &mut made[..step]) && crate::host::read_into(store.at(slot.place).ptr as *const u8, &mut stored[..step]);
+            count(Count::CheckCompared, 1);
+            if !read {
+                return;
+            }
+            if made[..step] != stored[..step] {
+                count_differ(slot.holder, Differ::Bytes);
+            } else if word != side.word {
+                count_differ(slot.holder, Differ::Word);
+            }
+        });
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy)]
+enum Differ {
+    Bytes,
+    Word,
+    View,
+    Gone,
+}
+
+#[cfg(feature = "diagnostics")]
+fn count_differ(holder: Holder, what: Differ) {
+    count(
+        match holder {
+            Holder::Outside => Count::DifferOutside,
+            Holder::Own => Count::DifferOwn,
+            _ => Count::DifferDefault,
+        },
+        1,
+    );
+    count(
+        match what {
+            Differ::Bytes => Count::DifferBytes,
+            Differ::Word => Count::DifferWord,
+            Differ::View => Count::DifferView,
+            Differ::Gone => Count::DifferGone,
+        },
+        1,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The gap of the census (`re_notes/drawcensus.md` 6.3): own holders' records
+// that changed against the makings counted. Every device write of a record
+// (`crate::descriptor` `record`, `copy_simple`) bumps a count by the slot's
+// address; at each fill an own holder's record is compared with the one its
+// last fill saw, and a change is put down to the writer whose count moved.
+
+/// Who wrote a record through our device.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) enum Writer {
+    /// A view made (`Create*View`, placed views).
+    Made,
+    /// Copied (`CopyDescriptors(Simple)`).
+    Copied,
+}
+
+#[cfg(feature = "diagnostics")]
+const WRITES: usize = 1 << 16;
+
+#[cfg(feature = "diagnostics")]
+static DEVICE_WRITES: std::sync::LazyLock<Box<[[AtomicU64; 2]]>> = std::sync::LazyLock::new(|| (0..WRITES).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect());
+
+#[cfg(feature = "diagnostics")]
+fn write_slot(handle: u64) -> usize {
+    ((handle >> 5).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize % WRITES
+}
+
+/// A record was written at `handle` through our device (diagnostics, with the
+/// check on).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn device_wrote(handle: u64, by: Writer) {
+    if !check() || !WORKING.load(Relaxed) {
+        return;
+    }
+    DEVICE_WRITES[write_slot(handle)][by as usize].fetch_add(1, Relaxed);
+}
+
+/// Per own holder: its record pointer and hash, and the device writes counted
+/// at that record when its last fill saw it.
+#[cfg(feature = "diagnostics")]
+static OWN_SEEN: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, (u64, u64, [u64; 2]), std::hash::BuildHasherDefault<crate::host::AddressHash>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(feature = "diagnostics")]
+fn own_record_seen(holder: u64, field: u64, kind: u32) {
+    // SAFETY: the holder's field the filler has just read, and the 32 bytes
+    // it points at, which the filler has just copied.
+    let (at, record) = unsafe {
+        let at = ((holder + field) as *const u64).read();
+        if !plausible(at, 4) {
+            return;
+        }
+        (at, (at as *const [u64; 4]).read_unaligned())
+    };
+    let mut h = 0x9E37_79B9_7F4A_7C15u64;
+    for w in record {
+        h = (h ^ w).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    }
+    let slot = &DEVICE_WRITES[write_slot(at)];
+    let writes = [slot[0].load(Relaxed), slot[1].load(Relaxed)];
+    let before = OWN_SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(holder, (at, h, writes));
+    let Some((was_at, was_hash, was_writes)) = before else {
+        return;
+    };
+    let compute = kind != 0;
+    if was_at == at && was_hash == h {
+        count(if compute { Count::OwnSameCompute } else { Count::OwnSameGraphics }, 1);
+        return;
+    }
+    count(if compute { Count::OwnChangedCompute } else { Count::OwnChangedGraphics }, 1);
+    count(
+        if was_at != at {
+            Count::OwnChangedPointer
+        } else if writes[0] != was_writes[0] {
+            Count::OwnChangedMade
+        } else if writes[1] != was_writes[1] {
+            Count::OwnChangedCopied
+        } else {
+            Count::OwnChangedUnseen
+        },
+        1,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Counters.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+pub(crate) enum Count {
+    Graphics,
+    Compute,
+    Slots,
+    Runs,
+    Incomplete,
+    TooLong,
+    OutsideSlot,
+    OwnSlot,
+    DefaultSlot,
+    OutsideMade,
+    OwnMade,
+    DefaultMade,
+    RemadeCopiesGone,
+    RemadeForgotten,
+    NullSlot,
+    ConstantSlot,
+    DeadView,
+    Full,
+    Evicted,
+    FillCycles,
+    // The bind.
+    Bound,
+    BoundSlots,
+    NoRun,
+    Stale,
+    Short,
+    Indexed,
+    NotRooted,
+    NoBatch,
+    NoRoom,
+    PlaceMoved,
+    ReadyAsked,
+    ReadySkipped,
+    BindCycles,
+    // The check.
+    CheckCompared,
+    CheckStale,
+    DifferOutside,
+    DifferOwn,
+    DifferDefault,
+    DifferBytes,
+    DifferWord,
+    DifferView,
+    DifferGone,
+    // The census's gap.
+    OwnSameGraphics,
+    OwnSameCompute,
+    OwnChangedGraphics,
+    OwnChangedCompute,
+    OwnChangedPointer,
+    OwnChangedMade,
+    OwnChangedCopied,
+    OwnChangedUnseen,
+}
+
+const COUNTS: usize = Count::OwnChangedUnseen as usize + 1;
+static SUMS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+
+thread_local! {
+    static OWN: std::cell::Cell<([u64; COUNTS], u32)> = const { std::cell::Cell::new(([0; COUNTS], 0)) };
+}
+
+pub(crate) fn count(what: Count, n: u64) {
+    OWN.with(|own| {
+        let (mut sums, mut laps) = own.get();
+        sums[what as usize] += n;
+        laps += 1;
+        if laps >= 256 {
+            for (sum, n) in SUMS.iter().zip(sums) {
+                if n != 0 {
+                    sum.fetch_add(n, Relaxed);
+                }
+            }
+            (sums, laps) = ([0; COUNTS], 0);
+        }
+        own.set((sums, laps));
+    });
+}
+
+pub(crate) fn cycles() -> u64 {
+    // SAFETY: every x86-64 processor has it.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// Counter cycles a millisecond.
+fn per_ms() -> f64 {
+    static PER: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *PER.get_or_init(|| {
+        let (t, c) = (std::time::Instant::now(), cycles());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        (cycles().wrapping_sub(c)) as f64 / (t.elapsed().as_secs_f64() * 1000.0)
+    })
+}
+
+/// Places in use (for the line).
+static IN_USE: AtomicUsize = AtomicUsize::new(0);
+
+/// Descriptors the store made since the start.
+static MADE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn made_count() -> u64 {
+    MADE.load(Relaxed)
+}
+
+/// With the frame line: per frame over `frames`.
+pub(crate) fn line(frames: f64) {
+    if !wanted() || frames <= 0.0 {
+        return;
+    }
+    OWN.with(|own| {
+        let (sums, _) = own.get();
+        for (sum, n) in SUMS.iter().zip(sums) {
+            sum.fetch_add(n, Relaxed);
+        }
+        own.set(([0; COUNTS], 0));
+    });
+    let n: Vec<f64> = SUMS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    let c = |w: Count| n[w as usize];
+    if let Some(store) = store() {
+        let free = store.free.lock().unwrap_or_else(|e| e.into_inner()).len();
+        IN_USE.store((store.next.load(Relaxed).min(store.places) as usize).saturating_sub(free), Relaxed);
+    }
+    tracing::info!(
+        "bind holders per frame (VICTORY_BIND_HOLDERS now {}): fill: {:.0} tables ({:.0} for dispatches), {:.0} runs kept with {:.0} slots, {:.0} not kept ({:.0} too long); \
+         slots: {:.0} outside holders, {:.0} own, {:.0} default records, {:.0} no view, {:.0} constant buffers, {:.0} of views let go; \
+         made: {:.0} for outside holders, {:.0} own, {:.0} defaults, again {:.0} (copies gone) {:.0} (views released); store full {:.0}, evicted {:.0}, places in use {}; \
+         {:.3} ms of the title's threads in the fill; \
+         bind: {:.0} tables bound by a run copy with {:.0} slots, {:.0} without a run (given from outside the fill, or bound past a fill's start), {:.0} records changed since the fill, \
+         {:.0} reading past the run, {:.0} picking by index, {:.0} not rooted, {:.0} heap with raw twins, {:.0} no dynamic room, {:.0} a place made again; \
+         readiness {:.0} entries, {:.0} skipped as known; {:.3} ms of the list threads in the run binds; \
+         check: {:.0} compared, {:.0} stale records, differ: {:.0} outside {:.0} own {:.0} default ({:.0} bytes, {:.0} words, {:.0} views, {:.0} gone); \
+         own holders at the fill: same {:.0} graphics {:.0} compute, changed {:.0} graphics {:.0} compute: record moved {:.0}, made by our device {:.0}, copied by our device {:.0}, no device write seen {:.0}",
+        if used() { "on" } else { "off" },
+        c(Count::Graphics) + c(Count::Compute),
+        c(Count::Compute),
+        c(Count::Runs),
+        c(Count::Slots),
+        c(Count::Incomplete),
+        c(Count::TooLong),
+        c(Count::OutsideSlot),
+        c(Count::OwnSlot),
+        c(Count::DefaultSlot),
+        c(Count::NullSlot),
+        c(Count::ConstantSlot),
+        c(Count::DeadView),
+        c(Count::OutsideMade),
+        c(Count::OwnMade),
+        c(Count::DefaultMade),
+        c(Count::RemadeCopiesGone),
+        c(Count::RemadeForgotten),
+        c(Count::Full),
+        c(Count::Evicted),
+        IN_USE.load(Relaxed),
+        c(Count::FillCycles) / per_ms(),
+        c(Count::Bound),
+        c(Count::BoundSlots),
+        c(Count::NoRun),
+        c(Count::Stale),
+        c(Count::Short),
+        c(Count::Indexed),
+        c(Count::NotRooted),
+        c(Count::NoBatch),
+        c(Count::NoRoom),
+        c(Count::PlaceMoved),
+        c(Count::ReadyAsked),
+        c(Count::ReadySkipped),
+        c(Count::BindCycles) / per_ms(),
+        c(Count::CheckCompared),
+        c(Count::CheckStale),
+        c(Count::DifferOutside),
+        c(Count::DifferOwn),
+        c(Count::DifferDefault),
+        c(Count::DifferBytes),
+        c(Count::DifferWord),
+        c(Count::DifferView),
+        c(Count::DifferGone),
+        c(Count::OwnSameGraphics),
+        c(Count::OwnSameCompute),
+        c(Count::OwnChangedGraphics),
+        c(Count::OwnChangedCompute),
+        c(Count::OwnChangedPointer),
+        c(Count::OwnChangedMade),
+        c(Count::OwnChangedCopied),
+        c(Count::OwnChangedUnseen),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_fit_their_table() {
+        assert_eq!(COUNTS, Count::OwnChangedUnseen as usize + 1);
+        assert!(COUNTS <= 64);
+    }
+
+    #[test]
+    fn a_key_lands_in_one_front_slot_and_keys_spread() {
+        let a: Key = (0x1000, [1, 2, 3, 4]);
+        let b: Key = (0x1000, [1, 2, 3, 5]);
+        assert_eq!(front_slot(&a), front_slot(&a));
+        let slots: std::collections::HashSet<usize> = (0..1000u64).map(|i| front_slot(&(0x2000 + i * 0x60, [i, 0, 0, 0]))).collect();
+        assert!(slots.len() > 800, "{}", slots.len());
+        let _ = b;
+    }
+
+    #[test]
+    fn holders_of_one_address_share_a_stripe() {
+        // (Own holders' earlier records are found in the stripe of the holder.)
+        let h = 0x7ff6_1234_5660u64;
+        let s = |h: u64| (h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize % STRIPES;
+        assert_eq!(s(h), s(h));
+        let spread: std::collections::HashSet<usize> = (0..4096u64).map(|i| s(h + i * 0x60)).collect();
+        assert!(spread.len() > 200, "{}", spread.len());
+    }
+}
