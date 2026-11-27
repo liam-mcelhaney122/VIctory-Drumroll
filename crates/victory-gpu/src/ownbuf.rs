@@ -104,8 +104,11 @@ pub(crate) fn check() -> bool {
 }
 
 /// What is compared at each submission (`VICTORY_OWN_BUFFER_AT_SUBMIT`: a
-/// list of arenas and `tail`, such as `1,2,3,4,5,tail`, or `none`; that list
-/// unless set), a bit each (bit 6 the slab tail).
+/// list of arenas, `tail` and `slabs`, such as `1,2,3,4,5,tail,slabs`, or
+/// `none`; `1,2,3,4,5,slabs` unless set: the tail, 12-17 MB, goes up with
+/// the bulk write-back, and no submitted list read a byte of it untold in
+/// run `ownbuf-check2`), a bit each (bit 6 the slab tail, bit 7 the
+/// slabs outside it).
 ///
 /// Why arenas 1-3 and the tail too: the bulk write-back that names them
 /// (title+0x2678250) is a job that nothing waits for (`writers-open.md` 5.2;
@@ -120,14 +123,18 @@ fn at_submit() -> u8 {
 /// The arenas a setting names, a bit each (unset: 4 and 5).
 fn arenas_named(setting: Option<&str>) -> u8 {
     match setting.map(str::trim) {
-        None => 0b111_1110,
+        None => 0b1011_1110,
         // (`0` alone is off, as for the other switches: arena 0 is the
         // processor's own.)
         Some("none" | "" | "0") => 0,
         Some(list) => list
             .split(',')
             .map(str::trim)
-            .filter_map(|a| if a == "tail" { Some(6) } else { a.parse::<u8>().ok().filter(|&a| a < 6) })
+            .filter_map(|a| match a {
+                "tail" => Some(6),
+                "slabs" => Some(7),
+                _ => a.parse::<u8>().ok().filter(|&a| a < 6),
+            })
             .fold(0, |m, a| m | 1 << a),
     }
 }
@@ -158,6 +165,9 @@ pub struct Globals {
     pub packed: usize,
     pub tail: usize,
     pub tail_bytes: usize,
+    pub slab_count: usize,
+    pub slab_table: usize,
+    pub slab_2: usize,
 }
 
 static GLOBALS: OnceLock<Globals> = OnceLock::new();
@@ -293,6 +303,31 @@ fn arenas_now() -> Option<[Arena; 6]> {
         (a.bottom, a.top) = (packed & 0xffff_ffff, packed >> 32);
     }
     Some(out)
+}
+
+/// The slabs' element ranges as the title's slab objects say now (read in
+/// title+0xcc0f80: +0x10 the elements' base, +0x20 an element's bytes, +0x24
+/// how many): the table's and the second one.
+fn slabs_now() -> Vec<(u64, u64)> {
+    let Some(g) = GLOBALS.get() else { return Vec::new() };
+    let count = dword(g.slab_count).min(64) as usize;
+    let objects = (0..count).map(|i| word(g.slab_table + i * 8)).chain([word(g.slab_2)]);
+    let mut out = Vec::new();
+    for object in objects.filter(|&o| o != 0) {
+        let mut words = [0u8; 0x28];
+        // SAFETY: the title's slab object into a buffer of ours; a page that
+        // is not there fails the copy.
+        if !(crate::safecopy::on() && unsafe { crate::safecopy::copy(words.as_mut_ptr(), object as *const u8, words.len()) }) {
+            continue;
+        }
+        let base = u64::from_le_bytes(words[0x10..0x18].try_into().unwrap_or_default());
+        let size = u64::from(u32::from_le_bytes(words[0x20..0x24].try_into().unwrap_or_default()));
+        let n = u64::from(u32::from_le_bytes(words[0x24..0x28].try_into().unwrap_or_default()));
+        if base != 0 && size != 0 && n != 0 && size * n <= 1 << 30 {
+            out.push((base, base + size * n));
+        }
+    }
+    out
 }
 
 /// The slab tail: where, how many bytes.
@@ -885,6 +920,18 @@ fn at_submission() {
         && bytes <= 1 << 30
     {
         tell(tail, bytes, Kind::AtSubmit);
+    }
+    // Slabs outside the tail (the second one lies in the fourth
+    // placeholder: read by the card, written back by nobody).
+    if which & 1 << 7 != 0 {
+        // (Slabs in the tail go up with its write-backs, or with it here.)
+        let tail = tail_now().unwrap_or((0, 0));
+        for (from, to) in slabs_now() {
+            if tail.0 != 0 && from >= tail.0 && to <= tail.0 + tail.1 {
+                continue;
+            }
+            tell(from, to - from, Kind::AtSubmit);
+        }
     }
 }
 
@@ -1635,7 +1682,8 @@ mod tests {
 
     #[test]
     fn the_arenas_compared_at_submission_are_the_ones_named() {
-        assert_eq!(arenas_named(None), 0b111_1110);
+        assert_eq!(arenas_named(None), 0b1011_1110);
+        assert_eq!(arenas_named(Some("slabs")), 0b1000_0000);
         assert_eq!(arenas_named(Some("4,5")), 0b11_0000);
         assert_eq!(arenas_named(Some("1, tail")), 0b100_0010);
         assert_eq!(arenas_named(Some("none")), 0);

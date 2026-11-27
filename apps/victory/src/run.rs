@@ -349,6 +349,9 @@ pub fn run(
                     packed: at(g.packed),
                     tail: at(g.tail),
                     tail_bytes: at(g.tail_bytes),
+                    slab_count: at(g.slab_count),
+                    slab_table: at(g.slab_table),
+                    slab_2: at(g.slab_2),
                 });
                 // SAFETY: the image stays mapped, nothing of it has run yet,
                 // and the hooks are the layer's.

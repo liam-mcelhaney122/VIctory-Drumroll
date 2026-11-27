@@ -30,6 +30,12 @@
 //!   title+0x77ae310, bottom and top packed at title+0x77ae340 (read);
 //!   title+0x2678250 names the slab tail at [title+0x77ae390] of
 //!   [title+0x77ae398] bytes.
+//! - title+0xcc0f80 sets the slabs up: 24 objects of 0x30 bytes (+0x10 the
+//!   elements' base, +0x20 an element's bytes, +0x24 how many), their count
+//!   at title+0x8f23604 and their pointers from title+0x8f23608, out of the
+//!   slab tail; and one more at [title+0x8f237c8] (+0xcc1385), whose memory
+//!   lies in the fourth placeholder (measured, run `ownbuf-check2`: the card
+//!   reads it, nothing writes it back).
 //!
 //! The patches are entry hooks in the form of `crate::buffer_hook`: whole
 //! instructions that read no address of their own go to a stub that keeps
@@ -127,7 +133,22 @@ pub const RESET: Site = Site {
     what: "the arenas' move to their next slice",
 };
 
-pub const SITES: [Site; 3] = [EXTENT, BULK_SITE, RESET];
+/// In the slabs' set-up (title+0xcc0f80): `mov eax, [count]` / `inc r14d` /
+/// `lea rdx, [the table - 8]` / `imul r14d, ebp` / `lea ecx, [rax+1]` /
+/// `add rsi, r14` / `mov [count], ecx`.
+pub const SLABS: Site = Site {
+    at: 0xcc108a,
+    bytes: &[
+        0x8b, 0x05, 0x74, 0x25, 0x26, 0x08, 0x41, 0xff, 0xc6, 0x48, 0x8d, 0x15, 0x66, 0x25, 0x26, 0x08, 0x44, 0x0f, 0xaf, 0xf5, 0x8d, 0x48, 0x01, 0x4c, 0x01, 0xf6,
+        0x89, 0x0d, 0x5a, 0x25, 0x26, 0x08,
+    ],
+    what: "the slabs' table",
+};
+
+/// `mov [the second slab], rsi` (title+0xcc1385).
+pub const SLAB_2: Site = Site { at: 0xcc1385, bytes: &[0x48, 0x89, 0x35, 0x3c, 0x24, 0x26, 0x08], what: "the second slab" };
+
+pub const SITES: [Site; 5] = [EXTENT, BULK_SITE, RESET, SLABS, SLAB_2];
 
 /// Where the facts lie, as image offsets (each a qword unless said).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +172,11 @@ pub struct Globals {
     /// The slab tail: its base and its bytes.
     pub tail: usize,
     pub tail_bytes: usize,
+    /// The slabs: their count (a dword), the table of pointers to them, the
+    /// pointer to the second slab.
+    pub slab_count: usize,
+    pub slab_table: usize,
+    pub slab_2: usize,
 }
 
 /// What the instructions of [`SITES`] name (the test works each out from the
@@ -169,6 +195,9 @@ pub const GLOBALS: Globals = Globals {
     packed: 0x77ae340,
     tail: 0x77ae390,
     tail_bytes: 0x77ae398,
+    slab_count: 0x8f23604,
+    slab_table: 0x8f23608,
+    slab_2: 0x8f237c8,
 };
 
 /// The globals' image offsets in the image of `size` bytes at `base`, if
@@ -188,7 +217,7 @@ pub unsafe fn find(base: usize, size: usize) -> Result<Globals, &'static str> {
         }
     }
     let g = GLOBALS;
-    let last = [g.pool_base, g.pool_size, g.p4_base, g.p4_size, g.p5_base, g.p5_size, g.slices + 6 * 0x18, g.slice_bytes + 0x18, g.slice_counts + 0x18, g.current + 0x30, g.packed + 0x30, g.tail, g.tail_bytes];
+    let last = [g.pool_base, g.pool_size, g.p4_base, g.p4_size, g.p5_base, g.p5_size, g.slices + 6 * 0x18, g.slice_bytes + 0x18, g.slice_counts + 0x18, g.current + 0x30, g.packed + 0x30, g.tail, g.tail_bytes, g.slab_count, g.slab_table + 64 * 8, g.slab_2];
     if last.iter().any(|&at| at.checked_add(8).is_none_or(|end| end > size)) {
         return Err("a global past the image's end");
     }
@@ -305,6 +334,12 @@ mod tests {
         assert_eq!(named(&RESET, 42, 7, 0), GLOBALS.current);
         assert_eq!(named(&RESET, 105, 9, 0), GLOBALS.slice_bytes);
         assert_eq!(named(&RESET, 152, 8, 0), GLOBALS.packed);
+        // The slabs: mov eax, [count] (0..6), lea rdx, [table - 8] (9..16),
+        // mov [count], ecx (26..32); mov [second], rsi.
+        assert_eq!(named(&SLABS, 0, 6, 0), GLOBALS.slab_count);
+        assert_eq!(named(&SLABS, 9, 7, 0) + 8, GLOBALS.slab_table);
+        assert_eq!(named(&SLABS, 26, 6, 0), GLOBALS.slab_count);
+        assert_eq!(named(&SLAB_2, 0, 7, 0), GLOBALS.slab_2);
     }
 
     /// Whole instructions are taken, five bytes or more, none reads an
@@ -328,7 +363,7 @@ mod tests {
     /// An image that holds the bytes is found; one byte off, and it is not.
     #[test]
     fn the_sites_are_compared_before_anything_is_believed() {
-        let size = 0x77b0000;
+        let size = 0x8f24000;
         let mut image = vec![0u8; size];
         for site in &SITES {
             image[site.at..site.at + site.bytes.len()].copy_from_slice(site.bytes);
