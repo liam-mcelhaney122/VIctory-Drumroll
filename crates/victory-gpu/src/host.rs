@@ -11068,6 +11068,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        crate::drawcensus::presented();
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
