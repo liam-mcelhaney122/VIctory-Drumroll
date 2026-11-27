@@ -321,14 +321,33 @@ pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
 /// command runs without its two such waits; its state changes stay), both
 /// bits for `both`. For timing only: without the waits a shader may read
 /// what another has not finished writing.
+///
+/// `VICTORY_BARRIER_TEST_AT=<from>-<to>[,<from>-<to>..]` (seconds from the
+/// world's first frame, `crate::capture::world_seconds`): the experiment is
+/// on in those times only. A picture broken on purpose at known moments, to
+/// try `tools/bench/flashes.py` on (`VICTORY_CAPTURE_DENSE` marks the frames).
 pub(crate) fn barrier_test() -> u8 {
-    static TEST: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *TEST.get_or_init(|| match std::env::var("VICTORY_BARRIER_TEST").as_deref() {
-        Ok("groups") => 1,
-        Ok("indirect") => 2,
-        Ok("both") => 3,
+    static TEST: std::sync::OnceLock<(u8, Vec<(f64, f64)>)> = std::sync::OnceLock::new();
+    let (test, at) = TEST.get_or_init(|| {
+        let test = match std::env::var("VICTORY_BARRIER_TEST").as_deref() {
+            Ok("groups") => 1,
+            Ok("indirect") => 2,
+            Ok("both") => 3,
+            _ => 0,
+        };
+        let at = std::env::var("VICTORY_BARRIER_TEST_AT").map(|v| crate::capture::spans(&v)).unwrap_or_default();
+        if test != 0 && !at.is_empty() {
+            tracing::warn!(?at, "VICTORY_BARRIER_TEST is on in these seconds after the world's first frame only: the picture is broken there on purpose");
+        }
+        (test, at)
+    });
+    if *test == 0 || at.is_empty() {
+        return *test;
+    }
+    match crate::capture::world_seconds() {
+        Some(s) if at.iter().any(|&(from, to)| s >= from && s < to) => *test,
         _ => 0,
-    })
+    }
 }
 
 /// Per range compared after a submission (start, length): times, and the

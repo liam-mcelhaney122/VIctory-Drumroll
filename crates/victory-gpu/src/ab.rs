@@ -28,6 +28,23 @@ fn asked() -> Option<&'static Asked> {
 
 /// The switches that are on now, a bit each.
 static BITS: AtomicU32 = AtomicU32::new(0);
+/// The number of the phase under way.
+static NUMBER: AtomicU32 = AtomicU32::new(0);
+
+/// The switches on now (a bit each) and the number of the phase under way;
+/// `u32::MAX` for both if no switch changes.
+pub(crate) fn now() -> (u32, u32) {
+    match asked() {
+        Some(_) => (BITS.load(Relaxed), NUMBER.load(Relaxed)),
+        None => (u32::MAX, u32::MAX),
+    }
+}
+
+/// The seconds of a phase and the switches that change, in the order of
+/// their bits.
+pub(crate) fn plan() -> Option<(f64, &'static [String])> {
+    asked().map(|a| (a.seconds, a.switches.as_slice()))
+}
 
 /// Whether `switch` is on now, if it is one of those that change.
 pub(crate) fn pick(switch: &str) -> Option<bool> {
@@ -109,6 +126,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
     }
     BITS.store(will, Relaxed);
+    NUMBER.store(number as u32, Relaxed);
     (p.number, p.began, p.draws) = (number, now, 0);
     p.frames.clear();
 }

@@ -1075,6 +1075,7 @@ extern "system" fn present(
 /// Diagnostics: the title's present is over.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn frame_ends() {
+    crate::capture::frame_noted(presented(), crate::draw::drawn());
     crate::timeline::presented();
     crate::faultbook::frame();
     crate::readsites::frame();

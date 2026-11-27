@@ -865,8 +865,433 @@ pub(crate) fn recent_levels() -> Vec<u8> {
     levels.iter().copied().collect()
 }
 
+// ---------------------------------------------------------------------------
+// Every frame of a stretch, small (`VICTORY_CAPTURE_DENSE`).
+//
+// With `VICTORY_CAPTURE=<folder>` and `VICTORY_CAPTURE_DENSE=all` (or
+// `<from>-<to>[,<from>-<to>..]`, seconds counted from the first frame of 500
+// draws or more: the world), every presented frame of those times is read back
+// in the present's own list (nothing waits for it on the presenting thread),
+// made small on a thread of its own (a box of `VICTORY_CAPTURE_DENSE_DIV`
+// pixels a side, 4: 1920x1080 becomes 480x270) and appended to
+// `<folder>/dense.vfr`: per frame a header of 64 bytes ([`dense_header`]) and
+// the picture's rows of 8-bit RGB. `<folder>/dense.json` says what the stream
+// holds and which switches `VICTORY_AB` changes. `tools/bench/flashes.py`
+// reads both: what flashes for one to three frames, by A/B phase.
+//
+// What it holds: at most [`DENSE_FLYING`] read-back buffers of the frame's
+// size (8.3 MB each at 1920x1080). A frame presented while that many are on
+// their way is left out and counted (the stream's frame numbers say so).
+
+/// Read-back buffers on their way at once, at most.
+const DENSE_FLYING: u64 = 3;
+
+/// The times asked for, in seconds from the world's first frame.
+fn dense_asked() -> &'static [(f64, f64)] {
+    static ASKED: std::sync::OnceLock<Vec<(f64, f64)>> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| {
+        if folder().is_none() {
+            return Vec::new();
+        }
+        std::env::var("VICTORY_CAPTURE_DENSE").map(|v| spans(&v)).unwrap_or_default()
+    })
+}
+
+/// `all` (or `1`) as every time; `10-20,30.5-40` as those seconds.
+pub(crate) fn spans(text: &str) -> Vec<(f64, f64)> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("all") || text == "1" {
+        return vec![(0.0, f64::MAX)];
+    }
+    text.split(',')
+        .filter_map(|part| {
+            let (from, to) = part.trim().split_once('-')?;
+            let (from, to) = (from.trim().parse::<f64>().ok()?, to.trim().parse::<f64>().ok()?);
+            (from < to).then_some((from, to))
+        })
+        .collect()
+}
+
+/// The side of the box of pixels that becomes one (`VICTORY_CAPTURE_DENSE_DIV`,
+/// 4; 1 to 16).
+fn dense_div() -> usize {
+    static DIV: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *DIV.get_or_init(|| std::env::var("VICTORY_CAPTURE_DENSE_DIV").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4usize).clamp(1, 16))
+}
+
+/// The world's first frame (the first of 500 draws or more) and the
+/// milliseconds since the start at its present; `u64::MAX` before it.
+static WORLD_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static WORLD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Seconds since the world's first frame, once there is one.
+pub(crate) fn world_seconds() -> Option<f64> {
+    let at = WORLD_MS.load(std::sync::atomic::Ordering::Relaxed);
+    (at != u64::MAX).then(|| crate::host::now_ms().saturating_sub(at) as f64 / 1e3)
+}
+
+/// What a frame was presented under, by the title's thread at its present:
+/// the frame, the milliseconds since the start, the A/B switches on and the
+/// phase's number, and the flags of [`dense_header`]. The host's present may
+/// come later, on another thread, when the next phase has begun.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Under {
+    pub(crate) frame: u64,
+    pub(crate) ms: u64,
+    pub(crate) bits: u32,
+    pub(crate) phase: u32,
+    pub(crate) flags: u32,
+}
+
+/// Flag of a frame: its picture is the window's back buffer (two planes put
+/// together), not the title's own target.
+pub(crate) const DENSE_BACK: u32 = 1;
+/// Flag of a frame: an experiment that breaks the picture on purpose was on
+/// at its present (`VICTORY_BARRIER_TEST` with `VICTORY_BARRIER_TEST_AT`).
+pub(crate) const DENSE_BROKEN: u32 = 2;
+
+const NOTED: usize = 64;
+static UNDER: std::sync::Mutex<[Under; NOTED]> = std::sync::Mutex::new(
+    [Under {
+        frame: 0,
+        ms: 0,
+        bits: 0,
+        phase: 0,
+        flags: 0,
+    }; NOTED],
+);
+
+/// At the title's present of `frame`, before the A/B's next phase begins:
+/// `drawn` draws have run on the host so far.
+pub(crate) fn frame_noted(frame: u64, drawn: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let before = LAST.swap(drawn, Relaxed);
+    let ms = crate::host::now_ms();
+    if drawn.saturating_sub(before) >= 500 && WORLD_FRAME.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok() {
+        WORLD_MS.store(ms, Relaxed);
+        if !dense_asked().is_empty() {
+            tracing::info!(frame, "the first frame of 500 draws or more: VICTORY_CAPTURE_DENSE counts its seconds from here");
+        }
+    }
+    if dense_asked().is_empty() {
+        return;
+    }
+    let (bits, phase) = crate::ab::now();
+    let flags = if crate::copystat::barrier_test() != 0 { DENSE_BROKEN } else { 0 };
+    UNDER.lock().unwrap_or_else(|e| e.into_inner())[frame as usize % NOTED] = Under { frame, ms, bits, phase, flags };
+}
+
+fn under(frame: u64) -> Under {
+    let noted = UNDER.lock().unwrap_or_else(|e| e.into_inner())[frame as usize % NOTED];
+    if noted.frame == frame {
+        noted
+    } else {
+        let (bits, phase) = crate::ab::now();
+        Under { frame, ms: crate::host::now_ms(), bits, phase, flags: 0 }
+    }
+}
+
+/// Whether this present's frame is one to take ([`dense_take`]).
+pub(crate) fn dense_due() -> bool {
+    dense_now()
+}
+
+/// Whether frames are taken now.
+fn dense_now() -> bool {
+    let asked = dense_asked();
+    !asked.is_empty() && world_seconds().is_some_and(|s| asked.iter().any(|&(from, to)| s >= from && s < to))
+}
+
+/// A frame on its way back.
+pub(crate) struct Dense {
+    buffer: ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    back: bool,
+}
+
+// SAFETY: a D3D12 resource (free-threaded) and plain data.
+unsafe impl Send for Dense {}
+
+struct DenseJob {
+    taken: Dense,
+    flown: u64,
+    frame: u64,
+}
+
+static DENSE_FREE: std::sync::Mutex<Vec<Dense>> = std::sync::Mutex::new(Vec::new());
+static DENSE_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Since the start: frames written, frames left out for buffers on their way.
+static DENSE_COUNT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Records the read-back of `texture` (in the copy-source state) into the
+/// present's list, if this frame is one to take. `back`: it is the window's
+/// back buffer.
+pub(crate) fn dense_take(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, back: bool) -> Option<Dense> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !dense_now() {
+        return None;
+    }
+    if DENSE_WAITING.load(Relaxed) >= DENSE_FLYING {
+        DENSE_COUNT[1].fetch_add(1, Relaxed);
+        return None;
+    }
+    // SAFETY: a live texture.
+    let d = unsafe { texture.GetDesc() };
+    let free = {
+        let mut free = DENSE_FREE.lock().unwrap_or_else(|e| e.into_inner());
+        // (A window made again in another size: the old buffers go.)
+        free.retain(|t| u64::from(t.footprint.Footprint.Width) == d.Width && t.footprint.Footprint.Height == d.Height && t.footprint.Footprint.Format == d.Format);
+        free.pop()
+    };
+    let Some(mut taken) = free else {
+        let (buffer, footprint) = read_back(device, list, texture)?;
+        return Some(Dense { buffer, footprint, back });
+    };
+    taken.back = back;
+    let to = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(&taken.buffer) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: taken.footprint },
+    };
+    let from = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: as above.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    // SAFETY: an open list, live resources.
+    unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    Some(taken)
+}
+
+/// The list with `taken` went to the card as submission `flown` (0: it has
+/// run). `frame`: the frame it shows.
+pub(crate) fn dense_sent(taken: Dense, flown: u64, frame: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static THREAD: std::sync::OnceLock<Option<std::sync::mpsc::Sender<DenseJob>>> = std::sync::OnceLock::new();
+    let Some(to) = THREAD.get_or_init(|| {
+        let (to, from) = std::sync::mpsc::channel::<DenseJob>();
+        std::thread::Builder::new().name("victory dense capture".into()).spawn(move || dense_thread(&from)).ok().map(|_| to)
+    }) else {
+        return;
+    };
+    DENSE_WAITING.fetch_add(1, Relaxed);
+    if to.send(DenseJob { taken, flown, frame }).is_err() {
+        DENSE_WAITING.fetch_sub(1, Relaxed);
+    }
+}
+
+/// `width * height` pixels of 8-bit RGBA (or BGRA) rows `pitch` bytes apart
+/// as RGB, each pixel the mean of a box of `div` pixels a side; what is left
+/// over at the right and at the bottom is left out. The small picture's width
+/// and height.
+pub(crate) fn boxed(rows: &[u8], width: usize, height: usize, pitch: usize, bgra: bool, div: usize, out: &mut Vec<u8>) -> (usize, usize) {
+    let div = div.max(1);
+    let (w, h) = (width / div, height / div);
+    out.clear();
+    out.reserve(w * h * 3);
+    let mut sums = vec![[0u32; 3]; w];
+    let (round, area) = ((div * div / 2) as u32, (div * div) as u32);
+    for y in 0..h {
+        sums.iter_mut().for_each(|s| *s = [0; 3]);
+        for row in 0..div {
+            let line = &rows[(y * div + row) * pitch..][..w * div * 4];
+            for (sum, pixels) in sums.iter_mut().zip(line.chunks_exact(div * 4)) {
+                for p in pixels.chunks_exact(4) {
+                    sum[0] += u32::from(p[0]);
+                    sum[1] += u32::from(p[1]);
+                    sum[2] += u32::from(p[2]);
+                }
+            }
+        }
+        for s in &sums {
+            let c = s.map(|v| ((v + round) / area) as u8);
+            out.extend(if bgra { [c[2], c[1], c[0]] } else { c });
+        }
+    }
+    (w, h)
+}
+
+/// The 64 bytes before a frame's picture in the stream, little-endian:
+/// `VFR1`, the header's length, the frame, the milliseconds since the start at
+/// the title's present, the world's first frame, the picture's width and
+/// height, the A/B switches on (a bit each, `u32::MAX`: no A/B), the A/B
+/// phase's number, flags ([`DENSE_BACK`], [`DENSE_BROKEN`]), the milliseconds
+/// since the start at the world's first frame, and zeros.
+pub(crate) fn dense_header(under: Under, world: (u64, u64), width: u32, height: u32) -> [u8; 64] {
+    let mut h = [0u8; 64];
+    h[0..4].copy_from_slice(b"VFR1");
+    h[4..8].copy_from_slice(&64u32.to_le_bytes());
+    h[8..16].copy_from_slice(&under.frame.to_le_bytes());
+    h[16..24].copy_from_slice(&under.ms.to_le_bytes());
+    h[24..32].copy_from_slice(&world.0.to_le_bytes());
+    h[32..36].copy_from_slice(&width.to_le_bytes());
+    h[36..40].copy_from_slice(&height.to_le_bytes());
+    h[40..44].copy_from_slice(&under.bits.to_le_bytes());
+    h[44..48].copy_from_slice(&under.phase.to_le_bytes());
+    h[48..52].copy_from_slice(&under.flags.to_le_bytes());
+    h[52..60].copy_from_slice(&world.1.to_le_bytes());
+    h
+}
+
+/// What `dense.json` says of the stream.
+fn dense_about(div: usize, source: (u32, u32), small: (usize, usize), world: (u64, u64)) -> String {
+    let (seconds, switches) = crate::ab::plan().unwrap_or((0.0, &[]));
+    let names: Vec<String> = switches.iter().map(|s| format!("\"{s}\"")).collect();
+    format!(
+        "{{\n \"format\": \"VFR1\",\n \"div\": {div},\n \"source\": [{}, {}],\n \"width\": {},\n \"height\": {},\n \"world_frame\": {},\n \"world_ms\": {},\n \
+         \"ab_seconds\": {seconds},\n \"ab_switches\": [{}]\n}}\n",
+        source.0,
+        source.1,
+        small.0,
+        small.1,
+        world.0,
+        world.1,
+        names.join(", ")
+    )
+}
+
+fn dense_thread(from: &std::sync::mpsc::Receiver<DenseJob>) {
+    use std::io::Write;
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(folder) = folder() else { return };
+    let mut file = match std::fs::File::create(folder.join("dense.vfr")) {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::warn!(%error, folder = %folder.display(), "VICTORY_CAPTURE_DENSE: no stream could be made there; no frame is saved");
+            // (Buffers taken meanwhile are dropped with their jobs.)
+            for _job in from {
+                DENSE_WAITING.fetch_sub(1, Relaxed);
+            }
+            return;
+        }
+    };
+    let div = dense_div();
+    let mut small = Vec::new();
+    let mut told = crate::host::now_ms();
+    let mut about = false;
+    while let Ok(job) = from.recv() {
+        while crate::host::submissions().1 < job.flown {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let f = job.taken.footprint.Footprint;
+        let (rgba, bgra) = (matches!(f.Format.0, 27..=29), matches!(f.Format.0, 87 | 90 | 91));
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the copy has run; the mapping spans the footprint's rows.
+        let made = unsafe {
+            if !(rgba || bgra) || job.taken.buffer.Map(0, None, Some(&mut data)).is_err() {
+                None
+            } else {
+                let rows = std::slice::from_raw_parts(data.cast::<u8>(), f.RowPitch as usize * (f.Height as usize - 1) + f.Width as usize * 4);
+                let size = boxed(rows, f.Width as usize, f.Height as usize, f.RowPitch as usize, bgra, div, &mut small);
+                job.taken.buffer.Unmap(0, None);
+                Some(size)
+            }
+        };
+        let back = job.taken.back;
+        DENSE_FREE.lock().unwrap_or_else(|e| e.into_inner()).push(job.taken);
+        DENSE_WAITING.fetch_sub(1, Relaxed);
+        let Some((w, h)) = made else {
+            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !ONCE.swap(true, Relaxed) {
+                tracing::warn!(format = f.Format.0, "VICTORY_CAPTURE_DENSE: a frame was not saved: not 8-bit color, or not readable");
+            }
+            continue;
+        };
+        let world = (WORLD_FRAME.load(Relaxed), WORLD_MS.load(Relaxed));
+        let mut under = under(job.frame);
+        under.flags |= if back { DENSE_BACK } else { 0 };
+        if !about {
+            about = true;
+            let _ = std::fs::write(folder.join("dense.json"), dense_about(div, (f.Width, f.Height), (w, h), world));
+        }
+        let header = dense_header(under, world, w as u32, h as u32);
+        if file.write_all(&header).and_then(|()| file.write_all(&small)).is_err() {
+            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !ONCE.swap(true, Relaxed) {
+                tracing::warn!("VICTORY_CAPTURE_DENSE: a frame could not be written to the stream (disk full?)");
+            }
+            continue;
+        }
+        let written = DENSE_COUNT[0].fetch_add(1, Relaxed) + 1;
+        if crate::host::now_ms().saturating_sub(told) > 10_000 {
+            told = crate::host::now_ms();
+            tracing::info!(
+                "VICTORY_CAPTURE_DENSE: {written} frames of {w}x{h} written to dense.vfr so far ({:.0} MB), {} left out for {DENSE_FLYING} read-backs on their way; the last was frame {}",
+                written as f64 * (64 + w * h * 3) as f64 / 1e6,
+                DENSE_COUNT[1].load(Relaxed),
+                job.frame
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// The stream `tools/bench/flashes.py` reads: a box of pixels becomes
+    /// their mean in RGB whatever the order in the source, row padding and
+    /// what is left over at the edges are left out, and the header says the
+    /// frame, its time, the A/B phase and the flags where the tool looks.
+    #[test]
+    fn a_frame_is_made_small_and_its_header_says_what_it_was_shown_under() {
+        // 5 x 3 pixels of BGRA, rows 24 bytes apart (4 bytes of padding), in
+        // boxes of two: 2 x 1 pixels come out, the fifth column and the third
+        // row are left out.
+        let px = |b: u8, g: u8, r: u8| [b, g, r, 255];
+        let mut rows = Vec::new();
+        for line in [
+            [px(10, 20, 30), px(20, 40, 60), px(0, 0, 0), px(0, 0, 4), px(99, 99, 99)],
+            [px(30, 60, 90), px(40, 80, 120), px(0, 0, 0), px(0, 0, 4), px(99, 99, 99)],
+            [px(77, 77, 77); 5],
+        ] {
+            rows.extend(line.concat());
+            rows.extend([0xee; 4]);
+        }
+        let mut small = Vec::new();
+        assert_eq!(super::boxed(&rows, 5, 3, 24, true, 2, &mut small), (2, 1));
+        // Means 25, 50, 75 of blue, green, red: written as red, green, blue.
+        assert_eq!(small, vec![75, 50, 25, 2, 0, 0]);
+        // The same bytes read as RGBA keep their order.
+        assert_eq!(super::boxed(&rows, 5, 3, 24, false, 2, &mut small), (2, 1));
+        assert_eq!(small, vec![25, 50, 75, 0, 0, 2]);
+        // A box of one is the picture itself, without padding.
+        assert_eq!(super::boxed(&rows, 5, 3, 24, false, 1, &mut small), (5, 3));
+        assert_eq!((small.len(), &small[..6]), (45, &[10u8, 20, 30, 20, 40, 60][..]));
+
+        let under = super::Under { frame: 0x1_0000_0002, ms: 123_456, bits: 0b101, phase: 7, flags: super::DENSE_BACK | super::DENSE_BROKEN };
+        let h = super::dense_header(under, (1000, 60_000), 480, 270);
+        assert_eq!(&h[0..4], b"VFR1");
+        let word = |at: usize| u32::from_le_bytes(h[at..at + 4].try_into().unwrap());
+        let long = |at: usize| u64::from_le_bytes(h[at..at + 8].try_into().unwrap());
+        assert_eq!((word(4), long(8), long(16), long(24)), (64, 0x1_0000_0002, 123_456, 1000));
+        assert_eq!((word(32), word(36), word(40), word(44), word(48), long(52)), (480, 270, 0b101, 7, 3, 60_000));
+        assert!(h[60..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn the_times_of_a_dense_capture_are_read() {
+        assert_eq!(super::spans("all"), vec![(0.0, f64::MAX)]);
+        assert_eq!(super::spans(" 1 "), vec![(0.0, f64::MAX)]);
+        assert_eq!(super::spans("10-20, 30.5-40"), vec![(10.0, 20.0), (30.5, 40.0)]);
+        // Backwards, empty or not numbers: left out.
+        assert_eq!(super::spans("20-10,x,5-,7-9"), vec![(7.0, 9.0)]);
+        assert!(super::spans("").is_empty());
+    }
+
+    /// What a frame was shown under is kept by its number until the host's
+    /// present asks: a later frame in the same place does not answer for it.
+    #[test]
+    fn what_a_frame_was_shown_under_is_found_by_its_number() {
+        let noted = super::Under { frame: 70_001, ms: 5, bits: 3, phase: 9, flags: 0 };
+        super::UNDER.lock().unwrap()[70_001 % super::NOTED] = noted;
+        assert_eq!(super::under(70_001), noted);
+        let other = super::under(70_001 + super::NOTED as u64);
+        assert_eq!((other.frame, other.flags), (70_001 + super::NOTED as u64, 0));
+        assert_ne!(other.phase, 9);
+    }
+
     #[test]
     fn crc_matches_the_png_check_value() {
         assert_eq!(super::crc32(b"IEND"), 0xae42_6082);

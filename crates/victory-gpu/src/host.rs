@@ -10818,6 +10818,19 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
+            // (`VICTORY_CAPTURE_DENSE`: what the window shows, before the
+            // panel is drawn on it.)
+            #[cfg(feature = "diagnostics")]
+            let dense = if !crate::capture::dense_due() {
+                None
+            } else if composed {
+                list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let taken = crate::capture::dense_take(&self.device, list, &back, true);
+                list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                taken
+            } else {
+                crate::capture::dense_take(&self.device, list, texture, false)
+            };
             #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
@@ -10855,6 +10868,10 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some(taken) = dense {
+                crate::capture::dense_sent(taken, flown, frame);
             }
             #[cfg(not(feature = "diagnostics"))]
             let _ = flown;
