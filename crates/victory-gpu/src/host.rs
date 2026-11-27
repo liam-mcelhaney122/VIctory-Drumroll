@@ -1416,6 +1416,57 @@ mod tests {
 
     use super::*;
 
+    /// A list's root constants (`crate::rootcb`): one copy of a buffer however
+    /// many draws ask for it, on 256 bytes, with a step that fills exactly the
+    /// title's bytes; zeros behind them where a shader reads further; zeros and
+    /// no step where there is no buffer; a new copy once the list has written
+    /// title memory.
+    #[test]
+    fn root_constants_are_copied_once_and_zeroed_past_their_size() {
+        let Some(host) = host() else {
+            eprintln!("no D3D12 device; root constants test skipped");
+            return;
+        };
+        let list = host.new_list().unwrap();
+        let title = vec![0x5au8; 0x300];
+        let src = title.as_ptr();
+        let a = list.root_constants(src, 480, 480).unwrap();
+        assert_eq!(a % 256, 0);
+        assert_eq!(list.root_constants(src, 480, 480), Some(a));
+        // Read further than the buffer is long: a copy of its own.
+        let b = list.root_constants(src, 480, 640).unwrap();
+        // Another buffer.
+        // SAFETY: inside `title`.
+        let c = list.root_constants(unsafe { src.add(16) }, 480, 16).unwrap();
+        assert!(a != b && a != c && b != c);
+        assert!(b % 256 == 0 && c % 256 == 0);
+        let fills = |list: &HostList| -> Vec<(usize, usize, usize, bool)> {
+            let deferred = list.deferred();
+            let fills = deferred.copies.iter().filter_map(|step| match step {
+                Step::Fill(dst, src, len, to) => Some((*dst, *src, *len, to.is_some())),
+                _ => None,
+            });
+            fills.collect()
+        };
+        let made = fills(&list);
+        assert_eq!(made.len(), 3);
+        assert!(made.iter().all(|f| f.2 == 480));
+        assert_eq!((made[0].1, made[2].1), (src as usize, src as usize + 16));
+        // (Where the card would write them, only with its steps.)
+        assert!(made.iter().all(|f| f.3 == (card_steps::stage() > 0)));
+        // SAFETY: the list's own mapped memory: 768 bytes for the 640 asked.
+        let tail = unsafe { std::slice::from_raw_parts((made[1].0 + 480) as *const u8, 768 - 480) };
+        assert!(tail.iter().all(|&byte| byte == 0));
+        // No buffer: zeros, and nothing to fill.
+        let none = list.root_constants(std::ptr::null(), 0, 64).unwrap();
+        assert!(none % 256 == 0 && none != a);
+        assert_eq!(fills(&list).len(), 3);
+        // The list wrote title memory: what a later draw reads is copied anew.
+        list.deferred().title_written();
+        let again = list.root_constants(src, 480, 480).unwrap();
+        assert!(again != a && fills(&list).len() == 4);
+    }
+
     #[test]
     fn another_worker_cannot_retarget_a_pending_clear() {
         let Some(host) = host() else {
@@ -2256,6 +2307,10 @@ impl Drop for Scratch {
 }
 
 const SCRATCH_CHUNK: u64 = 4 << 20;
+/// The buffers root constants' copies are cut from with the card's steps
+/// ([`HostList::constants_room`]): a frame's lists copy 3.3 MB of constants
+/// in all (`re_notes/tables.md`), most lists a few kilobytes.
+const ROOT_CONSTANTS_CHUNK: u64 = 256 << 10;
 /// A list's first chunk when the chunks are shared ([`scratch_pool`]): most
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
@@ -2689,6 +2744,13 @@ struct Deferred {
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
+    /// The copies [`HostList::root_constants`] made since the list last wrote
+    /// title memory (source, bytes, bytes asked for): their host address.
+    root_filled: std::collections::HashMap<(usize, u32, u32), u64, std::hash::BuildHasherDefault<AddressHash>>,
+    /// What those copies are cut from while the card may be the one that
+    /// fills them (`VICTORY_CARD_STEPS`): a buffer both sides write, its
+    /// mapping, the bytes of it used, its size.
+    constants: Option<(ID3D12Resource, usize, u64, u64)>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -2730,6 +2792,7 @@ impl Deferred {
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
+        self.root_filled.clear();
     }
 }
 
@@ -7819,6 +7882,86 @@ impl HostList {
         Some(gpu)
     }
 
+    /// The host address, on 256 bytes, of a copy of the `size` bytes of title
+    /// memory at `src` as of the list's submission, good for `need` bytes
+    /// (zeros past `size`): what the root view of a table's constant buffer
+    /// is bound to (`crate::rootcb`). One copy for every ask until the list
+    /// next writes title memory, however many draws read the buffer.
+    ///
+    /// A root view is recorded in the list: it cannot be pointed at another
+    /// buffer when the list is submitted, as the card's steps point a
+    /// descriptor slot (`card_steps::FillTo::Slot`). So with them the copy
+    /// lies in a buffer both the processor and the card can write
+    /// ([`HostList::constants_room`]), and the card fills it where it is.
+    pub(crate) fn root_constants(&self, src: *const u8, size: u32, need: u32) -> Option<u64> {
+        let key = (src as usize, size, need);
+        if let Some(&gpu) = self.deferred().root_filled.get(&key) {
+            crate::rootcb::count(crate::rootcb::Count::Again);
+            return Some(gpu);
+        }
+        let (_, gpu) = self.root_constants_held(src, size, need)?;
+        self.deferred().root_filled.insert(key, gpu);
+        Some(gpu)
+    }
+
+    /// [`HostList::root_constants`] with the buffer the copy lies in, for a
+    /// descriptor slot to hold; a copy for every ask.
+    pub(crate) fn root_constants_held(&self, src: *const u8, size: u32, need: u32) -> Option<(ID3D12Resource, u64)> {
+        let len = u64::from(size.max(need)).max(1).next_multiple_of(256);
+        let (buffer, at, data, shared) = self.constants_room(len)?;
+        if need > size || size == 0 {
+            // SAFETY: the list's own mapped memory, `len` bytes of it.
+            unsafe { std::ptr::write_bytes(data.add(size as usize), 0, len as usize - size as usize) };
+        }
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
+        // (A fill of nothing is no step: the card's steps refuse one.)
+        if size > 0 && crate::rootcb::early_on() {
+            // Now, on the thread that records the list, and no step at the
+            // submission (`crate::rootcb::early_on` says what that leans on).
+            copy_mapped(data, src, size as usize, false);
+            crate::rootcb::count(crate::rootcb::Count::Early);
+            crate::rootcb::add(crate::rootcb::Count::Bytes, u64::from(size));
+        } else if size > 0 {
+            let to = shared.then(|| card_steps::FillTo::Buffer(buffer.clone(), at));
+            self.deferred().copies.push(Step::Fill(data as usize, src as usize, size as usize, to));
+            crate::rootcb::add(crate::rootcb::Count::Bytes, u64::from(size));
+        }
+        Some((buffer, gpu))
+    }
+
+    /// `len` bytes (a multiple of 256) for a root constants' copy, until the
+    /// list is reset: the buffer, the offset in it, the mapping, and whether
+    /// the card can write there too. The list's scratch memory without the
+    /// card's steps; with them a buffer of [`ROOT_CONSTANTS_CHUNK`] bytes
+    /// that both sides write (made resident and rested like the list's other
+    /// such buffers), cut from front to back.
+    fn constants_room(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8, bool)> {
+        if card_steps::stage() == 0 || len > ROOT_CONSTANTS_CHUNK {
+            let (buffer, at, data) = self.scratch_at(len)?;
+            return Some((buffer, at, data, false));
+        }
+        {
+            let mut deferred = self.deferred();
+            if let Some((buffer, data, used, size)) = &mut deferred.constants
+                && *used + len <= *size
+            {
+                let at = *used;
+                *used += len;
+                return Some((buffer.clone(), at, (*data + at as usize) as *mut u8, true));
+            }
+        }
+        let host = host()?;
+        let rests = resting::on();
+        let width = if rests { resting::upload_width(ROOT_CONSTANTS_CHUNK) } else { ROOT_CONSTANTS_CHUNK };
+        let (buffer, data) = host.shared_buffer_rested(width)?;
+        name(&buffer, || "list root constants".into());
+        let mut deferred = self.deferred();
+        deferred.hold_upload(buffer.clone(), width, rests.then_some(data as usize));
+        deferred.constants = Some((buffer.clone(), data as usize, len, width));
+        Some((buffer, 0, data, true))
+    }
+
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
     /// title heap's address, and the slot) shows.
     pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
@@ -7830,7 +7973,7 @@ impl HostList {
     /// As [`HostList::defer_fill`], for the beginning of a buffer
     /// [`HostList::upload`] made.
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
-        let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone()));
+        let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone(), 0));
         self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
     }
 
