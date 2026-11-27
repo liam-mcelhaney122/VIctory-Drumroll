@@ -613,12 +613,79 @@ fn before_made(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// with the check, noted to be compared at the list's submission.
 #[inline]
 pub(crate) fn read_by(list: &crate::host::HostList, address: u64, len: u64) {
-    #[cfg(feature = "diagnostics")]
-    if check() {
-        checking::read_by(list.key(), address, len);
+    if !(reads_told() || check()) {
+        return;
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (list, address, len);
+    let len = if len > MOST_READ {
+        READS_CUT.fetch_add(1, Relaxed);
+        MOST_READ
+    } else {
+        len.max(1)
+    };
+    let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
+    let mine = reads.get_or_insert_with(std::collections::HashMap::new).entry(list.key()).or_default();
+    if mine.len() < 1 << 16 {
+        mine.push((address, len));
+    }
+}
+
+/// The most bytes of one read told or compared (a root view's ask has no
+/// length and runs to the buffer's end; a view of the whole buffer is one
+/// read of 174 MB).
+const MOST_READ: u64 = 64 << 10;
+
+/// What each host list read of `B` since its last submission, by the list's
+/// key; reads cut to [`MOST_READ`] since the last line.
+static READS: Mutex<Option<std::collections::HashMap<usize, Vec<(u64, u64)>>>> = Mutex::new(None);
+static READS_CUT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the ranges of `B` a submitted list reads (as far as the layer
+/// resolves them: every refresh it leaves out for `B`) are told at that
+/// list's submission (`VICTORY_OWN_BUFFER_READS`, on; `0`: off): compared
+/// with the mirror and sent up ahead of the list like every other telling.
+///
+/// Why: the title's contract is that the bytes a list reads are written
+/// when it is submitted, but its own tellings do not all come by then. A
+/// pool block goes up when the list of the context that holds it is given
+/// back; another context's list that reads its bytes may be submitted
+/// first (measured, the tripwire of runs `ownbuf-check3` to `ownbuf-9-check`:
+/// 1.2-3.5 KB a frame read from blocks still held). Arenas 1-3 go up with a
+/// write-back that is a job nothing waits for. On the console the card
+/// reads the title's memory when it runs the list, so it sees them; here
+/// it read `B` a frame behind for those bytes: a draw with last frame's
+/// matrices or vertices.
+fn reads_told() -> bool {
+    crate::toggled!("VICTORY_OWN_BUFFER_READS")
+}
+
+/// Whether arenas 1-3 are compared over everything their current slice has
+/// handed out at each submission, not only over what was handed out since
+/// the submission before the last (`VICTORY_OWN_BUFFER_ARENAS_WHOLE`, on;
+/// `0`: off). A range handed out early in a frame and written by a job later
+/// was left to the bulk write-back, which comes after some of the frame's
+/// submissions (measured, run `ownbuf-9-check`: lists read up to 8.4 KB a
+/// frame of arena 3, the 48-byte matrices, that no telling had brought up).
+fn arenas_whole() -> bool {
+    crate::toggled!("VICTORY_OWN_BUFFER_ARENAS_WHOLE")
+}
+
+/// The reads the lists of `runs` noted, taken; joined where they touch.
+fn reads_of(runs: &[&crate::host::HostList], e: &Extent) -> Vec<(u64, u64)> {
+    let taken: Vec<(u64, u64)> = {
+        let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(reads) = reads.as_mut() else { return Vec::new() };
+        runs.iter().filter_map(|l| reads.remove(&l.key())).flatten().collect()
+    };
+    let mut ranges: Vec<(u64, u64)> = taken.into_iter().map(|(a, n)| (a.max(e.start), a.saturating_add(n).min(e.end))).filter(|r| r.0 < r.1).collect();
+    ranges.sort_unstable();
+    let mut joined: Vec<(u64, u64)> = Vec::new();
+    for r in ranges {
+        match joined.last_mut() {
+            Some(last) if r.0 <= last.1 => last.1 = last.1.max(r.1),
+            _ => joined.push(r),
+        }
+    }
+    joined
 }
 
 /// A copy other than `B` over memory of the buffer (an exact copy of a view's
@@ -892,11 +959,21 @@ pub(crate) enum Kind {
     Made = 5,
     /// The material heap compared at a submission.
     Heap = 6,
+    /// What the submitted lists read, at their submission.
+    Read = 7,
 }
 
-const KINDS: usize = 7;
-const KIND_NAMES: [&str; KINDS] =
-    ["give-backs", "bulk write-back", "other write-backs", "arenas at submission", "our CPU's copies and writes", "B made", "the material heap at submission"];
+const KINDS: usize = 8;
+const KIND_NAMES: [&str; KINDS] = [
+    "give-backs",
+    "bulk write-back",
+    "other write-backs",
+    "arenas at submission",
+    "our CPU's copies and writes",
+    "B made",
+    "the material heap at submission",
+    "what the submitted lists read",
+];
 
 /// Since the last line, by kind: tellings, bytes looked at, bytes sent,
 /// copies, nanoseconds.
@@ -1193,6 +1270,9 @@ fn at_submission() {
             }
             let (ranges, keep) = since(a, handed[i]);
             handed[i] = keep;
+            // Arenas 1-3: all of what the slice has handed out (see
+            // [`arenas_whole`]).
+            let ranges = if (1..=3).contains(&i) && arenas_whole() { a.handed_out() } else { ranges };
             for (from, to) in ranges {
                 if from < to {
                     tell(from, to - from, Kind::AtSubmit);
@@ -1289,13 +1369,24 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
     let o = owned()?;
     let began = std::time::Instant::now();
     at_submission();
+    // What the submitted lists read of `B`: with the check counted first
+    // (what every telling so far had missed), then told.
+    let read = reads_of(runs, &o.extent);
     #[cfg(feature = "diagnostics")]
     if check() {
-        checking::reads(o, runs);
+        checking::compare(o, read.iter().map(|&(from, to)| (from, to - from)).collect(), false);
+        // The fills and copies done on the card from `B` just below read it
+        // too, without a refresh the lists could note: their sources. (Run
+        // `ownbuf-check4-fills` had 2,500 such fills a frame out of the
+        // material heap, which nothing told of then, and a silent tripwire.)
+        let fills: Vec<(u64, u64)> =
+            state().as_ref().map(|st| st.fills.iter().map(|f| (o.extent.start + f.2, f.3)).collect()).unwrap_or_default();
+        checking::compare(o, fills, true);
         checking::now(o, false);
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = runs;
+    if reads_told() && !read.is_empty() {
+        tell_all(&read, Kind::Read);
+    }
     let mut guard = state();
     let st = guard.as_mut()?;
     while st.flying.front().is_some_and(|f| f.fence <= completed) {
@@ -1576,6 +1667,22 @@ fn look() {
     let mut read = vec![0u8; STEP];
     let mut unread = 0u64;
     let mut off = 0usize;
+    // Where something tells (the pool's give-backs, the arenas, the heap, the
+    // slabs and the tail): bytes that differ there lag only. Elsewhere they
+    // were never told: the first runs of them are named, once each.
+    let told: Vec<(u64, u64)> = {
+        let arenas = arenas_now().unwrap_or_default();
+        let mut told = vec![(e.start, e.p4)];
+        for a in &arenas {
+            told.extend(a.slices.iter().take(a.count.min(3) as usize).filter(|&&s| s != 0).map(|&s| (s, s + a.bytes)));
+        }
+        told.extend(heap_now().map(|(base, bytes)| (base, base + bytes)));
+        told.extend(tail_now().filter(|t| t.0 != 0).map(|(base, bytes)| (base, base + bytes)));
+        told.extend(slabs_now());
+        told
+    };
+    let mut named: Vec<(u64, usize, [u8; 16], [u8; 16])> = Vec::new();
+    static NAMED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
     while off < e.len() as usize {
         let n = STEP.min(e.len() as usize - off);
         // SAFETY: title memory of the buffer into a vector of ours that holds
@@ -1587,12 +1694,52 @@ fn look() {
                 let mirror = &st.mirror[off..off + n];
                 if read[..n] != *mirror {
                     by[off / MIB] += read[..n].iter().zip(mirror).filter(|(a, b)| a != b).count() as u64;
+                    let here = e.start + off as u64;
+                    if !told.iter().any(|&(from, to)| here < to && here + n as u64 > from) {
+                        let mut known = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut i = 0;
+                        while i < n && known.len() < 96 {
+                            if read[i] == mirror[i] {
+                                i += 1;
+                                continue;
+                            }
+                            // A run: to the first 16 equal bytes in a row.
+                            let mut end = i + 1;
+                            let mut same = 0;
+                            while end < n && same < 16 {
+                                same = if read[end] == mirror[end] { same + 1 } else { 0 };
+                                end += 1;
+                            }
+                            let end = end - same;
+                            if !known.contains(&(here + i as u64)) {
+                                known.push(here + i as u64);
+                                let take = |from: &[u8]| {
+                                    let mut bytes = [0u8; 16];
+                                    let k = (end - i).min(16);
+                                    bytes[..k].copy_from_slice(&from[i..i + k]);
+                                    bytes
+                                };
+                                named.push((here + i as u64, end - i, take(&read[..n]), take(mirror)));
+                            }
+                            i = end + same;
+                        }
+                    }
                 }
             }
         } else {
             unread += n as u64;
         }
         off += n;
+    }
+    for (at, len, title, mirror) in named {
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            offset = format_args!("{:#x}", at - e.start),
+            len,
+            title = format_args!("{title:02x?}"),
+            told = format_args!("{mirror:02x?}"),
+            "own buffer look: bytes of the title's memory that differ from what was told, where nothing tells (their first 16; a run ends at 16 equal bytes)"
+        );
     }
     let arenas = arenas_now().unwrap_or_default();
     let tail = tail_now().unwrap_or((0, 0));
@@ -1681,45 +1828,26 @@ mod checking {
 
     pub(super) const WHERE: usize = 11;
 
-    /// The most bytes of one read compared (a root view's ask runs to the
-    /// buffer's end).
-    const MOST_READ: u64 = 64 << 10;
-
-    /// What each host list read of `B` since its last submission (by the
-    /// list's address).
-    static READS: Mutex<Option<HashMap<usize, Vec<(u64, u64)>>>> = Mutex::new(None);
-    /// Since the last line: reads compared, bytes compared, reads cut to
-    /// [`MOST_READ`]; bytes read that no telling had brought up, by where
-    /// they lie; the first 32 such runs (address, bytes, where).
+    /// Since the last line: reads compared, bytes compared, (unused); bytes
+    /// read that no telling had brought up, by where they lie; the first 32
+    /// such runs (address, bytes, where).
     pub(super) static READ: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    /// Of the reads compared, the sources of fills and copies done on the
+    /// card from `B`, and their bytes found untold.
+    pub(super) static READ_FILLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     pub(super) static READ_UNTOLD: [AtomicU64; WHERE] = [const { AtomicU64::new(0) }; WHERE];
     static READ_FIRST: Mutex<Vec<(u64, u64, Where)>> = Mutex::new(Vec::new());
 
-    pub(super) fn read_by(list: usize, address: u64, len: u64) {
-        let len = if len > MOST_READ {
-            READ[2].fetch_add(1, Relaxed);
-            MOST_READ
-        } else {
-            len.max(1)
-        };
-        let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
-        let mine = reads.get_or_insert_with(HashMap::new).entry(list).or_default();
-        if mine.len() < 1 << 16 {
-            mine.push((address, len));
-        }
-    }
-
-    /// At the submission of `runs`, after everything told is in the mirror:
-    /// the bytes they read that differ from it were written and never told.
-    pub(super) fn reads(o: &Owned, runs: &[&crate::host::HostList]) {
+    /// The bytes of `taken` (address, bytes) that differ from the mirror are
+    /// counted by where they lie; `fills`: they are sources of fills and
+    /// copies done on the card.
+    pub(super) fn compare(o: &Owned, taken: Vec<(u64, u64)>, fills: bool) {
         let e = o.extent;
-        let taken: Vec<(u64, u64)> = {
-            let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(reads) = reads.as_mut() else { return };
-            runs.iter().filter_map(|l| reads.remove(&l.key())).flatten().collect()
-        };
         if taken.is_empty() {
             return;
+        }
+        if fills {
+            READ_FILLS[0].fetch_add(taken.len() as u64, Relaxed);
         }
         let mut ranges: Vec<(u64, u64)> =
             taken.into_iter().map(|(a, n)| (a.max(e.start), a.saturating_add(n).min(e.end))).filter(|r| r.0 < r.1).collect();
@@ -1776,6 +1904,9 @@ mod checking {
         for (at, bytes) in found {
             let w = place(at, &e, pool.as_ref(), &arenas, tail);
             READ_UNTOLD[w as usize].fetch_add(bytes, Relaxed);
+            if fills {
+                READ_FILLS[1].fetch_add(bytes, Relaxed);
+            }
             if first.len() < 32 {
                 first.push((at, bytes, w));
             }
@@ -1919,20 +2050,24 @@ mod checking {
 
     /// For the frame-rate line.
     pub(super) fn log(frames: f64) {
-        let read: Vec<u64> = READ.iter().map(|c| c.swap(0, Relaxed)).collect();
+        let mut read: Vec<u64> = READ.iter().map(|c| c.swap(0, Relaxed)).collect();
+        read[2] = READS_CUT.swap(0, Relaxed);
         let read_untold: Vec<u64> = READ_UNTOLD.iter().map(|c| c.swap(0, Relaxed)).collect();
         let first = std::mem::take(&mut *READ_FIRST.lock().unwrap_or_else(|e| e.into_inner()));
         {
             let kb = |v: u64| v as f64 / 1024.0 / frames.max(1e-9);
             let by: Vec<String> =
                 read_untold.iter().enumerate().filter(|(_, b)| **b != 0).map(|(i, b)| format!("{}: {:.3} KB", WHERE_NAMES[i], kb(*b))).collect();
+            let fills = [READ_FILLS[0].swap(0, Relaxed), READ_FILLS[1].swap(0, Relaxed)];
             tracing::warn!(
-                "own buffer check, the tripwire, per frame: {:.0} reads of B by the submitted lists compared ({:.1} MB, {:.1} cut to 64 KiB); bytes they read that the title wrote and no telling had brought up: {:.3} KB [{}]",
+                "own buffer check, the tripwire, per frame: {:.0} stretches of B read by the submitted lists compared ({:.1} MB, {:.1} reads cut to 64 KiB); bytes they read that the title wrote and no telling had brought up (counted before the reads' own telling, VICTORY_OWN_BUFFER_READS): {:.3} KB [{}];                  among the reads the sources of {:.0} fills and copies done on the card from B, {:.3} KB of them untold",
                 read[0] as f64 / frames.max(1e-9),
                 read[1] as f64 / (1 << 20) as f64 / frames.max(1e-9),
                 read[2] as f64 / frames.max(1e-9),
                 kb(read_untold.iter().sum()),
                 by.join(", "),
+                fills[0] as f64 / frames.max(1e-9),
+                kb(fills[1]),
             );
             for (at, bytes, w) in first.iter().take(8) {
                 tracing::warn!(
