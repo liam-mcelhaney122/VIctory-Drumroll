@@ -72,6 +72,15 @@ pub(super) fn folder() -> Option<PathBuf> {
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
+/// Loads from the library that took [`SLOW_LOAD_MS`] or more, and their
+/// total milliseconds. A load that finds the driver's binary takes a few
+/// milliseconds; one that takes long had the driver compile the shaders
+/// again inside `LoadPipeline` (re_notes/drivercomp.md: the runs whose
+/// driver threads then compiled for the whole run added ~1,000 new entries
+/// to the driver's own cache while loading, the others ~10).
+pub(crate) static SLOW_LOADS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SLOW_LOADS_MS: AtomicU64 = AtomicU64::new(0);
+const SLOW_LOAD_MS: u64 = 100;
 /// For the memory lines: the bytes of the library's file, kept in memory
 /// while the library lives, and the bytes the last save wrote (a buffer of
 /// that size is made, filled and written every time pipelines were added,
@@ -544,6 +553,11 @@ pub(crate) fn pipeline(
     let refused = match loaded {
         Ok(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
+            let ms = began.elapsed().as_millis() as u64;
+            if ms >= SLOW_LOAD_MS {
+                SLOW_LOADS.fetch_add(1, Ordering::Relaxed);
+                SLOW_LOADS_MS.fetch_add(ms, Ordering::Relaxed);
+            }
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
@@ -658,6 +672,8 @@ pub(crate) fn save(now: bool) -> bool {
                 made = MADE.load(Ordering::Relaxed),
                 loaded = LOADED.load(Ordering::Relaxed),
                 started_early = EARLY.load(Ordering::Relaxed),
+                slow_loads = SLOW_LOADS.load(Ordering::Relaxed),
+                slow_loads_ms = SLOW_LOADS_MS.load(Ordering::Relaxed),
                 "host pipeline library saved"
             );
             true
