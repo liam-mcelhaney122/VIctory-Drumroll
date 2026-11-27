@@ -247,6 +247,16 @@ pub fn wanted() -> bool {
     mode() != 0 || changing().is_some()
 }
 
+/// Whether the card-only rows read for the classes are used by the buffer
+/// port (`crate::port_buffers`, `crate::cardonly`): with `VICTORY_PORT_CLASSES=1`,
+/// or when a run changes the switch while the title runs. Those rows cannot
+/// change with it: a copy that was card-only holds bytes title memory does
+/// not, and turning it back would send older bytes up over the card's, so
+/// they are on for the whole of such a run.
+pub fn rows() -> bool {
+    mode() == 2 || changing().is_some()
+}
+
 /// Whether the hooks are in and the table is kept.
 static WORKING: AtomicBool = AtomicBool::new(false);
 /// Whether the table ever held a buffer (one load on the paths that ask).
@@ -1015,7 +1025,7 @@ pub(crate) fn writing(at: usize, len: usize) {
     let t = translation();
     let card = card_address(at as u64, t);
     with(|table| {
-        let mut told = |from: u64| {
+        let told = |from: u64| {
             for start in table.over(from, from + len as u64) {
                 let Some(entry) = table.by_start.get(&start) else {
                     continue;
@@ -1024,9 +1034,13 @@ pub(crate) fn writing(at: usize, len: usize) {
                 entry.quiet.store(frame + 2, Relaxed);
                 let was_taken = entry.taken.iter().any(|t| t.load(Relaxed) != NOBODY);
                 entry.forget_takings();
-                if was_taken && entry.class() == Class::WrittenOnce {
-                    DONE[8].fetch_add(1, Relaxed);
+                if entry.class() == Class::WrittenOnce {
+                    // (Counted for its place whether a copy had taken it or
+                    // not: bytes that arrive after the buffer was made.)
                     table.kinds[entry.kind as usize].written.fetch_add(1, Relaxed);
+                    if was_taken {
+                        DONE[8].fetch_add(1, Relaxed);
+                    }
                 }
             }
         };

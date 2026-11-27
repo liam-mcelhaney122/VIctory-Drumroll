@@ -3148,6 +3148,13 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
+        // Diagnostics: where the title made it (`VICTORY_TEXTURE_SITES`).
+        #[cfg(feature = "diagnostics")]
+        crate::texsites::created(
+            resource.data() as usize,
+            desc.width * u64::from(desc.height),
+            [desc.width as u32, desc.height, u32::from(desc.mip_levels), desc.format, desc.flags],
+        );
         if !fills(&desc) {
             TARGETS_AT
                 .lock()

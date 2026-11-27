@@ -179,14 +179,19 @@ pub fn run(
     if execute && victory_hle::port_buffers::on() {
         use victory_hle::port_buffers::{Kind, Named, Rule, adopt, likely_too};
         use victory_loader::buffer_sites::{CREATOR, NAMES, SITES, check};
+        // The rows read for the buffer classes only with their switch (VICTORY_PORT_CLASSES=1).
+        let mut table = SITES.to_vec();
+        if victory_hle::port_classes::rows() {
+            table.extend_from_slice(victory_loader::buffer_sites::SITES_CLASSES);
+        }
         // SAFETY: the image is mapped and stays so.
-        let found = unsafe { check(image.base(), image.info().size_of_image as usize, &CREATOR, SITES) };
+        let found = unsafe { check(image.base(), image.info().size_of_image as usize, &CREATOR, &table) };
         // The rows that are likely but not sure only if asked for.
         let used: Vec<_> = found.sites.iter().filter(|s| s.sure || likely_too()).collect();
         println!(
             "buffer port: {} of {} places of the title that make buffers are as expected ({} used); its buffer creation {}",
             found.sites.len(),
-            SITES.len(),
+            table.len(),
             used.len(),
             if found.creator.is_some() { "is too" } else { "is not" }
         );
@@ -245,9 +250,10 @@ pub fn run(
         // The card-only rows of the buffer port are rows here too (named
         // here, acted on there).
         {
-            use victory_loader::buffer_sites::{CREATOR, Kind, SITES, check};
+            use victory_loader::buffer_sites::{CREATOR, Kind, SITES, SITES_CLASSES, check};
+            let table: Vec<_> = SITES.iter().chain(SITES_CLASSES).copied().collect();
             // SAFETY: as above.
-            let sites = unsafe { check(image.base(), size, &CREATOR, SITES) };
+            let sites = unsafe { check(image.base(), size, &CREATOR, &table) };
             rows.extend(sites.sites.iter().filter(|s| s.kind == Kind::ShadersOnly).map(|s| Row { place: s.returns as u32, usage: s.usage, class: Class::CardOnly }));
         }
         adopt(Told { placed: found.placed.map(|p| p as u32), translation: found.translation, rows });

@@ -40,6 +40,8 @@ mod copystat;
 mod faultbook;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod bufsites;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod texsites;
 #[cfg(windows)]
 pub mod callers;
 #[cfg(windows)]

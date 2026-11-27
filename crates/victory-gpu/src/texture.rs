@@ -1496,7 +1496,10 @@ impl Staging {
                 self.detile(read);
             });
             #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
+            {
+                crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
+                crate::texsites::read(start, size, crate::texsites::Read::Watched);
+            }
             return size;
         }
         // View memory has no write-watch, and a texture there was hashed
@@ -1572,7 +1575,10 @@ impl Staging {
             }
             last.partial = Some(frame);
             #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+            {
+                crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+                crate::texsites::read(start, size, crate::texsites::Read::Hashed);
+            }
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 let hash = digest(read);
@@ -1588,7 +1594,10 @@ impl Staging {
             });
             #[cfg(feature = "diagnostics")]
             if changed {
+                {
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+                crate::texsites::read(start, size, crate::texsites::Read::Changed);
+            }
             }
             if changed {
                 found_blind(last);
@@ -1599,7 +1608,10 @@ impl Staging {
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
+                {
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+                crate::texsites::read(start, size, crate::texsites::Read::Hashed);
+            }
                 if last.hash == Some(hash) {
                     return size;
                 }
@@ -1608,7 +1620,10 @@ impl Staging {
                 self.detile(tiled);
                 self.keep_whole(tiled);
                 #[cfg(feature = "diagnostics")]
+                {
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+                crate::texsites::read(start, size, crate::texsites::Read::Changed);
+            }
                 size
             });
         }
@@ -1622,7 +1637,10 @@ impl Staging {
             let mut taken = |tiled: &[u8]| {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
+                {
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+                crate::texsites::read(start, size, crate::texsites::Read::Hashed);
+            }
                 if last.hash == Some(hash) {
                     return;
                 }
@@ -1631,7 +1649,10 @@ impl Staging {
                 self.detile(tiled);
                 self.keep_whole(tiled);
                 #[cfg(feature = "diagnostics")]
+                {
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+                crate::texsites::read(start, size, crate::texsites::Read::Changed);
+            }
             };
             match crate::tiletable::straight(start, size) {
                 // SAFETY: `size` bytes of a view that stays while `_held` does.
@@ -1645,7 +1666,10 @@ impl Staging {
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
         let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+        {
+                crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+                crate::texsites::read(start, size, crate::texsites::Read::Hashed);
+            }
         if last.hash == Some(hash) {
             return size;
         }
@@ -1654,7 +1678,10 @@ impl Staging {
         self.detile(tiled);
         self.keep_whole(tiled);
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+        {
+                crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+                crate::texsites::read(start, size, crate::texsites::Read::Changed);
+            }
         size
     }
 
