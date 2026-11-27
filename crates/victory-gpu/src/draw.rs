@@ -781,8 +781,8 @@ const HEAP_ROUND: u64 = 16;
 /// the range it found last instead of looking at the slot again
 /// (`VICTORY_ROUND_KEEPS=1`; off by default; with `VICTORY_AB`).
 ///
-/// A slot of the round not written since the pass before (not among the
-/// written ones), whose record is the one its range was found with, whose
+/// A slot of the round, or one written since the pass before, whose record
+/// is (again) the one its range was found with, whose
 /// host slot is still made from that record (`HostHeap::quick_shows`: not
 /// made otherwise, null or held back since), that is not left to the draws'
 /// tables now, and whose record still names a view (`records_live`: a view
@@ -1016,6 +1016,32 @@ const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
+/// The census of `State::heap_textures` (diagnostics), since the last line:
+/// passes, slots taken from the queue; looks of uploaded textures that found
+/// them as they were, changed, and their nanoseconds; `texture::unchanged`
+/// that found the host copy holds the bytes, that did not, and their
+/// nanoseconds; fingerprints taken after that, nanoseconds; uploads
+/// recorded (`readable`), nanoseconds.
+#[cfg(feature = "diagnostics")]
+static TEX_CENSUS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+#[cfg(feature = "diagnostics")]
+fn tex_census(at: usize, n: u64) {
+    TEX_CENSUS[at].fetch_add(n, Ordering::Relaxed);
+}
+
+#[cfg(feature = "diagnostics")]
+fn tex_census_line(frames: f64) {
+    let n = TEX_CENSUS.each_ref().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames);
+    if n[0] == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "textures picked by index, the pass per frame: {:.1} passes, {:.0} slots taken; looks after upload {:.0} as they were, {:.0} changed, {:.2} ms; host copy checked {:.0} the same, {:.0} not, {:.2} ms; fingerprints after it {:.0}, {:.2} ms; uploads recorded {:.0}, {:.2} ms",
+        n[0], n[1], n[2], n[3], n[4] / 1e6, n[5], n[6], n[7] / 1e6, n[8], n[9] / 1e6, n[10], n[11] / 1e6
+    );
+}
+
 /// Uploads of textures already on the card made while it had no room for
 /// new ones, since the start.
 pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
@@ -1180,9 +1206,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
         let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
         let unchanged = if keeps {
-            let mut written = changed.clone();
-            written.sort_unstable();
-            round_unchanged(&mut slots, &written, |index| {
+            // The written ones too: one written with the record it had (the
+            // pass's own making of a slot counts as a write, and so does a
+            // record copied over itself) is found as it was. Each slot once.
+            slots.extend(changed.iter().copied());
+            slots.sort_unstable();
+            slots.dedup();
+            round_unchanged(&mut slots, &[], |index| {
                 let key = heap.handle(index).and_then(crate::descriptor::record_at).map_or(0, crate::listcost::key_of);
                 let range = ranges.0.get(index as usize).and_then(Option::as_ref)?;
                 (key != 0
@@ -1198,7 +1228,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         for (index, range) in unchanged {
             ranges.set(index, Some(range));
         }
-        slots.extend(changed);
+        if !keeps {
+            slots.extend(changed);
+        }
         slots
     } else {
         changed
@@ -3040,6 +3072,8 @@ impl State {
         };
         let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        tex_census(0, 1);
         let mut served = true;
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
@@ -3071,8 +3105,18 @@ impl State {
             // (all their blocks are shown at other addresses too), and each
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
+            #[cfg(feature = "diagnostics")]
+            tex_census(1, 1);
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
-                if crate::texture::fingerprint(at, len) == print {
+                #[cfg(feature = "diagnostics")]
+                let looked = std::time::Instant::now();
+                let as_it_was = crate::texture::fingerprint(at, len) == print;
+                #[cfg(feature = "diagnostics")]
+                {
+                    tex_census(4, looked.elapsed().as_nanos() as u64);
+                    tex_census(if as_it_was { 2 } else { 3 }, 1);
+                }
+                if as_it_was {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => {
@@ -3238,7 +3282,14 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
+            #[cfg(feature = "diagnostics")]
+            let checked = std::time::Instant::now();
             let same = !tabled && crate::texture::unchanged(resource, first);
+            #[cfg(feature = "diagnostics")]
+            if !tabled {
+                tex_census(7, checked.elapsed().as_nanos() as u64);
+                tex_census(if same { 5 } else { 6 }, 1);
+            }
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 if shows_other && let Some(handle) = heap.handle(index) {
@@ -3256,7 +3307,14 @@ impl State {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
                 match memory {
                     Some((at, len)) => {
+                        #[cfg(feature = "diagnostics")]
+                        let printed = std::time::Instant::now();
                         let print = crate::texture::fingerprint(at, len);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            tex_census(8, 1);
+                            tex_census(9, printed.elapsed().as_nanos() as u64);
+                        }
                         host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                     }
                     None => host.texture_slot_done(index, write, again),
@@ -3288,7 +3346,14 @@ impl State {
                 // again, unless the host copy may need more.)
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
                 let _ = crate::residency::take_staging_deferred();
+                #[cfg(feature = "diagnostics")]
+                let uploading = std::time::Instant::now();
                 readable(list, sampled.kind, view);
+                #[cfg(feature = "diagnostics")]
+                {
+                    tex_census(10, 1);
+                    tex_census(11, uploading.elapsed().as_nanos() as u64);
+                }
                 crate::texture::PICKING.set(None);
             }
             // A staging buffer refused or put off (`crate::residency`) leaves
@@ -5646,6 +5711,8 @@ pub(crate) fn table_line(frames: f64) {
     crate::samestate::line(frames);
     #[cfg(feature = "diagnostics")]
     heap_census_line(frames);
+    #[cfg(feature = "diagnostics")]
+    tex_census_line(frames);
     if at(TableCount::OwnAsked) > 0.0 {
         tracing::info!(
             "tables of the title's own slots per frame (VICTORY_OWN_TABLES_ONCE=1): {:.0} read by draws, {:.0} of them left as they \
