@@ -329,6 +329,19 @@ impl super::Host {
         self.shared_buffer(width)
     }
 
+    /// [`super::Host::shared_buffer`] of `width` bytes, or one of that width
+    /// a list is done with as that list left it (not zeroed: for a caller
+    /// that writes every byte it lets anyone read). Zeroing each 64 KiB
+    /// buffer of root constants taken again was a tenth of the list
+    /// threads' running time (run next-prof: 10 of 104 samples in
+    /// `HostList::constants_room`, 510-590 buffers a frame).
+    pub(crate) fn shared_buffer_rested_as_left(&self, width: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if let Some(Buffer(buffer, data)) = take(Kind::Shared, width) {
+            return Some((buffer, data as *mut u8));
+        }
+        self.shared_buffer(width)
+    }
+
     /// [`super::Host::uav_buffer`] of `width` bytes, or one of that width a
     /// list is done with, as that list left it (in the common state; its
     /// bytes as it left them: for callers that write before they read).

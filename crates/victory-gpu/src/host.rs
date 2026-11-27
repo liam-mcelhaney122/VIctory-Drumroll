@@ -7960,7 +7960,10 @@ impl HostList {
     pub(crate) fn root_constants_held(&self, src: *const u8, size: u32, need: u32) -> Option<(ID3D12Resource, u64)> {
         let len = u64::from(size.max(need)).max(1).next_multiple_of(256);
         let (buffer, at, data, shared) = self.constants_room(len)?;
-        if need > size || size == 0 {
+        if len > u64::from(size) {
+            // What the copy does not fill reads as zeros: the bytes a shader
+            // reads past the buffer's size, and the rest up to 256 (the room
+            // may be a buffer another list left as it was).
             // SAFETY: the list's own mapped memory, `len` bytes of it.
             unsafe { std::ptr::write_bytes(data.add(size as usize), 0, len as usize - size as usize) };
         }
@@ -8005,7 +8008,9 @@ impl HostList {
         let host = host()?;
         let rests = resting::on();
         let width = if rests { resting::upload_width(ROOT_CONSTANTS_CHUNK) } else { ROOT_CONSTANTS_CHUNK };
-        let (buffer, data) = host.shared_buffer_rested(width)?;
+        // (Not zeroed when another list had it: `root_constants_held` zeroes
+        // what its copy does not fill.)
+        let (buffer, data) = host.shared_buffer_rested_as_left(width)?;
         name(&buffer, || "list root constants".into());
         let mut deferred = self.deferred();
         if rests {
