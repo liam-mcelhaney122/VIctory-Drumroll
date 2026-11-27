@@ -435,15 +435,15 @@ fn slot_of(store: &Store, holder: u64, own: bool, record: [u64; 4], handle: u64,
 
 impl Store {
     /// A place an entry no longer uses: runs made before may still copy it
-    /// (they check its generation), so it is given back only when a sweep of
-    /// the evicted would have: [`AGE`] frames on.
+    /// (they check its stamp), so it is given back only when every run that
+    /// can name it is too old to be bound: [`RUN_FRAMES`] and two frames on.
     fn give_place_later(&self, place: u32) {
         static LATER: Mutex<std::collections::VecDeque<(u64, u32)>> = Mutex::new(std::collections::VecDeque::new());
         let now = crate::frame::current();
         let mut later = LATER.lock().unwrap_or_else(|e| e.into_inner());
         later.push_back((now, place));
         while let Some(&(at, p)) = later.front() {
-            if at + AGE > now {
+            if at + RUN_FRAMES + 2 > now {
                 break;
             }
             later.pop_front();
@@ -945,6 +945,11 @@ pub(crate) fn line(frames: f64) {
     });
     let n: Vec<f64> = SUMS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     let c = |w: Count| n[w as usize];
+    // How often every entry had to be looked at again: host copies let go,
+    // views of released resources.
+    static LAST: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    let moved = [crate::host::copies_gone(), crate::descriptor::forgets()];
+    let moves: Vec<f64> = moved.iter().zip(&LAST).map(|(&now, last)| now.saturating_sub(last.swap(now, Relaxed)) as f64 / frames).collect();
     if let Some(store) = store() {
         let free = store.free.lock().unwrap_or_else(|e| e.into_inner()).len();
         IN_USE.store((store.next.load(Relaxed).min(store.places) as usize).saturating_sub(free), Relaxed);
@@ -952,7 +957,7 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "bind holders per frame (VICTORY_BIND_HOLDERS now {}): fill: {:.0} tables ({:.0} for dispatches), {:.0} runs kept with {:.0} slots, {:.0} not kept ({:.0} too long); \
          slots: {:.0} outside holders, {:.0} own, {:.0} default records, {:.0} no view, {:.0} constant buffers, {:.0} of views let go; \
-         made: {:.0} for outside holders, {:.0} own, {:.0} defaults, again {:.0} (copies gone) {:.0} (views released); store full {:.0}, evicted {:.0}, places in use {}; \
+         made: {:.0} for outside holders, {:.0} own, {:.0} defaults, again {:.0} (copies gone) {:.0} (views released); store full {:.0}, evicted {:.0}, places in use {}; host copies let go {:.2}, releases of viewed resources {:.2}; \
          {:.3} ms of the title's threads in the fill; \
          bind: {:.0} tables bound by a run with {:.0} slots ({:.0} of them a run the list had copied already), {:.0} without a run (given from outside the fill, or bound past a fill's start), {:.0} records changed since the fill, \
          {:.0} reading past the run, {:.0} picking by index, {:.0} not rooted, {:.0} heap with raw twins, {:.0} no dynamic room, {:.0} not in a view heap, {:.0} slots of tables gone the old way, {:.0} a place made again; \
@@ -980,6 +985,8 @@ pub(crate) fn line(frames: f64) {
         c(Count::Full),
         c(Count::Evicted),
         IN_USE.load(Relaxed),
+        moves[0],
+        moves[1],
         c(Count::FillCycles) / per_ms(),
         c(Count::Bound),
         c(Count::BoundSlots),
