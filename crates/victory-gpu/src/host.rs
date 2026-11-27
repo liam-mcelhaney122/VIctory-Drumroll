@@ -2804,7 +2804,16 @@ impl Drop for Deferred {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
         // Dropped when the list is reset or freed, after its submissions
-        // ran: what it uploaded through may rest.
+        // ran: what it uploaded through may rest. A buffer rests only when
+        // nobody else holds it (`resting::give`), and the list's own other
+        // holds are still alive here (fields go after this body): the room
+        // for root constants names its buffer, and so does every fill
+        // recorded into one. With them alive each such buffer was let go
+        // and the next list made a new one: 560-620 buffers a frame, each
+        // waited for, with VICTORY_ROOT_CONSTANTS=1 (run next-s-5: 610,200
+        // waits in the run, 3.0 buffers a frame before).
+        self.constants = None;
+        self.copies.clear();
         for (buffer, rests) in self.uploads.drain(..) {
             if let Some((data, width)) = rests {
                 resting::give(resting::Kind::Shared, buffer, data, width);
