@@ -1736,8 +1736,15 @@ type Job = Box<dyn FnOnce() + Send>;
 
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
+///
+/// Each job carries the number of the [`wide`] call that gave it: the
+/// calling thread helps with its own jobs only. Before [`Beside`] nothing
+/// else was in the queue while a caller helped; now a batch started beside
+/// may be, and a caller that took it would stay in it until all of it is
+/// done (a fill of a few hundred microseconds behind a submission's front
+/// refreshes, `VICTORY_FRONT_BESIDE`).
 struct Workers {
-    jobs: Mutex<std::collections::VecDeque<Job>>,
+    jobs: Mutex<std::collections::VecDeque<(u64, Job)>>,
     more: std::sync::Condvar,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
@@ -1791,7 +1798,7 @@ fn workers() -> &'static Workers {
                         spin(|| workers.there.load(Ordering::Acquire) > 0);
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(job) = jobs.pop_front() {
+                            if let Some((_, job)) = jobs.pop_front() {
                                 workers.there.fetch_sub(1, Ordering::AcqRel);
                                 break job;
                             }
@@ -1819,26 +1826,35 @@ fn wide(jobs: Vec<Job>) {
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let tag = next_tag();
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
             let left = left.clone();
             workers.there.fetch_add(1, Ordering::AcqRel);
-            queue.push_back(Box::new(move || {
-                job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
-                }
-            }));
+            queue.push_back((
+                tag,
+                Box::new(move || {
+                    job();
+                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+                    *n -= 1;
+                    if *n == 0 {
+                        left.1.notify_all();
+                    }
+                }),
+            ));
         }
     }
     workers.more.notify_all();
     loop {
-        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        // Its own jobs only (see `Workers`): they are the last in the queue,
+        // or near it.
+        let job = {
+            let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            queue.iter().rposition(|(t, _)| *t == tag).and_then(|at| queue.remove(at))
+        };
         match job {
-            Some(job) => {
+            Some((_, job)) => {
                 workers.there.fetch_sub(1, Ordering::AcqRel);
                 job()
             }
@@ -1880,6 +1896,228 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
         })
         .collect();
     wide(jobs);
+}
+
+/// The number of a [`wide`] call or a [`Beside`] batch, for its jobs.
+fn next_tag() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What [`Beside`] items tell their waiters: which are done, how many, and a
+/// word when one is and somebody waits.
+struct BesideDone {
+    flags: Vec<std::sync::atomic::AtomicBool>,
+    count: std::sync::atomic::AtomicUsize,
+    waiting: std::sync::atomic::AtomicUsize,
+    lock: Mutex<()>,
+    moved: std::sync::Condvar,
+}
+
+impl BesideDone {
+    fn mark(&self, i: usize) {
+        self.flags[i].store(true, Ordering::SeqCst);
+        self.count.fetch_add(1, Ordering::SeqCst);
+        // (A waiter counts itself under the lock before it looks, and looks
+        // before it waits: either it sees this flag, or this sees it.)
+        if self.waiting.load(Ordering::SeqCst) > 0 {
+            let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.moved.notify_all();
+        }
+    }
+}
+
+/// Numbered work started on the kept threads and left to them while the
+/// caller does something else ([`wide_each_beside`]), the next number to
+/// whichever thread is free, as [`wide_each`]. The caller waits for single
+/// numbers ([`Beside::wait_for`]) or for all ([`Beside::finish`]); while it
+/// waits it takes numbers itself, as a caller of [`wide`] helps. Dropped
+/// unfinished, it is finished first: nothing of it runs after its owner is
+/// gone.
+pub(crate) struct Beside {
+    n: usize,
+    next: Arc<std::sync::atomic::AtomicUsize>,
+    done: Arc<BesideDone>,
+    work: Arc<dyn Fn(usize) + Send + Sync>,
+}
+
+/// [`wide_each`], begun and not waited for: see [`Beside`].
+pub(crate) fn wide_each_beside(n: usize, work: impl Fn(usize) + Send + Sync + 'static) -> Beside {
+    let beside = Beside {
+        n,
+        next: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        done: Arc::new(BesideDone {
+            flags: (0..n).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            count: std::sync::atomic::AtomicUsize::new(0),
+            waiting: std::sync::atomic::AtomicUsize::new(0),
+            lock: Mutex::new(()),
+            moved: std::sync::Condvar::new(),
+        }),
+        work: Arc::new(work),
+    };
+    let runners = wide_threads().min(n);
+    if runners == 0 {
+        return beside;
+    }
+    let workers = workers();
+    let tag = next_tag();
+    {
+        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..runners {
+            let (next, done, work) = (beside.next.clone(), beside.done.clone(), beside.work.clone());
+            workers.there.fetch_add(1, Ordering::AcqRel);
+            queue.push_back((
+                tag,
+                Box::new(move || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        work(i);
+                        done.mark(i);
+                    }
+                }),
+            ));
+        }
+    }
+    workers.more.notify_all();
+    beside
+}
+
+impl Beside {
+    /// Whether every number is done.
+    pub(crate) fn done(&self) -> bool {
+        self.done.count.load(Ordering::SeqCst) >= self.n
+    }
+
+    /// Returns when `ready` says so (it is asked again whenever a number is
+    /// done), taking numbers on this thread meanwhile.
+    fn help_until(&self, ready: impl Fn(&[std::sync::atomic::AtomicBool]) -> bool) {
+        let flags = &self.done.flags;
+        if ready(flags) {
+            return;
+        }
+        let _waiting = crate::timeline::span("waiting for refreshes beside");
+        loop {
+            if ready(flags) {
+                return;
+            }
+            // Take the next number, if one is left: whatever it is, it is
+            // work that has to be done before the end.
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            if i < self.n {
+                (self.work)(i);
+                self.done.mark(i);
+                continue;
+            }
+            // All taken: the rest are being done on the kept threads.
+            let held = self.done.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.done.waiting.fetch_add(1, Ordering::SeqCst);
+            let held = if ready(flags) {
+                held
+            } else {
+                // (A time limit as well, should a word be lost.)
+                self.done.moved.wait_timeout(held, std::time::Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner()).0
+            };
+            self.done.waiting.fetch_sub(1, Ordering::SeqCst);
+            drop(held);
+        }
+    }
+
+    /// Returns when the numbers `items` are done.
+    pub(crate) fn wait_for(&self, items: &[usize]) {
+        self.help_until(|flags| items.iter().all(|&i| i >= flags.len() || flags[i].load(Ordering::SeqCst)));
+    }
+
+    /// Returns when every number is done.
+    pub(crate) fn finish(&self) {
+        let done = self.done.clone();
+        self.help_until(move |_| done.count.load(Ordering::SeqCst) >= self.n);
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+#[cfg(test)]
+mod beside_tests {
+    use super::{wide_each, wide_each_beside};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    /// Every number is done once, whoever takes it; `finish` returns when
+    /// all are done.
+    #[test]
+    fn every_number_beside_is_done_once() {
+        for n in [0, 1, 2, 7, 300] {
+            let counts: Arc<Vec<AtomicU32>> = Arc::new((0..n).map(|_| AtomicU32::new(0)).collect());
+            let c = counts.clone();
+            let beside = wide_each_beside(n, move |i| {
+                c[i].fetch_add(1, Ordering::SeqCst);
+            });
+            beside.finish();
+            assert!(beside.done());
+            assert!(counts.iter().all(|c| c.load(Ordering::SeqCst) == 1), "n {n}");
+        }
+    }
+
+    /// A wait for some numbers returns only when each of them is done (the
+    /// copy's refreshes before its shaders' writes), with the others perhaps
+    /// still under way; a slow first number does not hold up a later one
+    /// the waiter can take itself.
+    #[test]
+    fn a_wait_for_numbers_returns_when_they_are_done() {
+        for _ in 0..50 {
+            let n = 64;
+            let done: Arc<Vec<AtomicU32>> = Arc::new((0..n).map(|_| AtomicU32::new(0)).collect());
+            let d = done.clone();
+            let beside = wide_each_beside(n, move |i| {
+                if i % 9 == 0 {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                d[i].store(1, Ordering::SeqCst);
+            });
+            let wanted = [3usize, 18, 40, 63];
+            beside.wait_for(&wanted);
+            assert!(wanted.iter().all(|&i| done[i].load(Ordering::SeqCst) == 1));
+            drop(beside);
+            // Dropped: everything is done.
+            assert!(done.iter().all(|d| d.load(Ordering::SeqCst) == 1));
+        }
+    }
+
+    /// A `wide` call made while a batch runs beside (the fills of a
+    /// submission's steps while its refreshes in front are done) does its
+    /// own work and returns; the caller does none of the batch's.
+    #[test]
+    fn a_wide_call_beside_a_batch_does_its_own_work_only() {
+        let caller = std::thread::current().id();
+        let by_caller = Arc::new(AtomicUsize::new(0));
+        let b = by_caller.clone();
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r = release.clone();
+        let beside = wide_each_beside(16, move |_| {
+            if std::thread::current().id() == caller {
+                b.fetch_add(1, Ordering::SeqCst);
+            }
+            while !r.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+        });
+        let sum = Arc::new(AtomicUsize::new(0));
+        let s = sum.clone();
+        wide_each(1000, move |i| {
+            s.fetch_add(i, Ordering::SeqCst);
+        });
+        assert_eq!(sum.load(Ordering::SeqCst), 999 * 1000 / 2);
+        assert_eq!(by_caller.load(Ordering::SeqCst), 0, "the caller took none of the batch beside");
+        release.store(true, Ordering::SeqCst);
+        beside.finish();
+    }
 }
 
 /// About this many bytes to a piece of work for [`wide`].
