@@ -168,6 +168,32 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
+    // The layer names the title's callers by their offset in its image.
+    #[cfg(windows)]
+    if execute {
+        victory_hle::title_image(image.base(), image.info().size_of_image as usize);
+    }
+    // The buffer port (VICTORY_PORT_BUFFERS): the places of the title's code
+    // that make buffers of a known kind, those whose bytes are this image's.
+    #[cfg(windows)]
+    if execute && victory_hle::port_buffers::on() {
+        use victory_hle::port_buffers::{Kind, Named, Rule, adopt, likely_too};
+        use victory_loader::buffer_sites::{CREATOR, NAMES, SITES, check};
+        // SAFETY: the image is mapped and stays so.
+        let found = unsafe { check(image.base(), image.info().size_of_image as usize, &CREATOR, SITES) };
+        // The rows that are likely but not sure only if asked for.
+        let used: Vec<_> = found.sites.iter().filter(|s| s.sure || likely_too()).collect();
+        println!(
+            "buffer port: {} of {} places of the title that make buffers are as expected ({} used); its buffer creation {}",
+            found.sites.len(),
+            SITES.len(),
+            used.len(),
+            if found.creator.is_some() { "is too" } else { "is not" }
+        );
+        let rules = used.iter().map(|s| Rule { returns: s.returns, len: s.len, usage: s.usage, kind: Kind::of(s.kind as u8) }).collect();
+        let names = NAMES.iter().map(|n| Named { name: n.name, kind: Kind::of(n.kind as u8) }).collect();
+        adopt(found.creator, rules, names);
+    }
     // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1): the title's stores of
     // descriptor records tell the layer their slots.
     #[cfg(windows)]

@@ -73,14 +73,21 @@ pub(super) fn line(frames: f64) {
         mb(only(FETCHED)),
         all.len()
     );
+    // With the record of where the title made its buffers
+    // (`VICTORY_BUFFER_SITES`): every copy's bytes go to its buffer's place
+    // of creation, and each copy named here says its own.
+    crate::bufsites::traffic(frames, all.iter().map(|(span, m)| (*span, m.bytes[0], m.bytes[1])));
+    crate::port_buffers::log(frames, all.iter().map(|(span, m)| (*span, m.bytes[0], m.bytes[1])));
     for ((start, len), m) in all.into_iter().take(8) {
         let both = m.pieces[0].intersection(&m.pieces[1]).count();
         tracing::info!(
-            "  {start:#x}+{len:#x}: {:.2} MB up in {} different pieces, {:.2} MB fetched in {}, {both} of them both ways",
+            "  {start:#x}+{len:#x}: {:.2} MB up in {} different pieces, {:.2} MB fetched in {}, {both} of them both ways{}{}",
             mb(m.bytes[0]),
             m.pieces[0].len(),
             mb(m.bytes[1]),
-            m.pieces[1].len()
+            m.pieces[1].len(),
+            crate::port_buffers::said((start, len)),
+            crate::bufsites::of((start, len))
         );
     }
 }

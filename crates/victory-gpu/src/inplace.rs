@@ -139,7 +139,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     }
     // Shaders would read the title's bytes themselves: a card-only copy there
     // gives its bytes back first (`crate::cardonly`).
-    crate::cardonly::touch(start as usize, len as usize, "title memory opened in place");
+    crate::cardonly::runtime(start as usize, len as usize, "title memory opened in place");
     // View memory: known from the runtime without asking Windows.
     if cover(start as usize, len as usize) != Cover::None {
         STATS[4].fetch_add(1, Ordering::Relaxed);
@@ -442,19 +442,46 @@ pub(crate) fn other_views(start: usize, end: usize, most: usize) -> Vec<usize> {
     out.into_iter().collect()
 }
 
-/// Whether any 64 KiB page of `[start, end)` is shown at another address
-/// too, however many (`crate::cardonly`: a title access there would not
-/// fault).
-pub(crate) fn shown_twice(start: usize, end: usize) -> bool {
+/// The other views of the 64 KiB pages of `[lo, hi)` (whole pages):
+/// for each page shown at another address too, the page and that address,
+/// every one of them (`crate::cardonly` closes them all). Refused: a page
+/// shown at another address inside `[lo, hi)` itself, or at more than
+/// `MOST` addresses (the pools' pages).
+pub(crate) fn aliases_of(lo: usize, hi: usize) -> Result<Vec<(usize, usize)>, &'static str> {
+    const MOST: usize = 64;
     let v = views();
-    if start >= end || v.pages_twice == 0 {
-        return false;
+    let mut out = Vec::new();
+    if lo >= hi || v.pages_twice == 0 {
+        return Ok(out);
     }
-    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
-    v.views.range(first.unwrap_or(start)..end).any(|(&base, &(bytes, section, offset))| {
-        let from = start.max(base) & !(K64 - 1);
-        (from..end.min(base + bytes)).step_by(K64).any(|page| v.pages.get(&(section, offset + (page - base) as u64)).is_some_and(|shown| shown.len() >= 2))
-    })
+    let first = v.views.range(..=lo).next_back().filter(|(base, view)| *base + view.0 > lo).map(|(base, _)| *base);
+    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(lo)..hi) {
+        for k in 0..bytes.div_ceil(K64) {
+            let page = base + k * K64;
+            if page + K64 <= lo || page >= hi {
+                continue;
+            }
+            if !page.is_multiple_of(K64) {
+                return Err("a view of it does not lie on 64 KiB");
+            }
+            let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+                continue;
+            };
+            if shown.len() > MOST {
+                return Err("a page of it is shown at more than 64 addresses");
+            }
+            for &other in shown.iter().filter(|&&at| at != page) {
+                if !other.is_multiple_of(K64) {
+                    return Err("a view of it does not lie on 64 KiB");
+                }
+                if other < hi && lo < other + K64 {
+                    return Err("a page of it is shown twice inside it");
+                }
+                out.push((page, other));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The address of the 64 KiB page shown at `page` in every title view that

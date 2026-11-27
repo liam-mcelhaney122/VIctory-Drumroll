@@ -781,6 +781,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let Some(staging) = staging(resource, &copy, first) else {
         return;
     };
+    // A card-only copy of its memory gives its bytes back first
+    // (`crate::cardonly`): the texture's refresh asks what the title wrote.
+    let (at, n) = staging.memory();
+    crate::cardonly::touch(at, n, "a texture of the title's is read from its memory");
     use std::sync::atomic::Ordering::Relaxed;
     let picking = PICKING.get();
     if picking.is_none() {
@@ -2039,7 +2043,10 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
             // SAFETY: plain data the query filled in.
             let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
             let mut byte = [0u8];
-            if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
+            let at = (page + i) * KERNEL_PAGE;
+            // (A page a card-only copy closed is there: asked, not read,
+            // which would demote the copy, `crate::cardonly::closed`.)
+            if valid || crate::cardonly::closed(at) || crate::host::read_into(at as *const u8, &mut byte) {
                 there += 1;
             } else if all {
                 return (there, of);
