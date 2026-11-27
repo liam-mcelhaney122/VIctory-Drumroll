@@ -37,8 +37,14 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
-/// Whether the patch is asked for (at start).
+/// Whether the patch is asked for (at start): for itself, or for the draw
+/// census (`crate::drawcensus`), which it tells too.
 pub fn wanted() -> bool {
+    own_wanted() || crate::drawcensus::wanted()
+}
+
+/// Whether the table fill itself is asked for (at start).
+fn own_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var_os("VICTORY_TABLE_FILL").is_some()
@@ -67,7 +73,7 @@ pub fn hooked(base: usize, patched: usize, of: usize) {
     IMAGE.store(base, Relaxed);
     let all = patched == of && patched > 0;
     WORKING.store(all, Relaxed);
-    if wanted() {
+    if own_wanted() {
         if all {
             tracing::info!(patched, "table fill: the title's table filler tells the layer what it filled (VICTORY_TABLE_FILL)");
         } else {
@@ -233,9 +239,12 @@ fn descriptor_size_ok() -> bool {
 /// The title has filled the table at `table` by the layout at `layout`
 /// (graphics: `kind` 0, compute: 1). Called on the title's thread, right
 /// after the filler returned.
-extern "system" fn filled(table: u64, layout: u64, _context: u64, kind: u32) {
+extern "system" fn filled(table: u64, layout: u64, context: u64, kind: u32) {
     let began = census().then(cycles);
-    note_now(table, layout, kind);
+    if own_wanted() {
+        note_now(table, layout, kind);
+    }
+    crate::drawcensus::filled(table, layout, context, kind);
     if let Some(began) = began {
         count(Count::Cycles, cycles().wrapping_sub(began));
     }
@@ -344,7 +353,7 @@ fn cycles() -> u64 {
 
 /// With the frame line: what was noted and used, per frame over `frames`.
 pub(crate) fn line(frames: f64) {
-    if !wanted() || frames <= 0.0 {
+    if !own_wanted() || frames <= 0.0 {
         return;
     }
     OWN.with(|own| {

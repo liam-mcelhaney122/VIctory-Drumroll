@@ -1602,6 +1602,16 @@ pub(crate) fn records_live(keys: &[u64]) -> Vec<bool> {
         .collect()
 }
 
+/// For the draw census (`crate::drawcensus`), on a thread of ours: whether
+/// the record `words` names a view of buffer memory (`Some(true)`), another
+/// view (`Some(false)`), or nothing the layer knows now (`None`).
+pub(crate) fn record_is_buffer(words: [u32; 3]) -> Option<bool> {
+    if words[0] != VIEW_TAG {
+        return None;
+    }
+    view_at(words[1], words[2]).map(|view| view.is_buffer())
+}
+
 /// The words of the record at `handle`, if they are a view's.
 pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {

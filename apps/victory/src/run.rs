@@ -227,6 +227,18 @@ pub fn run(
         println!("table fill: {patched} of {} calls of the title's table filler patched", SITES.len());
         victory_hle::tablefill::hooked(image.base(), patched, SITES.len());
     }
+    // The draw census (VICTORY_DRAW_CENSUS=1, diagnostics): counts only.
+    #[cfg(windows)]
+    if execute && victory_hle::drawcensus::wanted() {
+        let size = image.info().size_of_image as usize;
+        let [entry, pass_begin, pass_end, entity_begin, entity_end] = victory_hle::drawcensus::hooks();
+        let hooks = victory_loader::draw_census::Hooks { entry, pass_begin, pass_end, entity_begin, entity_end };
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // hooks are the layer's.
+        let done = unsafe { victory_loader::draw_census::apply(image.base(), size, hooks) };
+        println!("draw census: {}", if done.done { "every site patched".to_string() } else { format!("not patched ({})", done.why.unwrap_or("?")) });
+        victory_hle::drawcensus::hooked(image.base(), size, done.done);
+    }
     // The renderer port for writes (VICTORY_PORT_WRITES=1): the title's copy
     // of its table into its locked buffer copies only the pages that differ.
     #[cfg(windows)]

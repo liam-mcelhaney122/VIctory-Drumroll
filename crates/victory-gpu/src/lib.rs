@@ -83,6 +83,7 @@ mod rootcb;
 pub mod port_descriptors;
 #[cfg(windows)]
 pub mod tablefill;
+#[cfg(windows)] pub mod drawcensus;
 #[cfg(windows)]
 pub mod port_alloc;
 #[cfg(windows)]
