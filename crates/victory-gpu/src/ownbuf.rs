@@ -609,6 +609,37 @@ pub(crate) fn card_fill(src: usize, len: usize, to: Option<(&ID3D12Resource, u64
     true
 }
 
+/// `B`'s span past its pool (the fourth and fifth placeholders), once made.
+pub(crate) fn past_pool() -> Option<(usize, usize)> {
+    let end = SPAN[1].load(Relaxed);
+    (end != 0).then(|| (POOL_END.load(Relaxed) as usize, end as usize))
+}
+
+/// Since the last line: texture uploads of ours read out of the title's
+/// memory of the buffer (it lacks what shaders wrote in `B`), in the pool and
+/// past it, and their bytes; the first few named once.
+static TEXTURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A texture's host copy is brought up to date from `[at, at + n)` of the
+/// title's memory.
+pub(crate) fn texture_read(at: usize, n: usize) {
+    if !touches(at as u64, n as u64) {
+        return;
+    }
+    let past = at as u64 >= POOL_END.load(Relaxed);
+    TEXTURES[usize::from(past)].fetch_add(1, Relaxed);
+    TEXTURES[2 + usize::from(past)].fetch_add(n as u64, Relaxed);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) < 16 {
+        tracing::warn!(
+            at = format_args!("{at:#x}"),
+            offset = format_args!("{:#x}", at as u64 - SPAN[0].load(Relaxed)),
+            bytes = n,
+            "own buffer: a texture of the title's in the owned buffer's memory is read from the title's memory (shader writes in B are not there)"
+        );
+    }
+}
+
 /// Whether the copy numbered `id` is `B`'s: its refresh is left out.
 #[inline]
 pub(crate) fn is_owned(id: u64) -> bool {
@@ -1657,6 +1688,16 @@ pub(crate) fn log(frames: f64) {
         unread as f64 / 1024.0 / f,
         no_memory as f64 / 1024.0 / f,
     );
+    let textures: Vec<u64> = TEXTURES.iter().map(|c| c.swap(0, Relaxed)).collect();
+    if textures.iter().any(|&v| v != 0) {
+        tracing::warn!(
+            "own buffer: texture uploads read out of the title's memory of the buffer per frame: {:.1} in the pool ({:.1} KB), {:.1} past it ({:.1} KB)",
+            textures[0] as f64 / f,
+            textures[2] as f64 / 1024.0 / f,
+            textures[1] as f64 / f,
+            textures[3] as f64 / 1024.0 / f,
+        );
+    }
     let fills: Vec<u64> = FILLS.iter().map(|c| c.swap(0, Relaxed)).collect();
     if fills.iter().any(|&v| v != 0) {
         tracing::info!(
