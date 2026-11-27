@@ -44,8 +44,11 @@
 //!   material and one of the descriptor slot numbers of its textures, which
 //!   the title's processor stores into whenever a parameter or a texture is
 //!   set, title+0x4f96890, +0x4f669b0, +0x249a790, +0x4f966a0) is
-//!   write-combined too and written back by nobody: compared whole at each
-//!   submission (`heap` in `VICTORY_OWN_BUFFER_AT_SUBMIT`).
+//!   write-combined too and written back by nobody: compared at each
+//!   submission over the units its bitmap says are taken (`heap` in
+//!   `VICTORY_OWN_BUFFER_AT_SUBMIT`; whole if the bitmap cannot be read).
+//!   Without it every material made after `B` read zeros on the card: skin,
+//!   walls and seats black (runs `ownbuf-check` to `ownbuf-7-copies`).
 //!
 //! The check (`VICTORY_OWN_BUFFER_CHECK=1`, diagnostics builds): the write
 //! watch is asked about the buffer at each submission and at each present,
@@ -180,6 +183,7 @@ pub struct Globals {
     pub heap_bytes: usize,
     pub heap_range: usize,
     pub heap_range_bytes: usize,
+    pub heap_bitmap: usize,
 }
 
 static GLOBALS: OnceLock<Globals> = OnceLock::new();
@@ -357,6 +361,61 @@ fn heap_now() -> Option<(u64, u64)> {
     (base != 0 && bytes != 0 && bytes <= 1 << 30 && base == word(g.heap_range) && bytes == word(g.heap_range_bytes)).then_some((base, bytes))
 }
 
+/// The bytes of the heap one dword of its bitmap stands for (32 units of 16).
+const HEAP_GROUP: u64 = 32 * 16;
+/// Free groups between taken ones that are compared with them: fewer,
+/// longer ranges (a free unit's bytes are nobody's; comparing them costs a
+/// compare).
+const HEAP_GAP: usize = 8;
+
+/// The runs of the bitmap's dwords that have a taken unit (a clear bit; a set
+/// bit is a free unit, title+0x4fb0330), as (first dword, dwords), runs no
+/// more than `gap` all-free dwords apart joined. `units`: how many bits there
+/// are; those past them in the last dword count as free.
+pub(crate) fn taken_runs(words: &[u32], units: usize, gap: usize) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (i, &word) in words.iter().enumerate() {
+        let bits = units.saturating_sub(i * 32).min(32);
+        if bits == 0 {
+            break;
+        }
+        let free = if bits == 32 { word } else { word | !((1u32 << bits) - 1) };
+        if free == u32::MAX {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(last) if last.0 + last.1 + gap >= i => last.1 = i + 1 - last.0,
+            _ => runs.push((i, 1)),
+        }
+    }
+    runs
+}
+
+/// The heap's ranges that hold taken units now, as title addresses, by its
+/// bitmap (`heap`: its base and bytes); `None` if the bitmap is not as read
+/// (the caller compares the whole heap).
+fn heap_taken(heap: (u64, u64)) -> Option<Vec<(u64, u64)>> {
+    let g = GLOBALS.get()?;
+    let (at, count, units) = (word(g.heap_bitmap), dword(g.heap_bitmap + 8) as usize, dword(g.heap_bitmap + 0xc) as usize);
+    if at == 0 || units as u64 * 16 != heap.1 || count != units.div_ceil(32) {
+        return None;
+    }
+    static WORDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let mut words = WORDS.lock().unwrap_or_else(|e| e.into_inner());
+    words.resize(count, 0);
+    // SAFETY: the title's bitmap into a vector of ours that holds it; a page
+    // that is not there fails the copy.
+    if !(crate::safecopy::on() && unsafe { crate::safecopy::copy(words.as_mut_ptr().cast(), at as *const u8, count * 4) }) {
+        return None;
+    }
+    Some(
+        taken_runs(&words, units, HEAP_GAP)
+            .into_iter()
+            .map(|(first, n)| (heap.0 + first as u64 * HEAP_GROUP, (heap.0 + (first + n) as u64 * HEAP_GROUP).min(heap.0 + heap.1)))
+            .collect(),
+    )
+}
+
 /// `B`, once made.
 struct Owned {
     extent: Extent,
@@ -422,6 +481,15 @@ fn owned() -> Option<&'static Owned> {
     OWNED_ID.store(owned.shadow.id(), Relaxed);
     let _ = OWNED.set(owned);
     let o = OWNED.get()?;
+    // The span first: a write-back of the title's that comes while the whole
+    // buffer is compared just below is then taken as one of the buffer's and
+    // told behind that compare (it waits for the lock). Set behind it, such a
+    // write-back counted as one outside the buffer and was lost: the identity
+    // matrices and the set-up's other ranges, 2.9 KB that never went up
+    // (measured, run `ownbuf-8-heap`, the look).
+    POOL_END.store(extent.p4, Relaxed);
+    SPAN[0].store(extent.start, Relaxed);
+    SPAN[1].store(extent.end, Relaxed);
     // Everything the title wrote so far goes up with the first submission:
     // `B` is made zero, the mirror too, so the lines that differ are the ones
     // not zero.
@@ -438,9 +506,6 @@ fn owned() -> Option<&'static Owned> {
         ms = began.elapsed().as_millis() as u64,
         "own buffer: the title's graphics buffer is a buffer of ours on the card from now on (its first bytes go up with the next submission)"
     );
-    POOL_END.store(extent.p4, Relaxed);
-    SPAN[0].store(extent.start, Relaxed);
-    SPAN[1].store(extent.end, Relaxed);
     Some(o)
 }
 
@@ -996,6 +1061,12 @@ fn unit_at(off: u64, e: &Extent) -> usize {
 /// differs from what was last told goes up ahead of the next submission.
 /// The bytes looked at, the bytes sent.
 pub(crate) fn tell(at: u64, len: u64, kind: Kind) -> (u64, u64) {
+    tell_all(&[(at, at.saturating_add(len))], kind)
+}
+
+/// [`tell`] of several ranges (from, to) as one telling: one taking of the
+/// lock for all of them.
+pub(crate) fn tell_all(ranges: &[(u64, u64)], kind: Kind) -> (u64, u64) {
     let Some(o) = OWNED.get() else {
         if on() {
             DROPPED.fetch_add(1, Relaxed);
@@ -1003,31 +1074,38 @@ pub(crate) fn tell(at: u64, len: u64, kind: Kind) -> (u64, u64) {
         return (0, 0);
     };
     let e = o.extent;
-    let (from, to) = (at.max(e.start), at.saturating_add(len).min(e.end));
-    if from >= to {
+    if !ranges.iter().any(|&(at, end)| at.max(e.start) < end.min(e.end)) {
         return (0, 0);
     }
     let began = std::time::Instant::now();
-    // From the line the range begins in to the line it ends in.
-    let (first, last) = (((from - e.start) as usize) & !(LINE - 1), ((to - e.start) as usize).next_multiple_of(LINE).min(e.len() as usize));
     let mut guard = state();
     let Some(st) = guard.as_mut() else {
         return (0, 0);
     };
     let mut runs = Vec::new();
-    let mut off = first;
-    while off < last {
-        let n = (STEP - off % STEP).min(last - off);
-        let State { mirror, scratch, .. } = &mut *st;
-        // SAFETY: title memory of the buffer into a scratch vector of ours
-        // that holds `n`; a page that is not there fails the copy.
-        let read = crate::safecopy::on() && unsafe { crate::safecopy::copy(scratch.as_mut_ptr(), (e.start as usize + off) as *const u8, n) };
-        if read {
-            changed_runs(&scratch[..n], &mut mirror[off..off + n], off, unit_at(off as u64, &e), gap(), &mut runs);
-        } else {
-            UNREAD.fetch_add(n as u64, Relaxed);
+    let mut looked = 0;
+    for &(at, end) in ranges {
+        let (from, to) = (at.max(e.start), end.min(e.end));
+        if from >= to {
+            continue;
         }
-        off += n;
+        // From the line the range begins in to the line it ends in.
+        let (first, last) = (((from - e.start) as usize) & !(LINE - 1), ((to - e.start) as usize).next_multiple_of(LINE).min(e.len() as usize));
+        looked += last - first;
+        let mut off = first;
+        while off < last {
+            let n = (STEP - off % STEP).min(last - off);
+            let State { mirror, scratch, .. } = &mut *st;
+            // SAFETY: title memory of the buffer into a scratch vector of ours
+            // that holds `n`; a page that is not there fails the copy.
+            let read = crate::safecopy::on() && unsafe { crate::safecopy::copy(scratch.as_mut_ptr(), (e.start as usize + off) as *const u8, n) };
+            if read {
+                changed_runs(&scratch[..n], &mut mirror[off..off + n], off, unit_at(off as u64, &e), gap(), &mut runs);
+            } else {
+                UNREAD.fetch_add(n as u64, Relaxed);
+            }
+            off += n;
+        }
     }
     let mut sent = 0;
     let mut copies = 0;
@@ -1042,11 +1120,11 @@ pub(crate) fn tell(at: u64, len: u64, kind: Kind) -> (u64, u64) {
     drop(guard);
     let t = &TOLD[kind as usize];
     t[0].fetch_add(1, Relaxed);
-    t[1].fetch_add((last - first) as u64, Relaxed);
+    t[1].fetch_add(looked as u64, Relaxed);
     t[2].fetch_add(sent, Relaxed);
     t[3].fetch_add(copies, Relaxed);
     t[4].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
-    ((last - first) as u64, sent)
+    (looked as u64, sent)
 }
 
 /// Bytes that could not be read for a compare, or not put in upload memory.
@@ -1156,7 +1234,17 @@ fn at_submission() {
                         "own buffer: the material heap (constant blocks and texture slot numbers of materials, written by the processor, written back by nobody) is compared at each submission"
                     );
                 });
-                tell(base, bytes, Kind::Heap);
+                // Over the units its bitmap says are taken; whole, if the
+                // bitmap is not as read.
+                match heap_taken((base, bytes)) {
+                    Some(taken) => {
+                        tell_all(&taken, Kind::Heap);
+                    }
+                    None => {
+                        NO_HEAP.fetch_add(1 << 32, Relaxed);
+                        tell(base, bytes, Kind::Heap);
+                    }
+                }
             }
             None => {
                 NO_HEAP.fetch_add(1, Relaxed);
@@ -1166,7 +1254,8 @@ fn at_submission() {
 }
 
 /// Submissions at which the material heap's globals were not set or did not
-/// agree (it was not compared), since the last line.
+/// agree (it was not compared), since the last line; in the high dword those
+/// at which its bitmap was not as read (it was compared whole).
 static NO_HEAP: AtomicU64 = AtomicU64::new(0);
 
 /// A batch of copies into `B` for one submission.
@@ -1983,7 +2072,11 @@ pub(crate) fn log(frames: f64) {
     }
     let no_heap = NO_HEAP.swap(0, Relaxed);
     if no_heap != 0 {
-        tracing::info!("own buffer: the material heap was not compared at {:.1} submissions a frame (its globals not set, or not agreeing)", no_heap as f64 / f);
+        tracing::info!(
+            "own buffer: the material heap was not compared at {:.1} submissions a frame (its globals not set, or not agreeing) and compared whole at {:.1} (its bitmap not as read)",
+            (no_heap & 0xffff_ffff) as f64 / f,
+            (no_heap >> 32) as f64 / f
+        );
     }
     let textures: Vec<u64> = TEXTURES.iter().map(|c| c.swap(0, Relaxed)).collect();
     if textures.iter().any(|&v| v != 0) {
@@ -2104,6 +2197,26 @@ mod tests {
         assert_eq!(arenas_named(Some("0")), 0);
         assert_eq!(arenas_named(Some("1, 2,3")), 0b1110);
         assert_eq!(arenas_named(Some("4,5,9")), 0b11_0000);
+    }
+
+    /// The material heap is compared where its bitmap has a taken unit (a
+    /// clear bit), free dwords between taken ones up to the gap with them.
+    #[test]
+    fn the_heap_is_compared_where_units_are_taken() {
+        const FREE: u32 = u32::MAX;
+        // All free: nothing.
+        assert!(taken_runs(&[FREE; 8], 256, 2).is_empty());
+        // One unit taken in dword 1, one in dword 3: one run with a gap of 1,
+        // two without.
+        let words = [FREE, FREE & !1, FREE, FREE & !(1 << 31), FREE, FREE, FREE, 0];
+        assert_eq!(taken_runs(&words, 256, 0), [(1, 1), (3, 1), (7, 1)]);
+        assert_eq!(taken_runs(&words, 256, 1), [(1, 3), (7, 1)]);
+        assert_eq!(taken_runs(&words, 256, 3), [(1, 7)]);
+        // Bits past the units count as free (the title's set-up clears them),
+        // and dwords past them are not looked at.
+        assert_eq!(taken_runs(&[FREE, 0x0000_00ff], 40, 0), []);
+        assert_eq!(taken_runs(&[FREE, 0x0000_00fe], 40, 0), [(1, 1)]);
+        assert_eq!(taken_runs(&[FREE, 0, 0], 32, 0), []);
     }
 
     /// Only lines that differ go up, and the mirror takes them.

@@ -46,7 +46,12 @@
 //!   title+0x4fb0330 frees them, title+0x4f966a0 gives each material a block
 //!   for each of its constant buffers and one of the descriptor slot numbers
 //!   of its textures, title+0x4f96890, title+0x4f669b0 and title+0x249a790
-//!   store into them when a parameter or a texture is set). The memory is
+//!   store into them when a parameter or a texture is set). The bitmap is
+//!   the object at title+0x760e170 (a pointer to dwords, their count at +8,
+//!   the units at +0xc: read in title+0x1d2c900, which sets every unit's bit
+//!   at the set-up); a unit's bit is set while it is free: title+0x4fb0330
+//!   frees with `lock or [bitmap + (unit >> 5) * 4], 1 << unit` (read), the
+//!   unit being `(address - [title+0x760e158]) >> 4`. The memory is
 //!   write-combined: the title writes nothing back, so no code of its tells
 //!   of these stores (measured, run `ownbuf-check4-fills`: 10-42 KB a frame
 //!   written there by title+0x4f66a2d and the C runtime's copy).
@@ -188,7 +193,22 @@ pub const HEAP_RANGE: Site = Site {
     what: "the material heap's range in the fourth placeholder",
 };
 
-pub const SITES: [Site; 8] = [EXTENT, BULK_SITE, RESET, SLABS, SLAB_2, HEAP, HEAP_CALL, HEAP_RANGE];
+/// In the heap's free (title+0x4fb0330), from title+0x4fb0348: `sub ecx,
+/// [base]` / `movsxd rax, ecx` / `mov ecx, 1` / `shr rax, 4` / `add r8d, eax`
+/// / `nop` / `mov r9, [the bitmap's dwords]` / `mov r10d, eax` / `shlx edx,
+/// ecx, eax` / `inc eax` / `shr r10d, 5` / `lock or [r9+r10*4], edx` / `cmp
+/// eax, r8d` / `jl` / `ret`: a freed unit's bit is set.
+pub const HEAP_FREE: Site = Site {
+    at: 0x4fb0348,
+    bytes: &[
+        0x2b, 0x0d, 0x0a, 0xde, 0x65, 0x02, 0x48, 0x63, 0xc1, 0xb9, 0x01, 0x00, 0x00, 0x00, 0x48, 0xc1, 0xe8, 0x04, 0x41, 0x01, 0xc0, 0x0f, 0x1f, 0x00, 0x4c, 0x8b,
+        0x0d, 0x09, 0xde, 0x65, 0x02, 0x41, 0x89, 0xc2, 0xc4, 0xe2, 0x79, 0xf7, 0xd1, 0xff, 0xc0, 0x41, 0xc1, 0xea, 0x05, 0xf0, 0x43, 0x09, 0x14, 0x91, 0x44, 0x39,
+        0xc0, 0x7c, 0xe1, 0xc3,
+    ],
+    what: "the material heap's free",
+};
+
+pub const SITES: [Site; 9] = [EXTENT, BULK_SITE, RESET, SLABS, SLAB_2, HEAP, HEAP_CALL, HEAP_RANGE, HEAP_FREE];
 
 /// Where the facts lie, as image offsets (each a qword unless said).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +243,9 @@ pub struct Globals {
     pub heap_bytes: usize,
     pub heap_range: usize,
     pub heap_range_bytes: usize,
+    /// The heap's bitmap object: a pointer to its dwords, their count (a
+    /// dword at +8), the units (a dword at +0xc). A set bit is a free unit.
+    pub heap_bitmap: usize,
 }
 
 /// What the instructions of [`SITES`] name (the test works each out from the
@@ -248,6 +271,7 @@ pub const GLOBALS: Globals = Globals {
     heap_bytes: 0x760e160,
     heap_range: 0x77ae380,
     heap_range_bytes: 0x77ae388,
+    heap_bitmap: 0x760e170,
 };
 
 /// The globals' image offsets in the image of `size` bytes at `base`, if
@@ -267,7 +291,7 @@ pub unsafe fn find(base: usize, size: usize) -> Result<Globals, &'static str> {
         }
     }
     let g = GLOBALS;
-    let last = [g.pool_base, g.pool_size, g.p4_base, g.p4_size, g.p5_base, g.p5_size, g.slices + 6 * 0x18, g.slice_bytes + 0x18, g.slice_counts + 0x18, g.current + 0x30, g.packed + 0x30, g.tail, g.tail_bytes, g.slab_count, g.slab_table + 64 * 8, g.slab_2, g.heap_base, g.heap_bytes, g.heap_range, g.heap_range_bytes];
+    let last = [g.pool_base, g.pool_size, g.p4_base, g.p4_size, g.p5_base, g.p5_size, g.slices + 6 * 0x18, g.slice_bytes + 0x18, g.slice_counts + 0x18, g.current + 0x30, g.packed + 0x30, g.tail, g.tail_bytes, g.slab_count, g.slab_table + 64 * 8, g.slab_2, g.heap_base, g.heap_bytes, g.heap_range, g.heap_range_bytes, g.heap_bitmap + 8];
     if last.iter().any(|&at| at.checked_add(8).is_none_or(|end| end > size)) {
         return Err("a global past the image's end");
     }
@@ -400,6 +424,13 @@ mod tests {
         assert_eq!(named(&HEAP_RANGE, 4, 7, 0), GLOBALS.heap_range_bytes);
         assert_eq!(named(&HEAP_RANGE, 11, 7, 0), GLOBALS.heap_range);
         assert_eq!(called(&HEAP_RANGE, 21), HEAP_CALL.at);
+        // The bitmap: lea rsi, [the bitmap] (6..13) in the set-up; in the
+        // free sub ecx, [base] (0..6) and mov r9, [the bitmap's dwords]
+        // (24..31), then lock or [r9+r10*4], edx (45..50).
+        assert_eq!(named(&HEAP, 6, 7, 0), GLOBALS.heap_bitmap);
+        assert_eq!(named(&HEAP_FREE, 0, 6, 0), GLOBALS.heap_base);
+        assert_eq!(named(&HEAP_FREE, 24, 7, 0), GLOBALS.heap_bitmap);
+        assert_eq!(&HEAP_FREE.bytes[45..50], &[0xf0, 0x43, 0x09, 0x14, 0x91]);
     }
 
     /// Whole instructions are taken, five bytes or more, none reads an

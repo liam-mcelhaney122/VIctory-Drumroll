@@ -356,6 +356,7 @@ pub fn run(
                     heap_bytes: at(g.heap_bytes),
                     heap_range: at(g.heap_range),
                     heap_range_bytes: at(g.heap_range_bytes),
+                    heap_bitmap: at(g.heap_bitmap),
                 });
                 // SAFETY: the image stays mapped, nothing of it has run yet,
                 // and the hooks are the layer's.
