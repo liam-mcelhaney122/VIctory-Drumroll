@@ -4024,7 +4024,11 @@ impl HostHeap {
             let Some(view) = view_at(i, generation) else {
                 continue;
             };
+            // (A buffer's view, placed by the title over its memory or of a
+            // buffer object: what `mirror` makes for a draw the same way,
+            // with none of the branches it has for textures.)
             let buffer = match view {
+                View::Placed(_, resource, _) => resource[0] == 1,
                 View::Shader(r, _) | View::Unordered(r, _, _) => crate::resource::buffer_bytes(r as crate::object::This).is_some(),
                 _ => false,
             };

@@ -6403,6 +6403,55 @@ mod in_place_tests {
         });
     }
 
+    /// Buffer views' slots made together (`HostHeap::mirror_buffers`) are,
+    /// descriptor for descriptor and hold for hold, the slots `mirror` makes
+    /// one by one for a draw; a slot made already is left as it is.
+    #[test]
+    fn buffer_slots_made_together_are_the_slots_made_one_by_one() {
+        crate::descriptor::with_test_view_heap_of(64, |heap| {
+            let Some(host) = heap.host() else {
+                return; // no host GPU
+            };
+            let start = crate::shadow::own_window_cells(1 << 18) as u64;
+            let len = 128u64 << 10;
+            crate::shadow::register(start as usize, start, len);
+            struct Tidy(u64);
+            impl Drop for Tidy {
+                fn drop(&mut self) {
+                    crate::shadow::unregister(self.0 as usize, self.0);
+                }
+            }
+            let _tidy = Tidy(start);
+            let buffer = |slot: u32, first: u32| {
+                let resource: [u32; 14] = [1, 0, 0, 0, len as u32, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+                let mut desc = [0u32; 16];
+                desc[..10].copy_from_slice(&[39, 1, 5768, 0, first, 0, 64, 0, 1, 0]);
+                (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
+                let handle = heap.start + u64::from(slot) * 32;
+                crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
+                handle
+            };
+            // The same three views at slots 8.. (together) and 16.. (one by one).
+            let firsts = [4, 8, 12];
+            let together: Vec<(u32, u64)> = firsts.iter().enumerate().map(|(k, &f)| (8 + k as u32, buffer(8 + k as u32, f))).collect();
+            let alone: Vec<(u32, u64)> = firsts.iter().enumerate().map(|(k, &f)| (16 + k as u32, buffer(16 + k as u32, f))).collect();
+            assert_eq!(host.mirror_buffers(&together), 3);
+            for &(index, handle) in &alone {
+                host.mirror(index, handle, true);
+            }
+            for k in 0..3 {
+                let (a, b) = (together[k].0, alone[k].0);
+                let key = crate::listcost::key_of(crate::descriptor::record_at(together[k].1).unwrap());
+                assert!(host.quick_shows(a, key), "slot {a} made from its record");
+                assert_eq!(host.slot_bytes(a), host.slot_bytes(b), "descriptor {k}");
+                assert_eq!(host.slot_holds(a), host.slot_holds(b), "hold {k}");
+                assert!(host.slot_holds(a).is_some());
+            }
+            // Made already: nothing to do again.
+            assert_eq!(host.mirror_buffers(&together), 0);
+        });
+    }
+
     /// A table made in one go (`VICTORY_TABLE_BATCH`) is, descriptor for
     /// descriptor, the table made slot by slot: views a draw reads and views
     /// it does not, the same view twice, a slot with nothing, constant
