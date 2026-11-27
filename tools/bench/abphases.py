@@ -58,7 +58,8 @@ LINES = [
         ("root_bound", r": (\d+) bound by draws"),
         ("root_again", r", (\d+) of them a copy the list had already"),
         ("root_copies", r"\((\d+) copies made"),
-        ("root_kb", r"copies made, ([\d.]+) KB\)"),
+        ("root_kb", r"copies made, ([\d.]+) KB"),
+        ("root_early", r"KB, (\d+) of them at the recording"),
         ("root_missing", r", ([\d.]+) with no constant buffer there"),
         ("root_short", r", ([\d.]+) read past the buffer's size"),
         ("root_rest", r", ([\d.]+) through a table of views"),
@@ -71,6 +72,9 @@ LINES = [
     ("census", "table census per frame, sets of views over frames", [
         ("views_same_frame", r"same frame (\d+),"),
         ("views_1", r"frames before (\d+)/"),
+        ("views_2", r"frames before \d+/(\d+)/"),
+        ("views_3", r"frames before \d+/\d+/(\d+)/"),
+        ("views_4", r"frames before \d+/\d+/\d+/(\d+),"),
         ("views_never", r"never in the last 64 frames (\d+)"),
     ]),
 ]
@@ -142,8 +146,8 @@ def main() -> int:
             row["fills_per_1000_calls"] = row.get("fills", 0.0) * 1000.0 / row["calls"]
         rows.append(row)
     keys = ["median_ms", "draws", "calls", "translate_ms", "us_per_call", "asked", "again", "made", "made_cbv", "slots", "own_read", "own_left",
-            "fills", "fill_kb", "copies_fills_ms", "steps_ms", "root_bound", "root_again", "root_copies", "root_kb", "root_missing", "root_short",
-            "root_rest", "elsewhere", "card_fills", "refused", "views_same_frame", "views_1", "views_never", "made_per_1000_calls", "fills_per_1000_calls"]
+            "fills", "fill_kb", "copies_fills_ms", "steps_ms", "root_bound", "root_again", "root_copies", "root_kb", "root_early", "root_missing", "root_short",
+            "root_rest", "elsewhere", "card_fills", "refused", "views_same_frame", "views_1", "views_2", "views_3", "views_4", "views_never", "made_per_1000_calls", "fills_per_1000_calls"]
     keys = [k for k in keys if any(k in r for r in rows)]
     print("phase  s    bits " + " ".join(f"{k:>12.12}" for k in keys))
     for r in rows:
