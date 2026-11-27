@@ -108,6 +108,175 @@ fn times(taken: usize) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// What runs on the drawing queue from a mark ([`mark`]) to the next one: the
+/// card's time of a submission split by what its lists are
+/// (`VICTORY_TIMELINE_SPLIT=1`, with the timeline). `What::Idle` marks the end
+/// of what was sent, so the time from it to the next mark is the queue's own
+/// idle time, not anyone's work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum What {
+    Idle = 0,
+    /// The title's lists as translated (with the clamps and hash passes in them).
+    Title = 1,
+    /// A run's prelude: refreshes of the host copies its commands read.
+    Prelude = 2,
+    /// Ours in front of the lists: the steps done on the card.
+    Steps = 3,
+    /// The compare of copies in the card's memory, behind the lists.
+    Compare = 4,
+    /// What changed on copies' CPU sides going to their card sides, and its rehash.
+    CardUp = 5,
+    /// The compare ahead of what goes up to card sides.
+    CardAhead = 6,
+    /// Pieces shaders wrote, fetched from card sides.
+    Fetch = 7,
+    /// Anything else of ours sent with a submission.
+    Other = 8,
+}
+
+impl What {
+    pub(crate) const ALL: [What; 9] =
+        [What::Idle, What::Title, What::Prelude, What::Steps, What::Compare, What::CardUp, What::CardAhead, What::Fetch, What::Other];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            What::Idle => "the queue idle (nothing sent)",
+            What::Title => "the title's lists",
+            What::Prelude => "the runs' preludes (refreshes of host copies)",
+            What::Steps => "the steps done on the card",
+            What::Compare => "the compare behind the lists",
+            What::CardUp => "card sides brought up to date (copies and rehash)",
+            What::CardAhead => "the compare ahead of what goes up",
+            What::Fetch => "pieces fetched from card sides",
+            What::Other => "other lists of ours",
+        }
+    }
+}
+
+/// Marks a submission's lists may carry (some 150 a frame; a timeline of
+/// eight frames takes 1,200).
+const MARKS: usize = 8192;
+
+struct Marks {
+    lists: Vec<ID3D12CommandList>,
+    /// What each mark begins.
+    what: Vec<std::sync::atomic::AtomicU8>,
+    back: usize,
+    _kept: (ID3D12CommandAllocator, ID3D12QueryHeap, ID3D12Resource),
+    calibrated: (u64, u64),
+}
+
+// SAFETY: as for `Stamps`.
+unsafe impl Send for Marks {}
+// SAFETY: as above.
+unsafe impl Sync for Marks {}
+
+static MARKS_MADE: OnceLock<Option<Marks>> = OnceLock::new();
+static MARK_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether submissions carry marks between their kinds of lists
+/// (`VICTORY_TIMELINE_SPLIT=1`; only while the timeline records).
+pub(crate) fn split_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TIMELINE_SPLIT").is_some_and(|v| v == "1")) && crate::timeline::on()
+}
+
+fn marks() -> Option<&'static Marks> {
+    MARKS_MADE
+        .get_or_init(|| {
+            let host = host()?;
+            match host.make_marks() {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    tracing::warn!(error = %e, "the timeline is without the split of the card's time");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Makes the marks before the timeline records (they take a moment).
+pub(crate) fn marks_ready() {
+    if std::env::var_os("VICTORY_TIMELINE_SPLIT").is_some_and(|v| v == "1") {
+        let _ = marks();
+    }
+}
+
+/// A list that marks where `what` begins on the drawing queue, if the split
+/// is on and a mark is left.
+pub(crate) fn mark(what: What) -> Option<ID3D12CommandList> {
+    if !split_on() {
+        return None;
+    }
+    let m = marks()?;
+    let at = MARK_NEXT.fetch_add(1, Ordering::Relaxed);
+    if at >= MARKS {
+        return None;
+    }
+    m.what[at].store(what as u8, Ordering::Relaxed);
+    Some(m.lists[at].clone())
+}
+
+/// `lists` with a mark of `what` ahead and one of [`What::Idle`] behind
+/// (as they are without the split).
+pub(crate) fn marked(what: What, lists: &[Option<ID3D12CommandList>]) -> Vec<Option<ID3D12CommandList>> {
+    let mut out = Vec::with_capacity(lists.len() + 2);
+    if let Some(m) = mark(what) {
+        out.push(Some(m));
+    }
+    out.extend_from_slice(lists);
+    if let Some(m) = mark(What::Idle) {
+        out.push(Some(m));
+    }
+    out
+}
+
+/// The marks the card has run: when (the PC's counter) and what began there,
+/// in the card's order. For the timeline's report.
+pub(crate) fn timeline_marks() -> Vec<(u64, What)> {
+    let taken = MARK_NEXT.load(Ordering::Relaxed).min(MARKS);
+    let (Some(Some(m)), Some(host)) = (MARKS_MADE.get(), host()) else {
+        return Vec::new();
+    };
+    let (mut card, mut pc) = (0, 0);
+    // SAFETY: plain queries; the mapping holds `MARKS` tick counts.
+    let (frequency, back) = unsafe {
+        if host.queue.GetClockCalibration(&mut card, &mut pc).is_err() {
+            return Vec::new();
+        }
+        (host.queue.GetTimestampFrequency().unwrap_or(0), std::slice::from_raw_parts(m.back as *const u64, MARKS))
+    };
+    if frequency == 0 {
+        return Vec::new();
+    }
+    let (card0, pc0) = m.calibrated;
+    let rate = match card.saturating_sub(card0) {
+        0 => 1e7 / frequency as f64,
+        passed => pc.saturating_sub(pc0) as f64 / passed as f64,
+    };
+    let mut out: Vec<(u64, u64, What)> = (0..taken)
+        .filter(|&at| back[at] != 0)
+        .map(|at| {
+            let what = What::ALL.get(usize::from(m.what[at].load(Ordering::Relaxed))).copied().unwrap_or(What::Other);
+            (back[at], (pc0 as f64 + (back[at] as f64 - card0 as f64) * rate) as u64, what)
+        })
+        .collect();
+    out.sort_by_key(|o| o.0);
+    out.into_iter().map(|(_, t, what)| (t, what)).collect()
+}
+
+/// The marks are used from the first again, for the next timeline.
+pub(crate) fn timeline_marks_restart() {
+    if let Some(Some(m)) = MARKS_MADE.get() {
+        // SAFETY: the mapping holds `MARKS` tick counts; the card wrote them
+        // some frames ago.
+        unsafe { std::ptr::write_bytes(m.back as *mut u8, 0, 8 * MARKS) };
+    }
+    MARK_NEXT.store(0, Ordering::Relaxed);
+}
+
 impl Host {
     fn make_stamps(&self) -> windows::core::Result<Stamps> {
         let Some((buffer, back)) = self.shared_buffer(16 * MOST as u64) else {
@@ -140,6 +309,47 @@ impl Host {
             self.queue.GetClockCalibration(&mut card, &mut pc)?;
             Ok(Stamps {
                 lists,
+                back: back as usize,
+                _kept: (allocator, heap, buffer),
+                calibrated: (card, pc),
+            })
+        }
+    }
+}
+
+impl Host {
+    fn make_marks(&self) -> windows::core::Result<Marks> {
+        let Some((buffer, back)) = self.shared_buffer(8 * MARKS as u64) else {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY));
+        };
+        // SAFETY: plain object creation; a fresh mapping of that size.
+        unsafe {
+            std::ptr::write_bytes(back, 0, 8 * MARKS);
+            let mut heap: Option<ID3D12QueryHeap> = None;
+            self.device.CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                    Count: MARKS as u32,
+                    NodeMask: 0,
+                },
+                &mut heap,
+            )?;
+            let heap = heap.ok_or_else(windows::core::Error::empty)?;
+            let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let mut lists = Vec::with_capacity(MARKS);
+            for at in 0..MARKS as u32 {
+                let list: ID3D12GraphicsCommandList =
+                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, at);
+                list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, at, 1, &buffer, u64::from(at) * 8);
+                list.Close()?;
+                lists.push(list.cast()?);
+            }
+            let (mut card, mut pc) = (0, 0);
+            self.queue.GetClockCalibration(&mut card, &mut pc)?;
+            Ok(Marks {
+                lists,
+                what: (0..MARKS).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(),
                 back: back as usize,
                 _kept: (allocator, heap, buffer),
                 calibrated: (card, pc),

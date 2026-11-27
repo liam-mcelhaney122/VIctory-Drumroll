@@ -526,6 +526,7 @@ pub(crate) fn presented() {
         stage.ready = true;
         make_room();
         crate::host::timeline_ready();
+        crate::host::marks_ready();
         return;
     }
     if !stage.began {
@@ -560,8 +561,9 @@ pub(crate) fn presented() {
         // The spans under way at the last present end first.
         std::thread::sleep(std::time::Duration::from_millis(250));
         let data = end();
-        super::report::write(&file, data, &before, &after, crate::host::timeline_stamps());
+        super::report::write(&file, data, &before, &after, crate::host::timeline_stamps(), crate::host::timeline_marks());
         crate::host::timeline_restart();
+        crate::host::timeline_marks_restart();
         let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
         (stage.began, stage.frames, stage.writing) = (false, 0, false);
         stage.made += 1;
