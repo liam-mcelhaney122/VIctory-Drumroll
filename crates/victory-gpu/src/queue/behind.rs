@@ -905,12 +905,26 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
     jobs
 }
 
+/// An experiment (`VICTORY_SIGNAL_EARLY=1`, read once; off by default): a
+/// signal is set when the line reaches it, with what stood before it sent to
+/// the card but not yet run there, and not behind the flights in the air.
+/// The title waits for its frame fence in a loop of its own (title+0x4fb0ad0,
+/// a third of one thread's samples in run next-prof), so the card's running
+/// time lies in the loop that sets the frame's length; this takes it out, to
+/// measure how much of the frame that is. NOT what the console does: the
+/// title may take a signal to mean the card is done with memory it then
+/// reuses or reads. For a measurement and a look at the picture only.
+fn signal_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SIGNAL_EARLY"))
+}
+
 /// A signal of queue `this`: behind what it has in the line; if that is
 /// nothing, behind the flights in the air, or now.
 pub(super) fn signal(this: This, fence: This, value: u64) {
     let fence = fence as usize;
     LANE.push_behind(this as usize, false, Job::Signal(fence, value), || {
-        if !crate::host::late_signal(fence, value) {
+        if signal_early() || !crate::host::late_signal(fence, value) {
             crate::fence::set(fence as This, value);
         }
     });
