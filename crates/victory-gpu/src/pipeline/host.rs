@@ -450,6 +450,9 @@ fn fixed_for(
             return None;
         };
         if let Err(why) = fixed.layout.fits(&t.host) {
+            if why == "table constant buffers" {
+                crate::rootlayout::why_no_table_views(&fixed.layout, &t.host, shader);
+            }
             fell_back(why);
             return None;
         }
@@ -647,7 +650,7 @@ impl HostPipeline {
                         .table_cbvs
                         .root
                         .iter()
-                        .map(|c| Some((*c, layout.cbv_param(c.slot, c.descriptor)?)))
+                        .map(|c| Some((*c, layout.cbv_param(pixel, c.register)?)))
                         .collect::<Option<Vec<_>>>()?,
                     table_cbv_rest: None,
                 });

@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use victory_shader::RootType;
 use victory_shader::emit::{
     HOST_WORD_SPACE, HostShader, ROOT_CBV_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, StaticSampler,
-    TITLE_CBV_SPACE, TITLE_PIXEL_TABLE_SPACE, TITLE_ROOT_SPACE, title_cbv_register,
+    TITLE_CBV_MOST, TITLE_PIXEL_TABLE_SPACE, TITLE_ROOT_SPACE, title_cbv_space,
 };
 
 /// `VICTORY_TITLE_ROOTS=1`, or `VICTORY_AB` naming it: the fixed layouts are made (pipelines keep
@@ -70,8 +70,8 @@ pub(crate) fn resend() -> bool {
 
 /// `VICTORY_TITLE_ROOTS_CBV=1` (with the switch; off by default; precondition P4,
 /// `re_notes/rootlayout.md` 13): the constant buffers of the title's tables are raw root views
-/// of the fixed layouts, one per constant buffer range of the title's signature, and the
-/// title-roots translations read them as raw bytes (`victory_shader::emit::title_roots_cbv`).
+/// of the fixed layouts, a block of them for each of the two stages, and the title-roots
+/// translations read them as raw bytes (`victory_shader::emit::title_roots_cbv`).
 pub(crate) fn table_views() -> bool {
     on() && victory_shader::emit::title_roots_cbv()
 }
@@ -84,10 +84,6 @@ pub(crate) fn table_views() -> bool {
 pub(crate) fn table_views_in_place() -> bool {
     crate::opted!("VICTORY_TITLE_ROOTS_CBV_PLACE")
 }
-
-/// The most constant buffers of its tables a title signature may have for [`table_views`] (the
-/// title's have 17 at most: `re_notes/rootlayout.md` 11.5); with more, none is a root view.
-pub(crate) const TABLE_VIEWS_MOST: usize = 24;
 
 /// A root signature's dwords (D3D12).
 pub(crate) const ROOT_DWORDS: u32 = 64;
@@ -112,9 +108,6 @@ pub(crate) struct TitleRoot {
     pub(crate) params: Vec<(TitleParam, i32)>,
     /// Its static samplers (not taken over: see the module notes).
     pub(crate) static_samplers: u32,
-    /// The constant buffers of its tables: (root parameter, descriptor of the table), in the
-    /// signature's order, each once.
-    pub(crate) cbvs: Vec<(u8, u32)>,
 }
 
 impl TitleRoot {
@@ -171,7 +164,7 @@ pub(crate) struct Options {
     pub(crate) bounded_views: bool,
     /// Root CBVs read as raw root SRVs (`VICTORY_PORT_CBV=1`).
     pub(crate) raw_cbvs: bool,
-    /// A raw root view per constant buffer of the title's tables ([`table_views`]).
+    /// Raw root views for the constant buffers of the title's tables ([`table_views`]).
     pub(crate) table_views: bool,
 }
 
@@ -196,10 +189,10 @@ pub(crate) struct Layout {
     pub(crate) title: Vec<TitleParam>,
     /// By title slot: the host parameter of a table's offset as the pixel stage reads it.
     pub(crate) pixel_tables: Vec<Option<u32>>,
-    /// The raw root views of the title's tables' constant buffers ([`table_views`]): (root
-    /// parameter, descriptor of the table, host parameter). Empty without the sub-switch, or
-    /// where they did not all fit.
-    pub(crate) cbvs: Vec<(u8, u32, u32)>,
+    /// The raw root views for the constant buffers of the title's tables ([`table_views`]): the
+    /// first host parameter of the first stage's and of the pixel stage's, and how many each
+    /// has (0 without the sub-switch; fewer than `TITLE_CBV_MOST` where the dwords are short).
+    pub(crate) cbv_views: ([u32; 2], u32),
     /// The host parameters of the host words of the first stage and the pixel stage, and their
     /// dwords (the same for both).
     pub(crate) host_words: ([u32; 2], u32),
@@ -241,27 +234,21 @@ impl Layout {
                 params.push(HostParam { kind: HostKind::Constants(1), register: i as u32, space: TITLE_PIXEL_TABLE_SPACE, visibility });
             }
         }
-        // A raw root view per constant buffer of the title's tables ([`table_views`]): all of
-        // them or none, after the least host words (they give way first: a program then lacks
-        // words and keeps the per-pipeline layout, counted).
-        let mut cbvs: Vec<(u8, u32, u32)> = Vec::new();
-        let used: u32 = params.iter().map(|p| p.kind.dwords()).sum();
-        if o.table_views
-            && title.cbvs.len() <= TABLE_VIEWS_MOST
-            && used + 2 * title.cbvs.len() as u32 + 2 * HOST_WORDS_LEAST <= ROOT_DWORDS
-        {
-            for &(slot, descriptor) in &title.cbvs {
-                let Some(&(TitleParam::Table, visibility)) = title.params.get(usize::from(slot)) else { continue };
-                if descriptor > 0xffff || cbvs.iter().any(|c| (c.0, c.1) == (slot, descriptor)) {
-                    continue;
+        // Raw root views for the constant buffers of the title's tables ([`table_views`]): as
+        // many for each stage as a program reads at most, or as fit beside the least host words
+        // (a program that reads more keeps the per-pipeline layout, counted). Visible to every
+        // stage: the signature does not know which stages its pipelines have.
+        let mut cbv_views = ([0u32; 2], 0u32);
+        if o.table_views {
+            let used: u32 = params.iter().map(|p| p.kind.dwords()).sum();
+            let room = ROOT_DWORDS.saturating_sub(used + 2 * HOST_WORDS_LEAST);
+            cbv_views.1 = (room / 4).min(TITLE_CBV_MOST as u32);
+            let all = windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_ALL.0;
+            for pixel in [false, true] {
+                cbv_views.0[usize::from(pixel)] = params.len() as u32;
+                for register in 0..cbv_views.1 {
+                    params.push(HostParam { kind: HostKind::Srv, register, space: title_cbv_space(pixel), visibility: all });
                 }
-                cbvs.push((slot, descriptor, params.len() as u32));
-                params.push(HostParam {
-                    kind: HostKind::Srv,
-                    register: title_cbv_register(slot, descriptor),
-                    space: TITLE_CBV_SPACE,
-                    visibility,
-                });
             }
         }
         let used: u32 = params.iter().map(|p| p.kind.dwords()).sum();
@@ -298,7 +285,7 @@ impl Layout {
             params,
             title: title.params.iter().map(|p| p.0).collect(),
             pixel_tables,
-            cbvs,
+            cbv_views,
             host_words,
             strides,
             memory,
@@ -322,10 +309,10 @@ impl Layout {
         }
     }
 
-    /// The host parameter of the raw root view of the constant buffer at `descriptor` of the
-    /// table of title parameter `slot` ([`table_views`]).
-    pub(crate) fn cbv_param(&self, slot: u8, descriptor: u32) -> Option<u32> {
-        self.cbvs.iter().find(|c| (c.0, c.1) == (slot, descriptor)).map(|c| c.2)
+    /// The host parameter of the raw root view a stage's program reads its `register`-th
+    /// constant buffer of a table through ([`table_views`]).
+    pub(crate) fn cbv_param(&self, pixel: bool, register: u8) -> Option<u32> {
+        (u32::from(register) < self.cbv_views.1).then(|| self.cbv_views.0[usize::from(pixel)] + u32::from(register))
     }
 
     /// The host parameter of a stage's host words.
@@ -346,9 +333,9 @@ impl Layout {
     /// Whether a program translated in the title-roots form, of a pixel stage or not, reads only
     /// what this layout gives.
     pub(crate) fn fits(&self, s: &HostShader) -> Result<(), Why> {
-        // A table's constant buffer read through a register: the layout's raw root view of it
+        // A table's constant buffer read through a register: one of the stage's raw root views
         // ([`table_views`]), never one read at a computed offset (a root view has no end).
-        if s.table_cbvs.root.iter().any(|c| c.dynamic || self.cbv_param(c.slot, c.descriptor).is_none()) {
+        if s.table_cbvs.root.iter().any(|c| c.dynamic || u32::from(c.register) >= self.cbv_views.1) {
             return Err("table constant buffers");
         }
         for u in &s.user_data {
@@ -441,22 +428,6 @@ pub(crate) fn title_root(blob: &[u8]) -> Result<TitleRoot, Why> {
         // SAFETY: the description's own array.
         unsafe { std::slice::from_raw_parts(desc.pParameters, desc.NumParameters as usize) }
     };
-    let mut cbvs: Vec<(u8, u32)> = Vec::new();
-    for (i, p) in params.iter().enumerate() {
-        if p.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE {
-            continue;
-        }
-        // SAFETY: the union member the type names; the description's own array of ranges.
-        let ranges = unsafe {
-            let t = p.Anonymous.DescriptorTable;
-            if t.NumDescriptorRanges == 0 || t.pDescriptorRanges.is_null() {
-                &[][..]
-            } else {
-                std::slice::from_raw_parts(t.pDescriptorRanges, t.NumDescriptorRanges as usize)
-            }
-        };
-        table_cbvs(i, ranges.iter().map(|r| (r.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV, r.NumDescriptors, r.OffsetInDescriptorsFromTableStart)), &mut cbvs);
-    }
     let params = params
         .iter()
         .map(|p| {
@@ -472,28 +443,7 @@ pub(crate) fn title_root(blob: &[u8]) -> Result<TitleRoot, Why> {
             Ok((kind, p.ShaderVisibility.0))
         })
         .collect::<Result<Vec<_>, Why>>()?;
-    Ok(TitleRoot { params, static_samplers: desc.NumStaticSamplers, cbvs })
-}
-
-/// The constant buffers of table `param`, whose ranges are (constant buffers, descriptors,
-/// offset in the table or `u32::MAX` for "after the one before"), added to `out` as (parameter,
-/// descriptor of the table). A range of more than 16 or without an end has none taken: the
-/// title's are one descriptor each.
-fn table_cbvs(param: usize, ranges: impl Iterator<Item = (bool, u32, u32)>, out: &mut Vec<(u8, u32)>) {
-    let Ok(param) = u8::try_from(param) else { return };
-    let mut next = 0u32;
-    for (cbv, count, offset) in ranges {
-        let first = if offset == u32::MAX { next } else { offset };
-        if cbv && count <= 16 {
-            for k in 0..count {
-                let at = (param, first.saturating_add(k));
-                if !out.contains(&at) {
-                    out.push(at);
-                }
-            }
-        }
-        next = first.saturating_add(count);
-    }
+    Ok(TitleRoot { params, static_samplers: desc.NumStaticSamplers })
 }
 
 /// A title root signature's fixed layout and the host root signature made of it.
@@ -1026,6 +976,19 @@ pub(crate) fn made_fixed() {
     FIXED_PIPELINES.fetch_add(1, Relaxed);
 }
 
+/// `VICTORY_TITLE_ROOTS_CBV_WHY=<file>` (diagnostics of [`table_views`]): a line for each program
+/// whose tables' constant buffers the layout has no view for, appended to the file: what the
+/// program reads (root parameter, descriptor, bytes) and what the title's signature has.
+pub(crate) fn why_no_table_views(layout: &Layout, s: &HostShader, shader: &dyn std::fmt::Debug) {
+    // (What the title's signature has: nothing is taken from its ranges; see 13.6.)
+    static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let Some(file) = FILE.get_or_init(|| std::env::var_os("VICTORY_TITLE_ROOTS_CBV_WHY").map(Into::into)) else { return };
+    use std::io::Write;
+    let reads: Vec<(u8, u32, u32, bool)> = s.table_cbvs.root.iter().map(|c| (c.slot, c.descriptor, c.bytes, c.dynamic)).collect();
+    let line = format!("{shader:?}: reads (parameter, descriptor, bytes, computed) {reads:?}; the layout has {} views a stage; title parameters {:?}\n", layout.cbv_views.1, layout.title);
+    let _ = std::fs::OpenOptions::new().create(true).append(true).open(file).and_then(|mut f| f.write_all(line.as_bytes()));
+}
+
 /// Of the fixed-layout pipelines' stages ([`table_views`]): constant buffers of tables read
 /// through raw root views, stages that have any, and tables a stage still reads a constant
 /// buffer of through the heap (at an offset the program computes, or a descriptor chosen at
@@ -1160,7 +1123,6 @@ mod tests {
                 (TitleParam::Uav, ALL),
             ],
             static_samplers: 2,
-            cbvs: Vec::new(),
         }
     }
 
@@ -1213,7 +1175,7 @@ mod tests {
     /// words has no layout.
     #[test]
     fn the_64_dwords_are_kept() {
-        let of = |n| TitleRoot { params: vec![(TitleParam::Constants(n), ALL)], static_samplers: 0, cbvs: Vec::new() };
+        let of = |n| TitleRoot { params: vec![(TitleParam::Constants(n), ALL)], static_samplers: 0 };
         for n in 1..=64 {
             match Layout::new(&of(n), BOUNDED) {
                 Ok(l) => {
@@ -1286,7 +1248,7 @@ mod tests {
         cbvs.table_cbvs.root.push(TableCbv { register: 0, slot: 1, descriptor: 0, bytes: 16, dynamic: false });
         assert_eq!(refused(cbvs), "table constant buffers");
         // Ours left out for room.
-        let tight = TitleRoot { params: vec![(TitleParam::Constants(56), ALL)], static_samplers: 0, cbvs: Vec::new() };
+        let tight = TitleRoot { params: vec![(TitleParam::Constants(56), ALL)], static_samplers: 0 };
         let tight = Layout::new(&tight, BOUNDED).unwrap();
         assert_eq!(tight.fits(&shader(vec![], vec![], vec![SLOT_STRIDES], vec![])), Err("ours"));
         assert_eq!(tight.view_param(SLOT_STRIDES), None);
@@ -1295,62 +1257,50 @@ mod tests {
         assert_eq!(l.view_param(5), None);
     }
 
-    /// `VICTORY_TITLE_ROOTS_CBV`: each constant buffer of the title's tables is a raw root view
-    /// of the host signature at the register of its parameter and descriptor, with the table's
-    /// visibility; a program's reads fit when each has one and none is at a computed offset;
-    /// where they do not all fit beside the least host words there is none.
+    /// `VICTORY_TITLE_ROOTS_CBV`: the host signature has a block of raw root views for each of
+    /// the two stages, in the stage's space, visible to every stage; a program's reads fit when
+    /// each has a view and none is at a computed offset; where the dwords are short the blocks
+    /// are smaller, and the layout without the sub-switch is what it was.
     #[test]
     fn a_tables_constant_buffers_are_raw_root_views() {
-        // Ranges: SRV x2 at 0, CBV at 2, CBV x2 appended (3, 4), SRV at 9, CBV at 9 again (once).
-        let mut cbvs = Vec::new();
-        table_cbvs(
-            1,
-            [(false, 2, 0), (true, 1, 2), (true, 2, u32::MAX), (false, 1, 9), (true, 1, 9), (true, 1, 3)].into_iter(),
-            &mut cbvs,
-        );
-        assert_eq!(cbvs, [(1, 2), (1, 3), (1, 4), (1, 9)]);
-        // (A range of very many or of no end gives none; the next one still follows it.)
-        let mut wide = Vec::new();
-        table_cbvs(0, [(true, 4096, 0), (true, 1, u32::MAX)].into_iter(), &mut wide);
-        assert_eq!(wide, [(0, 4096)]);
-
-        let title = TitleRoot { cbvs: cbvs.clone(), ..every_kind() };
         let views = Options { table_views: true, ..BOUNDED };
-        let l = Layout::new(&title, views).unwrap();
+        let l = Layout::new(&every_kind(), views).unwrap();
+        let most = TITLE_CBV_MOST as u32;
         // After the title's five parameters and the pixel copy of the table's offset.
-        assert_eq!(l.cbvs, [(1, 2, 6), (1, 3, 7), (1, 4, 8), (1, 9, 9)]);
+        assert_eq!(l.cbv_views, ([6, 6 + most], most));
+        assert_eq!(l.params[6], HostParam { kind: HostKind::Srv, register: 0, space: title_cbv_space(false), visibility: ALL });
         assert_eq!(
-            l.params[6],
-            HostParam { kind: HostKind::Srv, register: title_cbv_register(1, 2), space: TITLE_CBV_SPACE, visibility: PIXEL }
+            l.params[(6 + most + 2) as usize],
+            HostParam { kind: HostKind::Srv, register: 2, space: title_cbv_space(true), visibility: ALL }
         );
-        assert_eq!(l.params[9].register, 1 << 16 | 9);
-        assert_eq!((l.cbv_param(1, 4), l.cbv_param(1, 5), l.cbv_param(0, 2)), (Some(8), None, None));
-        // 9 dwords of the title's, 8 of the views, then ours: strides, memory, 16 host words a stage.
-        assert_eq!(l.host_words, ([10, 11], HOST_WORDS_MOST));
-        assert_eq!(l.dwords(), 9 + 8 + 32 + 6);
+        assert_eq!((l.cbv_param(false, 0), l.cbv_param(true, 7), l.cbv_param(true, 8)), (Some(6), Some(6 + most + 7), None));
+        // 9 dwords of the title's, 32 of the views, the least host words 8: 15 left for the
+        // strides (2), the memory directory (4) and 4 more words a stage.
+        assert_eq!(l.host_words, ([6 + 2 * most, 7 + 2 * most], HOST_WORDS_LEAST + 4));
+        assert_eq!((l.strides.is_some(), l.memory.is_some()), (true, true));
+        assert_eq!(l.dwords(), 9 + 32 + 16 + 6);
         // Without the sub-switch the layout is what it was.
-        assert_eq!(Layout::new(&title, BOUNDED).unwrap(), Layout::new(&every_kind(), BOUNDED).unwrap());
+        assert_eq!(Layout::new(&every_kind(), BOUNDED).unwrap().cbv_views.1, 0);
 
-        let reads = |descriptor: u32, dynamic: bool| {
+        let reads = |register: u8, dynamic: bool| {
             let mut s = shader(vec![], vec![], vec![], vec![]);
-            s.table_cbvs.root.push(TableCbv { register: 0, slot: 1, descriptor, bytes: 48, dynamic });
+            s.table_cbvs.root.push(TableCbv { register, slot: 1, descriptor: 178, bytes: 48, dynamic });
             s
         };
-        assert_eq!(l.fits(&reads(3, false)), Ok(()));
-        assert_eq!(l.fits(&reads(5, false)), Err("table constant buffers"));
-        assert_eq!(l.fits(&reads(3, true)), Err("table constant buffers"));
+        assert_eq!(l.fits(&reads(7, false)), Ok(()));
+        assert_eq!(l.fits(&reads(8, false)), Err("table constant buffers"));
+        assert_eq!(l.fits(&reads(0, true)), Err("table constant buffers"));
+        assert_eq!(Layout::new(&every_kind(), BOUNDED).unwrap().fits(&reads(0, false)), Err("table constant buffers"));
 
-        // More constant buffers than a signature may have as views: none becomes one, and
-        // the layout is the one without them.
-        let many: Vec<(u8, u32)> = (0..27).map(|d| (0, d)).collect();
-        let full = TitleRoot { params: vec![(TitleParam::Table, ALL)], static_samplers: 0, cbvs: many };
-        assert!(Layout::new(&full, views).unwrap().cbvs.is_empty());
-        // 24 fit (2 + 48 + 8 = 58 of 64): the host words keep their least; the strides and the
-        // memory directory take the 6 left.
-        let most: Vec<(u8, u32)> = (0..24).map(|d| (0, d)).collect();
-        let l = Layout::new(&TitleRoot { params: vec![(TitleParam::Table, ALL)], static_samplers: 0, cbvs: most }, views).unwrap();
-        assert_eq!((l.cbvs.len(), l.host_words.1, l.strides.is_some(), l.memory.is_some()), (24, HOST_WORDS_LEAST, true, true));
+        // 64 dwords: 30 of the title's leave 26 beside the least host words: 6 views a stage
+        // (24 dwords), and 2 dwords for the strides.
+        let wide = TitleRoot { params: vec![(TitleParam::Constants(30), ALL)], static_samplers: 0 };
+        let l = Layout::new(&wide, views).unwrap();
+        assert_eq!((l.cbv_views.1, l.host_words.1, l.strides.is_some(), l.memory.is_some()), (6, HOST_WORDS_LEAST, true, false));
         assert!(l.dwords() <= ROOT_DWORDS);
+        // No room at all for views: none, and the layout stands.
+        let full = TitleRoot { params: vec![(TitleParam::Constants(54), ALL)], static_samplers: 0 };
+        assert_eq!(Layout::new(&full, views).unwrap().cbv_views.1, 0);
     }
 
     /// The host list is sent only what changed since it was last sent under this signature.
@@ -1715,20 +1665,19 @@ mod device_tests {
 
     fn rig(host: &crate::host::Host, dxc: &std::path::Path, loops: u32) -> Rig {
         let title = title_root(&table_blob()).unwrap();
-        assert_eq!(title.cbvs, [(0, 1)], "the table's second descriptor is its constant buffer");
         let layout = Layout::new(&title, Options { table_views: true, ..Options::now() }).unwrap();
-        let view = layout.cbv_param(0, 1).expect("a raw root view for the constant buffer");
+        let view = layout.cbv_param(false, 0).expect("a raw root view for the constant buffer");
         let faults = layout.faults.expect("room for our views");
         let (raw_root, _) = host_root(&host.device, &layout).expect("the host takes the signature");
         let dir = tempfile::tempdir().unwrap();
-        let register = title_cbv_register(0, 1);
+        let (register, space) = (0, title_cbv_space(false));
         let raw_code = compile(
             dxc,
             dir.path(),
             "raw",
             &summing(
                 &format!(
-                    "ByteAddressBuffer k : register(t{register}, space{TITLE_CBV_SPACE});
+                    "ByteAddressBuffer k : register(t{register}, space{space});
                      RWByteAddressBuffer o : register(u{SLOT_FAULTS}, space{ROOT_CBV_SPACE});"
                 ),
                 "asfloat(k.Load4(16 * i))",

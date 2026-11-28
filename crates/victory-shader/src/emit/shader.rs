@@ -184,17 +184,28 @@ pub fn heap_samplers() -> bool {
 }
 
 /// [`title_roots`] with [`title_roots_cbv`]: where the constant buffers of the title's descriptor
-/// tables are read as raw bytes, `t<`[`title_cbv_register`]`>` in this space: a register per
-/// (root parameter, descriptor of its table), so the number is the title root signature's and
-/// not the program's, and a host root signature made from the title's has a root view for each
-/// constant buffer range (`victory-gpu` `rootlayout`, `re_notes/rootlayout.md` 13).
+/// tables are read as raw bytes: `t<n>` in this space for a vertex, mesh or compute program and
+/// in [`TITLE_CBV_PIXEL_SPACE`] for a pixel program ([`title_cbv_space`]), `n` the position in
+/// the program's [`super::TableCbvs::root`], below [`TITLE_CBV_MOST`]. The host root signature
+/// made from the title's has that many raw root views for each of the two stages (`victory-gpu`
+/// `rootlayout`, `re_notes/rootlayout.md` 13).
+///
+/// Not a register per (root parameter, descriptor) of the title's signature, as first built:
+/// the title's root signatures do not say where its programs read constant buffers. Measured on
+/// the title's own pipelines (13.6): a vertex program reads a constant buffer at descriptor 178
+/// of a table for which its pipeline's signature declares 28 views and no constant buffer.
 pub const TITLE_CBV_SPACE: u32 = 6;
+pub const TITLE_CBV_PIXEL_SPACE: u32 = 7;
 
-/// The register in [`TITLE_CBV_SPACE`] of the constant buffer at `descriptor` of the table of
-/// root parameter `slot` (descriptors below 65,536: a table further on is read through the heap).
-pub const fn title_cbv_register(slot: u8, descriptor: u32) -> u32 {
-    (slot as u32) << 16 | descriptor & 0xffff
+/// The space of a program's tables' constant buffers in the title-roots form.
+pub const fn title_cbv_space(pixel: bool) -> u32 {
+    if pixel { TITLE_CBV_PIXEL_SPACE } else { TITLE_CBV_SPACE }
 }
+
+/// The most constant buffers of tables a program reads through raw root views in the
+/// title-roots form ([`title_roots_cbv`]); a further one is read through the heap. The host
+/// signature holds twice as many views where its 64 dwords allow.
+pub const TITLE_CBV_MOST: usize = 8;
 
 #[cfg(test)]
 thread_local! {
@@ -205,8 +216,9 @@ thread_local! {
 /// `VICTORY_TITLE_ROOTS_CBV=1` (with `VICTORY_TITLE_ROOTS`; off by default; precondition P4 of
 /// `re_notes/direct.md`): in the title-roots form a constant buffer a program reads out of a
 /// descriptor table at a fixed place, at offsets the code names, is read as raw bytes through a
-/// root view of its own ([`TITLE_CBV_SPACE`]), as [`table_constants_form`] 2 reads it, but at a
-/// register the title's root signature fixes. A raw root view may begin on any 4 bytes, so the
+/// root view of its own ([`TITLE_CBV_SPACE`]), as [`table_constants_form`] 2 reads it, in a
+/// block of root views the host signature has for every program of a title root signature. A raw
+/// root view may begin on any 4 bytes, so the
 /// host can bind the title's bytes where the card has them (the console allocates constants on
 /// 16 bytes; a constant buffer view needs 256, so it was a copy). A form of the translation of
 /// its own: the shader cache keys on it.
@@ -652,13 +664,13 @@ impl Shader {
         if self.table_cbvs.len() >= super::TABLE_CBV_MOST {
             return None;
         }
-        // (The title-roots form's registers hold 16 bits of the descriptor's number.)
-        if title_roots() && descriptor > 0xffff {
+        // (The title-roots form: as many as the host signature has views for a stage.)
+        if title_roots() && self.table_cbvs.len() >= TITLE_CBV_MOST {
             return None;
         }
         let register = self.table_cbvs.len() as u8;
         let raw = table_constants_raw();
-        let (space, at) = Self::table_cbv_binding(register, slot, descriptor);
+        let (space, at) = self.table_cbv_binding(register);
         let r = self.m.i32(at);
         // (Resource class: 2 a constant buffer, 0 a view of a buffer.)
         let bind = [r, r, self.m.i32(space), self.m.i8(if raw { 0 } else { 2 })];
@@ -684,11 +696,11 @@ impl Shader {
     }
 
     /// The space and register a table's constant buffer is bound at: its position in the
-    /// program's list in [`TABLE_CBV_SPACE`], or in the title-roots form the register of its
-    /// root parameter and descriptor in [`TITLE_CBV_SPACE`] ([`title_cbv_register`]).
-    fn table_cbv_binding(register: u8, slot: u8, descriptor: u32) -> (u32, u32) {
+    /// program's list, in [`TABLE_CBV_SPACE`] or in the title-roots form in the stage's space
+    /// ([`title_cbv_space`]).
+    fn table_cbv_binding(&self, register: u8) -> (u32, u32) {
         if title_roots() {
-            (TITLE_CBV_SPACE, title_cbv_register(slot, descriptor))
+            (title_cbv_space(self.pixel), u32::from(register))
         } else {
             (TABLE_CBV_SPACE, u32::from(register))
         }
@@ -1026,7 +1038,7 @@ impl Shader {
             }
             let mut srvs = None;
             let table_srvs: Vec<(u32, u32)> = if raw_tables {
-                self.table_cbvs.iter().map(|c| Self::table_cbv_binding(c.0.register, c.0.slot, c.0.descriptor)).collect()
+                self.table_cbvs.iter().map(|c| self.table_cbv_binding(c.0.register)).collect()
             } else {
                 Vec::new()
             };

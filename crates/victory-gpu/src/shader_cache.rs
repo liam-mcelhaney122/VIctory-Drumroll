@@ -171,7 +171,7 @@ fn build() -> [u8; 32] {
                 bytes.extend_from_slice(b" static samplers");
             }
             if victory_shader::emit::title_roots_cbv() {
-                bytes.extend_from_slice(b" table constants raw");
+                bytes.extend_from_slice(b" table constants raw by stage");
             }
         }
         bytes
@@ -235,7 +235,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         }
         // (`VICTORY_TITLE_ROOTS_CBV=1`: tables' constant buffers as raw root views.)
         if victory_shader::emit::title_roots_cbv() {
-            h.update(b" table constants raw");
+            h.update(b" table constants raw by stage");
         }
         *h.finalize().as_bytes()
     } else {
