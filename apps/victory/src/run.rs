@@ -385,6 +385,30 @@ pub fn run(
             Err(what) => println!("own buffer: not owned, the title's bytes differ at {what} (another build?)"),
         }
     }
+    // The graphics reservation moved (VICTORY_OWN_BUFFER_REDIRECT): the
+    // routine that makes it tells the layer its five sizes before it asks
+    // for the memory. One place, compared before it is written; not patched,
+    // nothing is moved.
+    #[cfg(windows)]
+    if execute && victory_hle::ownbuf::redirect_wanted() {
+        use victory_loader::own_buffer::{Hooked, MAKE, apply};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // hook is the layer's.
+        let done = unsafe { apply(image.base(), size, victory_hle::ownbuf::making_hook(), &MAKE) } == Hooked::Done;
+        println!("own buffer: the making of the graphics buffer {} (VICTORY_OWN_BUFFER_REDIRECT)", if done { "tells its sizes" } else { "is not patched: nothing is moved" });
+        victory_hle::ownbuf::redirect_hooked(done);
+        // The title's allocator routines that read bookkeeping in the buffer
+        // count their calls (VICTORY_OWN_BUFFER_ALLOC_COUNT=1): each one on
+        // its own, one that is not patched is not counted.
+        if done && victory_hle::ownbuf::alloc_counts_wanted() {
+            let hooks = victory_hle::ownbuf::alloc_reader_hooks();
+            // SAFETY: as above.
+            let placed = victory_loader::own_buffer::ALLOC_READERS.iter().zip(hooks).map(|(entry, hook)| unsafe { apply(image.base(), size, hook, entry) } == Hooked::Done).collect::<Vec<_>>();
+            println!("own buffer: {} of the 5 allocator routines that read bookkeeping in the buffer count their calls", placed.iter().filter(|p| **p).count());
+            victory_hle::ownbuf::alloc_readers_hooked(&placed);
+        }
+    }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS

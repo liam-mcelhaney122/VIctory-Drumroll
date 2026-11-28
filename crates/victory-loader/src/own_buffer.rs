@@ -143,6 +143,50 @@ pub const HEAP_SLOTS: Entry = Entry {
 
 pub const HEAP_WRITERS: [Entry; 4] = [HEAP_MAKE, HEAP_SET, HEAP_TEXTURE, HEAP_SLOTS];
 
+/// The routine that makes the buffer (title+0x1e86440; its five sizes in
+/// `rcx`, `rdx`, `r8`, `r9` and the fifth argument's place on the stack,
+/// read: it adds them and asks `XMemVirtualAlloc` for the sum with kind
+/// 0x42000 and flags 7 at title+0x1e8649a): `push rbp` / `push r15` / `push
+/// r14` (taken) / `push r13` / `push r12` / `push rsi` / `push rdi` / `push
+/// rbx` / `sub rsp, 0x98`. Bytes read in the image of build 1.0.2.1.
+///
+/// For `VICTORY_OWN_BUFFER_REDIRECT`: the layer learns the sizes before the
+/// reservation is asked for, and nothing else of the title is patched for it.
+pub const MAKE: Entry = Entry {
+    at: 0x1e86440,
+    bytes: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x98, 0x00, 0x00, 0x00],
+    taken: 5,
+    what: "the graphics buffer's making",
+    even: false,
+};
+
+/// The routines of the title's that read allocator bookkeeping lying in the
+/// buffer back on the processor (which routines: `re_notes/gfxalloc.md` of
+/// `fast/gfxalloc`, read there in the decompiled C; the bytes here read in
+/// the image of build 1.0.2.1), for counts of their calls when the buffer is
+/// a mapping of card memory (`VICTORY_OWN_BUFFER_ALLOC_COUNT`):
+///
+/// - title+0x4f3f960, a slab's pop (reads a free element's first dword):
+///   `push r15` / `push r14` / `push r12` (taken) / `push rsi` / `push rdi` /
+///   `push rbx` / `sub rsp, 0x28`;
+/// - title+0x4f3fad0, the second slab's pop: `push r14` / `push rsi` / `push
+///   rdi` / `push rbx` (taken) / `sub rsp, 0x28`;
+/// - title+0x4e9b480 and title+0x50b8970, the takes of a pool block (walk
+///   the block's old nodes, 0x18 bytes each): `push r15` / `push r14` /
+///   `push rsi` (taken) / `push rdi` / `push rbx` / `sub rsp, 0x20`;
+/// - title+0x1377e0, a fixed-size pool's take (the pool object in `rcx`,
+///   its elements' base at `[rcx+0x10]`; reads the free head's first qword):
+///   `cmp qword ptr [rcx+0x20], 0` (taken) / `jne +1` / `int3`. A leaf with
+///   no frame; the compare runs in the stub after the hook, so the jump that
+///   follows sees its flags.
+pub const ALLOC_READERS: [Entry; 5] = [
+    Entry { at: 0x4f3f960, bytes: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28], taken: 6, what: "a slab's pop", even: false },
+    Entry { at: 0x4f3fad0, bytes: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28], taken: 5, what: "the second slab's pop", even: false },
+    Entry { at: 0x4e9b480, bytes: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20], taken: 5, what: "a pool block's take", even: false },
+    Entry { at: 0x50b8970, bytes: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20], taken: 5, what: "the other take of a pool block", even: false },
+    Entry { at: 0x1377e0, bytes: &[0x48, 0x83, 0x79, 0x20, 0x00, 0x75, 0x01, 0xcc], taken: 5, what: "a fixed-size pool's take", even: false },
+];
+
 /// The routine that queues nothing but is queued once a frame: the bulk
 /// write-back (its return addresses tell a bulk telling from another).
 pub const BULK: std::ops::Range<usize> = 0x2678250..0x26782a9;
@@ -516,6 +560,35 @@ mod tests {
         let mut places: Vec<usize> = HEAP_WRITERS.iter().map(|e| e.at).collect();
         places.dedup();
         assert_eq!(places.len(), 4);
+        // The making: push rbp / push r15 (2) / push r14 (2); push r13
+        // follows, and the frame's `sub rsp, 0x98` after the pushes.
+        assert_eq!(&MAKE.bytes[..MAKE.taken], &[0x55, 0x41, 0x57, 0x41, 0x56]);
+        assert_eq!(&MAKE.bytes[MAKE.taken..MAKE.taken + 2], &[0x41, 0x55]);
+        assert_eq!(&MAKE.bytes[12..], &[0x48, 0x81, 0xec, 0x98, 0x00, 0x00, 0x00]);
+        assert!(!MAKE.even);
+        // The allocators' readers: the first four take pushes only and a
+        // push or the frame's `sub rsp` follows; the fifth takes one compare
+        // of five bytes (REX.W 83 /7, [rcx+disp8], imm8) and a short jump
+        // follows it.
+        for e in &ALLOC_READERS[..4] {
+            let taken = &e.bytes[..e.taken];
+            let mut at = 0;
+            while at < taken.len() {
+                let rex = taken[at] == 0x41;
+                assert!((0x50..=0x57).contains(&taken[at + usize::from(rex)]), "{}: a push", e.what);
+                at += 1 + usize::from(rex);
+            }
+            assert_eq!(at, e.taken, "{}: whole instructions", e.what);
+            assert!(e.taken >= 5 && !e.even);
+            assert!(matches!(e.bytes[e.taken], 0x41 | 0x48 | 0x50..=0x57), "{}: a push or the frame follows", e.what);
+        }
+        let take = &ALLOC_READERS[4];
+        assert_eq!(&take.bytes[..take.taken], &[0x48, 0x83, 0x79, 0x20, 0x00]);
+        assert_eq!(take.bytes[take.taken], 0x75);
+        let mut places: Vec<usize> = ALLOC_READERS.iter().map(|e| e.at).collect();
+        places.sort_unstable();
+        places.dedup();
+        assert_eq!(places.len(), 5);
     }
 
     /// An image that holds the bytes is found; one byte off, and it is not.

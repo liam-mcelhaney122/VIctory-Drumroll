@@ -2,7 +2,10 @@
 lists name and puts it in that cache's library, with the environment bench.py gives a run
 (launch-settings.txt, then overrides). After rootlayout-exe\\warm.py and bindholders-exe\\warm.py.
 
-    python warm_own.py [KEY=VALUE ...]
+    python warm_own.py [--again] [KEY=VALUE ...]
+
+`--again` makes the pipelines the library already holds once more (the driver's own cache is
+warm afterwards: directly before a run, with the binary staged before).
 
 The cache is bench\\ownbuffer-exe\\cache-own, never the installed one.
 """
@@ -28,11 +31,12 @@ for line in (install / "launch-settings.txt").read_text(encoding="utf-8").splitl
         env[key] = value
 env["VICTORY_DATA_DIR"] = str(install / "state")
 env["VICTORY_CACHE_DIR"] = str(cache)
-for pair in sys.argv[1:]:
+flags = [a for a in sys.argv[1:] if a.startswith("--")]
+for pair in (a for a in sys.argv[1:] if not a.startswith("--")):
     key, _, value = pair.partition("=")
     if value:
         env[key] = value
     else:
         env.pop(key, None)
 print({k: v for k, v in env.items() if k in ("VICTORY_CACHE_DIR", "VICTORY_AB", "VICTORY_OWN_BUFFER")}, flush=True)
-sys.exit(subprocess.call([str(exe), "warm", "--jobs", "4", "--used"], env=env))
+sys.exit(subprocess.call([str(exe), "warm", "--jobs", "4", "--used", *flags], env=env))

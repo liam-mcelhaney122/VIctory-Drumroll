@@ -90,7 +90,9 @@ impl Placed {
         }
         let mut bytes = vec![0u8; self.len];
         // (What is not there reads as zeros, as any copy's source.)
+        let bus = crate::ownbuf::bus_begin(self.src);
         copy_mapped(bytes.as_mut_ptr(), self.src as *const u8, self.len, false);
+        crate::ownbuf::bus_end(crate::ownbuf::Bus::Placed, self.len, bus);
         crate::ownbuf::bus_probe(self.src, self.len);
         if let Some(to) = self.from {
             // SAFETY: the list's own upload memory of that many bytes.

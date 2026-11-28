@@ -505,9 +505,12 @@ pub(crate) fn sync_heaps() {
                     let at = std::time::Instant::now();
                     let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
                     changed.clear();
+                    // (Counted if they lie in the owned buffer's mapping.)
+                    let bus = crate::ownbuf::bus_begin(lead);
                     // SAFETY: as below; title memory is read by a copy that
                     // fails where a page is not there.
                     let whole = unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
+                    crate::ownbuf::bus_end(crate::ownbuf::Bus::Sync, (count * step) as usize, bus);
                     out.ns[1] += since(at);
                     // (A run of marked slots is no page; nor does it ask the guards.)
                     if !port || check {
@@ -528,9 +531,11 @@ pub(crate) fn sync_heaps() {
                     // where 2,048 reads in place would fault.
                     let at = std::time::Instant::now();
                     page_bytes.resize(to - from, 0);
+                    let bus = crate::ownbuf::bus_begin(from);
                     if !crate::host::read_into(from as *const u8, &mut page_bytes) {
                         continue;
                     }
+                    crate::ownbuf::bus_end(crate::ownbuf::Bus::Sync, to - from, bus);
                     out.ns[0] += since(at);
                     out.pages += 1;
                     out.views += u64::from(crate::watch::guarded(from, to));
@@ -1607,8 +1612,12 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {
         return None;
     }
+    // (Counted if the slot lies in the owned buffer's mapping:
+    // `crate::ownbuf::record_begin`.)
+    let bus = crate::ownbuf::record_begin(handle);
     // SAFETY: the handle is a descriptor slot the title passes back.
     let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    crate::ownbuf::record_end(bus);
     (words[0] == VIEW_TAG).then_some(words)
 }
 
@@ -1617,8 +1626,10 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
     }
+    let bus = crate::ownbuf::record_begin(handle);
     // SAFETY: the handle is a descriptor slot the title passes back.
     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    crate::ownbuf::record_end(bus);
     if tag != VIEW_TAG {
         return None;
     }
@@ -1840,8 +1851,10 @@ pub(crate) extern "system" fn create_heap(
         #[cfg(windows)]
         pending: Default::default(),
         #[cfg(windows)]
+        // (Up to the owned buffer's mapping, if the heap runs onto it:
+        // `crate::ownbuf::watched_len`.)
         written: (placed && visible)
-            .then(|| crate::watch::track(start as usize, size as usize, true))
+            .then(|| crate::watch::track(start as usize, crate::ownbuf::watched_len(start as usize, size as usize), true))
             .flatten(),
     });
     // Renderer port #2: the title's own stores tell this heap's slots.

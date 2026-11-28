@@ -155,7 +155,29 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     limit_working_set();
-    let (lowest, highest) = address_range(flags);
+    // The title's graphics reservation moved
+    // (`VICTORY_OWN_BUFFER_REDIRECT`, `victory_gpu::ownbuf`): made by the GPU
+    // side, its last three parts on the owned buffer's mapping in card
+    // memory, the first two a placeholder directly below; or asked for above
+    // 4 GiB, everything else as below.
+    let mut moved_high = None;
+    if base.is_null() {
+        match victory_gpu::ownbuf::redirect_reservation(size) {
+            Some(victory_gpu::ownbuf::Reserved::Mapped { base: at, low }) => {
+                // (Its placeholder takes physical pages like any other; the
+                // mapping never does: `XMemMapPhysicalPages`.)
+                PAGE_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at, low));
+                note_protection(protect, kind, flags, at, size);
+                return at as *mut c_void;
+            }
+            Some(victory_gpu::ownbuf::Reserved::High { lowest }) => moved_high = Some(lowest),
+            None => {}
+        }
+    }
+    let (lowest, highest) = match moved_high {
+        Some(lowest) => (lowest, (1 << 46) - 1),
+        None => address_range(flags),
+    };
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
@@ -247,8 +269,11 @@ pub extern "system" fn XMemVirtualAlloc(
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
-    if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
+    if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 && moved_high.is_none() {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
+    }
+    if !at.is_null() && moved_high.is_some() {
+        victory_gpu::ownbuf::redirect_reserved_high(at as usize, size);
     }
     if !at.is_null() && constrained && kind & MEM_RESERVE_PLACEHOLDER != 0 {
         PAGE_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
@@ -1529,6 +1554,13 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    // Memory of the mapping the title's graphics buffer is
+    // (`VICTORY_OWN_BUFFER_REDIRECT`): it is card memory already; no page of
+    // the title's is shown there, and none is taken away.
+    if victory_gpu::ownbuf::redirect_in_mapping(base) {
+        victory_gpu::ownbuf::redirect_answered(2, base, n.saturating_mul(PAGE), u32::from(!pages.is_null()));
+        return address;
+    }
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -3023,12 +3055,27 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    // Memory of the mapping the title's graphics buffer is
+    // (`VICTORY_OWN_BUFFER_REDIRECT`): nothing of it is split, joined or
+    // freed (the title splits its reservation in five and frees the parts at
+    // its end; the mapping is the layer's and stays).
+    if victory_gpu::ownbuf::redirect_in_mapping(address as usize) {
+        victory_gpu::ownbuf::redirect_answered(0, address as usize, size, kind);
+        return 1;
+    }
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let done = unsafe { VirtualFree(address, size, kind) };
+    // The second of the two parts below that mapping: the title cuts it off
+    // what follows, and here nothing of the placeholder follows it (the
+    // mapping does), so it is whole already and the cut is refused.
+    if done == 0 && kind & MEM_PRESERVE_PLACEHOLDER != 0 && size != 0 && address as usize + size == victory_gpu::ownbuf::redirect_low_end() {
+        return 1;
+    }
+    done
 }
 
 /// The title's own `VirtualProtect`. A copy of the GPU side whose title
@@ -3036,6 +3083,16 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
 /// gives its bytes back and is opened first: the title's protection is then
 /// the one that stands, over the bytes it expects.
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
+    // Memory of the mapping the title's graphics buffer is
+    // (`VICTORY_OWN_BUFFER_REDIRECT`): its protection cannot be changed.
+    if victory_gpu::ownbuf::redirect_in_mapping(address as usize) {
+        victory_gpu::ownbuf::redirect_answered(1, address as usize, size, protect);
+        if !old.is_null() {
+            // SAFETY: the title's own out value.
+            unsafe { old.write(PAGE_READWRITE) };
+        }
+        return 1;
+    }
     victory_gpu::title_memory_protecting(address as usize, size);
     // SAFETY: the title's own arguments.
     unsafe { windows_sys::Win32::System::Memory::VirtualProtect(address, size, protect, old) }

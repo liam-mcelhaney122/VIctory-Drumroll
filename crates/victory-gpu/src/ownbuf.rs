@@ -68,6 +68,74 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 use crate::shadow::Shadow;
 
+#[path = "ownbuf/redirect.rs"]
+mod redirect;
+
+pub use redirect::Reserved;
+pub(crate) use redirect::{Bus, bus_begin, bus_end, record_begin, record_end, redirected, watched_len};
+
+/// `VICTORY_OWN_BUFFER_REDIRECT` (`1`, or `high`): the title's graphics
+/// reservation is moved ([`redirect`]).
+pub fn redirect_wanted() -> bool {
+    redirect::mode() != 0
+}
+
+/// The hook of the routine that makes the buffer, for
+/// `victory_loader::own_buffer::apply` with `MAKE`.
+pub fn making_hook() -> usize {
+    redirect::making as *const () as usize
+}
+
+/// Told by the launcher: whether that routine tells its sizes.
+pub fn redirect_hooked(done: bool) {
+    redirect::hooked(done);
+}
+
+/// Whether the title's allocator routines that read bookkeeping in the
+/// buffer are to count their calls (`VICTORY_OWN_BUFFER_ALLOC_COUNT=1`, with
+/// the reservation on a mapping).
+pub fn alloc_counts_wanted() -> bool {
+    redirect::mode() == 1 && crate::switch::on("VICTORY_OWN_BUFFER_ALLOC_COUNT")
+}
+
+/// Their hooks, in the order of `victory_loader::own_buffer::ALLOC_READERS`.
+pub fn alloc_reader_hooks() -> [usize; 5] {
+    redirect::alloc_reader_hooks()
+}
+
+/// Told by the launcher: which of them are in place.
+pub fn alloc_readers_hooked(placed: &[bool]) {
+    redirect::alloc_readers_hooked(placed);
+}
+
+/// For `xmem`: the title asks for a reservation of `size` bytes at an
+/// address of the layer's choice.
+pub fn redirect_reservation(size: usize) -> Option<Reserved> {
+    redirect::reservation(size)
+}
+
+/// For `xmem`: the reservation asked for with [`Reserved::High`] lies at
+/// `base`.
+pub fn redirect_reserved_high(base: usize, size: usize) {
+    redirect::reserved_high(base, size);
+}
+
+/// For `xmem`: whether `at` lies in the mapping the title's buffer is.
+pub fn redirect_in_mapping(at: usize) -> bool {
+    redirect::in_mapping(at)
+}
+
+/// For `xmem`: where the mapping starts (0: nothing lies on one).
+pub fn redirect_low_end() -> usize {
+    redirect::low_end()
+}
+
+/// For `xmem`: a call of the title's on memory of the mapping was answered
+/// as done (0 `VirtualFree`, 1 `VirtualProtect`, 2 `XMemMapPhysicalPages`).
+pub fn redirect_answered(which: usize, at: usize, len: usize, kind: u32) {
+    redirect::answered(which, at, len, kind);
+}
+
 /// The unit compared and sent: the processor's cache line, what `clwb`
 /// writes back.
 pub(crate) const LINE: usize = 64;
@@ -278,14 +346,22 @@ impl Extent {
 /// What the globals say, if it is the buffer: the pool, then the fourth and
 /// the fifth placeholder, each following the one before, on 64 KiB, under
 /// 4 GiB (the title asks for 32-bit memory), at most 1 GiB in all.
+#[cfg(test)]
 pub(crate) fn plausible(pool: u64, pool_size: u64, p4: u64, p4_size: u64, p5: u64, p5_size: u64) -> Option<Extent> {
+    plausible_below(pool, pool_size, p4, p4_size, p5, p5_size, 1 << 32)
+}
+
+/// [`plausible`] with the address it ends below at the latest given (the
+/// reservation moved, `VICTORY_OWN_BUFFER_REDIRECT`: anywhere a processor's
+/// pointer reaches).
+pub(crate) fn plausible_below(pool: u64, pool_size: u64, p4: u64, p4_size: u64, p5: u64, p5_size: u64, top: u64) -> Option<Extent> {
     const K64: u64 = 64 << 10;
     let parts = [pool, pool_size, p4, p4_size, p5, p5_size];
     let end = p5.checked_add(p5_size)?;
     let fits = parts.iter().all(|&v| v != 0 && v % K64 == 0)
         && pool.checked_add(pool_size) == Some(p4)
         && p4.checked_add(p4_size) == Some(p5)
-        && end <= 1 << 32
+        && end <= top
         && end - pool <= 1 << 30;
     fits.then_some(Extent { start: pool, p4, p5, end })
 }
@@ -305,7 +381,8 @@ fn dword(at: usize) -> u32 {
 /// The buffer as the title's globals say now.
 fn extent_now() -> Option<Extent> {
     let g = GLOBALS.get()?;
-    plausible(word(g.pool_base), word(g.pool_size), word(g.p4_base), word(g.p4_size), word(g.p5_base), word(g.p5_size))
+    let top = if redirect::mode() == 0 { 1 << 32 } else { 1 << 47 };
+    plausible_below(word(g.pool_base), word(g.pool_size), word(g.p4_base), word(g.p4_size), word(g.p5_base), word(g.p5_size), top)
 }
 
 /// One arena's slices and what it has handed out of its current one, as the
@@ -494,16 +571,24 @@ fn owned() -> Option<&'static Owned> {
         return None;
     }
     TRIED.store(now.max(1), Relaxed);
-    let extent = extent_now()?;
-    let pool = crate::port_alloc::pool()?;
-    if pool.base as u64 != extent.start || (pool.bytes() as u64) != extent.p4 - extent.start {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(?extent, pool = format_args!("{:#x}+{:#x}", pool.base, pool.bytes()), "own buffer: the pool's globals and the buffer's disagree; not owned");
-        });
-        REFUSED.store(true, Relaxed);
-        return None;
-    }
+    // (The reservation moved onto `B`'s mapping: the buffer is known from the
+    // reservation's sizes, before the title has set a global.)
+    let extent = match redirect::extent() {
+        Some(extent) => extent,
+        None => {
+            let extent = extent_now()?;
+            let pool = crate::port_alloc::pool()?;
+            if pool.base as u64 != extent.start || (pool.bytes() as u64) != extent.p4 - extent.start {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(?extent, pool = format_args!("{:#x}+{:#x}", pool.base, pool.bytes()), "own buffer: the pool's globals and the buffer's disagree; not owned");
+                });
+                REFUSED.store(true, Relaxed);
+                return None;
+            }
+            extent
+        }
+    };
     let host = crate::host::host()?;
     let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(o) = OWNED.get() {
@@ -514,7 +599,9 @@ fn owned() -> Option<&'static Owned> {
         REFUSED.store(true, Relaxed);
         return None;
     };
-    *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(State::new(extent.len() as usize));
+    // (The title's memory of the buffer is `B`'s mapping: no mirror.)
+    let moved = redirected();
+    *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(State::new(if moved { 0 } else { extent.len() as usize }));
     OWNED_ID.store(owned.shadow.id(), Relaxed);
     let _ = OWNED.set(owned);
     let o = OWNED.get()?;
@@ -529,6 +616,17 @@ fn owned() -> Option<&'static Owned> {
     P5_START.store(extent.p5, Relaxed);
     SPAN[0].store(extent.start, Relaxed);
     SPAN[1].store(extent.end, Relaxed);
+    if moved {
+        tracing::warn!(
+            start = format_args!("{:#x}", extent.start),
+            bytes = extent.len(),
+            pool = extent.p4 - extent.start,
+            p4 = extent.p5 - extent.p4,
+            p5 = extent.end - extent.p5,
+            "own buffer (VICTORY_OWN_BUFFER_REDIRECT): the title's graphics buffer is B's mapping in card memory: the title writes B itself; no mirror, no telling, no compare"
+        );
+        return Some(o);
+    }
     // Everything the title wrote so far goes up with the first submission:
     // `B` is made zero, the mirror too, so the lines that differ are the ones
     // not zero.
@@ -552,6 +650,13 @@ fn owned() -> Option<&'static Owned> {
 /// bytes zero, and the copy that stands for it.
 fn make(device: &ID3D12Device, extent: Extent) -> Option<Owned> {
     let bytes = extent.len().next_multiple_of(64 << 10);
+    // Made ahead, with the title's reservation put on its mapping
+    // (`VICTORY_OWN_BUFFER_REDIRECT`): that one, or none.
+    match redirect::take(extent.start, bytes) {
+        Ok(Some(premade)) => return Some(owned_of(premade.made, extent)),
+        Ok(None) => {}
+        Err(()) => return None,
+    }
     // In card memory the processor maps, if asked for and there
     // ([`mapped_wanted`]); else, and if that is refused, in the card's own.
     let made = mapped_wanted().then(|| make_as(device, extent, bytes, true)).flatten();
@@ -593,6 +698,31 @@ static DIRECT: AtomicU64 = AtomicU64::new(0);
 
 /// [`make`] in card memory the processor maps (`mapped`), or the card's own.
 fn make_as(device: &ID3D12Device, extent: Extent, bytes: u64, mapped: bool) -> Option<Owned> {
+    Some(owned_of(make_buffer(device, bytes, mapped)?, extent))
+}
+
+/// A heap of ours, a buffer of `bytes` bytes placed at its start, and where
+/// the processor writes it (0: it does not map it).
+pub(crate) struct Made {
+    heap: ID3D12Heap,
+    buffer: ID3D12Resource,
+    pub(crate) mapped: usize,
+}
+
+/// `B` for the title's buffer at `extent`, of what [`make_buffer`] made.
+fn owned_of(made: Made, extent: Extent) -> Owned {
+    let Made { heap, buffer, mapped } = made;
+    crate::host::name(&buffer, || format!("the title's graphics buffer {:#x}+{:#x}, ours", extent.start, extent.len()));
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let placed = crate::inplace::Placed { buffer: buffer.clone(), heap, gpu, bias: 0 };
+    let shadow = Arc::new(Shadow::owned(placed, extent.start, extent.len()));
+    Owned { extent, buffer, shadow, mapped }
+}
+
+/// The heap and the buffer of [`make_as`], before it is known what title
+/// memory it stands for.
+fn make_buffer(device: &ID3D12Device, bytes: u64, mapped: bool) -> Option<Made> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: bytes,
         Properties: D3D12_HEAP_PROPERTIES { Type: if mapped { D3D12_HEAP_TYPE_GPU_UPLOAD } else { D3D12_HEAP_TYPE_DEFAULT }, ..Default::default() },
@@ -642,12 +772,7 @@ fn make_as(device: &ID3D12Device, extent: Extent, bytes: u64, mapped: bool) -> O
             "own buffer (VICTORY_OWN_BUFFER_MAPPED): B lies in card memory the processor maps; with VICTORY_OWN_BUFFER_DIRECT a telling writes it there"
         );
     }
-    crate::host::name(&buffer, || format!("the title's graphics buffer {:#x}+{:#x}, ours", extent.start, extent.len()));
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let placed = crate::inplace::Placed { buffer: buffer.clone(), heap, gpu, bias: 0 };
-    let shadow = Arc::new(Shadow::owned(placed, extent.start, extent.len()));
-    Some(Owned { extent, buffer, shadow, mapped: data as usize })
+    Some(Made { heap, buffer, mapped: data as usize })
 }
 
 /// Lookups answered by `B`, in parts by thread (thousands a frame from the
@@ -720,7 +845,8 @@ fn before_made(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// with the check, noted to be compared at the list's submission.
 #[inline]
 pub(crate) fn read_by(list: &crate::host::HostList, address: u64, len: u64) {
-    if !(reads_told() || check()) {
+    // (The title's memory is `B`: what a list reads is there.)
+    if redirected() || !(reads_told() || check()) {
         return;
     }
     // (An ask without a length, a root view's, runs to the buffer's end:
@@ -907,6 +1033,9 @@ static MARKS: [Mutex<Vec<Mark>>; 16] = [const { Mutex::new(Vec::new()) }; 16];
 /// A telling of the title's: noted for the next submission ([`marks`]), or
 /// done here.
 fn told(at: u64, len: u64, kind: Kind, force: bool) {
+    if redirected() {
+        return;
+    }
     let to = at.saturating_add(len);
     if marks() {
         let mut noted = MARKS[part()].lock().unwrap_or_else(|e| e.into_inner());
@@ -1227,6 +1356,10 @@ static PROBE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// it. (A difference is a byte `B` did not hold yet at that moment, or one a
 /// shader wrote.)
 pub(crate) fn bus_probe(src: usize, len: usize) {
+    // (With the title's memory on the mapping the read itself is that read.)
+    if redirected() {
+        return;
+    }
     let Some((from, to)) = bus_probe_window() else { return };
     let Some(o) = OWNED.get() else { return };
     if o.mapped == 0 || len == 0 || !inside(src as u64, len as u64) {
@@ -1935,6 +2068,11 @@ pub(crate) fn wide_steps(mut ranges: Vec<(usize, usize)>, len: usize) -> (Vec<(u
 /// [`tell`] of several ranges (from, to) as one telling: one taking of the
 /// lock for all of them. `force`: they go up whatever the mirror holds.
 pub(crate) fn tell_all(ranges: &[(u64, u64)], kind: Kind, force: bool) -> (u64, u64) {
+    // The title's memory of the buffer is `B`'s mapping: there is nothing to
+    // bring up, and no mirror to compare with.
+    if redirected() {
+        return (0, 0);
+    }
     let Some(o) = OWNED.get() else {
         if on() {
             DROPPED.fetch_add(1, Relaxed);
@@ -2142,6 +2280,10 @@ static HEAP_TOLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// A writer of the material heap begins (title+0x4f966a0, +0x4f96890,
 /// +0x4f669b0, +0x249a790: `rcx` the material): noted.
 extern "system" fn heap_writer(kept: *const [usize; 15], _stack: usize) {
+    if redirected() {
+        redirect::IDLE[2].fetch_add(1, Relaxed);
+        return;
+    }
     if SPAN[1].load(Relaxed) == 0 {
         return;
     }
@@ -2426,6 +2568,14 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
     SUBMISSIONS_IN_FRAME.fetch_add(1, Relaxed);
     let o = owned()?;
     let began = std::time::Instant::now();
+    // The title's memory of the buffer is `B`'s mapping
+    // (`VICTORY_OWN_BUFFER_REDIRECT`): nothing is told; what is left is the
+    // list of the fills and copies the card does from `B`.
+    if redirected() {
+        redirect::IDLE[3].fetch_add(1, Relaxed);
+        let _part = crate::timeline::span("own buffer: the batch's list");
+        return batch_of(device, o, completed, &[], began);
+    }
     // The parts of this, for the timeline (they lie in the caller's span).
     let mut part = crate::timeline::span("own buffer: tellings at the submission");
     at_submission();
@@ -2483,6 +2633,13 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
         tell_all(&[(o.extent.start, o.extent.p4)], Kind::PoolWhole, false);
     }
     part.next("own buffer: the batch's list");
+    batch_of(device, o, completed, &read, began)
+}
+
+/// [`take_batch`]'s list: the copies into `B` told since the last, the fills
+/// and copies the card does from `B`, and what is read back of `read`
+/// ([`verify_on`]).
+fn batch_of(device: &ID3D12Device, o: &Owned, completed: u64, read: &[(u64, u64)], began: std::time::Instant) -> Option<Batch> {
     let mut guard = state();
     let st = guard.as_mut()?;
     while st.flying.front().is_some_and(|f| f.fence <= completed) {
@@ -2508,7 +2665,7 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
                 crate::host::name(&buffer, || "the owned buffer read back".to_owned());
                 Some((buffer, data as usize))
             })?;
-            let stretches = verify_plan(&read, o.extent.start, VERIFY_MOST, VERIFY_STRETCH);
+            let stretches = verify_plan(read, o.extent.start, VERIFY_MOST, VERIFY_STRETCH);
             let mut expect = Vec::with_capacity(stretches.iter().map(|s| s.2).sum());
             for &(off, _, n) in &stretches {
                 expect.extend_from_slice(&st.mirror[off as usize..off as usize + n]);
@@ -2648,6 +2805,11 @@ fn given_back(kept: *const [usize; 15], other: bool) {
     if !on() {
         return;
     }
+    // (The title's memory of the buffer is `B`: the blocks are there.)
+    if redirected() {
+        redirect::IDLE[0].fetch_add(1, Relaxed);
+        return;
+    }
     // SAFETY: the stub's kept registers.
     let kept = unsafe { *kept };
     let (held, retired) = (kept[12], kept[11]);
@@ -2696,6 +2858,10 @@ const BULK: std::ops::Range<usize> = 0x2678250..0x26782a9;
 
 extern "system" fn write_back(kept: *const [usize; 15], stack: usize) {
     if !on() {
+        return;
+    }
+    if redirected() {
+        redirect::IDLE[1].fetch_add(1, Relaxed);
         return;
     }
     // SAFETY: the stub's kept registers, and the stack at the routine's
@@ -2788,6 +2954,10 @@ fn look() {
     let now = crate::host::coarse_ms();
     let last = LAST.load(Relaxed);
     if now < last + every || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    // (No mirror to compare with when the title's memory is `B`.)
+    if redirected() {
         return;
     }
     let Some(o) = OWNED.get() else { return };
@@ -3248,6 +3418,7 @@ mod checking {
 
 /// For the frame-rate line.
 pub(crate) fn log(frames: f64) {
+    redirect::log(frames);
     if !on() {
         return;
     }
