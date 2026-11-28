@@ -1325,7 +1325,7 @@ two methods never used). The merge commit alone was not built apart from the joi
   (its fourth placeholder). "8 tellings read back right through raw root views, in 2 of the 2
   kinds of memory" on the RTX 3080 Ti.
 The whole of `victory-gpu`'s tests after it (05:57, the same tree): 746 passed, 0 failed, 46
-ignored; `testseplay.rs` 1 passed; `testseplay_big.rs` ignored (it takes gigabytes).
+ignored; `tests\replay.rs` 1 passed; `tests\replay_big.rs` ignored (it takes gigabytes).
 
 **What the card test does not show**: the owned buffer's own telling (its mirror, its batch,
 `read_by` to `take_batch`); the test puts the bytes up itself. That path is the owned buffer's
@@ -1336,3 +1336,250 @@ went on after `p4-ab2`). It changes no pipeline and no translation, so a library
 `VICTORY_TITLE_ROOTS=1 VICTORY_TITLE_ROOTS_CBV=1` holds for it as far as the owned buffer's
 switches change none either; the run is `VICTORY_OWN_BUFFER=1` with
 `VICTORY_AB=8,VICTORY_TITLE_ROOTS_CBV_OWN` and the binary of this commit.
+
+## 15. Under the redirect: a table's constant buffer bound where the title wrote it (2026-11-28, from 09:20; built and tested, not run on the title)
+
+(A correction to 14.13, made in place with this section: the two test files there are
+`tests\replay.rs` and `tests\replay_big.rs`; a shell had turned their backslash and `r` into a
+carriage return.)
+
+### 15.1 What changed and what was asked
+
+**Told** (parent session, 2026-11-28 morning): the owned-buffer agent moved the title's whole
+graphics reservation onto the mapping of a buffer of ours in card memory
+(`VICTORY_OWN_BUFFER_REDIRECT=1`, `fast/ownbuffer`, `re_notes/ownbuffer.md` 27 to 31). The title
+writes that memory itself; nothing is mirrored, compared or told. Run 23
+(`20261128-090914-ownbuf-23-redirect-records`) ran the whole film on it. The largest item still
+copied a frame under it is the constant data of tables bound as root views: the owned-resources
+agent read 5,469 copies and 15.9 MB a frame from run 23's log (`re_notes/ownres.md` 11 in the
+`ownres` worktree). The task: bind a constant buffer that lies in the redirected reservation
+where the title wrote it, nothing copied, behind one switch that is only valid with the
+redirect; count the rest by region; a cache of its own; then ask for one run.
+
+### 15.2 The merge
+
+`fast/ownbuffer` at `026607813` (its merge of `fast/ownbuffer-next`, which holds `fast/next`
+`35811cb22`) is merged into `fast/rootlayout`. Git made the merge without a textual conflict.
+- `rootcb.rs`: not touched by the merge (the file is the same on both sides).
+- `draw.rs`: five single lines, each a descriptor record read through
+  `crate::ownbuf::record_words` in place of a read of title memory; none near the bind of
+  tables' constant buffers.
+- `shadow.rs`: two added lines (`crate::ownbuf::whole_read`).
+- The mirror (`read_by`, the joint of 14.13): `crate::ownbuf::read_by` returns at once under the
+  redirect, so `VICTORY_TITLE_ROOTS_CBV_OWN` tells nothing there and binds as before.
+
+### 15.3 What run 23 says of the copies (my reading of its log; **measured**)
+
+Mean of the 236 lines of the world (500 draws a frame or more), both sets of its alternation
+together (`VICTORY_AB=8,VICTORY_OWN_BUFFER_REDIRECT_RECORDS`; form 1, per-pipeline layouts):
+
+| a frame | |
+|---|---|
+| root views of tables' constant buffers bound by draws | 14,711 |
+| of them a copy the list had already | 10,398 |
+| copies made | 4,313 |
+| their bytes | 14,650 KB |
+| of the binds, read past the title's view | 349 |
+| of the binds, through a table of views | 1,084 |
+| root constants' copies asked out of the pool | 1,203 (288 KB), 115 of them starting on 256 bytes, 0 off 16 |
+| fills of every kind done on the card from the buffer | 3,057 (886 KB) |
+| fills left to the processor | 0 |
+
+(These are the runtime's own lines. The owned-resources agent's 5,469 and 15.9 MB are another
+reading of the same log; I did not reconcile the two.)
+
+**Derived**:
+- Every fill whose source lies in the buffer was done on the card, and all of them together,
+  root constants and the other kinds of fill, are 886 KB a frame. So of the 14,650 KB of root
+  constants' copies at most 886 KB (6 %) have their source in the reservation, and at least
+  13,763 KB (94 %) lie outside it.
+- By number: between 1,203 (those out of the pool, counted) and 3,057 (every card fill from the
+  buffer, of any kind) of the 4,313 copies a frame have their source in the reservation, that is
+  28 % to 71 %. How many of the fills from the buffer past its pool are root constants is **not
+  known** from this log.
+- The copies outside the reservation are at least 1,257 a frame and 10.9 KB each at the most
+  favourable count; those in it are about 240 to 290 bytes each.
+- So binding in place under the redirect takes away a third to two thirds of the copies and
+  about a twentieth of the bytes. Where the other 13.8 MB a frame lie, and how much of them a
+  program reads, is what the new line counts (15.6).
+
+**An observation, not verified further**: a copy is as long as the title's view says the buffer
+is (`size`), not as long as the program reads (`TableCbv::bytes`, "the bytes the program reads of
+it at most"), although the copy's key in the list already holds that count
+(`HostList::root_constants`: `(src, size, need)`; `root_constants_held` copies `size` bytes). If
+the 10.9 KB copies are long views of which a program reads a few hundred bytes, the length of the
+copy is the larger item, in either form. The new line gives both figures.
+
+### 15.4 Which view can name the title's bytes in place
+
+**Read** (2026-11-28, by a search of learn.microsoft.com; the pages were not read in full here,
+the wording is as the search returned it; the debug layer is not installed on this PC, so no
+wording of its own was seen):
+- "Indirect Drawing" (https://learn.microsoft.com/en-us/windows/win32/direct3d12/indirect-drawing),
+  of the addresses of root views: "The debug layer will validate the following restrictions on
+  the address: CBV – address must be a multiple of 256 bytes. Raw SRV/UAV – address must be a
+  multiple of 4 bytes. Structured SRV/UAV – address must be a multiple of the structure byte
+  stride (declared in the shader)."
+- "Using descriptors directly in the root signature"
+  (https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-descriptors-directly-in-the-root-signature):
+  only constant buffer views and views of raw or structured buffers can be root descriptors; a
+  root descriptor has no size, so nothing bounds a read through it.
+- This PC's `d3d12.h`: `#define D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT ( 256 )`.
+
+**Measured** (run 23, above): of the root constants' copies out of the pool 115 of 1,203 a frame
+start on 256 bytes and none is off 16.
+
+**Decided**: only a view of raw bytes can name a title constant buffer where it lies. Both
+candidates are that same lowering: `VICTORY_ROOT_CONSTANTS=2` (per-pipeline layouts, registers
+`t<n>` of the form's own space) and the fixed layouts' `VICTORY_TITLE_ROOTS_CBV=1`
+(`victory_shader::emit::table_constants_form` is 2 for both), and one bind serves both
+(`State::table_constant` with `raw`). So the switch is one and does not choose between them; what
+is chosen is the family the measuring run stands on:
+- **Form 2 on the per-pipeline layouts**, because against the redirect's reference run it is one
+  change (form 1 to form 2 with the bind in place). The fixed layouts would add a second change
+  whose own on against off is not measured (only `rl-ab1`'s four pairs: +7.8 ms, 1 of 4 lower;
+  two plain runs are still owed), and alternating that switch lost the device 3 times of 3
+  (14.4, 14.9).
+- What it costs on the card (**measured** here, 13.5; and in `re_notes/rootcb.md` by the replay of
+  one frame): a raw read is not folded as a constant buffer's is: 32 reads of one place 3.3 to
+  3.6 ms against 0.72 ms, 4 reads 0.89 against 0.63 ms, each over 268 million threads; by the
+  replay form 1 took 1.0 to 1.3 ms off the lists' 33 to 34 ms on the card and form 2 "changes
+  nothing measurable". So against a form-1 reference the card is expected to pay about 1 ms a
+  frame for raw reads, and the processor to save the copies that go.
+- What is new to the title: form 2's own registers and widened root signatures have run in the
+  replay only (1,223 of 1,233 pipelines made, picture equal, `re_notes/rootcb.md`); the lowering
+  itself ran in the title through P4 (`p4-ab1`, `p4-ab2`).
+- A third way, **not read**: a title patch that puts the frame allocator's constants on 256 bytes
+  would let form 1 bind in place and keep constant buffer reads. Whether the allocator's callers
+  can be made to do so was not looked at.
+
+### 15.5 The switch: `VICTORY_CONSTANTS_IN_PLACE=1` (module `constplace.rs`; off by default)
+
+It acts only when the title's buffer is on the mapping (`crate::ownbuf::redirected()`); asked for
+without `VICTORY_OWN_BUFFER_REDIRECT=1`, or with a translation that does not read tables'
+constant buffers as raw bytes, it binds nothing in place, says so once, and its counts run.
+
+- **The decision** (`constplace::decide`, pure): the title's view of `size` bytes at `address`,
+  of which the program reads `reads`, is bound at the card address of its first byte (the
+  buffer's card address plus the offset) if the translation reads raw bytes, all of the view lies
+  in the buffer, the program stays inside the view, and the address is on 4 bytes. Otherwise it
+  is a copy as before, with the reason: the translation's form, elsewhere, read past the title's
+  view, off 4 bytes, no constant buffer there.
+- **The bind** (`State::table_constant`, ahead of everything else there): the address is
+  returned before any copy is asked of the list; no step is queued, nothing is kept (the buffer
+  stands for good), nothing is told (the title writes the buffer itself).
+- **The table of views** (`State::table_constants_rest`, constant buffers read at offsets the
+  program computes): the slot is made a raw view of the title's bytes in the buffer itself
+  (`HostHeap::raw_at`, whose own rule of an offset on 16 bytes is kept), in place of a view of a
+  copy.
+- **No new exposure in time**: run 23's fills out of the buffer were already done on the card
+  from the buffer when the submission ran, after the title's processor had gone on; in place
+  reads the same memory when the draw runs.
+- **What is left is counted** (`constplace::copied`, the line `constants in place per frame`):
+  views bound in the buffer by its part (pool, fourth and fifth placeholder) with the bytes they
+  name; and what stays a copy by where its bytes lie (the buffer's parts, the tiled heap's two
+  sides where `crate::ownres::side_of` knows them, else title memory by its top four address
+  bits, or above 4 GiB), root views and the table of views apart, each as binds, copies made,
+  KB copied and KB of them the programs read at most; and the reasons. The counts are per
+  thread and handed over every 1,024 binds.
+- **With the switch absent nothing changes**: `constplace::asked()` is read once and the bind
+  then makes the same call as before (`HostList::root_constants`).
+
+**Seams**: none in `rootcb.rs` (its `placed` and `tell` keep places by frame under a lock and
+keep a buffer; the reservation stands for good and its address is arithmetic, so neither is
+used; `rootcb::count(Count::Placed)` counts the binds as before). In `ownbuf.rs` one accessor,
+`pub(crate) fn extent() -> Option<Extent>` (the parts of the buffer once made). In `host.rs`
+`HostList::root_constants_fresh` beside `root_constants` (the same copy, and whether it was made
+for this ask), for the counts. For the owned units' copies elsewhere (the owned-resources agent's
+half of the proposal) `rootcb::tell`'s lifetime by frame is what does not fit a copy that stands
+for good; nothing was built for that here.
+
+### 15.6 Built and tested (**measured**, 2026-11-28 09:46 to 10:15, through the machine queue)
+
+Commits: `e6c01a81e` (the merge alone; not built apart from what follows) and `3f2f116a6` (the
+switch). The tree of `3f2f116a6` builds in the `diag` profile with `--features diagnostics`
+(2 warnings of `victory-gpu`, both in files that came with `fast/next`: `texsites.rs` a field
+never read, `viewstore.rs` two methods never used).
+
+- `rootlayout` and `constplace` tests: 20 passed, 0 failed, 1 ignored (the timing).
+  - `constplace::tests::a_constant_buffer_in_the_buffer_is_bound_at_the_card_address_of_its_first_byte`:
+    in each part of the buffer, on 16 bytes and not on 256, the decision is the buffer's card
+    address plus the offset; across an end, outside it, without a buffer: a copy ("elsewhere");
+    with a constant buffer view (form 1): a copy ("the translation's form"); read past the
+    view, off 4 bytes, no constant buffer: a copy with that reason.
+  - `what_is_left_is_told_by_where_its_bytes_lie`, `the_line_lists_the_copies_by_region_and_kind`,
+    `without_the_switch_nothing_goes_in_place`.
+  - The card test `a_raw_root_view_reads_what_the_processor_stored_through_the_buffers_mapping`
+    (RTX 3080 Ti): in a buffer made by the owned buffer's own `make_as` in card memory the
+    processor maps, the processor stores 64 bytes of constants through the mapping, nothing
+    else is done with them, and a raw root view bound at the decided address reads them; other
+    bytes every round; views in the pool and in both placeholders, the sums stored in a buffer
+    of their own and in the buffer itself: "6 stores through the mapping read right through raw
+    root views bound in the buffer, nothing copied".
+- The whole of `victory-gpu`'s tests on the same tree: 757 passed, 0 failed, 47 ignored;
+  `tests\replay.rs` 1 passed; `tests\replay_big.rs` ignored (it takes gigabytes).
+
+**What no test here shows**: `State::table_constant` itself with a title's list (the bind is
+reached only with the title: the unit test covers the decision it returns on, the card test the
+read); that "0 bytes copied, 0 fills" holds in a run is read from the run's own lines (`constants
+in place per frame`: views bound in the buffer; `constants as root views per frame`: copies made;
+the owned buffer's fills line), not from a test. The picture and the time are **not known**.
+
+### 15.7 The binary and its cache (**measured**, 2026-11-28 10:16 to 11:16)
+
+- Staged at the settled path: `bench\rootlayout-exe\victory.exe` is `3f2f116a6` (also beside it
+  as `victory-3f2f116a6.exe`); what stood there is kept as `victory-d80bb0210.exe` (with its
+  `.pdb` and the two small launchers under the same suffix).
+- The cache: `bench\rootlayout-exe\cache-place`.
+  - **Its book is the redirect runs' own.** `tools/bench/rootlayout/book_keys.py` (keys only are
+    read): the book of `ownbuffer-exe\cache-own` holds 83,619 pipelines, 58 of them in no book
+    of this branch's caches; 47 of those 58 are drawn with (they are in that cache's early list
+    and in this branch's too, so this branch's warm steps could never make them ahead; why its
+    book never took them was not looked into). So `known-pipelines.bin` and `known-shaders.bin`
+    of `cache-place` are **hard links** to that cache's files (no copy of the title's code; the
+    warm step only reads them; their size and time did not change). A hard link is the same
+    file: a run with `cache-place` that meets a pipeline the title newly creates adds it to the
+    owned-buffer agent's book as well. With the same settings no new pipeline is expected; **it
+    is not excluded**, and the owned-buffer agent should know.
+  - The early list is a copy of that cache's `early-pipelines.txt` (3,263 keys; text; all of
+    them in that book). Every per-pipeline-form key this branch's runs drew with is in it, and
+    8 keys more that only the redirect's runs drew with.
+  - The translation: `VICTORY_ROOT_CONSTANTS=2` on the installed settings gives translation
+    `d665f6ac…7b3` (fingerprint `94e57b128fdccbc5`), **the same with and without the redirect's
+    set and the switch** (planned both ways), another than form 1's (`3d4699ac…2e0`).
+  - The warm step (`tools/bench/rootlayout/warm_place.py all`, 4 processes; log
+    `rootlayout-exe\warm-place-a.txt`): 3,263 made in 1,270 s (7 have no host pipeline: the
+    refused compute pipelines; 0 ended their process; median 279 ms, p90 5.5 s, the longest
+    52 s), 3,263 in the library in 1,543 s (0 not saved); `host-pipelines.bin` 300 MB.
+  - The plan after it: "3263 made before, 0 bad; 0 to make", "0 to put in the pipeline library".
+    A run's own `made=0 loaded=…` line is the check at its start; no run has been made.
+- P4's forms (fixed layouts) are **not** in this cache: it has no `known-roots.bin` (the title
+  root signature each pipeline names), which a run under `VICTORY_TITLE_ROOTS=1` writes.
+
+### 15.8 The run asked for (not made; written before it)
+
+**Purpose**: with the redirect, whether binding tables' constant buffers where the title wrote
+them holds the picture and what it does to the frame, the preparing thread and the list threads;
+and the table of what is left as copies, by where the bytes lie and by how much of them the
+programs read.
+
+**The change**: the redirect's set as the owned-buffer agent fixes it for its run 24, plus
+`VICTORY_ROOT_CONSTANTS=2` and `VICTORY_CONSTANTS_IN_PLACE=1`, for the whole film, no
+`VICTORY_AB`; binary `bench\rootlayout-exe\victory.exe` (`3f2f116a6`), `VICTORY_CACHE_DIR` =
+`bench\rootlayout-exe\cache-place`; `--console series-s`; `VICTORY_CAPTURE` with
+`VICTORY_CAPTURE_WORLD=1` and `VICTORY_CAPTURE_DENSE=all` for the picture. Compared with run 24
+over the same film seconds (`tools/bench/rootlayout/film_pairs.py`, `stretch.py`).
+
+**What it can say**: the picture; `made=0`; views bound in the buffer and copies left, by region;
+the time against run 24.
+**What it cannot say alone**: which part of a time difference is the bind in place and which is
+form 2's raw reads on the card (the replay puts those at about 1 ms a frame against form 1), nor
+what the difference of the two binaries is worth (this one is `fast/ownbuffer` `026607813` with
+this branch; run 24's carries that agent's later work). The switch reads through the alternation
+(`VICTORY_AB=8,VICTORY_CONSTANTS_IN_PLACE` changes only the address a view is bound at, no root
+signature and no pipeline, unlike `VICTORY_TITLE_ROOTS`), so a second run could take the two
+apart in one film; it is not asked for.
+**What to expect, from 15.3**: at most 3,057 fills a frame and 886 KB go; at least 13.8 MB a
+frame of copies stay, and the line says where they lie.
+**Not counted against the switch**: the seven refused compute pipelines, the dropped ray-tracing
+builder draws, the tone banding in the car close-up (121 to 151 s).
