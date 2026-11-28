@@ -2373,15 +2373,26 @@ background of 80 ms a frame or more; it comes late in 2 (`tf-census` 27 November
 draws at 189 s, driver 217 ms; `place1` 12:27); it does not show in 5: `p1-poolcpu` (27
 November, driver 1,012 ms; 2,722 draws, just under the line), `bh-check` (27 November 22:25,
 driver 95 ms, 1,917 draws), `ownres-units`, `picture-L` (driver 715 ms) and `combined1`. Every one
-of the seven has a driver background of 95 ms a frame or more.
+of these seven has a driver background of 95 ms a frame or more, but the count by draws is not
+the whole list (see the correction below).
 
 What follows from the table (**derived**), and what does not:
 
 - the fault is not this merge's and not one switch's: `ownres-units` has it with none of the root
   layout's switches, `place1` has a form of it (the film waits, then is whole) with none of the
   owned resources', and two runs of other branches on 27 November have it;
-- it has come only with a busy driver, but a busy driver alone does not give it (52 runs show
-  the bar with one), and the redirect alone does not (run 24, `ownres-copies`);
+- a busy driver alone does not give it (52 runs show the bar with one), and the redirect alone
+  does not (run 24, `ownres-copies`). **Corrected the same evening from the research agent's
+  reading** (its tables: `inventory.tsv`, `aligned.txt`, `companions.tsv` in that session's scratch
+  folder): this note first said the fault "has come only with a busy driver". That is wrong. Two
+  faulty runs had a quiet driver (`bh-ab2` at 47 and 28 ms a frame, `bh-m1` at 0.0); a busy driver
+  only raises the rate (12 % against 4 % of runs). The count by draws above also misjudged
+  `bh-m1` as whole (a line of 5,152 draws at 163 s): the frames decide, draws alone do not. What
+  tracks the fault in that reading: `VICTORY_OWN_RESOURCES=1` with `_COPIES` and `_SMALL` together
+  with the redirect's records on for the whole film, faulty in 4 of 5 runs with a known outcome
+  (`combined1`, `ownres-units`, `bh-m1`, `ownbuf-25`); the one whole run of that set also had the
+  piece split on; owned resources without the redirect whole in 3 of 3; elsewhere about 5 to 6 %
+  of runs, also before the redirect existed;
 - the standing film of `place1` (16.5) lies at this same place of the film: there the title
   waited for the content, here and in `ownres-units` it went on without it. That the three are
   one cause is **assumed**, not shown;
@@ -2489,3 +2500,149 @@ promoted and 0 demoted a frame, no tripwire hit.
 
 Textures and the tiled heap's streamed pages are outside the account's regions and are not
 measured by this run.
+
+### 17.12 After the run: what was merged into `fast/combined` (2026-11-28, 15:10 to 16:20)
+
+Asked for by the orchestrating session after `combined1`, without a new title run.
+
+| commit | what |
+|---|---|
+| `0c6cbb12a` | merge of `fast/ownres` `9df231583` (`VICTORY_PIECE_SPLIT`, `VICTORY_CARD_UA`, the no-unit refusals by side). One conflict of text, `crates/victory-hle/src/lib.rs`: both sides added re-exports for the launcher at one place; both kept. |
+| `afe294a12` | seam, `apps/victory/src/run.rs`: the merged block for the classes and the owned resources now also runs for `VICTORY_CARD_UA` and places the hook at the creation's beginning; the constants tables' own placing is left out then too (it would have found its bytes changed and said "not patched" although the first placing serves the tables). |
+| `5cc4b2781` | **a fix in the owned-resources agent's file**, `cardua.rs`: `fast/ownres` `9df231583` does not build without the diagnostics feature (E0425: `cardua::locked`, always compiled, calls `port_classes::way_at`, which is behind the feature; **measured** at `afe294a12`). The way's name is asked only with the feature; without it the warning's field is `None`. For that agent to take or to do its own way. |
+| `56e174837` | merge of the trunk's tip `fast/ownbuffer` `f3fcf3ce9`. No conflict of text (`run.rs`, `ownbuf.rs`). |
+| `baf5fa924` | merge of `fast/fencewait` `395383b26` (`VICTORY_FENCE_WAIT`). No conflict of text (`run.rs`, the three crates' `lib.rs`, `queue.rs`). |
+| `a639e26c4` | merge of `fast/bindholders` at its tip `363e301ce` (the views table without a shared write lock as the default path; binding by holder behind its switches). No conflict of text (`run.rs`, `draw.rs`, `lib.rs`, `ownbuf.rs`, `ownbuf/redirect.rs`, `shadow.rs`). |
+
+**Left out: `fast/ownres` `4f23a29b6`** (the piece split's count of the tiled heap's failure-flag
+stores, the revised `VICTORY_CARD_UA` rule with its census, the account's rows by the title's
+declared regions). It merges as text and needs more than that (**read**, not built):
+
+- its `ownbuf/account.rs` replaces the ten regions by eight fixed rows and one row for each
+  region the title declared (`REGIONS` = 8 + 28), and renumbers them (`other` moves from 9 to 7;
+  `heaps-9` and `pool-a` are gone);
+- the trunk's chain sampler (`chainsample.rs`, in the trunk since `a6cca7d1c`, which
+  `fast/ownres` does not hold) is built on the ten: it packs the account's region into four bits
+  beside the instruction (`chainsample.rs:223` at the trunk's tip), numbers its places by it, and
+  names them from a table of its own with the image at place 11; a test of it holds the table
+  against the account's names;
+- in test builds the merged `account.rs` has two functions named `region_name` (the trunk's test
+  helper and the owned resources' new one), so the suite would not compile.
+
+With `VICTORY_CHAIN_SAMPLE` unset nothing of this runs. Which of the two gives way is those two
+agents' decision. The form that keeps both as they are alone is small: the chain sampler asks a
+ten-region function of its own (the old numbering: rows 0 to 6 as they are, the general heaps and
+the transient pool by the address's top bits, the rest "other"), and the trunk's test helper goes;
+the other form widens the sampler to the declared rows. The merge is kept on the local tag
+`combined-with-ownres-4f23a29b6` (`cae94d4a2`); the branch was moved back before it. So the staged
+binary has the piece split and **not** the failure count nor the declared regions' rows.
+
+**Seams read after the merges.** `redirect::moved()` reads `PLACE[0]` and `PLACE[2]`, stored as
+the reservation's start and the mapping's end (`redirect.rs:314` to `316`); the trunk's tip
+changed nothing in that file since the base. `ownbuf::extent`, `redirect_low`, `mapped_beside`
+and `redirect::low_start` stand; `ownres::buffer_made` still leaves out `consttable::holds`;
+`shadow.rs` still asks `ownres::copy_size`. In `draw.rs` the tables' calls (`consttable::bind`,
+`consttable::slot`) stand behind `table_constant_at`, which takes a view from a holder's run only
+under the binding-by-holder switches.
+
+**Switches** (**read**): the names new against `f03c4cfe5` are `VICTORY_PIECE_SPLIT`,
+`VICTORY_CARD_UA` with three numbers, `VICTORY_FENCE_WAIT`, `VICTORY_OWN_BUFFER_TWIN`, two of
+the chain sampler's, `VICTORY_TABLE_READS`, `VICTORY_VIEWS_SHAPES`, the binding by holder's
+(`VICTORY_BIND_*`) and `VICTORY_VIEWS_FRONT`. All are off unless set, **except
+`VICTORY_VIEWS_FRONT`, which is on unless `0`**: with no switch set the combined binary takes the
+trunk's paths except the views table's naming of placed views, which is that merge's purpose.
+
+**Built and tested** (**measured**, through the machine queue):
+
+| what | `afe294a12` (with the piece split) | `a639e26c4` (the sum) |
+|---|---|---|
+| build, `diag` with diagnostics | exit 0 | exit 0 |
+| `victory-gpu` | 797 passed, 0 failed, 47 ignored | 818 passed, 0 failed, 49 ignored |
+| the card tests (RTX 3080 Ti) | ran | ran: 3 copies on the card into the tables' buffer read behind and not ahead; 8 tellings through raw root views in 2 of 2 kinds of memory; 6 stores through the mapping read through raw root views |
+| `victory-loader` | 98 + 2 + 1 passed | 103 + 2 + 1 passed |
+| `victory-hle` | 174 + 1 + 1 passed, 7 ignored | 174 + 1 + 1 passed, 7 ignored |
+| build, `diag` without diagnostics | **exit 101** (E0425, above) | exit 0 (with `5cc4b2781`) |
+
+**Staged**: `bench\rootlayout-exe\victory.exe` is the diagnostics build of `a639e26c4` (sha1
+`1d86cc15…`); beside it `victory-afe294a12.exe` and `victory-f03c4cfe5.exe` (the check run's).
+The translator's and the pipelines' code is the same as in `f03c4cfe5` (**read**: the diff over
+`crates/victory-shader`, `pipeline/`, `shader_cache.rs`, `rootcb.rs`, `rootlayout.rs` is empty),
+and the plan names the same translation (`d665f6ac…`).
+
+### 17.13 What the plan missed, and the cache made ready (**read** and **measured**)
+
+How the plan chooses (**read**, `apps/victory/src/warm.rs`, `pipeline/library.rs`): `warm --used`
+makes the known pipelines whose key is in the cache's `pipelines\early-pipelines.txt`. A run
+starts those early, and when it saves the library it writes the list again with what it drew
+with.
+
+**This sharpens 17.8.** The early lists of the caches on this machine are nearly one list
+(**measured** over 15 cache folders: 3,255 to 3,263 keys in common with `cache-place`'s 3,266;
+the keys do not depend on the root-constant form; `cache-b` and `cache-p4` hold another root
+layout's forms and are no comparison). The programs run 24 bound and `combined1` did not are in
+it. **The three compute programs of `combined1` are in no other cache's list**: no recorded run
+on this machine had drawn with them. So it was not a young cache: at world second 112 the title
+took a compute path no earlier run took. Whether that is a rare path of the film or an effect of
+this run's set is **not known** (the constants tables' cure ran for the first time in it; the
+picture goes wrong 43 s later).
+
+What was done: seven keys that other caches hold and `cache-place` did not (five from the
+binding-by-holder agent's cache, one each from `next-exe` and `picture-exe\cache-M`) were added
+to its list. Keys only, as text; nothing of a library or a translation was copied. The list
+before is kept as `bench\rootlayout-exe\early-pipelines-cache-place-before-union.txt`; the script
+is `union_early.py` in the session's scratch folder. The plan then showed 10 to make and 10 to
+put in the library: the seven and the three of the run, which the warm step's own lists did not
+hold. Warmed at 16:22 with the staged binary of `a639e26c4` (not a title run): 10 made in 17 s
+(none refused, no process ended), 10 in the library in 1 s, none not saved. **The plan after it:
+83,619 known, 3,273 made before, 0 bad, 0 to make, 0 to put in the pipeline library**,
+translation `d665f6ac…`.
+
+What this does not close: a program no run has drawn with can still come. The title creates
+2,742 compute pipelines in every run and binds about 1,040 to 1,076 of them. Closing the class
+means warming every compute pipeline (about 1,700 more) through `warm --these`, which needs a
+picker of the compute keys in the known list. **Not built.**
+
+### 17.14 The next combined run (proposed; not queued)
+
+**Settings** (`run_combined.sh` in the session's scratch folder carries them): the set of
+`combined1` (17.7) and
+
+- `VICTORY_PIECE_SPLIT=1` (`VICTORY_CARD_UA` and `VICTORY_CARD_UA_CENSUS` unset);
+- `VICTORY_FENCE_WAIT=1`;
+- nothing for the views table (its front is the default; every `VICTORY_BIND_*` unset,
+  `VICTORY_OWN_BUFFER_TWIN` and `VICTORY_CHAIN_SAMPLE` unset);
+- `VICTORY_LOG=info,victory_hle::modules::dstorage=debug`;
+- whole film, no `VICTORY_AB`, the timeline at 200, 208, 216 and 224 s, dense capture with the
+  world, `--console series-s`, cache `cache-place`.
+
+**The DirectStorage lines** (**read**, `crates/victory-hle/src/modules/dstorage.rs`, and
+`crates/victory-core/src/logging.rs`): the module has five debug lines. One sums every 5 s
+(`dstorage.rs:947`: requests, MB a second, busy and reading workers, staging waits, waiting
+reads). One is printed at every `Submit` of the title's (`dstorage.rs:1490`). Three come only
+with a failure. **Measured** in `combined1`'s four timeline windows: 5, 17, 20 and 21 `Submit`
+calls in 8 frames each, so some tens of lines a second in the world, far under the bound given.
+The loading before the world has no window and is **not measured**; count the lines there after
+the run. The filter is a valid `EnvFilter` text, and the installed settings set no `VICTORY_LOG`
+(read in `combined1`'s `result.json`), so nothing is overridden. An unreadable filter falls back
+to the default level without a word: check that the 5 s lines are there.
+
+**What it is to show beyond `combined1`**: the device kept; the bar scene by both the frames (a
+one-second sheet of 155 to 190 s) and the draws a frame in 5 s steps from 140 to 195 s; whether
+the piece split keeps the film whole under the set that tracked the fault; "being made" 0 and
+`made=0` at the last library line; the views path's time on the title's threads against run
+25's 35.6 ms; the chain's `Sleep` part gone; the account against `combined1` and run 24; the
+frame as a time only with a quiet driver.
+
+**What it cannot show as staged**: allocation failures of the piece split and the account by
+the title's declared regions, both in `4f23a29b6`, which is left out (17.12).
+
+**Whether to wait.** For the research agent's reading: no need, it is in (17.9's correction)
+and the run is itself the test of its one open point (the piece split). For `4f23a29b6` and the
+owned-resources agent's further counts: yes, if the seam with the chain sampler is settled
+within the time one run takes, because a run without the failure count cannot say "allocation
+failures 0" and would have to be repeated for it. If it is not settled soon, the run as staged
+still answers the film's content, the views table, the fence wait and the pipelines.
+
+**The driver's threads**: this folder's binary is new again, and a new binary or a newly warmed
+library runs with busy driver threads in its first runs. The frame will
+probably be a figure again and not a time; a time needs a second run of the same binary.
