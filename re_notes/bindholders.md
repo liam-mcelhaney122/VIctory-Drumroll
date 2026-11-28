@@ -649,3 +649,20 @@ the check, if this one is clean.
   240 s, frames: the check 0 everywhere with the outside tables' runs, their stale binds near 0, binds
   without a run near 0, `own_table` / `record_at` / `view` with the switch on against off, the callers
   of what is left, the fill's cost with the longer front.
+
+### 10.14 bh-s3 (staged `ea1acc7fa`, run `20261128-063939-bh-s3`, check run; measured)
+
+- Gates: warm `--again` 3264 pipelines, 3264 in the library (7 without a host pipeline: the WaveSize 64
+  compute ones); driver background threads median 0.5 ms a frame (max 9); last `slow_loads` 4; pipelines
+  "being made" only in the menu's first frame line (68), 0 after.
+- Check, by A/B phase (lines within 1 s of a phase start left out): `VICTORY_BIND_OUTSIDE` on, 270 lines:
+  differences 0 (max 0); off, 288 lines: median 0, two lines with outside-holder differences (9 and 210
+  slots, 11:43:25 and 11:45:57), one more right after a phase start (99).
+- **Stale binds with the outside runs on: median 1660 tables a frame (max 4559)**, with the copy patch
+  making 351-422 slots anew a frame and dropping no run. Off: median 0. So the second writer's copies
+  are not the only writes into the second filler's tables after the fill; without the check (no compare)
+  these binds would show the fill's descriptors. Not clean by the parent's bar: no timing run made.
+- Reads with outside on against off: `own_table` 16858 against 64849 a frame (-74 %), `record_at` 71647
+  against 96301, `view` 76373 against 60459, `sync_heaps` 13163 against 15160; the bind's reads (check
+  only) 643334. Fill 58.1 ms of the title's threads a frame (12.3 making, 33.0 lookups, 11.2 keeping runs)
+  against 64.2 off; the run binds 134.3 ms of the list threads (111.8 off).
