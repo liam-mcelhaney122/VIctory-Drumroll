@@ -1,0 +1,740 @@
+# Owned resources: loaded and streamed buffers and textures from the title's own moments (build 1.0.2.1)
+
+Branch `fast/ownres` (worktree `.worktrees\ownres`, off `fast/next` `fbdee31e6`). Switch
+`VICTORY_OWN_RESOURCES` (off by default; `census` keeps the table and counts and changes nothing;
+`1` acts), proof `VICTORY_OWN_RESOURCES_CHECK=1` (diagnostics builds), kinds left out of the
+answers `VICTORY_OWN_RESOURCES_NOT=chunks,buffers,textures,brought,pages`.
+
+Words: **read** (seen in `game_scarlett_master.exe` 1.0.2.1, image offset), **measured** (a run,
+named), **derived**, **assumed**. Sources: `writers-resources.md`, `writers-windows.md`,
+`writers.md`, `writers-open.md`, `direct.md` 4, and the image (disassembly through `dis.py`, bytes
+through my scratch `hx.py`).
+
+RUNS: see section 9 (filled as they come).
+
+## 1. What was checked in the image before anything leans on it (read)
+
+- Identity: TimeDateStamp `0x6af783d4`, SizeOfImage `0xb06d000` (file header).
+- Every hook site's bytes, read again from the file for this work (table in section 6); they are
+  the bytes the studies gave, except one count: at `+0x56f7fc0` the five bytes taken are **four**
+  instructions (`push r14` / `push rsi` / `push rdi` / `push rbx`), not three.
+- `+0x50f75c0` lies past the end of the `.pdata` function `+0x50f7570` (it has no unwind entry: a
+  leaf); its first two instructions are RIP-relative (`mov rax,[rip+0x4d264f9]` /
+  `cmp rax,[rip+0x4d26502]`); it returns unless the tiled heap's processor and card bases are
+  equal (ours differ: it returns at once), returns if `byte [map+1]` is 0, else `clwb`s the
+  physical chunks `[vCount, vCount+pCount)`.
+- A byte scan of the executable sections finds exactly **31** `e8 rel32` whose target is
+  `+0x50f75c0`, the 31 of `writers-resources.md` 3.1, and no `e9` to it.
+- `+0x4f65910`: ids below `0x200000` ignored (`cmp ecx, 0x200000` / `jb`); `dl != 0` `lock inc`,
+  else `lock dec` of a byte per page.
+- `+0x193de10`: seven pushes and `sub rsp, 0xe0`; its jumps come to `+0x193e2e8` (`mov al, 1`) and
+  `+0x193e2ea` (`add rsp, 0xe0`), none into the five bytes after `+0x193e2ea`.
+- `+0x14c640`: four pushes and `sub rsp, 0x28` (stack even inside); the only jump near the hook is
+  `jae +0x14c7fc` at `+0x14c7f3`; nothing jumps to `+0x14c800` or `+0x14c804`.
+- The creation return addresses used for classes (read through the calls' rel32): `+0x4ec5491`
+  and `+0x6ebb30` call the thunk `+0x4ec54f0` (`jmp +0x6dc20`); `+0xad0b57` likewise (return
+  `+0xad0b5c`); `+0x59f98` calls `+0xad0ad0` (return `+0x59f9d`); `+0x226c5e4` / `+0x226c554` call
+  `+0xad0ad0` / `+0x6ebaa0`; `+0x131a2a6` / `+0x131a2b0` call the thunk (returns `+0x131a2ab`,
+  `+0x131a2b5`); `+0x131a288`, `+0x325141`, `+0x34bffc` call `+0x193de10` (returns `+0x131a28d`,
+  `+0x325146`, `+0x34c001`).
+- A texture's bytes: `[obj+8] * ([obj+0xc] & 0xfff)`, the "stored size" the placement compares
+  with the description's (`+0x3250de..+0x3250f4`), and the initialiser it passes is `{0, 0,
+  [obj+0x18], that size}` (`+0x325118..+0x32513d`).
+- R5-H of `writers-open.md` (`+0x59f9d`, `48 8d 56 08 48 89 f9`): bytes confirmed. **Not
+  patched**: the buffer creation's exit hook (`MADE`, already in) walks the stack and sees
+  `+0xad0b5c` < `+0x59f9d` at that very moment, with the object; a second patch would tell the
+  same thing.
+
+## 2. The design
+
+### 2.1 Units and generations
+
+Everything the title tells becomes a **unit** (`crate::ownres::Life`): a byte range at the address
+the card reads it at (tiled-heap processor addresses are turned to the card's by the title's own
+words at `image+0x9e1dac0`), a kind, a state and a **generation**.
+
+| kind | made at | final at | ends at |
+|---|---|---|---|
+| chunk (R1, R2: the physical chunks; buffers and textures placed over them) | `+0x14c7fc` (each chunk of the map's second count) | the call of `+0x50f75c0` with its map | `+0x4f8ed40` |
+| buffer with bytes (R4) | buffer creation exit, initialiser with data, no unordered access | at creation | buffer destructor `+0x4fafd60` |
+| texture with bytes (R11) | texture creation exit, from the factory (`+0x34c001`) with `[init]` set, memory in title memory, no resource | at creation | texture release `+0x4fb0460` |
+| R5 (instance lists) | buffer creation exit with `+0xad0b5c` < `+0x59f9d` | at creation (`writers-open.md` 1) | buffer destructor |
+| streamed pages (R3) | `+0x4f65910(id, 1)` | `+0x4f65910(id, 0)` when the page's count is back at 0 | (pages stay; a new batch takes them back) |
+
+States: filling, final, locked (the title's lock of an owned buffer or texture, until its
+unlock), ending. A batch writing pages of a unit holds it back too. The generation moves at every
+moment the bytes may have changed: final, unlock, a batch's completion over it, **our own write
+into it** (`watch::filled`, `kernel_writing`, `title_memory_written`: DirectStorage and file
+reads; counted as "our writes into final units" when it was final), and its pages mapped anew or
+unmapped (`title_memory_remapped`, `title_memory_unmapping`).
+
+### 2.2 What the switch does with them
+
+- **Copies of title memory** (`Shadow::refresh`, the request a list makes): a range that lies
+  wholly in final units (one after the other, up to 16) or wholly in written pages (up to 1,024)
+  is **taken once a generation** (the list refreshes the units' whole range inside the copy), and
+  from then on **answered held**: the list keeps the copy and gets no step; nothing is gathered,
+  asked of the watch, guarded or compared. Anything else goes the old way (and the old
+  `VICTORY_PORT_CLASSES` answer after it). Four copies' takings are kept per unit.
+- **Title textures** (`texture::Staging::refresh`): a texture whose memory lies wholly in final
+  units or written pages is **detiled once a generation** and neither watched nor hashed in
+  between.
+- **Releases**: the title releases at once (`writers-resources.md` 6, `writers-open.md` 4: no
+  fence on any of these paths; freed chunks are unmapped at the next streaming batch submit). An
+  ending unit is never answered again, and is **buried only after every submission running at the
+  end has finished** (`host::retire_after_submissions`, the same count and lag as
+  `host::retire`). A chunk used again before that is a new unit (new epoch); the old burial leaves
+  it alone. The host objects themselves (copies, host textures) already live by
+  `host::retire`/`HostList::keep`; the page mappings of the host side (`tiletable`, `maps`) are
+  untouched by this work.
+
+### 2.3 Choices
+
+- **The "done" point by its 31 callers, not by a stub at the routine.** The routine begins with
+  two RIP-relative instructions (a stub would have to remake them at another address) and has no
+  unwind entry; the 31 calls are all `e8 rel32` and nothing else reaches it (byte scan). Each call
+  is pointed at one thunk (the loader's usual stub: fifteen registers kept) that tells the layer
+  and jumps to the routine; each call is checked by itself (an `e8` whose target is the routine),
+  and the thunk sees the return address, i.e. which place routine finished.
+- **The moment of filling: the title's "done", taken at the copy's next use, not our DirectStorage
+  write.** DirectStorage writes come before the placement and before "done"; the host copies
+  belong to the thread that prepares submissions, and the loading threads that call "done" must
+  not wait for it; and filling from `dstorage.rs` would put a host-resource lookup into the
+  storage agent's file. So "done" (and a batch's completion) makes the bytes final and moves the
+  generation; the first list that reads the range takes exactly those bytes once; DirectStorage's
+  writes are only told events (they move the generation, and count when they land on a final
+  unit). The bytes moved are the same; the cost is one refresh step at the first use.
+- **All or nothing at patch time.** The image's identity and every site's bytes (8 entries, the
+  routine, 31 calls) are checked before the first byte is written; a patch that cannot be made
+  takes back the ones made before it; one log line says why.
+- **R5 owned at creation**, as a kind of its own (so the census and the proof report it apart, and
+  `VICTORY_OWN_RESOURCES_NOT=brought` leaves it out), on the reading of `writers-open.md` 1.
+
+### 2.4 What stays on the old path, counted
+
+- R6 (rotating), R7 (other locked buffers), the section-7 writers of `writers-resources.md`: the
+  lock hooks see them; not owned (their bytes change every frame; the lock-to-unlock span would
+  be the port's map/unmap span, which needs the per-buffer host resource this branch does not
+  make).
+- R12 (factory textures made empty: targets, or written through the lock's texture path), the two
+  "twin maker" sites `+0x3a16e3b`, `+0x34c001` without bytes: counted by class; not owned.
+- R13 (textures given a resource later): counted.
+- R14 (video): its "final" moment `+0x532f140` is hooked and counted (frames that pass the
+  routine's own test); the planes stay hashed.
+- The mip-streaming manager's textures (`+0x4fd22d0` > `+0x122ce0`): counted, with how many lie
+  wholly in told memory (`writers-open.md` 3.3: whether their requests reach `+0x4f65910` is not
+  read).
+- Anything not in a final unit or written page.
+
+## 3. The census (`VICTORY_OWN_RESOURCES=census`, diagnostics)
+
+Once a second (`own resources:` lines): buffers and textures alive by class, with made and ended
+since the line; units and final units (count, MB); a frame: chunks given addresses (processor and
+card parts, KB), given back; write-backs ("done") and KB made final; pages being written and
+written, KB made final; video frames final; locks and unlocks of owned units; our writes into
+final units; answers held and taken. With `VICTORY_COPY_CHANGES`: **the bytes the refreshes found
+differing, by what they lie in** (told done, made with bytes, R5, told page, streaming, filling,
+locked/ending, none in the tiled heap, none elsewhere), and of the told-done ones in and outside
+buffer objects.
+
+Fault book (`VICTORY_FAULT_BOOK`): new records `Remapped = 11`, `Differed = 12` (as
+`writers-windows.md` 4.3 asks; the asker is not known where bytes are compared and is written as
+0xff; bits 16.. hold what they lie in), and `Chunk = 13`, `Done = 14`, `Final = 15`. The join
+is `tools/bench/ownres_census.py` (tests `test_ownres_census.py`).
+
+## 4. The proof (`VICTORY_OWN_RESOURCES_CHECK=1`)
+
+- One owned answer in sixteen is compared byte for byte with title memory (at most 256 KiB a
+  frame); a difference is counted and the units there move to a new generation (the copy takes
+  again: the picture stays right).
+- One owned texture check in sixteen hashes the memory and compares it with the hash taken at its
+  detiling.
+- The 4 KiB pages wholly inside each final unit are made read-only (processor side, at most 16,384
+  pages a frame, once per generation; pages the watch guards are left to it). A title write
+  faults once, is counted by kind with its instruction's image offset, the unit moves to a new
+  generation and the page is made writable. Our own writes and remappings disarm first.
+- Line `own resources proof a frame`: pages written after done by kind, the top instructions,
+  sampled compares and their differing bytes, textures looked at and differing.
+
+The switch is right for a kind when both counts stay at zero over a whole run.
+
+## 5. Code
+
+- `crates/victory-loader/src/own_resources.rs` (new): the table (provenance per row), `check`,
+  `apply` (identity, every site, all or nothing, rollback), the 31-call thunk.
+- `crates/victory-gpu/src/ownres.rs` (new): `Life` (pure), the hooks, answers, census, proof.
+- `tools/bench/ownres_census.py`, `tools/bench/test_ownres_census.py` (new).
+- **Shared files touched** (small, separate edits): `victory-loader/src/buffer_hook.rs` (`stub`
+  `pub(crate)`, `patch` split from `apply` without its log line), `victory-loader/src/lib.rs`,
+  `victory-gpu/src/shadow.rs` (one call in `refresh`, the method `owned`, one line at the
+  census of differing bytes), `texture.rs` (one field of `Last`, one branch at the top of
+  `refresh_timed`), `watch.rs` (one line each in `filled`, `kernel_writing`,
+  `title_memory_written`, `title_memory_remapped`, `title_memory_unmapping`, the fault handler),
+  `port_classes.rs` (`callers` `pub(crate)`, one call each in `made` and `gone`), `port_locks.rs`
+  (one call each in the lock and unlock hooks), `host.rs` (`retire_after_submissions`),
+  `faultbook.rs` (five record kinds), `queue.rs` (one call at the frame's end), `lib.rs` (both
+  crates), `apps/victory/src/run.rs` (the patch block; the buffer-class and lock patches also when
+  this switch is on). `dstorage.rs`: **not touched**.
+
+## 6. Hooks placed
+
+| hook | site | bytes checked | taken | registers used |
+|---|---|---|---|---|
+| texture made (begin) | `+0x193de10` | `41 57 41 56 41 54 56 57 55 53 48 81` | 6 | `rcx` texture, `rdx` initialiser; stack walk (4) |
+| texture made (end) | `+0x193e2ea` | `48 81 c4 e0 00 00 00 5b 5d 5f 5e 41` | 7 | `al` |
+| texture given a resource | `+0x56f7fc0` | `41 56 56 57 53 48 83 ec 78 48 83 79` | 5 | `rcx` |
+| texture released | `+0x4fb0460` | `56 48 83 ec 40 f6 41 44 40 48 89 ce` | 5 | `rcx` |
+| chunks have addresses | `+0x14c7fc` | `48 8b 46 18 48 89 46 08 40 b6 01` | 8 | `rsi` map |
+| chunks given back | `+0x4f8ed40` | `41 57 41 56 41 55 41 54 56 57 55 53` | 6 | `rdx` map |
+| pages being written / written | `+0x4f65910` | `56 57 53 48 83 ec 20 81 f9 00 00 20 00` | 7 | `ecx` id, `dl` |
+| video frame final | `+0x532f140` | `56 57 53 48 83 ec 20 80 b9 98 01 00` | 7 | `rcx` movie |
+| done (31 calls redirected) | `+0x23c424` ... `+0x5aeb5ad` | `e8` + rel32 to `+0x50f75c0`; the routine's 17 bytes | call | `rcx` map, return address |
+| buffer made / ended | `+0x6dc20`, `+0x6de4c`, `+0x4fafd60` | `buffer_hook.rs` (existing) | | |
+| lock / unlock | `+0x512172c`, `+0x4e8abe0` | `port_locks.rs` (existing) | | `[rec+0x30]` object |
+
+## 7. Tests (run, `diag` profile, diagnostics features, commit after `b05ca1914`)
+
+- `victory-gpu`: 686 passed, 1 failed (`watch::tests::a_block_just_written_rests`, on the list of
+  known flaky ones), 44 ignored; that test alone: passed. Of them `ownres::tests`: 16 (the switch;
+  classes by site; the heap's address turning; a chunk from done to its burial; a release before
+  done; a chunk used again before the burial; done with no addresses told; ranges across chunks
+  and a copy holding part of one; our writes and mappings after done; a taking overtaken by a
+  change; streamed pages with two batches over one page; a batch over a final chunk; made with
+  bytes, locked (for good) and released; five copies of one unit; hooks in both orders for one
+  map; kinds refused).
+- `victory-loader`: 78 passed (of them `own_resources`: rows take whole instructions; calls read
+  and made; a wrong image or one wrong byte patches nothing; the calls of the write-back tell first
+  and return what they returned; **the table holds for the build's own file**, and another stamp
+  or a call site moved by a byte is refused).
+- `victory-hle`: 171 passed, 5 ignored (not changed except one re-export).
+- `tools/bench/test_ownres_census.py`: 3 passed (`python -m unittest`).
+
+## 8. What is proven, what is not, and what would prove it
+
+- **Owned and proven over a run** (runs 4-6: title memory of owned pieces unchanged within their
+  generation, tripwire 0): buffers and textures made with bytes (R4, R11) once the lock takes
+  locked ones out (9,895 looks, 0 changed). Loaded chunks after "done" (R1, R2): tripwire 0 in
+  three runs, 3 changes in 86,992 looks (run 5), 0 in run 6: **not zero**; the writer of those 3
+  is not named (the change line that names unit and place routine was added after run 5 and saw
+  none in run 6).
+- **Not owned by default**: R5 (13 changes in 7,712 looks; writers `+0xa12568`, `+0x4f14845`,
+  `+0x55c773c`); written pages (R3) are owned but showed 1 + 2 changes (runs 5, 6), all in pieces
+  that also hold other memory (one R5 piece among them): with `VICTORY_OWN_RESOURCES_NOT=brought,pages`
+  they go the old way.
+- Buffers made with bytes that the title locks (`+0x247805d` < `+0x75616`, up to 158 tiny buffers,
+  140-185 locks a frame; `+0xb694cf` < `+0xb691fa`, 2 buffers of 189 KB, 1 lock a frame): left on
+  the old path at their first lock (proposal: keep it so; they are 190 KB in all).
+- The census caveat: the copy-changes census reads with the kernel (`ReadProcessMemory`), which
+  cannot read tile-table pages without a view; read as zeros, they are the 40-59 % "none told" of
+  run 1. With them left out, no differing byte remained (run 4). The census therefore cannot say
+  how much of the window memory changes; the proof's own reads can.
+- Not covered by the opening cutscene: interface, glyph atlases, video beyond the cutscene's
+  (R14 counted 1-2 frames final a second), fast streaming, R12 and the "twin maker" textures.
+  Runs that would: the pause menu and map with the proof on; a fast drive with the proof on.
+- Not done: filling host resources from our DirectStorage writes (needs `fast/storage`'s hook);
+  per-buffer host resources (this branch answers the layer's copies and texture uploads by the
+  title's moments; the copies stay the host resources).
+
+## 9. Runs (all `--console series-s`, installed settings, `--sample 150`, binary staged at `bench\ownres-exe`)
+
+Times of these runs are **not measurements** (a staged binary: driver background 142 ms a frame in
+`ownres-check`; "being made" lines in every log). Counts are.
+
+### `20261127-163004-ownres-census` (commit `1c0cd98fb`; `VICTORY_OWN_RESOURCES=census`, fault book and copy-changes windows at 110/160/205 s, 40 frames each, `VICTORY_FRONT_UNION=1`, `VICTORY_CUT_TO_OBJECT=1`)
+
+- Patched: all of it (31 calls). Nothing acted on.
+- Alive (measured, a steady line): buffers R1 loaded 20,000-44,000, R4 with bytes 4,200-5,300, R5
+  300-21,000 (it follows the map streaming), R6 780, R9 128, unordered 415, other 90; textures R2
+  11,000-15,000, R11 81, R12 700-1,300, R9 520; mip-streaming manager's textures 360-566, of them
+  72-76 % wholly in told memory.
+- A frame while loading: chunks given addresses up to 98 processor (27 MB) and 82 card (11 MB),
+  write-backs ("done") up to 134 (12 MB made final), pages written up to 400 (16 MB). Steady: 3-20
+  done calls, 0.1-2 MB final; 5-60 pages written.
+- **Locks of owned units 175-250 a frame**: buffers classed "made with bytes" (R4) that the title
+  locks every frame. **Our writes into final units** 18-28 a frame, 80-95 KB.
+- **Bytes found differing a frame (copy-changes windows), by what they lie in** (once-a-second
+  lines; window means):
+
+  | lies in | share (steady lines) |
+  |---|---|
+  | told done (loaded chunks after "done") | 20-26 % |
+  | made with bytes (R4, R11) | 0-1 % |
+  | R5 at creation | 1-2 % |
+  | told page (written by a batch) | 6-23 % |
+  | streaming (a batch writing it now) | 0-15 % |
+  | filling (address, no done yet) | 0-10 % |
+  | locked / ending | 0-17 % (up to 60 % in the loading burst) |
+  | **none, tiled heap** | **40-59 %** |
+  | none, elsewhere | 3-7 % |
+
+- **Fault-book join** (`ownres_census.py`, 120 frames, block level): 6,858 KB a frame differing;
+  cause title 54.8 %, ours 0.0 %, remap 0.0 %, told 0.9 %, unrecorded 44.3 %; told by the join's
+  rule (a done/final since the taking, or in a final unit or written page) **30.5 %**. The "title"
+  blocks are the known bookkeeping writers on shared 64 KiB blocks (image base
+  `0x7ffac8350000`): `+0x4e9d2ae` (1,009 KB), `+0x4dd1d87` (502 KB), `+0x4da6341` (264 KB), ... :
+  block attribution, not bytes.
+- Caveat (derived): the copy-changes compare reads title memory at the copy's own addresses and
+  counts what it cannot read as zeros; the card side of the tiled heap is reserved
+  `PAGE_NOACCESS` (`0x801 & 0x1ff`); whether its mapped pages can be read from the processor is
+  not settled by reading; the next run's read counters say.
+
+### `20261127-165450-ownres-check` (commit `1c0cd98fb`; `VICTORY_OWN_RESOURCES=1`, `VICTORY_OWN_RESOURCES_CHECK=1`, frames saved)
+
+- Tripwire (read-only 4 KiB pages of final units, up to 220,000 armed): **0 title writes after
+  done in loaded chunks, 0 in textures with bytes**; buffers with bytes 0.5-19 pages a frame by
+  `+0x4dd447d`, `+0x4dd4482`, `+0x4dd4448` (the lock-window writer of `writers-resources.md` 7);
+  R5 0.9 a frame in one line (`+0xa12568`, `+0x4f14845`).
+- Owned textures looked at again: 20-24 a frame, **0 changed**.
+- Copy compare: 75-85 % of samples differed (see run 3).
+- Picture: ten frames across the world part looked at: whole.
+
+### `20261127-170828-ownres-check2` (commit `ff21ed68c`: a lock ends ownership; compare by kind)
+
+- Locks of owned 0 (as designed now); answers held 500-3,600 a frame, taken 330-500 (115-171 MB
+  a frame taken: first takings while streaming).
+- Copy compare by kind: made with bytes 23-72 compared, **0 differed**; told done 269-570 compared,
+  **all differed**; R5 all differed; told pages about a third.
+- Read as a flaw of the compare, not of the copies (derived): the tripwire saw no write into the
+  chunks; the compare ran where lists are recorded, while copies are filled at submission (ahead by
+  up to frames with `VICTORY_THIN`), against the copy's processor-side bytes (copies may live in
+  card memory), reading unreadable title pages as zeros. Replaced (commit after `b05ca1914`) by a
+  compare of title memory with itself within a generation.
+- Picture: ten frames (logo card, three credit cards, arrest scene, car interiors, kitchen, living
+  room): whole, nothing missing or stale.
+
+### Run plan of the turn (written before the runs)
+
+- **Run 4 `ownres-census2`** (commit above): what it is for: the census of differing bytes with
+  unreadable pages left out (not zeros), the locked buffers made with bytes by creation place,
+  and the tripwire (`VICTORY_OWN_RESOURCES_CHECK=1` arms pages in census mode too). Switch
+  `census`: **nothing on screen should differ from the installed build** (the copy-changes windows
+  at 110/160/205 s slow those 40 frames).
+- **Run 5 `ownres-check3`**: the switch **on**, the proof asking title memory (digest within a
+  generation), frames saved every 8th world frame. On screen: the switch's effect.
+- **Run 6 `ownres-ab`**: `VICTORY_AB=8,VICTORY_OWN_RESOURCES` (on in odd phases), frames saved:
+  picture and frame time on against off by phase.
+
+### `20261127-192433-ownres-census2` (commit `87ee8711a`, run 4: census, unreadable pages left out, tripwire)
+
+- **No differing byte in a readable page reached the census**: every byte the copy-changes windows
+  found differing (3.4 MB a frame by copychanges' own zero-fill rule in the same windows) lay on a
+  page the processor could not read (measured: no `bytes found differing` line; the line was not
+  printed when only unreadable bytes were seen, fixed in the next commit). Derived: the tiled
+  heap's "differing" bytes of run 1, the 40-59 % "none told" included, are the census reading the
+  card side's unreadable pages as zeros, not title writes. Upper bound caveat: a 64 KiB piece with
+  any unreadable 4 KiB is left out whole.
+- Tripwire (census mode, up to 241,699 pages armed): 0 title writes after done in chunks, buffers
+  with bytes and textures with bytes; R5 0.03-0.8 pages a frame (`+0xa12568`, `+0x4f14845`,
+  `+0x55c773c`).
+- Buffers made with bytes that the title locks: `+0x247805d` < `+0x75616` up to 158 buffers (1.2 KB
+  in all), 140-185 locks a frame; `+0xb694cf` < `+0xb691fa` 2 buffers (189 KB), about 1 lock a frame.
+- Run 5 next (`ownres-check3`): commit after `87ee8711a` (the census line fix only), switch on,
+  proof by title digest, frames saved.
+
+### `20261127-193207-ownres-check3` (run 5: switch on, proof by title digest, frames saved)
+
+- Proof, whole run (title memory of owned pieces looked at again within their generation):
+  told done 86,992 compared, **3 changed** (pieces of 24-36 KB); made with bytes 9,895, **0**; R5
+  7,712, **13** (64-1,280 bytes); told page 185, 1. Reads: at the copy's own address nearly always
+  (layer's own read), the processor twin 0-1 a line, unreadable 0-4 a line.
+- Tripwire: 0 in chunks, buffers and textures with bytes; R5 up to 0.21 pages a frame
+  (`+0x55c773c`, `+0x4f14845`). Owned textures looked at again: 0 changed.
+- Answers held about 3,500 a frame, taken about 16 (78 KB).
+- Derived from runs 4 and 5: run 4's "unreadable" pages are read by the layer's own read
+  (`host::read_into`, which the tile table's fault handler maps on demand) but not by the
+  kernel's `ReadProcessMemory` that the copy-changes census uses: tile-table pages without a view.
+- Decision: **R5 out of the answers by default** (commit `f168561a8`).
+
+- **Run 6 `ownres-ab`** (commit `f168561a8`): `VICTORY_AB=8,VICTORY_OWN_RESOURCES` (on in odd phases),
+  proof on (a change is logged with its unit and the place routine that said done, and the unit
+  is retaken), frames saved every 8th world frame. On screen: every 8 s the switch flips; the
+  picture should not change with it.
+
+### `20261127-194336-ownres-ab` (run 6: `VICTORY_AB=8,VICTORY_OWN_RESOURCES`, proof on, frames saved)
+
+- Picture by phase (`picdiff.py`, 504 frames inside phases): off 252 frames, green p99 0.004 %,
+  magenta p99 3.03 %, flat cells 0; on 252 frames, green p99 0.000 %, magenta p99 0.25 %, flat
+  cells 0. Both sheets of twelve looked at: whole, the same shots, nothing missing or stale.
+- Proof: 3 changes within a generation in the whole run, all reached through written pages (two
+  64 KiB pieces in no unit, one R5 piece lying in written pages); none in a loaded chunk.
+- **Run 7 `ownres-ab-time`** (same commit): `VICTORY_AB=8,VICTORY_OWN_RESOURCES`, no proof, no
+  frames saved: frame time on against off by phase. On screen: the switch flips every 8 s.
+
+### `20261127-195034-ownres-ab-time` (run 7: `VICTORY_AB=8,VICTORY_OWN_RESOURCES`, no proof, no frames saved)
+
+- A time result: 0 `without a host pipeline: being made` lines; driver background median 12.8 ms
+  a frame (max 112, early). 15 phases off, 16 on (`tools/bench/abphases.py`).
+- Frame time: median 45.60 ms off, 46.75 ms on; against the neighbouring off phases x0.992 (7 of
+  14 lower); in pairs x0.974 (10 of 16 lower). **No change in frame time** that this run can tell.
+- On the submitting thread: copies' fills x0.893 / x0.859 (10 of 14, 11 of 16 lower), steps
+  x0.912 / x0.930, card fills x0.909 / x0.866: about 10-14 % less copy work, not the frame's
+  limit (the card binds the frame since 2026-11-27).
+
+## 10. Stage 2 (after the merge into `fast/next` at `2be335e40`)
+
+### 10.A What still runs for an owned unit (read in the code; counts from run 7)
+
+| mechanism | for an owned unit today | what keeps it from going |
+|---|---|---|
+| **write watch** (`GetWriteWatch`, private memory `0x9........`: R4, R11) | the kernel keeps marking pages written (free); nobody **asks** for an owned unit's range once it is held (`watch::writes` is called by refreshes only) | the same 64 KiB / 4 MiB copy is still asked about for its other ranges (hull refreshes, root views to the copy's end) |
+| **guards** (view memory, the tiled heap: R1, R2) | the taking (`Own::Take`) is an ordinary refresh, which calls `watch::writes(.., true)` and **guards the unit's 64 KiB blocks again** (and their twins, `protect_alias`); held answers never guard again, so a block stays guarded until the first write | the guard is per 64 KiB block: chunks and pieces share blocks with the title's bookkeeping (A chunks, reference counts, vtables), so one write after each taking faults |
+| **write faults** | at most one per block per taking (the first write opens the block; nothing guards it again while held) | as above; blocks also asked by other copies are guarded again by them |
+| **64 KiB pieces refreshed or compared for another reason** | yes: a window whose refresh is not wholly in owned units goes the old way, owned bytes inside it included; with `VICTORY_OWN_RESOURCES_COPIES=1` (B) every bind inside an owned unit finds the unit's own copy, so only binds that reach past a unit still take windows | binds that reach past one unit (root views to the copy's end, hulls of the card's steps) |
+| **in-place heap** (`VICTORY_PORT_CONSTANTS`) | not concerned: it opens the 174 MB graphics buffer below 4 GiB; owned units lie in the tiled heap and the general heaps | n/a |
+| **the census and seal** (`crate::seal`, `VICTORY_SEAL_COLD`) | a sealed copy holding owned units is left sealed; held answers ask nothing of it | n/a |
+
+**Measured** (run 7 `ownres-ab-time`, phases joined with the once-a-second lines; my scratch
+`faults_by_phase.py`; 10 phases each, the first second of each left out):
+
+| a frame (median of phases) | ownership off | on | on/off |
+|---|---|---|---|
+| guard faults | 174.0 | 155.5 | 0.89 |
+| blocks made read-only | 258.5 | 233.4 | 0.90 |
+| ms waiting for the guards' lock (all threads) | 5.20 | 4.37 | 0.84 |
+| ms changing protections | 3.26 | 2.77 | 0.85 |
+
+The fault handler's time of its own (the 33-42 ms of title threads held) is not in these lines: the
+installed settings run with `VICTORY_PORT_CONSTANTS=1`, where the lock waits are 5 ms a frame. What a
+phase would have to record: the fault book's `Fault` records give nanoseconds waited and held per
+fault (`faultbook.rs`); one book of 40 frames in an on phase and one in an off phase (run D, phases
+below).
+
+### 10.B One host resource per title resource
+
+- **Existed already**: title **textures** have one host texture each, made from the title's
+  creation and found by the texture (`resource.rs` host copies); ownership decides when it is
+  detiled (once a generation). Title **buffers** the device knows have one copy each in
+  `shadow`'s map of title buffers (`register`/`unregister`, `lookup` finds the innermost). Memory
+  outside them was taken as 4 MiB windows.
+- **New** (commit after `f168561a8`, `VICTORY_OWN_RESOURCES_COPIES=1`): a unit of a kind answered
+  for (chunks R1/R2, buffers and textures made with bytes R4/R11) is registered in that map at the
+  moment it becomes final ("done", or creation), under a key of its own (`0x7e00...` | its epoch,
+  above every user-space address). Its copy is then of its own extent (rounded to 64 KiB by the
+  copy's maker), made at its first bind, found by the unit (the innermost entry; a device buffer
+  inside it stays nearer), taken once a generation and held after. It is let go at the title's
+  release (chunk free, destructor, texture release) or when a unit is made over it; lists that hold
+  the copy keep it alive (as any released buffer: `HostList::keep`), and the unit itself is buried
+  after our fence.
+- Units that leave ownership (first lock; a change seen by the check) keep their copy, refreshed the
+  old way. `brought` (R5) and `pages` (R3) are off by default (`VICTORY_OWN_RESOURCES_NOT`
+  defaults to `brought,pages` now).
+- Not done: a host resource made at the title's **creation** of a loaded chunk (it is made at
+  "done", where its bytes are final), and the copy's 64 KiB rounding (small pieces of 4 KiB cost a
+  64 KiB copy each: watch the memory line in run D).
+
+### 10.C The writers of the changes (read in the decompiled C; nothing copied)
+
+- R5 (`writers-open.md` 1 said "no later writer"; the runs found three):
+  - `+0xa12568` in `+0xa124e0(def, index, sign)` (callers `+0x27524a0`, `+0x544cc20`): if the def
+    and its parent have flags set, takes the instance index from `[[def+0x110]+0x80]` (a short per
+    entry) and atomically adds +-1700.0 to the float at `+0xc` of item `[[parent+0x110]+0x90] + 0x20
+    + index*0x40`: **one 64-byte prop instance edited in place** (derived: moved far out of sight or
+    back; assumed: hiding a map instance an entity replaces).
+  - `+0x55c773c` in `+0x55c76f0(entity, def)` (caller `+0x264080`, once per entity in a list):
+    stores a half float from the entity's word `+0x88` at `+0x3c` of item `[[def+0x110]+0x90] +
+    index*0x40`: **one instance's field per entity** (a tint or fade: assumed).
+  - `+0x4f14845` in `+0x4f14830(out, in)`: a 3x4 matrix store with 7 callers; which one writes R5
+    memory is not read (the tripwire names the instruction, not its caller).
+  - **A moment the title names**: none read (no second done, no pass after placement). A port
+    would hook the two leaf functions' exits (one 64-byte item each, address from their arguments)
+    as "this item changed"; `+0x4f14830` needs its R5 caller first. Until then R5 stays off.
+- Loaded chunks (3 pieces of 24-36 KB in run 5, none in run 6): the writer is not named. The build
+  now logs each change with its unit, its 4 KiB pages and the place routine whose "done" made it
+  final (`own resources proof: title memory of an owned piece changed`).
+- Written pages: the three changes were in pieces that also hold other memory, one an R5 piece:
+  derived, the processor's instance data shares pages with streamed ones; they stay off.
+
+### 10.D The run for the next turn (written before it)
+
+One run, the opening cutscene, `--console series-s`, frames saved every 8th world frame, the
+installed settings plus `VICTORY_OWN_RESOURCES_COPIES=1` (B on in every phase) and
+`VICTORY_AB=8,VICTORY_OWN_RESOURCES,VICTORY_OWN_RESOURCES_CHECK` (four phase kinds, again and
+again), `VICTORY_FAULT_BOOK` at two times (one book falls in each of phase kinds 0 and 1 by the 8 s
+rhythm: 40 frames are about 1.3 s):
+
+| phase bits | ownership | proof | answers |
+|---|---|---|---|
+| 0 | off | off | the reference: frame time, guard faults, lock waits, handler time (fault book) |
+| 1 | on (B's copies answered by the title's moments) | off | frame time and faults against 0 (the clean pair: no proof cost); picture against 0 |
+| 2 | off | on (pages armed, no compares) | the tripwire's cost alone (not a result) |
+| 3 | on | on | picture and check counts with B on: changes within a generation by kind, tripwire by kind and site |
+
+Read with `abphases.py` (frame time: 1 against 0 in pairs), `faults_by_phase.py` (faults and lock
+waits), `picdiff.py --run --frames --sheets` (picture by phase), `ownres_census.py` on the books.
+A run with `without a host pipeline: being made` lines, or driver background above about 100 ms a
+frame, is counts only.
+
+### 10.E Where it stands (parked before the restart, 2026-11-28)
+
+- Branch `fast/ownres`, worktree `.worktrees\ownres`, tree clean. Tip: the commit "ownres: units of
+  kinds answered for can be title buffers of their own (VICTORY_OWN_RESOURCES_COPIES=1 ...)" on top of
+  the merge `2be335e40` (fast-forward to `fast/next`).
+- **A answered** (10.A, read + run 7 counts). Handler time on/off still wants the fault books of run D.
+- **B built**: `crates/victory-gpu/src/ownres.rs` (`own_copies`, `UNIT_KEY`/`unit_key`, `Life.copies`,
+  `Life.todo`, `flush()`, `Unit.registered`; registered in `finish`, let go in `end`/`remove`),
+  counters `N_COPIES`/`N_COPIES_GONE` in the line. It uses `crate::shadow::register`/`unregister`
+  (unchanged). Default `VICTORY_OWN_RESOURCES_NOT` is now `brought,pages`. The proof switch can
+  change with `VICTORY_AB` (`checking()`, `disarm_all()`).
+- **Tests**: quick profile `ownres` 17/17 (new: `units_get_copies_of_their_own_and_let_them_go`).
+  `diag` profile with diagnostics on this tip: **victory-gpu 688 passed, 0 failed, 44 ignored**;
+  **victory-loader and victory-hle not run on this tip** (stopped for the restart while queued
+  behind another agent's title run). Next: `python tools/bench/cargo_slot.py test --profile diag -p
+  victory-loader --features diagnostics`, then the same for `victory-hle`.
+- **C prepared** (10.C): R5 writers read; chunk writer not named (the change log line is built).
+- **D prepared** (10.D): the run is written down; the binary is not yet built for it. Next: build
+  `cargo_slot.py build --profile diag -p victory --features diagnostics --bins`, copy
+  `target\diag\victory.exe` and `.pdb` to `%LOCALAPPDATA%\DexNom Runtime\bench\ownres-exe\`, then
+  when the turn is given: `python tools/bench/cargo_slot.py --all -- python tools/bench/bench.py run
+  --label ownres-d --console series-s --exe "%LOCALAPPDATA%\DexNom Runtime\bench\ownres-exe\victory.exe"
+  --sample 150 --env VICTORY_OWN_RESOURCES_COPIES=1 --env VICTORY_AB=8,VICTORY_OWN_RESOURCES,VICTORY_OWN_RESOURCES_CHECK
+  --env "VICTORY_CAPTURE=%LOCALAPPDATA%\DexNom Runtime\bench\ownres-data\cap-d" --env VICTORY_CAPTURE_WORLD=1
+  --env "VICTORY_FAULT_BOOK=%LOCALAPPDATA%\DexNom Runtime\bench\ownres-data\d" --env VICTORY_FAULT_BOOK_AT=120,128`
+  (two books 8 s apart: one in a phase with ownership, one without; check the phase lines).
+- Scripts and pictures moved out of the scratchpad to `re_notes\ownres-scripts\` (`hx.py` image bytes
+  and call sites, `fn_of.py` a decompiled function by offset, `sheet.py` frame sheets,
+  `envdiff.py`, `faults_by_phase.py` faults and lock waits by A/B phase, the `fix_ownres*.py` and
+  `wire*.py` edit scripts already applied, `note_stage2.md`, the two check sheets). Run folders,
+  captures and fault books stay in `%LOCALAPPDATA%\DexNom Runtime\bench\` (`ownres-data\`, run folders
+  `20261127-*-ownres-*`).
+
+### 10.F After the restart (2026-11-28, no runs)
+
+- **B, size classes** (`ownres-scripts\chunk_sizes.py` over the census books of run 1, 992 distinct
+  card-part chunks, block-granular): 69 % fit in one 64 KiB block, 10 % two, 6 % three, 15 % four
+  or more; R4 about 4,200 alive (tiny). Units alive 12,000 (end of run 7) to 34,900 (run 1's
+  loading burst). A copy is rounded up to 64 KiB (`shadow::lookup`), so copies for every unit
+  would cost about 0.5 GiB of rounding at 12,000 units and up to about 1.5 GiB at the peak
+  (derived; small copies live in host memory, where commit is short on this PC). A shared host
+  buffer for small units found by offset is not small work (a copy maps one contiguous title range
+  to its buffer, `offset = address - start`). **Built instead**: `VICTORY_OWN_RESOURCES_COPIES_MIN`
+  (bytes, default 256 KiB): smaller units stay in the windows as before. At or above it the
+  rounding is under 25 % a unit: about 4,500 units at the peak, at most about 280 MiB, typically
+  half (derived).
+- **C, R5's third writer**: `+0x4f14845` is reached from `+0x4fbbec0(def, index, matrix)`, which
+  stores a 3x4 matrix into item `[[def+0x110]+0x90] + index*0x40` (callers `+0x1521b0`,
+  `+0x27524a0`, `+0x2752740`, `+0x4fbb820`, `+0x52ca5b0`); `+0x5000690` and `+0x66d780` reach the
+  same items through `[[obj+0x38]+0x110]+0x90`. And `+0x2751bd0` **grows** the list: new array 16
+  items larger, `memcpy`, the new address stored at `[[def+0x110]+0x90]` (read): the R5 buffer made
+  over the old array then names memory the list left (whether it is made anew: not read).
+  **R5 is a dynamic instance list** (transform, hide by +-1700.0, tint, grow); the moments a port
+  can take are those functions' exits, one 64-byte item each, address from their arguments. Off
+  until then.
+- **C, chunk writer**: not read further without a run (nothing names it yet; the build logs it).
+
+### 10.G Tellings built for the user's direction (commit `afecf6c14`, tests running)
+
+- **R5 told at the write** (`VICTORY_OWN_RESOURCES_TOLD=1`; loader rows `own_resources::TOLD`,
+  byte-checked against the build's file in a test, all or nothing):
+  - `+0xa12529` in `+0xa124e0` (hide/show): `rax` parent, `rcx` index; the hook reads the item
+    `[[rax+0x110]+0x90] + rcx*0x40` itself (taken before the `vmovss` of the constant: the hook
+    may change `xmm0`);
+  - `+0x55c772e` in `+0x55c76f0` (a field from the entity): `rdx` items, `rax` index;
+  - `+0x4f14830`, the 3x4 matrix store (48 bytes at `rcx`): the way in of `+0x4fbbec0` (an
+    instance's transform), `+0x5000690`, `+0x66d780`, and four callers that are no instance list
+    (a shared look first; a unit is touched only when the matrix lands in one).
+  These tell **before** the write: a told unit moves to a new generation and is left out of the
+  answers for two frames (`Unit::hot_until`), so no copy takes it at the new generation before the
+  bytes land; then it is taken anew. Written pages under a told write move too. With the switch, R5
+  is answered for again (`VICTORY_OWN_RESOURCES_NOT` defaults to `pages` then).
+  Not covered: the grow `+0x2751bd0` (the R5 buffer keeps naming the old array; the title's own
+  state, not ours).
+- **Locked buffers made with bytes as per-frame data told at the unlock**
+  (`VICTORY_OWN_RESOURCES_UNLOCKED=1`): a lock takes the unit out of the answers, the unlock makes
+  it final again at a new generation (default stays: the first lock takes it out for good). The
+  units: up to 158 tiny ray-tracing buffers of `+0x75480` (made at `+0x75616`; its writer
+  `+0x75885` writes between lock and unlock) and two 189 KB buffers of `+0xb69130`. If a writer
+  writes after the unlock through a kept pointer, the proof shows it as changes of kind "made with
+  bytes".
+- **Streamed pages**: B's per-unit copies do **not** take the "also holds other memory" case away
+  for pages: pages are answered by the page path (`cover_pages`), not by units with copies. Of the
+  3 page changes, one was an R5 piece (now told); the other two are not named. Pages stay off.
+
+### 10.D (replaces the plan above): two runs when the turn comes
+
+Both: opening cutscene, `--console series-s`, frames every 8th world frame, installed settings plus
+`VICTORY_OWN_RESOURCES_TOLD=1`, `VICTORY_OWN_RESOURCES_UNLOCKED=1`,
+`VICTORY_AB=8,VICTORY_OWN_RESOURCES,VICTORY_OWN_RESOURCES_CHECK`, fault books at 120 and 128 s.
+
+| run | fixed | phase 0 (off, no proof) | phase 1 (on, no proof) | phase 2 (off, proof) | phase 3 (on, proof) |
+|---|---|---|---|---|---|
+| D1 `ownres-d1` | `VICTORY_OWN_RESOURCES_COPIES=1` | reference time, faults, lock waits | time, faults against 0; picture | tripwire cost alone | changes by kind (R5 told, unlocked, chunks), tripwire sites; picture with B and the tellings |
+| D2 `ownres-d2` | copies off | as D1 | as D1, without B | | |
+
+Decided by: frame time of phase 1 against 0 in pairs (`abphases.py`), and D1's phase 1 against D2's
+phase 1 only as counts (different runs); picture by phase (`picdiff.py --sheets`, looked at); a kind
+stays owned only with 0 changes and 0 tripwire pages in phase 3.
+
+What still runs for each kind only because the console has one memory, and what removes it:
+
+| kind | still runs | removed by |
+|---|---|---|
+| R1/R2 loaded chunks | one guard and at most one fault per 64 KiB block per taking; windows asked for their other ranges | B (own copies: no window), then a host resource made at placement and filled from storage (`fast/storage`'s hook) |
+| R4/R11 made with bytes | the watch keeps marking pages (free); locked ones: the lock-window machinery | the unlock telling (`UNLOCKED`), then a host upload buffer written at unlock |
+| R5 instance lists | (off) watch, guards, refreshes | the three tellings (`TOLD`), proven by 0 changes |
+| R3 streamed pages | (off) guards on tiled-heap pages, the tile table's hashing | the two unnamed writers named; then pages as host tiles filled from storage |
+| textures (R2, R11) | the staging buffer and detiling once a generation | detiling at storage time into the host texture (`fast/storage`) |
+
+## 11. What run 23 still does for title memory outside the reservation (2026-11-28, offline)
+
+Source: `bench\20261128-090914-ownbuf-23-redirect-records` (`run.log`, `summary.txt`, read only),
+averaged over the world part (from the first frame line with 2,000 draws) by
+`ownres-scripts\r23_split.py`; the code read in `fast/ownres` `58877cfd3` (same paths in
+`fast/next`). Run 23 had no copy census on (no `VICTORY_COPY_CHANGES`, no buffer map), so bytes by
+asker are not in its log. Words: **measured** (the log), **read** (the code or the image),
+**derived**.
+
+### 11.1 The figures broken down
+
+**"Copies to the card" (32.3 MB, 18.1 ms a frame; summary 33.9 / 17.8)** is, read in `host.rs`
+(`run_deferred`, `Batch::update`), the sum of four kinds of submission steps, all on the preparing
+thread:
+
+| kind | what it is | a frame (measured) |
+|---|---|---|
+| **root-constant copies** (`Step::Fill` from `rootcb`) | a constant buffer a draw's table names, copied into the list's own memory on 256 bytes because form 1 of `VICTORY_ROOT_CONSTANTS` binds a root constant buffer, whose address must be 256-aligned | **5,469 copies, 15.9 MB** (of 17,594 binds; 12,125 reused a copy the list had) |
+| **title copy commands** (`Step::Copy`) | the title's own GPU copies between title addresses, done by us on the processor in title memory (`copy_mapped`), then told to the watch (`watch::wrote`) and so refreshed again | **4,237 copies, 14.5 MB** |
+| refreshes (`Shadow::update`) | host copies brought up to date from title memory | 2,615 refresh steps, 1,596 known to copy nothing; derived ~2-3 MB (32.3 - 15.9 - 14.5) |
+| card copies sent up | ranges of copies kept in card memory | 2.9 MB in 170 ranges |
+
+ms by kind are **not** in the log (one sum "copies and fills 9.0 ms", "refreshes 9.4 ms" in the
+lists' steps, "copies in the card's memory 4.0 ms"). **So no single kind carries most of the
+17.8 ms by what the log shows; by bytes, root constants and title copies are 15.9 + 14.5 of 32.3 MB.**
+
+**Write watch (7.4 ms, 2,929 MB checked, 2,910 MB of it unchanged)** (measured): 328 askings a
+frame, kernel askings 232 over 840 MB, 1,704 pages of 4 KiB found written. It serves the refresh
+steps (2,615 a frame) and the texture refreshes (1 MB watched, 14.3 MB hashed, 4.3 MB changed).
+**99.4 % of what it checks has not changed.**
+
+**Guards (3.9 ms waiting for their lock, 2.7 ms changing protections, 232 blocks made read-only,
+133 guard faults)** (measured): the windows over view memory (the tiled heap), guarded after each
+taking.
+
+**Relay (landing 7.1 ms, 1.44 MB of new bytes in 133 of 151 pieces)** (measured): what shaders
+wrote, landed back into title memory for copies the processor might read. **Copying back (5.6
+ms, 0.5 MB)**: pieces of card copies compared on the card (1,414) and fetched (151, 3.1 MB).
+
+**Host copies of title memory 5.2 GB**: windows 3,716 MB over 3,120 MB of title memory
+(measured, `copystat: memory`), the rest title-buffer copies. Buffer copies placed in card
+memory over the run (measured, 4,349 lines): 4,183 in the general heaps `0x9........` (220 MB),
+127 in the transient pool `0xa........` (304 MB), 39 on the tiled heap's card side (69 MB).
+
+**Counters missing** (for the owned-buffer agent's run 24; all diagnostics):
+
+1. Bytes and ms of the steps by kind: `Step::Copy`, `Step::Fill` split into root-constant copies
+   and other fills, `Step::Placed`, `Shadow::update`, card sends.
+2. `Step::Copy` by (source region, destination region), where the regions are: the reservation,
+   below 4 GiB, the tiled heap's processor side, its card side, the general heaps `0x9...`, and
+   the transient pool `0xa...`. Also whether the destination is in the shader-visible heap, and
+   whether the processor ever reads the destination later (reads of title memory by the layer for
+   it: land, copy-back).
+3. Root-constant copies by where the source lies: the same regions, and inside a title buffer
+   object or not (`port_classes::object_end`).
+4. Refresh bytes and write-watch MB checked by region and by copy kind (window, title buffer,
+   card copy), and by `bufmap::Read` kind of the ask.
+5. Landing bytes by the destination's class (`port_classes`: read back, card-only, unknown;
+   `ownres` kind).
+
+### 11.2 What `VICTORY_OWN_RESOURCES` already takes over, and what D1/D2 were to measure
+
+| figure | owned resources today | what D1/D2 measure |
+|---|---|---|
+| refreshes + write watch + guards of **windows over loaded chunks** (R1/R2, tiled heap card side) | held answers: no refresh, no asking; one taking a generation (which guards once); B (`COPIES=1`) gives a unit ≥ 256 KiB a copy of its own so binds stop taking windows | watched MB, refresh steps, guard faults on/off (phases 0/1) with and without B |
+| **general-heap buffers** (`0x9...`, 4,183 card copies) | R4 at creation (and with `UNLOCKED=1` at each unlock); R5 with `TOLD=1`; R6/R7 (rotating, locked), R8 (card-only), C14 read-back: not taken over | the same counters; check counts per kind in phase 3 |
+| textures (R2, R11) | detiled once a generation, not watched or hashed | (texture refresh ms is in the log) |
+| **root-constant copies** (15.9 MB) | **not covered**: their sources are mostly the ring of the title's frame allocator, in the reservation (`rootcb.md`), the owned buffer's part; constants in loaded chunks would be owned but are copied all the same for the 256-byte rule | not measured by D1/D2 |
+| **title copy commands** (14.5 MB) | **not covered** | not measured |
+| relay, copy-back, card copies' compares | **not covered** | not measured |
+
+### 11.3 For each kind: the title's moment of writing, and the form that ends the watch
+
+The aim: 0 MB watched and 0 MB copied in the film's steady state.
+
+**K1 root-constant copies (15.9 MB).**
+- **Moment (read, `rootcb.md`, `writers.md` 2.1):** the title writes a constant buffer into its
+  frame allocator's ring (`+0x4d9f200` copy at `+0x4d9f272`; `+0x4d9f510`), then names its
+  address in a table record. Those are blocks of the reservation, now card-mapped memory
+  (`fast/ownbuffer` `VICTORY_OWN_BUFFER_REDIRECT`).
+- **Form:** none of ours to add. Bind them in place: `VICTORY_ROOT_CONSTANTS=2` (a root view of a
+  buffer, any 4-byte address) with `rootcb::placed` answering "the card has these bytes" for every
+  address in the redirected reservation, which it now always is. That is a telling we have
+  already: the reservation is the card's memory.
+- **Sources outside the reservation (loaded chunks: constant buffers of models):** owned units
+  give a stable copy per generation, so a form-2 root view can name the unit's copy at
+  `unit copy + offset` with no per-frame copy.
+- **Sure:** the mechanism, read. The share of sources in the reservation vs outside is unknown
+  (counter 3).
+
+**K2 title copy commands (14.5 MB).**
+- **Moment (read):** the title's own command list call (our `CopyBufferRegion` / copy methods,
+  recorded as `Step::Copy`); its destination is then a card-written range.
+- **Form:** do the copy **on the card** between the host resources of source and destination
+  (`card_steps` already does it for 42 commands a frame and 38.6 fills: measured). The processor
+  copy exists only so title memory holds the result for a processor that might read it.
+  - Destinations in the reservation: the owned buffer's (card memory: a card copy writes it
+    directly).
+  - Destinations in owned units: the unit's copy.
+  - Destinations the processor reads (read-back buffers, C14): a card copy plus a read-back at
+    the title's own fence or lock.
+- **Sure:** the moment, read. Where they go and whether any is read back is unknown (counter 2).
+
+**K3 refreshes, write watch and guards (9.4 + 7.4 + 6.6 ms, 2,929 MB checked) for memory outside
+the reservation, by what lies there:**
+- **Loaded chunks and textures (R1, R2, tiled heap):**
+  - *Moment (read, owned resources):* the 31 "done" calls; DirectStorage completion.
+  - *Form:* the unit's own copy filled once per generation (built: B). What remains is the one
+    guard per taking, which goes if the taking is a copy from the bytes DirectStorage wrote (the
+    storage agent's sink at `into_destination`, `fast/storage`) instead of a watched refresh.
+  - *Sure:* by D1 phase 3 (0 changes in run 6 with ownership; 3 in 87,000 in run 5).
+- **Streamed pages (R3):** two writers unnamed (off). *Form after naming:* the same as chunks.
+- **General-heap buffers (`0x9...`: R4, R6, R7, R8, read-back), allocated by `+0x2474690` from the
+  `+0x6dc20` creation (read, `writers-windows.md` 1.1):**
+  - *Moment:* creation (`+0x6dc20`, usage known before the allocation call at `+0x6dce2`, read);
+    lock/unlock (`+0x5121690` / `+0x4e8abe0`, read).
+  - *Form (preferred):* the same as the reservation. The allocation of write-only classes (no
+    unordered access read back) is redirected into card-mapped memory, by patching the call at
+    `+0x6dce2` to an allocator of ours. The title then writes the card's memory itself, with no
+    watch, telling or copy.
+  - *Kept in system memory:* read-back buffers (usage `0x80` with processor reads), with a card
+    copy at the title's lock.
+  - *Caution (measured on this PC, memory note):* processor reads of card-mapped memory cost
+    0.8-3.4 us a load. So any class the title reads back must stay out; the census of locks by
+    kind (`port_locks`) names them.
+  - *Sure:* the moment is read; which classes the processor reads back is measured only for the
+    56 read-back buffers.
+- **Windows over memory of no unit (title objects in the tiled heap's processor part, other
+  heaps):** what the card reads there is unknown. Run 4 showed the census's differing bytes there
+  were unreadable-page artefacts. *Place to look:* counter 4 by region and asker, then the view
+  that names such memory.
+
+**K4 relay, copying back, card copies' compares (7.1 + 5.6 ms).**
+- **Moment:** the title reads shader results only through its read-back buffers (C14, 56 small
+  buffers, `readers.md`; read) at their lock (Map) after its fence.
+- **Form:** land nothing continuously. At the title's lock of a read-back buffer, copy that buffer
+  from the card (a read-back heap) and wait for its fence. Everything else the card writes stays
+  on the card (card-only is that already, `VICTORY_CARD_ONLY=auto`).
+- **Sure:** read for the 56. Unknown whether the 1.44 MB landed a frame is only those (counter 5).
+
+### 11.4 Order (ms a frame it removes, how sure), and the first build with its one run
+
+| # | item | removes (measured figures it bounds) | sure |
+|---|---|---|---|
+| 1 | K3 for loaded chunks and textures: owned units with B, told R5, unlock | part of refreshes 9.4 + watch 7.4 + guards 6.6 ms; texture refreshes 7.8 ms (all threads) | medium-high: built, check counts 0/87,000 and 3/87,000; size of the share unknown until D1 |
+| 2 | K1 root constants in place (`ROOT_CONSTANTS=2` + `placed` = the reservation, + unit copies) | the 15.9 MB and its share of "copies and fills" 9.0 ms; and the copies of tables made for them | medium: mechanism read; share of sources in the reservation unknown |
+| 3 | K2 title copies on the card | 14.5 MB and its share of the 9.0 ms; and the refreshes they cause (a copied destination is watched and refreshed again) | medium-low: destinations unknown |
+| 4 | K4 land only at read-back locks | landing 7.1 + copying back 5.6 ms, and the relay thread | medium: the 56 are read; the rest of what lands is unknown |
+| 5 | K3 for general-heap buffers redirected to card memory at `+0x6dce2` | the rest of the watch and refreshes over `0x9...` (4,183 card copies, 220 MB) | low-medium: reads back must be excluded first |
+
+**First build:**
+- the counters 1-5 above (diagnostics only);
+- on the owned-resources side, the binary staged now (`58877cfd3`) unchanged;
+- form 2 of root constants with `placed` answering for the redirected reservation and for owned
+  units. This is new code in `rootcb.rs`, the owned buffer's file: it needs that agent's
+  agreement, or that agent to build it.
+
+**Its one run:** D1 as written (10.D) with these counters on, and `VICTORY_ROOT_CONSTANTS` in the
+`VICTORY_AB` set. The phases then answer:
+- ownership on/off, by refresh MB, watch MB and guards by region;
+- root constants copied vs in place, by MB and frame time;
+- what the title copies and where, for K2.
+
+The picture is judged from captured frames by phase.
