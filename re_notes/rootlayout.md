@@ -2298,3 +2298,194 @@ ours or not, and why); the picture (the whole film, the close-up by hollow level
 the card changes); then against run 24: root-constant copies by region with the tables' line,
 window refreshes over the tiled heap, guard faults, write watch, landings, the card copies'
 check, reads of the mapping; frame time as a time only if the driver's background is quiet.
+
+### 17.8 The run as it ran: `combined1` (`20261128-143240-combined1`, binary `f03c4cfe5`, 14:32)
+
+**The device was kept**: the whole film ran (340.5 s: 38.6 to the press, 54.9 from the press to the
+world, 247.3 s of the world in 4,085 dense frames), no device-removal line, outcome ok (exit code
+1 as run 24's). The hooks' own words at the start: "the title makes this table over card memory
+of ours" twice (both tables), 5 of the title's flag stores patched, the redirect in place,
+constants in place on.
+
+**Gates: not clean, on two counts** (**measured**).
+
+- Driver background 121.6 ms a frame (median 122, 44 to 329). Frame ms below is a figure, not a
+  time.
+- `slow_loads` 229 (47.6 s) at the early line, 248 (67.5 s) at the end; the library loaded whole.
+- **Three host pipelines were made in the run**, although the plan directly before it showed 0 to
+  make and 0 to put in the library. They are compute programs the title bound for the first time
+  at frame 3787 (world second 112): `5c7115296f0a8c41` (14,816 bytes), `2133abe5e36f8449`
+  (65,460), `25ec3eb56b6b4711` (68,196). Translated 0.2 to 1.9 s after the bind, made 12.6, 30.4
+  and 34.7 s after it (world seconds 124.4, 142.3, 146.5) while the driver's threads were busy.
+  **586 dispatches were dropped while they were being made**; six of the 47 world frame lines
+  show "being made" above 0 (world seconds 116 to 142; the six earlier lines with a count lie
+  before the world, while loading). By the rule the run is neither a time nor a picture result
+  between world seconds 112 and 147.
+- Why the plan did not know them (**measured**): no run log of 27 or 28 November in the bench
+  folder names any of the three; the title binds a somewhat different set of compute programs
+  from run to run (this run bound 7 that run 24 did not, run 24 bound 48 that this run did not,
+  `place1` 49; every run creates the same 2,742 compute pipelines). The plan lists what this
+  cache has seen bound, and `cache-place` had seen two runs. The library saved the three
+  (`made=3`), so the next run of this cache has them; a cache this young can meet others.
+- Draws dropped without a host pipeline: 167 a frame (run 24: 183), the ray-tracing structure
+  builder's stage, which is off (118 a frame), and refused compute programs. The same in kind and
+  size as run 24.
+
+### 17.9 The picture (**looked at**: sheets in `bench\rootlayout-exe\sheets-combined1\`)
+
+**Not whole.** What was looked at: the film every 5 s (`film-5-245-by-5.png`), run 24's film at
+the same places (`run24-film-8.4-243.4-by-5.png`; this run's world second is 3.0 to 3.6 s ahead of
+run 24's at every still card), one-second sheets of 160 to 183 s of this run and of the same
+place in run 24, `place1`, `ownres-units`, `ownres-copies` and `ownres-check-ua-split`, the full
+frames at 126 and 136 s of this run and run 24, and strips at seven card changes.
+
+**1. Content of the film is missing between about world seconds 155 and 187** (new in this
+report; **looked at** and **measured** by draws a frame):
+
+- the beach (155 to 161 s) shows the two people in their clothes of the earlier scenes under a
+  paler light; run 24 shows other clothes (a printed shirt, a checked shirt), more people and
+  palms;
+- the two cards after it (deer, shark) are a black card with a square window onto the world
+  instead of the animal's shape with its picture;
+- the bar scene has no room: the two people stand before the open world (cars, bollards); run 24
+  shows the room with its neon sign. Draws a frame there: 466 and 1,435 (world seconds 163, 168)
+  against 4,045 and 3,764 in run 24 at the same place;
+- the kitchen scene after the cage card has no room either: the woman stands before the evening
+  sky (639 to 906 draws a frame against 1,355 to 1,734);
+- from about 188 s the rooms are there again (the sofa scenes are whole).
+
+**Which runs have it** (draws a frame of the frame lines in world seconds 156 to 195; a bar
+scene shows as a line of 2,800 draws or more; the last column looked at where a capture exists):
+
+| run (28 November) | set beside run 24's redirect | driver background, ms a frame | most draws | the place, looked at |
+|---|---|---|---|---|
+| `ownbuf-24` 11:26 | alternates `VICTORY_OWN_RESOURCES` | 0.7 | 4,045 at 165 s | whole |
+| `place1` 12:14 | form 2, constants in place | 119.9 | 3,099 at 168 s | one saved frame at 163.4 s shows the world without its content; the bar comes |
+| `ownres-copies` 12:21 | card copies alternating, landing at the lock | 174.9 | 3,987 at 162 s | whole |
+| `place1` 12:27 | form 2, constants in place, read length alternating | 114.1 | 3,391 at 187 s | beach in the earlier clothes; **the film stands 15.0 s** (165.8 to 180.8 s) on the world without its content; then cards and bar whole |
+| `ownres-units` 13:04 | owned resources with `_COPIES` and `_SMALL`, flags alternating (binary `f49acb203`, no code of this branch) | 130.5 | 2,011 at 178 s | beach whole; **deer and shark cards as windows, bar without its room**; kitchen whole |
+| `combined1` 14:32 | all of 17.7 | 121.6 | 1,435 at 168 s | beach in the earlier clothes, cards as windows, bar and kitchen without their rooms |
+| `ownres-check-ua-split` 14:47 | owned resources as above, flags, `VICTORY_PIECE_SPLIT=1`, `VICTORY_CARD_UA=check` (binary `aab6c50e7`) | 98.2 | 3,385 at 169 s | whole |
+
+By the same count over all 121 runs of 27 and 28 November that have a world marker and 195 s of
+world (**measured**): the bar shows in 114 (2,996 to 5,152 draws), 52 of them with a driver
+background of 80 ms a frame or more; it comes late in 2 (`tf-census` 27 November 02:57, 4,603
+draws at 189 s, driver 217 ms; `place1` 12:27); it does not show in 5: `p1-poolcpu` (27
+November, driver 1,012 ms; 2,722 draws, just under the line), `bh-check` (27 November 22:25,
+driver 95 ms, 1,917 draws), `ownres-units`, `picture-L` (driver 715 ms) and `combined1`. Every one
+of the seven has a driver background of 95 ms a frame or more.
+
+What follows from the table (**derived**), and what does not:
+
+- the fault is not this merge's and not one switch's: `ownres-units` has it with none of the root
+  layout's switches, `place1` has a form of it (the film waits, then is whole) with none of the
+  owned resources', and two runs of other branches on 27 November have it;
+- it has come only with a busy driver, but a busy driver alone does not give it (52 runs show
+  the bar with one), and the redirect alone does not (run 24, `ownres-copies`);
+- the standing film of `place1` (16.5) lies at this same place of the film: there the title
+  waited for the content, here and in `ownres-units` it went on without it. That the three are
+  one cause is **assumed**, not shown;
+- the one run with the owned resources' set that is whole has the piece split on. Whether the
+  piece split cures it or the run fell on the good side is **not known**: one run each.
+- The cause is **not known**. The full captures cannot show it: `VICTORY_CAPTURE_FULL` has no
+  frame between 151 and 196 s, which is why `ownres-units` was read as whole in its own note.
+
+**2. The close-up** (the picture agent's hollow levels, `closeup_levels.py` with `fast/picture`'s
+`levels.py`): 31 of 38 frames in 120 to 138 s with 10 or more hollow levels (17 to 38); the seven
+without are the next scene (the car from outside, 135.8 s on). Over the close-up itself (117.9 to
+135.1 s here) every frame has 17 to 39. **Run 24 measures the same**: every frame of its close-up
+(120.8 to 138.7 s) has 20 to 39, the scene after it 0 to 2. So the combined set neither adds the
+bands nor removes them against run 24; the full frame at 126 s shows the steps in the red light
+on the face. The stretch lies inside the being-made window (112 to 147 s).
+
+**3. The standing stretch**: without `VICTORY_AB` the film did not stand. The longest still
+picture of the world is 2.2 s (a title card, 13.5 s), between 160 and 190 s 1.8 s and 1.1 s
+(cards); `place1` by the same measure stands 15.0 s (frames 5162 to 5540), run 24 1.1 s. One run:
+it agrees with "the standing follows an alternation's change" and does not prove it, and item 1
+puts a second reading beside it (the title waiting for content).
+
+**4. Card changes** (strips of every frame at 105, 107, 162, 166, 171, 228 and 243 s; four looked
+at): single frames of the card before between frames of the card after (frame 3726; frames 3746
+to 3748 alternate snake, crocodile, snake, crocodile), one black frame at the cut from the beach
+(4525). Run 24 has the same kind at the same changes (frames 4333 and 4334; 5175 and 5176; 6979
+and 6980). Frames 12 or more apart from the frame before that are followed by another such frame:
+71 of 164 here, 78 of 164 in run 24. Nothing new in kind.
+
+**5. Beside the task**: the dark shape in the beach's sky stands where the sun is; it is in run
+24 and in every redirect run looked at, and an earlier run of this branch (`p4-ab2`, frame 4780)
+shows a sun there.
+
+### 17.10 The account against run 24
+
+World seconds 10 to 150, the stretch before item 1 of 17.9, so both runs draw the same film
+(3,011 and 2,878 draws a frame). Run 24's figures are its phases with `VICTORY_OWN_RESOURCES` on
+(59 account lines); this run's 133 lines. Script: `account_stretch.py` in the session's scratch
+folder; outputs `combined1-against-24-10-150.txt` and `combined1-against-24.txt` (10 to 240 s)
+beside the staged binary. All **measured**; a frame.
+
+| line | run 24 | `combined1` |
+|---|---|---|
+| root-constant copies, all | 4,949 copies, 17.07 MB | 913 copies, 0.58 MB |
+| of them out of title buffer objects in the general heaps | 1,350, 16.01 MB | 813, 0.57 MB |
+| the reservation's fourth part | 2,067, 651 KB | 0 |
+| the reservation's pool | 1,339, 309 KB | 53, 1.9 KB |
+| the reservation's fifth part | 152, 96 KB | 0 |
+| the tiled heap's card side | 40, 4.4 KB | 47, 5.1 KB |
+| the tables' line (world mean) | not there | 2 of 2 tables; 1,206 views bound in it (812 root views, 394 table slots; 15.6 MB named, none copied); 0 refused; the title's 2.00 copies into it on the card at their place (34.9 KB), 0 left to the processor |
+| views bound in `B` in place (world mean) | not there | 9,764 (4.1 MB named, none copied) |
+| fills at the submission | 4,929, 17.20 MB | 728, 0.63 MB |
+| refreshes of windows over the tiled heap's card side (copy kind `window`) | 113.6, 301.9 MB asked, 11.19 MB copied, 12.83 ms | 18.1, 26.1 MB asked, 1.52 MB copied, 1.41 ms |
+| other refreshes there (copy kinds `card-copy` and `title-buffer`) | 0.02, 0.02 MB copied, 0.02 ms | 109.1 (5.3 and 103.8), 3.72 MB copied (2.58 and 1.15), 4.91 ms (1.51 and 3.40) |
+| all refreshes | 1,076, 1,879 MB asked, 17.15 MB copied, 15.67 ms | 1,255, 1,888 MB asked, 10.64 MB copied, 9.64 ms |
+| guard faults | 114.3 (tiled processor side 108.5, below 4 GiB 5.8) | 66.1 (60.5 and 5.6) |
+| blocks made read-only | 176.8, 12.2 MB | 144.2, 9.0 MB |
+| write watch: askings, MB asked about | 707.8, 471 MB | 881.5, 164 MB |
+| write watch: kernel askings, MB the kernel walked | 195.1, 908 MB | 201.6, 850 MB (general heaps 530, other 320) |
+| landings into title memory | 149.9 pieces, 1.54 MB | 143.5 pieces, 1.30 MB |
+| sends to the card's copies | 125.0 ranges, 2.23 MB | 149.6 ranges, 4.85 MB (tiled heap 2.57 MB, the units' own copies) |
+| title copy commands on the processor | 8.9, 36.7 KB, 2.78 ms | 3.0, 1.28 KB, 0.49 ms |
+| counted reads of the mapping (world mean) | 11 to 12 reads, 38 KB, 1.3 to 1.5 ms | 9.1 reads, 2.9 KB, 0.13 ms |
+| the card copies' check, whole run | not there | 7,736 alike, 0 differing, 0 unreadable, all into the general heaps; 2.66 copies a frame that no flight blocked |
+| all steps of the submission | 6,162 steps, 36.8 MB, 19.67 ms | 2,162 steps, 16.3 MB, 10.55 ms |
+| frame ms (`stretch.py`, 10 to 150 s) | 56.4 (driver quiet: a time) | 72.1 (driver background 121.6 ms a frame: a figure, not a time) |
+
+Beside the table, from `stretch.py` over the same stretch (figures, same caveat): the recording
+threads' list calls 202 to 251 ms a frame in all, the submission 40.5 to 48.0 ms; inside the
+submission the fills fell 4.10 to 1.15 ms, "planning steps done on the card" rose 0.61 to
+3.00 ms and "waiting for flights" 0.67 to 5.64 ms. Whether those two rises are the cost of the
+copies on the card and of landing at the lock or the busy machine is **not known** from one run
+with a busy driver.
+The timeline was written (`tl-combined1\timeline.200.json` and three more) and not read for
+times, for the same reason.
+
+The owned resources' own lines (world means): answers from units' own copies held 4,556 and
+taken 97.7 a frame; refused, no unit 5,004, kind not answered 468.5, unit not final 2.6. Flag
+stores looked at and left out: `+0x4e9d2ae` 98.9 and 98.7, `+0x4e9d821` 114.5 and 114.1,
+`+0x4e9d84f` 43.9 and 43.7. `VICTORY_CARD_ONLY`: 39 copies card-only (147.7 MB closed), 0.03
+promoted and 0 demoted a frame, no tripwire hit.
+
+### 17.11 What still runs as unified memory in this run, by size (**measured**, 10 to 150 s, a frame)
+
+1. The kernel's write watch: 850 MB walked in 202 askings (the general heaps 530 MB, memory
+   outside the regions 320 MB). Unchanged by anything in this merge (908 MB in run 24).
+2. Refreshes of copies of the general heaps: 814 a frame, 829 MB asked about, 5.4 MB copied,
+   3.2 ms; and of the reservation's first pool 310 a frame, 971 MB asked about, nothing copied.
+3. Refreshes over the tiled heap's card side: 127 a frame, 30 MB asked about, 5.2 MB copied,
+   6.3 ms (windows 18 a frame, 1.5 MB, 1.4 ms; copy kind `title-buffer` 104 a frame, 1.15 MB,
+   3.4 ms; copy kind `card-copy` 5 a frame, 2.6 MB, 1.5 ms).
+4. Sends to the card's copies: 4.85 MB (general heaps 2.28 MB; tiled heap 2.57 MB, which run 24
+   does not have).
+5. Landings into title memory: 1.30 MB in 143.5 pieces (class unknown 805 KB, read-back 403 KB,
+   card-only 87 KB).
+6. Guards: 144 blocks made read-only (9.0 MB) and 66 faults, 60.5 of them on the tiled heap's
+   processor side.
+7. Root-constant copies: 0.58 MB in 913 copies, nearly all out of other title buffer objects in
+   the general heaps made through `title+0xb694cf` with usage 0x104 (the largest places by their
+   makers are in 16's lists: `< title+0xccc594`, `< title+0xcd3955`, `< title+0xcca1c9`,
+   `< title+0x5708fec`, `< title+0x570ad81`); why not in place: elsewhere than `B` 2,637 binds,
+   read past the title's view 338, no constant buffer there 52.
+8. Title copy commands on the processor: 3.0, 1.28 KB.
+9. Counted reads of the mapping: 9.1, 2.9 KB.
+
+Textures and the tiled heap's streamed pages are outside the account's regions and are not
+measured by this run.
