@@ -1981,3 +1981,138 @@ bound (written against made), the title threads' and the list threads' time per 
 timeline, the present's chain per set, the frame per set. The check
 (`VICTORY_BIND_HOLDERS_CHECK=1`) compares every bound run with the old making as before and
 applies to runs made late; a check run of this form has not been made.
+
+### 10.27 Run `bh-v1` (2026-11-28): the views table's front alternated under the redirect; the first time result of it
+
+Granted by the orchestrating agent: the build of `363e301ce` staged at `bench\bindholders-exe\victory.exe`
+(sha256 begins `b6bfd7201aab15c06629008c`), one warm step `--again` directly before (3,267 pipelines
+made again, 0 bad, all in the library), cache `cache-own`; run 24's redirect settings with
+`VICTORY_OWN_RESOURCES=1`, `VICTORY_AB=8,VICTORY_VIEWS_FRONT`, `VICTORY_VIEWS_SHAPES=1`,
+`VICTORY_TIMELINE=200+208+216+224,8`, binding by holder not set (run 25's configuration), no check,
+world captures. Result folder `bench\20261128-160637-bh-v1`, log beside the binary `bh-v1.txt`,
+timelines `tl-bh-v1`, frames `frames-bh-v1`. Everything below is measured in that run unless said.
+
+**Gates: a time result.** Driver background threads: mean 0.0, median 0.0, p95 0.0, most 1.0 ms CPU
+a frame over 46 lines; 16,182 ms since the start at 21:07:31 (before the world), 16,338 ms at the
+end: at most 156 ms in the whole film. `slow_loads` 2 (309 ms) when all pipelines were made, 4 (919 ms) at
+the save. Library loaded mapped (293,665,836 bytes); 0 made and 3,167 loaded when all were made. No
+device removal. Draws dropped "being made": two frame lines before the world (100 and 3 a frame, at
+21:06:45 and 21:07:15; the world begins 21:07:43); in the world every frame line says 0, and the
+pipeline line's count since the start goes from 0 to 7 between 21:13:04 and 21:13:09, which is
+phase 48, the run's last (one pipeline was made in the run). So phases 8 to 47 are clean; phase 48
+holds seven dropped draws and is the off neighbour of pair 47 only.
+
+**The frame per set.** Film phases 8 to 48 (8 s each), each on phase's median against the mean of the
+medians of the two off phases around it: **20 pairs, median ratio 0.947, 14 lower**; without the
+pairs that have a phase with a p90 over 150 ms (the world's first phase and the stalls at the
+film's end, phases 41 to 48): 15 pairs, median 0.954, 11 lower. Medians of the phases' medians: on
+51.1 ms (20 phases), off 53.0 ms (21 phases). The ratios, sorted: 0.532 0.657 0.791 0.802 0.844
+0.854 0.861 0.924 0.935 0.940 0.954 0.956 0.983 0.998 1.036 1.041 1.057 1.123 1.418 1.695.
+Headline 61.3 ms a frame (mean of 46 lines; median 54.7). So the front is worth about 5 % of the
+frame here, by 14 of 20 pairs: small against what it takes off the title's threads, and the chain
+below says why.
+
+**The write spans on the title's threads, on against off** (timeline windows of 8 frames; the
+timeline keeps a span of 5 us or more, so these are the long writes, and a write of the new form
+that takes no lock is not among them; ms a frame).
+
+| window | set | frame | a view written, all threads | of it waiting | spans kept a frame | by title thread | of it on the present's chain |
+|---|---|---|---|---|---|---|---|
+| 200 s | off | 53.8 | 30.20 | 22.25 | 164.6 | 4.86, 5.81, 5.99, 6.16, 7.20 | 1.94 |
+| 208 s | on | 51.9 | 4.49 | 1.38 | 22.6 | 0.51, 0.52, 0.81, 0.89, 1.69 | 0.11 (with the copies) |
+| 216 s | off | 49.4 | 20.14 | 16.50 | 131.1 | 2.77, 2.86, 3.61, 5.02, 5.45 | 1.19 |
+| 224 s | on | 40.7 | 0.77 | 0.27 | 16.5 | 0.02, 0.08, 0.12, 0.13, 0.14 (a sixth 0.21) | 0.00 |
+
+- Off, the waits are where run 25 found them: at `descriptor::record < create_placed_srv` from
+  `title+0x4d9de06` (9.88 and 7.13 ms a frame in the two off windows) and `title+0x4d9f369` (9.25
+  and 7.54), less from `+0x4e31ccb`, `+0x4e32624` and `create_placed_uav < +0x511f267`. Run 25
+  measured 35.6 ms a frame of thread time by sampling, 19.5 of it waiting; the off phase here has
+  20.1 to 30.2 ms in spans of 5 us or more, 16.5 to 22.3 of it waiting. The off phase reproduces the
+  cost.
+- On, what is left waits at `views::shape_make` (a shard's lock, for a shape not seen before): 1.32
+  ms a frame in 0.9 waits (208 s), 0.13 in 0.4 (224 s). The rest of the on spans is not a wait in
+  anything wrapped: 3.1 ms a frame at 208 s and 0.5 at 224 s, in the spans of over 100 us (52 and
+  9 of them in the 8 frames). The timeline does not say what those do; the host slot's update
+  (`mirror`) runs inside this span. Open.
+- **The present's chain passes through these writes for 1.2 to 1.9 ms a frame in the off windows
+  and 0.0 to 0.1 in the on windows.** The title's threads spent 20 to 30 ms a frame in them, but
+  the five threads each run 4 to 15 ms and wait 33 to 40 ms of a frame of 50: their writes are
+  seldom what the present waits for.
+
+**The device's copies on the title's threads (both sets): the next wait of ours there.**
+`descriptors copied by the device, one range` is the device's `CopyDescriptorsSimple`, called from
+`title+0x4fd2c5c` and `+0x4fd2bdd` (inside the second filler, `+0x4fd29e0`). Spans of 5 us or more:
+
+| window | set | all threads | of it waiting | at `HostHeap::queue_texture < note_buffer < mirror` | at `HostHeap::mirror < descriptor::mirror < copy_simple` | at `descriptor::view_at < HostHeap::mirror` |
+|---|---|---|---|---|---|---|
+| 200 s | off | 17.76 | 14.21 | 4.08 | 6.70 | 2.89 |
+| 208 s | on | 7.53 | 4.49 | 2.45 | 1.41 | 0.11 |
+| 216 s | off | 7.59 | 5.99 | 2.05 | 1.80 | 2.05 |
+| 224 s | on | 13.76 | 11.72 | 7.86 | 2.49 | 0.00 |
+
+40.9 to 54.1 spans a frame are kept, 0.8 to 4.6 ms a frame on each of five title threads. The wait
+at `view_at` is the lock of before on the reading side and goes with the front; the other two are
+locks of the host heap (`queue_texture` takes the heap's `textures`), taken by the title's thread
+for every slot a copy writes. With the front on, our descriptor writes on the title's threads are
+12.0 and 14.5 ms a frame in these spans (208 s: views 4.5, copies 7.5; 224 s: 0.8 and 13.8),
+against 48.0 and 27.7 off (200 s, 216 s); on the present's chain they are 0.0 to 0.1 ms.
+
+**The round trip.** 770,080 views checked (every 64th a thread writes), 0 named no view, 0 named
+another view than the one written. Two captured frames looked at (off phase 24, on phase 25): the
+film whole in both (no picture result: this cache bands).
+
+**The views line by set** (medians of 157 lines a set, per frame).
+
+| | placed views named by a shape | of them by the thread's front | of a shape not seen before | written as entries | new entries | constant buffer views |
+|---|---|---|---|---|---|---|
+| on | 6,309 | 5,021 | 202.9 | 0 | 0.0 | 3,197 |
+| off | 155 | 0 | 4.7 | 6,300 | 2,931.1 | 3,189 |
+
+So a frame has 6,300 placed views and 3,190 constant buffer views (10.25 estimated 3,000 to 4,800
+placed views from film totals: too low). On, about 1,290 placed views a frame miss the thread's
+front and take their shard's lock, 203 of them for a new shape: one view in 31 is a shape not
+seen before.
+
+**Memory.** Entries at the end: 7,379,166, 2,984 MB by the line's estimate, all of them from the
+off phases (2,931 new a frame against 0.0 on; 2,343 off frames in the film). `bh-m1` (the form of
+before for the whole film): 10,965,096 entries, 4,326 MB; run 25: 10,560,459, 4,245 MB; `bh-s5t`
+(no redirect): 9,506, 261 MB. Private bytes, median and most: 26,906 and 28,068 MB (`bh-m1` 27,334
+and 29,926; run 25 27,199 and 27,950; `bh-s5t` 25,638 and 26,742). Left to commit on the PC, median
+and least: 2,567 and 1,262 MB (`bh-m1` 1,512 and 441); system commit at most 49,862 of 51,109 MB.
+A film with the front on throughout holds none of those entries: about 3.0 GB less than this run
+and 4.2 to 4.3 GB less than the form of before (derived from the counts; no whole-film run of it
+yet). Shapes kept at the end: 619,892 (some 80 MB at 129 bytes each).
+
+**The present's chain with the front on, largest parts** (ms a frame).
+
+| window 208 s (frame 51.9) | | window 224 s (frame 40.7) | |
+|---|---|---|---|
+| title thread 20832 outside our spans | 14.00 | streaming: a request | 11.59 |
+| recording: inside our list calls | 9.29 | a wait nobody seen here ended (Sleep) | 3.53 |
+| a long list call | 6.79 | title thread 20832 outside our spans | 2.85 |
+| title thread 25088 outside our spans | 3.03 | submit: the lists' steps | 2.83 |
+| submit: the lists' steps | 2.17 | a texture's refresh | 2.41 |
+| the card running submissions | 1.83 | title thread 25088 outside our spans | 1.96 |
+| closing a host list | 1.41 | thread 19248 (of the title's other image) outside our spans | 1.47 |
+| woken, not running yet | 1.39 | a copy's refresh | 1.27 |
+
+By groups over the four windows (200 off, 208 on, 216 off, 224 on): title threads outside our
+spans 24.2, 19.8, 25.3, 7.3; recording in our list calls with the long list calls 6.1, 16.1, 5.5,
+0.0; our descriptor writes 2.2, 0.1, 1.4, 0.0; the card 0.7, 1.8, 3.6, 0.1; woken and not running
+3.5, 1.4, 2.0, 1.2. Title thread 20832 runs 23 to 28 ms a frame (13 in the last window) and is on
+the chain for 8.4, 14.0, 13.4 and 2.9 ms: with the front on, the largest single part is that
+thread outside our spans, then our list calls on the title's threads.
+
+**What `VICTORY_VIEWS_SHAPES=1` showed** (625,042 shapes not seen before since the start; distinct
+values by word, counted to 64). 64 or more: the resource's words 1, 4 and 13, the view's words 3,
+4, 6, 7 and 9. Fewer: resource 6 (62), 7 (46), 8 (28), 11 (6), 0 (4), 12 (3); view 0 (35), 5 (18),
+15 (9), 12 (8), 1 (7), 2, 8 and whether unordered (2 each). Among the values of the resource's
+word 1 and the view's words 3, 9 and 15: `0x7ffb` (the high half of a host pointer), `0xffffffff`,
+`0x4e87c827`, `0x52f1d52c`, `0xa742df64`. By the kit's layouts those four are words no field lies
+in (10.28).
+
+**A slip in the chain.** The copy that keeps the staged binary of before beside the new one failed
+(`sha256sum` prints a backslash in front of the digest for a path with backslashes, and the name
+made of it is no file name): `bh-m1`'s binary (the build of `7c70cfeb2`, sha256 begins
+`3662914bbcf3`) is not kept beside; it can be built again from its commit. The script reads the
+file through standard input now.
