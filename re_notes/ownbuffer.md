@@ -376,6 +376,152 @@ about 3: weak by itself; the counts of what each switch sent are the stronger ev
 `POOL_WHOLE` phases are slow (27 MB a submission). The staged binary is new: its first runs' times
 are disturbed (`drivercomp.md`); the comparison is inside the run.
 
+## STAGE 3 (second agent, 2026-11-27 late): card memory the processor maps, and writing straight into it
+
+The PC was restarted at 20:42 with Resizable BAR on. No title run was made for this stage.
+
+### 1. Is it there now (measured, no title)
+
+- The default device: `CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16)` gives
+  `DynamicDepthBiasSupported=1 GPUUploadHeapSupported=1` (`scratchpad\gpuupload.py`, a device and one
+  question). Before the restart the layer logged `supported=false` (run 10, the reference run).
+- Through the layer's own device (`ownbuf::tests::card_memory_the_processor_maps`, ignored, run with
+  `--ignored --nocapture`): `GPU upload heap supported: true`; a buffer of 182,452,224 bytes with
+  unordered access made (`heap type 5 ... flags 0x4`), mapped at `0x1581e2e0000` (above 4 GiB, on a
+  64 KiB border); the card copied out of it what the processor wrote, and the processor read
+  through the mapping what the card copied into it (both true); and **as `B` is made** (`make_as`:
+  a heap of that kind, buffers only, a buffer placed in it with unordered access, mapped): made.
+- A compute program of the script's own (`scratchpad\gpuupload_uav.py`, a root unordered-access view
+  on a 16 MiB buffer in that heap, state COMMON): the shader **read what the processor wrote through
+  the mapping and wrote it back changed, and the processor read the shader's words through the
+  mapping** (`[7, 10, 13, 16]` wanted and got). The card copied into the buffer and the processor
+  read that too. (A first try passed flag 8 for unordered access by mistake and creation still
+  succeeded: creation alone proves nothing, the shader's write does.)
+- **What the processor's access costs here** (two measurements, a script with numpy and the Rust
+  test):
+
+  | | through the mapping | the PC's own memory |
+  |---|---|---|
+  | writes in a row | 2.7-21 GB/s | 7 GB/s |
+  | 100,000 stores of 64 bytes at scattered places | 0.3 ms | the same order |
+  | **reads in a row** | **13-42 MB/s** | GB/s |
+  | **a read of 8 bytes at a scattered place** | **0.8-3.4 us** | 0.01-0.02 us |
+  | a read of 256 bytes | 7 us | |
+
+  Writing is free; **reading is about five hundred times slower**: 1 MB read a frame is 24-77 ms.
+
+### 2. What the documentation says (read; quotes are the pages')
+
+- `https://microsoft.github.io/DirectX-Specs/d3d/D3D12GPUUploadHeaps.html`: "the page property for
+  GPU upload heaps is the same as upload heaps, which is D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE"; on
+  a discrete card the pool is `D3D12_MEMORY_POOL_L1`; "We usually do not want to read any of this
+  memory back from GPU, because such reads are inefficient"; "Use the resource directly, you do not
+  necessarily need to copy the resource to another resource with a default heap"; "GPU upload heaps
+  can be used only if GPUUploadHeapSupported is true"; shared heap flags are not supported; over
+  budget "we may have to fall back to system memory, which can lead to performance regression".
+- `https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_heap_type`: the rule
+  "must be created with ... GENERIC_READ and cannot be changed away from this" is stated for
+  `UPLOAD` only; the page has no entry of its own for `GPU_UPLOAD`.
+- `https://devblogs.microsoft.com/directx/agility-sdk-1-613-0/`: needs "Windows 11 Insider Preview
+  Build 26080 or later" (this PC: 26300).
+- **Not stated in any of them**: which states and flags a buffer there may have (unordered access
+  above all), alignment, placed resources, the mapping's address. Those are measured above instead.
+
+### 3. Built now, off unless set: `B` in that memory, tellings written straight into it
+
+- `VICTORY_OWN_BUFFER_MAPPED=1` (read once, when `B` is made): `B`'s heap is of that kind and `B` is
+  mapped for good. If the heap or the mapping is refused, `B` is made in the card's own memory as
+  before and a line says so. Everything else is unchanged: lookups, shaders' writes, the fills from
+  `B`, the batch.
+- `VICTORY_OWN_BUFFER_DIRECT=1` (changes while the title runs; acts only with a mapped `B`): a
+  telling copies the runs that changed **from the mirror straight into the mapping**: no upload
+  memory, no copy command, no batch for them. The mirror and the compare stay (the title still
+  writes its own pages); only the way up changes. A telling goes the old way while something told
+  earlier still waits for its copy on the card, unsent or in a batch the card has not run (that
+  copy would land behind the direct write and put older bytes over it): so after a change from
+  copies to direct in a run, the first tellings still copy.
+- What changes beside the cost (derived): the bytes are in `B` when told, not behind the lists
+  already sent. That is the console's order and the installed in-place path's; run 11 (in place, no
+  stray geometry in 4,653 frames) is the evidence that the title's own rules cover it. `VERIFY`
+  checks it in the run.
+- This is **not yet the end state** the user named (the title's own stores landing in the card's
+  memory, no mirror): it is the step that needs no patch of the title and no reader gone.
+
+### 4. The end state: what it takes (read; nothing built)
+
+- **Where the title takes the buffer's bases** (`tools/title/riprefs.py` over the image; list in
+  `scratchpad\baserefs.txt`): **55 instructions** name the seven globals. `+0x1e86440` writes the
+  pool's base `[+0x75df140]` and **the card's base `[+0x75df138]`** from one register (`+0x1e86513`,
+  `+0x1e8651a`), the fourth and fifth placeholders' bases from two more (`+0x1e86547`,
+  `+0x1e86578`); a routine of its own, `+0x247ac20(rcx)`, writes **the processor's base
+  `[+0x75df1b8]`**. The users take offsets (`sub reg, [+0x75df1b8]`, `sub reg, [+0x75df140]`, some
+  with the base's low dword only) and build the card's address as `[+0x75df138]` + offset
+  (`+0x378fb`/`+0x37901`, `+0x4c13b`/`+0x4c141`). So the title already keeps the two bases apart
+  and reaches the card through offsets: redirecting the processor's side is a handful of stores,
+  **if** everything derived inside `+0x1e86440` from its registers follows (not read to the end).
+- **What ties the parts together** (derived): the arenas align and index by the offset from the
+  pool's base (`writers-buffer.md` 2.1) and shaders index the whole buffer, so pool, fourth and
+  fifth placeholder move as one; and the pool's records are descriptor slots numbered from the view
+  heap's base in the placeholders below it (`(address - [image+0xa943aa8]) >> 5`; the pool is slots
+  360,448-1,245,183), so those placeholders must stay at the same distance below the pool: either
+  the whole reservation lies in the mapping (the layer's and the title's reads of descriptor
+  records would cross the bus), or they are PC memory mapped just below the address the driver
+  chose for the mapping (possible only if that range is free; not tried).
+- **The title's records hold 47 or 48 bits of address** (read, `descriptor.rs` `constant_words`,
+  `book.rs` `decode`), so an address above 4 GiB fits them; whether the title's own code cuts an
+  address of this buffer to 32 bits anywhere is **not read** (it asks for 32-bit memory).
+- **The readers, at 0.8-3.4 us a load.** The title's: the M13 list (`re_notes/gfxalloc.md`: slab
+  free links, the frame pool's nodes, the matrix pools' links, and processor data read back:
+  matrices, arena 1's lower part, arena 2), counted in pages a frame only. **The layer's own, which
+  that list does not have**: fills out of the pool on the processor, 600-2,100 a frame, 0.2-0.7 MB
+  (measured, runs 7-10); title copies out of the pool, 250-420 KB a frame (run 8); the title's
+  tables' records read by the translator (not counted); the telling's own compare (gone with the
+  mirror). At 13-42 MB/s each megabyte read a frame is 24-77 ms, so **the pool cannot lie in mapped
+  memory before the layer stops reading it on the processor**.
+- **Order of work I would take** (derived): (1) the layer's own reads of the pool off the processor
+  (records taken at the fill, which the binding-by-holder work does; fills and copies out of the
+  pool done on the card from `B`, as `card_fill` and `card_copy` already do past the pool); (2) the
+  allocators' bookkeeping out of the buffer (M13, `fast/gfxalloc`); (3) the title's readers of its
+  own data (arena 2, the matrices) patched or given a processor-side copy; (4) the bases
+  redirected and the lower placeholders placed; (5) the mirror, the tellings and the hooks removed.
+- **The count that is missing** (reads of the buffer per site per frame): `VICTORY_READ_SITES=owned`
+  guards the buffer past its pool; `VICTORY_OWN_BUFFER_READ_SITES_POOL=1` (new) adds the pool, and
+  the diagnostic's line then also says how many pages the layer's own code touches there. Pages per
+  site per frame, not reads; it slows the frames it guards, so it runs in a window of its own
+  (`VICTORY_READ_SITES_AT`, `_FRAMES`).
+
+### 5. The runs I want now
+
+**Run 12 as planned above, on `B` in the card's own memory** (not mapped): its answers on the cost
+and on the stray geometry are not put on a kind of resource no title run has used here.
+
+**Run 13 right behind it, `B` mapped**:
+
+```
+VICTORY_OWN_BUFFER=1  VICTORY_OWN_BUFFER_MAPPED=1
+VICTORY_OWN_BUFFER_CHECK=reads  VICTORY_OWN_BUFFER_VERIFY=1
+VICTORY_CAPTURE=<cap13>  VICTORY_CAPTURE_WORLD=1  VICTORY_CAPTURE_DENSE=all
+VICTORY_AB=8,VICTORY_OWN_BUFFER_MARKS+VICTORY_OWN_BUFFER_POOL_LINES+VICTORY_OWN_BUFFER_HEAP_HOOKS,VICTORY_OWN_BUFFER_DIRECT
+VICTORY_READ_SITES=owned  VICTORY_OWN_BUFFER_READ_SITES_POOL=1  VICTORY_READ_SITES_AT=225  VICTORY_READ_SITES_FRAMES=40
+(and the switch run 12 named for the stray geometry, set for the whole run, if it named one)
+```
+
+Two switches, four sets of 8 s, 32 s a round, seven rounds in the world:
+
+| set | what it is | what it answers |
+|---|---|---|
+| neither | stage 1: each telling compares and copies where made, copies on the card | the base, on a mapped `B` |
+| notes | stage 2: notes, lines, the heap's writers, copies on the card | the same question as run 12's bit 0, now on a mapped `B` |
+| direct | tellings where made, written straight into `B` | what the copies on the card cost |
+| both | notes joined at the submission and written straight into `B` | the cheapest telling there is before the title writes it itself |
+
+Over the run: frame ms by set (and against run 12's sets of the same switches: mapped against the
+card's own memory, across two runs, so only a large difference counts); `verify` by part (0 in the
+pool and the heap, with direct too); stray frames by set; the read sites' window at 225 s (behind
+the rounds that count): pages a frame per site, the pool with them. **Decided by frame time and
+captured frames only.** If the mapped `B` shows a wrong picture or loses the device, run 13 says so
+and run 12 stands.
+
 ## HAND-OVER of the first agent (2026-11-27, 18:20)
 
 **State in one paragraph.** Branch `fast/ownbuffer` (worktree `.worktrees\ownbuffer`, off `fast/next`

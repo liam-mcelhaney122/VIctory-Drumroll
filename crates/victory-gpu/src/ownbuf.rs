@@ -450,6 +450,9 @@ struct Owned {
     extent: Extent,
     buffer: ID3D12Resource,
     shadow: Arc<Shadow>,
+    /// Where the processor writes `B`, if it lies in card memory it maps
+    /// ([`mapped_wanted`]); 0: it does not.
+    mapped: usize,
 }
 
 // SAFETY: D3D12 resources are free-threaded; the copy is shared already.
@@ -548,16 +551,57 @@ fn owned() -> Option<&'static Owned> {
 /// bytes zero, and the copy that stands for it.
 fn make(device: &ID3D12Device, extent: Extent) -> Option<Owned> {
     let bytes = extent.len().next_multiple_of(64 << 10);
+    // In card memory the processor maps, if asked for and there
+    // ([`mapped_wanted`]); else, and if that is refused, in the card's own.
+    let made = mapped_wanted().then(|| make_as(device, extent, bytes, true)).flatten();
+    let was_refused = mapped_wanted() && made.is_none();
+    if was_refused {
+        tracing::warn!("own buffer: VICTORY_OWN_BUFFER_MAPPED asked for, but no buffer in card memory the processor maps could be made; the buffer lies in the card's own memory");
+    }
+    made.or_else(|| make_as(device, extent, bytes, false))
+}
+
+/// Whether `B` is to lie in card memory the processor maps
+/// (`VICTORY_OWN_BUFFER_MAPPED=1`, read once, when `B` is made; off:
+/// `D3D12_HEAP_TYPE_GPU_UPLOAD`, which needs a resizable BAR and a system
+/// and driver that offer it). The card reads and writes it as its own
+/// memory; the processor writes it through the bus and should not read it.
+/// With it a telling can write `B` itself ([`direct`]).
+fn mapped_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_OWN_BUFFER_MAPPED") && crate::host::host().is_some_and(|h| h.mapped_card_memory()))
+}
+
+/// Whether a telling writes what changed straight into `B`'s mapping
+/// (`VICTORY_OWN_BUFFER_DIRECT=1`, with [`mapped_wanted`]; off: into upload
+/// memory, copied into `B` on the card ahead of the next submission's lists).
+///
+/// No upload memory, no copy commands, no batch for them. What changes
+/// beside the cost: the bytes are in `B` when they are told, not behind the
+/// lists already sent to the card. That is what the console has (the
+/// processor's store is the card's at once) and what the card reading the
+/// title's pages in place has; the title's own rules keep it right there (a
+/// pool block is not taken again before its fence, an arena's slice comes
+/// round frames later).
+fn direct() -> bool {
+    crate::opted!("VICTORY_OWN_BUFFER_DIRECT")
+}
+
+/// Since the last line: bytes tellings wrote straight into `B`'s mapping.
+static DIRECT: AtomicU64 = AtomicU64::new(0);
+
+/// [`make`] in card memory the processor maps (`mapped`), or the card's own.
+fn make_as(device: &ID3D12Device, extent: Extent, bytes: u64, mapped: bool) -> Option<Owned> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: bytes,
-        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        Properties: D3D12_HEAP_PROPERTIES { Type: if mapped { D3D12_HEAP_TYPE_GPU_UPLOAD } else { D3D12_HEAP_TYPE_DEFAULT }, ..Default::default() },
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-        tracing::warn!(error = %e, bytes, "own buffer: no heap of ours for the title's buffer; not owned");
+        tracing::warn!(error = %e, bytes, mapped, "own buffer: no heap of ours for the title's buffer");
         return None;
     }
     let heap = heap?;
@@ -575,16 +619,34 @@ fn make(device: &ID3D12Device, extent: Extent) -> Option<Owned> {
     let mut buffer: Option<ID3D12Resource> = None;
     // SAFETY: plain creation in a live heap.
     if let Err(e) = unsafe { device.CreatePlacedResource(&heap, 0, &resource, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) } {
-        tracing::warn!(error = %e, bytes, "own buffer: no buffer of ours for the title's buffer; not owned");
+        tracing::warn!(error = %e, bytes, mapped, "own buffer: no buffer of ours for the title's buffer");
         return None;
     }
     let buffer = buffer?;
+    // Where the processor writes it, if it lies in memory it maps.
+    let mut data = std::ptr::null_mut();
+    if mapped {
+        // SAFETY: a live buffer in a heap the processor maps; the mapping
+        // stays for the buffer's life (it is never unmapped).
+        if let Err(e) = unsafe { buffer.Map(0, None, Some(&mut data)) } {
+            tracing::warn!(error = %e, bytes, "own buffer: the buffer in card memory could not be mapped");
+            return None;
+        }
+        if data.is_null() {
+            return None;
+        }
+        tracing::warn!(
+            bytes,
+            at = format_args!("{:#x}", data as usize),
+            "own buffer (VICTORY_OWN_BUFFER_MAPPED): B lies in card memory the processor maps; with VICTORY_OWN_BUFFER_DIRECT a telling writes it there"
+        );
+    }
     crate::host::name(&buffer, || format!("the title's graphics buffer {:#x}+{:#x}, ours", extent.start, extent.len()));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let placed = crate::inplace::Placed { buffer: buffer.clone(), heap, gpu, bias: 0 };
     let shadow = Arc::new(Shadow::owned(placed, extent.start, extent.len()));
-    Some(Owned { extent, buffer, shadow })
+    Some(Owned { extent, buffer, shadow, mapped: data as usize })
 }
 
 /// Lookups answered by `B`, in parts by thread (thousands a frame from the
@@ -1039,10 +1101,17 @@ pub(crate) fn card_fill(src: usize, len: usize, to: Option<(&ID3D12Resource, u64
     true
 }
 
-/// `B`'s span past its pool (the fourth and fifth placeholders), once made.
+/// `B`'s span past its pool (the fourth and fifth placeholders), once made,
+/// for the read diagnostic (`VICTORY_READ_SITES=owned`); with
+/// `VICTORY_OWN_BUFFER_READ_SITES_POOL=1` the pool too: which code of the
+/// title's, and how much of the layer's own, reads the pool on the processor
+/// (what would read card memory through the bus if the title wrote the
+/// buffer there directly).
 pub(crate) fn past_pool() -> Option<(usize, usize)> {
+    static POOL_TOO: OnceLock<bool> = OnceLock::new();
     let end = SPAN[1].load(Relaxed);
-    (end != 0).then(|| (POOL_END.load(Relaxed) as usize, end as usize))
+    let from = if *POOL_TOO.get_or_init(|| crate::switch::on("VICTORY_OWN_BUFFER_READ_SITES_POOL")) { SPAN[0].load(Relaxed) } else { POOL_END.load(Relaxed) };
+    (end != 0).then(|| (from as usize, end as usize))
 }
 
 /// Since the last line: texture uploads of ours read out of the title's
@@ -1600,7 +1669,22 @@ pub(crate) fn tell_all(ranges: &[(u64, u64)], kind: Kind, force: bool) -> (u64, 
     }
     let mut sent = 0;
     let mut copies = 0;
+    // Straight into `B`'s mapping ([`direct`]), unless something told
+    // earlier still waits for its copy on the card, in what is told and not
+    // sent yet or in a batch the card has not run yet (as far as the last
+    // submission knew): that copy would come behind this write and put
+    // older bytes over it.
+    let straight = o.mapped != 0 && direct() && st.pending.pieces.is_empty() && st.flying.iter().all(|f| f.chunks.is_empty());
     for &(off, n) in &runs {
+        if straight {
+            // SAFETY: inside the mirror and inside `B`'s mapping, which is as
+            // long as the mirror or longer and stays mapped.
+            unsafe { std::ptr::copy_nonoverlapping(st.mirror.as_ptr().add(off), (o.mapped + off) as *mut u8, n) };
+            DIRECT.fetch_add(n as u64, Relaxed);
+            sent += n as u64;
+            copies += 1;
+            continue;
+        }
         if !st.put(off, n) {
             NO_MEMORY.fetch_add(n as u64, Relaxed);
             continue;
@@ -2887,8 +2971,8 @@ pub(crate) fn log(frames: f64) {
     let heap_told: Vec<u64> = HEAP_TOLD.iter().map(|c| c.swap(0, Relaxed)).collect();
     let forced_same = FORCED_SAME.swap(0, Relaxed);
     tracing::info!(
-        "own buffer: switches now: marks {}, pool by lines {} (gap {}), forced {}, heap by its writers {} (patched {}), whole pool {}, reads to 1 MiB {}, left slices {}; \
-         per frame: {:.1} materials told by the heap's writers, {:.1} blocks of theirs, {:.2} that did not read as such; {:.2} KB sent by forced tellings in lines the mirror held already",
+        "own buffer: switches now: marks {}, pool by lines {} (gap {}), forced {}, heap by its writers {} (patched {}), whole pool {}, reads to 1 MiB {}, left slices {}, B mapped {}, tellings straight into it {}; \
+         per frame: {:.1} materials told by the heap's writers, {:.1} blocks of theirs, {:.2} that did not read as such; {:.2} KB sent by forced tellings in lines the mirror held already; {:.1} KB written straight into B",
         marks(),
         pool_lines(),
         pool_gap(),
@@ -2898,10 +2982,13 @@ pub(crate) fn log(frames: f64) {
         pool_whole(),
         reads_full(),
         arenas_left(),
+        OWNED.get().is_some_and(|o| o.mapped != 0),
+        direct(),
         heap_told[0] as f64 / f,
         heap_told[1] as f64 / f,
         heap_told[2] as f64 / f,
         forced_same as f64 / 1024.0 / f,
+        DIRECT.swap(0, Relaxed) as f64 / 1024.0 / f,
     );
     let no_heap = NO_HEAP.swap(0, Relaxed);
     if no_heap != 0 {
@@ -3114,6 +3201,167 @@ mod tests {
         assert_eq!(bad, 1, "the block outside the heap");
         // A material that cannot be read: nothing, counted.
         assert_eq!(material_blocks(&read, 0x7000, heap), (vec![], 1));
+    }
+
+    /// A measurement, not a test (ignored; run with `--ignored --nocapture`):
+    /// whether this PC's card offers memory the processor maps
+    /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`), whether a buffer of the title's
+    /// buffer's size can be made there with unordered access, what the
+    /// processor's writes and reads of it cost, and whether the card sees
+    /// what the processor wrote (a copy on the card out of it, read back).
+    #[test]
+    #[ignore]
+    fn card_memory_the_processor_maps() {
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else {
+            println!("no host device");
+            return;
+        };
+        let supported = host.mapped_card_memory();
+        println!("GPU upload heap supported: {supported}");
+        if !supported {
+            return;
+        }
+        const BYTES: usize = 182_452_224;
+        let began = std::time::Instant::now();
+        let Some((buffer, data)) = host.mapped_card_buffer(BYTES as u64, true) else {
+            println!("a buffer of {BYTES} bytes with unordered access: refused");
+            return;
+        };
+        // SAFETY: a live buffer.
+        let (gpu, desc) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc()) };
+        let mut props = D3D12_HEAP_PROPERTIES::default();
+        let mut flags = D3D12_HEAP_FLAGS::default();
+        // SAFETY: plain queries into locals.
+        let _ = unsafe { buffer.GetHeapProperties(Some(&mut props), Some(&mut flags)) };
+        println!(
+            "a buffer of {BYTES} bytes with unordered access: made in {:.1} ms; mapped at {:#x} (above 4 GiB: {}), on a 64 KiB border: {}; GPU address {gpu:#x}; flags {:#x}; heap type {} page {} pool {} heap flags {:#x}",
+            began.elapsed().as_secs_f64() * 1000.0,
+            data as usize,
+            data as usize >= 1 << 32,
+            (data as usize).is_multiple_of(64 << 10),
+            desc.Flags.0,
+            props.Type.0,
+            props.CPUPageProperty.0,
+            props.MemoryPoolPreference.0,
+            flags.0,
+        );
+        // The processor's writes: 64 MiB of a pattern, in pieces of 64 KiB.
+        let pattern: Vec<u8> = (0..64usize << 10).map(|i| (i * 31 + 7) as u8).collect();
+        let began = std::time::Instant::now();
+        for piece in 0..1024usize {
+            // SAFETY: inside the mapping.
+            unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), data.add(piece * pattern.len()), pattern.len()) };
+        }
+        let write = began.elapsed().as_secs_f64();
+        println!("the processor writes 64 MiB into it in {:.1} ms ({:.0} MB/s)", write * 1000.0, 64.0 / write);
+        // The processor's reads: 4 MiB in a row, then 20,000 reads of 8 bytes
+        // at scattered places (a free link, a node), against the same of the
+        // PC's own memory.
+        let mut to = vec![0u8; 4 << 20];
+        let began = std::time::Instant::now();
+        // SAFETY: inside the mapping.
+        unsafe { std::ptr::copy_nonoverlapping(data, to.as_mut_ptr(), to.len()) };
+        let read = began.elapsed().as_secs_f64();
+        println!("the processor reads 4 MiB of it in a row in {:.1} ms ({:.1} MB/s); what it reads is what it wrote: {}", read * 1000.0, 4.0 / read, to[..pattern.len()] == pattern[..]);
+        let began = std::time::Instant::now();
+        let mut sum = 0u64;
+        for i in 0..20_000usize {
+            let at = (i * 2_097_169) % (BYTES - 8) & !7;
+            // SAFETY: inside the mapping, aligned.
+            sum = sum.wrapping_add(unsafe { data.add(at).cast::<u64>().read_volatile() });
+        }
+        let mapped = began.elapsed().as_secs_f64();
+        let plain = vec![1u8; BYTES];
+        let began = std::time::Instant::now();
+        for i in 0..20_000usize {
+            let at = (i * 2_097_169) % (BYTES - 8) & !7;
+            // SAFETY: inside the vector, aligned.
+            sum = sum.wrapping_add(unsafe { plain.as_ptr().add(at).cast::<u64>().read_volatile() });
+        }
+        let own = began.elapsed().as_secs_f64();
+        println!(
+            "20,000 reads of 8 bytes at scattered places: {:.2} ms from the mapping ({:.2} us each), {:.2} ms from the PC's own memory ({sum:#x})",
+            mapped * 1000.0,
+            mapped * 1e6 / 20_000.0,
+            own * 1000.0
+        );
+        // A copy of 16 bytes (a block being moved reads its old bytes) x 5,000.
+        let began = std::time::Instant::now();
+        let mut block = [0u8; 256];
+        for i in 0..5_000usize {
+            let at = (i * 524_309) % (BYTES - 256) & !15;
+            // SAFETY: inside the mapping.
+            unsafe { std::ptr::copy_nonoverlapping(data.add(at), block.as_mut_ptr(), 256) };
+        }
+        println!("5,000 reads of 256 bytes at scattered places: {:.2} ms ({})", began.elapsed().as_secs_f64() * 1000.0, block[0]);
+        // Does the card see what the processor wrote? A copy on the card out
+        // of the mapped buffer into one the processor reads, on a queue of
+        // this test's own.
+        let seen = (|| -> windows::core::Result<bool> {
+            let (to, back) = host.shared_buffer(1 << 20).ok_or_else(windows::core::Error::empty)?;
+            // SAFETY: plain object creation and a copy between live buffers.
+            unsafe {
+                let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })?;
+                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                list.CopyBufferRegion(&to, 0, &buffer, 0, 1 << 20);
+                list.Close()?;
+                queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                queue.Signal(&fence, 1)?;
+                let began = std::time::Instant::now();
+                while fence.GetCompletedValue() < 1 && began.elapsed().as_secs() < 10 {
+                    std::thread::yield_now();
+                }
+                let got = std::slice::from_raw_parts(back, 1 << 20);
+                Ok(fence.GetCompletedValue() >= 1 && got[(64 << 10) + 4096..(64 << 10) + 8192] == pattern[4096..8192])
+            }
+        })();
+        println!("the card copies out of it what the processor wrote: {seen:?}");
+        // The card copies into it (as a batch of tellings does), and the
+        // processor reads that back through the mapping.
+        let into = (|| -> windows::core::Result<bool> {
+            let (from, source) = host.shared_buffer(1 << 20).ok_or_else(windows::core::Error::empty)?;
+            // SAFETY: plain object creation, the shared buffer's own mapping,
+            // and a copy between live buffers.
+            unsafe {
+                for i in 0..1usize << 20 {
+                    source.add(i).write((i * 13 + 5) as u8);
+                }
+                let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })?;
+                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                list.CopyBufferRegion(&buffer, 96 << 20, &from, 0, 1 << 20);
+                list.Close()?;
+                queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                queue.Signal(&fence, 1)?;
+                let began = std::time::Instant::now();
+                while fence.GetCompletedValue() < 1 && began.elapsed().as_secs() < 10 {
+                    std::thread::yield_now();
+                }
+                let got = std::slice::from_raw_parts(data.add(96 << 20), 1 << 20);
+                Ok(fence.GetCompletedValue() >= 1 && got.iter().enumerate().all(|(i, &b)| b == (i * 13 + 5) as u8))
+            }
+        })();
+        println!("the processor reads through the mapping what the card copied into it: {into:?}");
+        // Small stores, as the title's: 100,000 of 64 bytes at scattered places
+        // (last: they write over what the checks above compare).
+        let began = std::time::Instant::now();
+        for i in 0..100_000usize {
+            let at = (i * 1_048_583) % (BYTES - 64) & !63;
+            // SAFETY: inside the mapping.
+            unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), data.add(at), 64) };
+        }
+        println!("100,000 stores of 64 bytes at scattered places: {:.1} ms", began.elapsed().as_secs_f64() * 1000.0);
+        drop(buffer);
+        // As `B` is made: a heap of that kind and a buffer placed in it.
+        let extent = Extent { start: 0x2000_0000, p4: 0x2000_0000 + 0x1b0_0000, p5: 0x2000_0000 + 0x4a0_0000, end: 0x2000_0000 + BYTES as u64 };
+        match make_as(&host.device, extent, (BYTES as u64).next_multiple_of(64 << 10), true) {
+            Some(o) => println!("a heap of that kind with a buffer placed in it, unordered access, mapped at {:#x}: made", o.mapped),
+            None => println!("a heap of that kind with a buffer placed in it: refused"),
+        }
     }
 
     /// What is read back keeps within its limits, in the order read.
