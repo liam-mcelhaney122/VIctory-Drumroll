@@ -700,6 +700,9 @@ struct Kind {
     written: AtomicU64,
     /// Buffers of it the title locked, whatever their class.
     locks: AtomicU64,
+    /// Reads of its buffers by the title's processor that `crate::readsites` saw (its windows
+    /// only; `crate::cardua`'s census).
+    reads: AtomicU64,
     /// Whether the place lost its class.
     demoted: AtomicBool,
     #[cfg(feature = "diagnostics")]
@@ -1315,6 +1318,35 @@ pub(crate) fn object_end(at: u64) -> Option<u64> {
 /// making and the class of the buffer object that holds `at`, as the log
 /// says them; and its start and length.
 #[cfg(feature = "diagnostics")]
+/// The title's processor read title memory at `at` (`crate::readsites`, a guard page's first
+/// touch in a frame by an instruction not the layer's): counted for the way of making of the
+/// buffer there, if the table has one.
+pub(crate) fn processor_read(at: usize) {
+    if !ANY.load(Relaxed) {
+        return;
+    }
+    let card = card_address(at as u64, translation());
+    with(|table| {
+        if let Some((_, entry)) = table.at(card) {
+            table.kinds[entry.kind as usize].reads.fetch_add(1, Relaxed);
+        }
+    });
+}
+
+/// Every way of making with unordered access the table holds: (the way, buffers made, buffers
+/// the title locked, reads by the processor seen) (`crate::cardua`'s census).
+pub(crate) fn ways_unordered() -> Vec<(Made, u64, u64, u64)> {
+    with(|table| {
+        table
+            .kinds
+            .iter()
+            .filter(|k| k.made.usage & UNORDERED != 0 && k.made.path != u32::MAX)
+            .map(|k| (k.made, k.count.load(Relaxed), k.locks.load(Relaxed), k.reads.load(Relaxed)))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 pub(crate) fn way_at(at: u64) -> Option<(String, &'static str, u64, u64)> {
     if !WORKING.load(Relaxed) {
         return None;

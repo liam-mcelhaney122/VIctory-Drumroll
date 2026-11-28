@@ -26,13 +26,17 @@
 //! - no row of the loader's table names its place read back or dynamic;
 //! - the title's way of making it (`crate::port_classes::Made`: the factory,
 //!   the place, usage, memory flags, initialiser, the object's class) has
-//!   never had a buffer the title locked: the title reads shader-written
-//!   memory through its lock (title+0x524dab0 and the lock it goes through,
-//!   `re_notes/readers.md` 4), and a way it locked is one it reads;
-//! - and at least [`after`] buffers of that way have already ended, every one
-//!   without a lock in its whole life. The title's read-back buffers are made
-//!   once and kept (three generations, read every frame), so they never come
-//!   here; buffers made and ended again and again with no lock do.
+//!   had no buffer the title locked in this run: the title reads
+//!   shader-written memory through its lock (title+0x524dab0 and the lock it
+//!   goes through, `re_notes/readers.md` 4), and a way it locked is one it
+//!   reads; this holds for every rule below;
+//! - and one of three rules ([`Rule`]):
+//!   - the maker table of earlier census runs lists the way ([`Makers`]: no
+//!     buffer of it locked or read by the processor through whole films,
+//!     `VICTORY_CARD_UA_CENSUS`); the buffers made at load and kept come only
+//!     this way;
+//!   - its buffers lie in memory the title asked for write-combined;
+//!   - at least [`after`] buffers of the way have already ended in this run.
 //! - not bigger than [`most`] (default 1 MiB) and while the pool has room.
 //!
 //! **The memory: mapped, not a range that faults.** The title's processor
@@ -115,10 +119,106 @@ pub(crate) fn most() -> u64 {
     *N.get_or_init(|| number("VICTORY_CARD_UA_MOST", 1024) << 10)
 }
 
-/// Whether the launcher is to patch the allocation and the free (and the
-/// buffer creation's hooks of `crate::port_classes`, which say the way).
+/// Whether the launcher is to put in the buffer creation's and the lock's
+/// hooks (`crate::port_classes`, `crate::port_locks`): with the switch, or
+/// for a census.
 pub fn wanted() -> bool {
+    mode() != 0 || census()
+}
+
+/// Whether the launcher is to patch the allocation and the free.
+pub fn patch_wanted() -> bool {
     mode() != 0
+}
+
+/// `VICTORY_CARD_UA_CENSUS=1` (diagnostics builds): the census. Nothing is
+/// placed by it (with `VICTORY_CARD_UA` unset); every ten seconds the maker
+/// table in the cache folder is written anew: what it held at the start
+/// plus what this run saw so far. A census run also wants
+/// `VICTORY_READ_SITES=written` with windows over the film
+/// (`VICTORY_READ_SITES_AT`), so that reads by the title's processor are
+/// seen, not only its locks.
+pub(crate) fn census() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    cfg!(feature = "diagnostics") && *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_UA_CENSUS"))
+}
+
+/// The seconds of film the censuses together must have watched for a maker
+/// to be listed: `VICTORY_CARD_UA_CENSUS_SECONDS` (200; the film is about
+/// 240).
+fn census_seconds() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| number("VICTORY_CARD_UA_CENSUS_SECONDS", 200))
+}
+
+static FOLDER: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Told by the launcher: the cache folder's place for the maker table.
+pub fn use_folder(dir: std::path::PathBuf) {
+    let _ = FOLDER.set(dir);
+}
+
+fn makers_file() -> Option<std::path::PathBuf> {
+    FOLDER.get().map(|d| d.join("makers.txt"))
+}
+
+/// The title image's TimeDateStamp and SizeOfImage, from its mapped header.
+fn identity() -> Option<(u32, u32)> {
+    let (base, size) = crate::callers::title()?;
+    if size < 0x400 {
+        return None;
+    }
+    // SAFETY: the first page of the mapped image, always readable.
+    let header = unsafe { std::slice::from_raw_parts(base as *const u8, 0x400) };
+    let word = |at: usize| header.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let pe = word(0x3c)? as usize;
+    (header.get(pe..pe + 4)? == b"PE\0\0").then_some(())?;
+    Some((word(pe + 8)?, word(pe + 0x18 + 0x38)?))
+}
+
+/// The maker table read at the first ask, if there is one of this build.
+fn makers() -> Option<&'static Makers> {
+    static TABLE: OnceLock<Option<Makers>> = OnceLock::new();
+    TABLE
+        .get_or_init(|| {
+            let (stamp, image) = identity()?;
+            let text = std::fs::read_to_string(makers_file()?).ok()?;
+            let m = Makers::parse(&text, stamp, image);
+            match &m {
+                Some(m) => tracing::warn!(
+                    makers = m.rows.len(),
+                    listed = m.rows.keys().filter(|w| m.listed(w, census_seconds())).count(),
+                    seconds = m.seconds,
+                    runs = m.runs,
+                    "card UA buffers: the maker table of earlier censuses is read (makers.txt)"
+                ),
+                None => tracing::warn!("card UA buffers: makers.txt is not of this build, or does not read; nothing is listed"),
+            }
+            m
+        })
+        .as_ref()
+}
+
+/// The census's start, and the table it began with.
+static CENSUS_START: OnceLock<(std::time::Instant, Makers)> = OnceLock::new();
+
+/// The census writes the table: what it began with plus this run so far.
+fn census_write() {
+    let Some((stamp, image)) = identity() else {
+        return;
+    };
+    let Some(file) = makers_file() else {
+        return;
+    };
+    let (began, start) = CENSUS_START.get_or_init(|| {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        (std::time::Instant::now(), Makers::parse(&text, stamp, image).unwrap_or_else(|| Makers::new(stamp, image)))
+    });
+    let now = start.with_run(&crate::port_classes::ways_unordered(), began.elapsed().as_secs());
+    let next = file.with_extension("next");
+    if std::fs::write(&next, now.text()).is_ok() {
+        let _ = std::fs::rename(&next, &file);
+    }
 }
 
 fn checking() -> bool {
@@ -151,7 +251,7 @@ const REFUSAL_NAMES: [&str; REFUSALS] =
 
 /// Whether a buffer of `bytes` bytes with the usage word `usage`, made the
 /// way `way` says, is ours. Pure.
-pub(crate) fn decide(usage: u16, bytes: u64, way: Option<&WaySoFar>, after: u64, most: u64) -> Result<(), Refusal> {
+pub(crate) fn decide(usage: u16, bytes: u64, way: Option<&WaySoFar>, listed: bool, after: u64, most: u64) -> Result<Rule, Refusal> {
     if usage & UNORDERED == 0 {
         return Err(Refusal::NotUnordered);
     }
@@ -161,21 +261,130 @@ pub(crate) fn decide(usage: u16, bytes: u64, way: Option<&WaySoFar>, after: u64,
     if matches!(way.class, Class::ReadBack | Class::Dynamic) {
         return Err(Refusal::Row);
     }
-    // Memory the title asked for write-combined: its processor reads there
-    // are slow on the console too, so card memory it maps costs it what the
-    // title planned for, locked or not.
-    if !way.write_combined {
-        if way.locks != 0 {
-            return Err(Refusal::Locked);
-        }
-        if !way.known || way.ended < after {
-            return Err(Refusal::NotYet);
-        }
+    // A way the title locked in this run is never ours again, whatever rule
+    // took its earlier buffers (run `ownres-check-ua-split`: a buffer of a
+    // write-combined way locked every frame).
+    if way.locks != 0 {
+        return Err(Refusal::Locked);
     }
     if bytes == 0 || bytes > most {
         return Err(Refusal::Size);
     }
-    Ok(())
+    // A maker the census listed: no buffer of it locked or read by the
+    // processor through whole films ([`Makers::listed`]). The buffers made
+    // at load and kept come only this way.
+    if listed {
+        return Ok(Rule::Listed);
+    }
+    // Memory the title asked for write-combined: its processor reads there
+    // are slow on the console too (and none was locked so far).
+    if way.write_combined {
+        return Ok(Rule::WriteCombined);
+    }
+    if !way.known || way.ended < after {
+        return Err(Refusal::NotYet);
+    }
+    Ok(Rule::Ended)
+}
+
+/// Which rule made a buffer ours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum Rule {
+    /// The maker table of a census lists its way.
+    Listed = 0,
+    /// Its way's buffers lie in memory the title asked for write-combined.
+    WriteCombined = 1,
+    /// Buffers of its way ended, none locked, in this run.
+    Ended = 2,
+}
+
+/// What a census learned of the title's ways of making buffers with
+/// unordered access, kept in the cache folder (`makers.txt`) for later runs
+/// of the same build (TimeDateStamp and SizeOfImage of the image, in its
+/// first line): buffers made, buffers the title locked, reads by its
+/// processor that `crate::readsites` saw, and the seconds of film the
+/// censuses watched in all. Pure.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Makers {
+    pub(crate) stamp: u32,
+    pub(crate) image: u32,
+    pub(crate) seconds: u64,
+    pub(crate) runs: u64,
+    pub(crate) rows: HashMap<Way, [u64; 3]>,
+}
+
+/// The way of making as `crate::port_classes::Made` keys it.
+type Way = crate::port_classes::Made;
+
+const MAKERS_HEAD: &str = "# card-ua makers 1";
+
+impl Makers {
+    pub(crate) fn new(stamp: u32, image: u32) -> Makers {
+        Makers { stamp, image, ..Makers::default() }
+    }
+
+    /// The table in `text` if it is of the build `(stamp, image)`; `None` if
+    /// it is of another build or does not read.
+    pub(crate) fn parse(text: &str, stamp: u32, image: u32) -> Option<Makers> {
+        let mut lines = text.lines();
+        let head: Vec<&str> = lines.next()?.strip_prefix(MAKERS_HEAD)?.split_whitespace().collect();
+        let [b, s, i, sec, n, r, n_runs] = head.as_slice() else {
+            return None;
+        };
+        let hex = |t: &str| u64::from_str_radix(t, 16).ok();
+        if *b != "build" || *sec != "seconds" || *r != "runs" || hex(s)? != u64::from(stamp) || hex(i)? != u64::from(image) {
+            return None;
+        }
+        let mut m = Makers { stamp, image, seconds: n.parse().ok()?, runs: n_runs.parse().ok()?, rows: HashMap::new() };
+        for line in lines {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let [path, place, usage, flags, init, table, made, locks, reads] = f.as_slice() else {
+                return None;
+            };
+            let way = Way {
+                path: hex(path)? as u32,
+                place: hex(place)? as u32,
+                usage: hex(usage)? as u16,
+                flags: hex(flags)? as u16,
+                init: hex(init)? as u8,
+                table: hex(table)? as u32,
+            };
+            m.rows.insert(way, [made.parse().ok()?, locks.parse().ok()?, reads.parse().ok()?]);
+        }
+        Some(m)
+    }
+
+    pub(crate) fn text(&self) -> String {
+        let mut rows: Vec<_> = self.rows.iter().collect();
+        rows.sort_by_key(|(w, _)| (w.path, w.place, w.usage, w.flags, w.init, w.table));
+        let mut out = format!("{MAKERS_HEAD} build {:08x} {:08x} seconds {} runs {}\n", self.stamp, self.image, self.seconds, self.runs);
+        for (w, [made, locks, reads]) in rows {
+            out += &format!("{:x} {:x} {:x} {:x} {:x} {:x} {made} {locks} {reads}\n", w.path, w.place, w.usage, w.flags, w.init, w.table);
+        }
+        out
+    }
+
+    /// This table with one more census added: `rows` (way, made, locks,
+    /// reads) over `seconds` of it.
+    pub(crate) fn with_run(&self, rows: &[(Way, u64, u64, u64)], seconds: u64) -> Makers {
+        let mut m = self.clone();
+        m.seconds += seconds;
+        m.runs += 1;
+        for &(way, made, locks, reads) in rows {
+            let r = m.rows.entry(way).or_default();
+            r[0] += made;
+            r[1] += locks;
+            r[2] += reads;
+        }
+        m
+    }
+
+    /// Whether `way` is listed: made at least once, never locked, never seen
+    /// read, in censuses that watched at least `min_seconds` in all.
+    pub(crate) fn listed(&self, way: &Way, min_seconds: u64) -> bool {
+        self.seconds >= min_seconds && self.rows.get(way).is_some_and(|&[made, locks, reads]| made > 0 && locks == 0 && reads == 0)
+    }
 }
 
 /// The pool's bookkeeping: free ranges by offset (joined), and the buffers
@@ -348,8 +557,8 @@ static LOCKS: AtomicU64 = AtomicU64::new(0);
 static WRITES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static REFUSED: [AtomicU64; REFUSALS] = [const { AtomicU64::new(0) }; REFUSALS];
 static ASKED: AtomicU64 = AtomicU64::new(0);
-/// Since the last line: of those made, by the write-combined rule.
-static MADE_WC: AtomicU64 = AtomicU64::new(0);
+/// Since the last line: of those made, by rule ([`Rule`]).
+static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Since the start: frees of pool memory that was not a buffer's start.
 static STRAY_FREES: AtomicU64 = AtomicU64::new(0);
 
@@ -391,10 +600,14 @@ pub extern "system" fn allocating(kept: *const [usize; 15], _stack: usize) {
     ASKED.fetch_add(1, Relaxed);
     let (object, usage, bytes) = (kept[RSI], kept[RBP] as u16, (kept[R8] & 0xffff_ffff) as u64);
     let way = (usage & UNORDERED != 0).then(|| crate::port_classes::way_so_far(object)).flatten();
-    if let Err(why) = decide(usage, bytes, way.as_ref(), after(), most()) {
-        REFUSED[why as usize].fetch_add(1, Relaxed);
-        return;
-    }
+    let listed = way.as_ref().is_some_and(|w| makers().is_some_and(|m| m.listed(&w.made, census_seconds())));
+    let rule = match decide(usage, bytes, way.as_ref(), listed, after(), most()) {
+        Ok(rule) => rule,
+        Err(why) => {
+            REFUSED[why as usize].fetch_add(1, Relaxed);
+            return;
+        }
+    };
     let Some(m) = made() else {
         REFUSED[Refusal::NotTold as usize].fetch_add(1, Relaxed);
         return;
@@ -406,9 +619,7 @@ pub extern "system" fn allocating(kept: *const [usize; 15], _stack: usize) {
     };
     MADE_N[0].fetch_add(1, Relaxed);
     MADE_N[1].fetch_add(bytes, Relaxed);
-    if way.is_some_and(|w| w.write_combined) {
-        MADE_WC.fetch_add(1, Relaxed);
-    }
+    MADE_BY[rule as usize].fetch_add(1, Relaxed);
     kept[RAX] = m.mapped + offset as usize;
 }
 
@@ -556,6 +767,14 @@ static LAST: AtomicU64 = AtomicU64::new(0);
 
 /// The frame ends: the check closes what it opened; a line a second.
 pub(crate) fn frame() {
+    if census() {
+        static LAST_WRITE: AtomicU64 = AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        let last = LAST_WRITE.load(Relaxed);
+        if now >= last + 10_000 && LAST_WRITE.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+            census_write();
+        }
+    }
     if !HOOKED.load(Relaxed) {
         return;
     }
@@ -591,7 +810,7 @@ fn say(n: f64) {
     tracing::info!(
         made = format_args!("{:.1}", per(&MADE_N[0])),
         made_kb = format_args!("{:.1}", per(&MADE_N[1]) / 1024.0),
-        made_write_combined = format_args!("{:.1}", per(&MADE_WC)),
+        made_by_rule = format_args!("listed {:.1}, write-combined {:.1}, ended {:.1}", per(&MADE_BY[0]), per(&MADE_BY[1]), per(&MADE_BY[2])),
         given_back = format_args!("{:.1}", per(&GIVEN_BACK[0])),
         given_back_kb = format_args!("{:.1}", per(&GIVEN_BACK[1]) / 1024.0),
         pool_used_kb = used >> 10,
@@ -620,25 +839,63 @@ mod tests {
     #[test]
     fn the_decision_reads_only_what_the_title_says() {
         let ok = way(3, 0, Class::Unknown);
-        assert_eq!(decide(0x88, 4096, Some(&ok), 3, 1 << 20), Ok(()));
-        assert_eq!(decide(0x08, 4096, Some(&ok), 3, 1 << 20), Err(Refusal::NotUnordered));
-        assert_eq!(decide(0x80, 4096, None, 3, 1 << 20), Err(Refusal::NotTold));
-        assert_eq!(decide(0x80, 4096, Some(&way(3, 0, Class::ReadBack)), 3, 1 << 20), Err(Refusal::Row));
-        assert_eq!(decide(0x80, 4096, Some(&way(3, 0, Class::Dynamic)), 3, 1 << 20), Err(Refusal::Row));
-        assert_eq!(decide(0x80, 4096, Some(&way(9, 1, Class::Unknown)), 3, 1 << 20), Err(Refusal::Locked));
-        assert_eq!(decide(0x80, 4096, Some(&way(2, 0, Class::Unknown)), 3, 1 << 20), Err(Refusal::NotYet));
+        let d = |usage, bytes, w: Option<&WaySoFar>, listed, after| decide(usage, bytes, w, listed, after, 1 << 20);
+        assert_eq!(d(0x88, 4096, Some(&ok), false, 3), Ok(Rule::Ended));
+        assert_eq!(d(0x08, 4096, Some(&ok), true, 3), Err(Refusal::NotUnordered));
+        assert_eq!(d(0x80, 4096, None, true, 3), Err(Refusal::NotTold));
+        assert_eq!(d(0x80, 4096, Some(&way(3, 0, Class::ReadBack)), true, 3), Err(Refusal::Row));
+        assert_eq!(d(0x80, 4096, Some(&way(3, 0, Class::Dynamic)), false, 3), Err(Refusal::Row));
+        assert_eq!(d(0x80, 4096, Some(&way(9, 1, Class::Unknown)), false, 3), Err(Refusal::Locked));
+        assert_eq!(d(0x80, 4096, Some(&way(2, 0, Class::Unknown)), false, 3), Err(Refusal::NotYet));
         let new = WaySoFar { known: false, ..ok };
-        assert_eq!(decide(0x80, 4096, Some(&new), 0, 1 << 20), Err(Refusal::NotYet), "a way never seen is not ours");
-        assert_eq!(decide(0x80, (1 << 20) + 1, Some(&ok), 3, 1 << 20), Err(Refusal::Size));
-        assert_eq!(decide(0x80, 0, Some(&ok), 3, 1 << 20), Err(Refusal::Size));
+        assert_eq!(d(0x80, 4096, Some(&new), false, 0), Err(Refusal::NotYet), "a way never seen is not ours");
+        assert_eq!(d(0x80, (1 << 20) + 1, Some(&ok), true, 3), Err(Refusal::Size));
+        assert_eq!(d(0x80, 0, Some(&ok), false, 3), Err(Refusal::Size));
         // A card-only row is no bar: shaders write it and the processor does not read it.
-        assert_eq!(decide(0x88, 64, Some(&way(3, 0, Class::CardOnly)), 3, 1 << 20), Ok(()));
-        // Write-combined memory (the title's own PAGE_WRITECOMBINE): ours from its second
-        // buffer on, locked or not; still never a read-back row, nor too big.
-        let wc = WaySoFar { write_combined: true, ..way(0, 2, Class::Unknown) };
-        assert_eq!(decide(0x80, 4096, Some(&wc), 3, 1 << 20), Ok(()));
-        assert_eq!(decide(0x80, 4096, Some(&WaySoFar { class: Class::ReadBack, ..wc }), 3, 1 << 20), Err(Refusal::Row));
-        assert_eq!(decide(0x80, 2 << 20, Some(&wc), 3, 1 << 20), Err(Refusal::Size));
+        assert_eq!(d(0x88, 64, Some(&way(3, 0, Class::CardOnly)), false, 3), Ok(Rule::Ended));
+        // Write-combined memory: ours from its first known buffer on, while none is locked.
+        let wc = WaySoFar { write_combined: true, ..way(0, 0, Class::Unknown) };
+        assert_eq!(d(0x80, 4096, Some(&wc), false, 3), Ok(Rule::WriteCombined));
+        assert_eq!(d(0x80, 4096, Some(&WaySoFar { locks: 1, ..wc }), false, 3), Err(Refusal::Locked), "the lock check is back");
+        assert_eq!(d(0x80, 4096, Some(&WaySoFar { class: Class::ReadBack, ..wc }), false, 3), Err(Refusal::Row));
+        assert_eq!(d(0x80, 2 << 20, Some(&wc), false, 3), Err(Refusal::Size));
+        // A listed maker: ours from its first buffer, made at load or not; a lock in this run still ends it.
+        let first = WaySoFar { known: false, ..ok };
+        assert_eq!(d(0x80, 4096, Some(&first), true, 3), Ok(Rule::Listed));
+        assert_eq!(d(0x80, 4096, Some(&WaySoFar { locks: 1, ..first }), true, 3), Err(Refusal::Locked));
+    }
+
+    fn w(path: u32, usage: u16) -> Way {
+        Way { path, place: 0x226c559, usage, flags: 0x1c8d, init: 0, table: 0x61e0360 }
+    }
+
+    #[test]
+    fn the_maker_table_reads_back_what_it_wrote_and_is_keyed_to_the_build() {
+        let a = Makers::new(0x6af7_83d4, 0x0b06_d000).with_run(&[(w(0x6ebb35, 0x88), 5, 0, 0), (w(0x1234, 0x80), 2, 1, 0), (w(0x5678, 0x80), 3, 0, 4)], 240);
+        let text = a.text();
+        assert!(text.starts_with("# card-ua makers 1 build 6af783d4 0b06d000 seconds 240 runs 1\n"));
+        assert_eq!(Makers::parse(&text, 0x6af7_83d4, 0x0b06_d000), Some(a.clone()));
+        assert_eq!(Makers::parse(&text, 0x6af7_83d5, 0x0b06_d000), None, "another build");
+        assert_eq!(Makers::parse(&text, 0x6af7_83d4, 0x0b06_e000), None, "another size");
+        assert_eq!(Makers::parse("garbage", 0x6af7_83d4, 0x0b06_d000), None);
+        assert_eq!(Makers::parse(&format!("{text}1 2 3\n"), 0x6af7_83d4, 0x0b06_d000), None, "a short row");
+        // Listed: made, never locked, never read, over enough film.
+        assert!(a.listed(&w(0x6ebb35, 0x88), 200));
+        assert!(!a.listed(&w(0x6ebb35, 0x88), 300), "too little film watched");
+        assert!(!a.listed(&w(0x1234, 0x80), 200), "locked");
+        assert!(!a.listed(&w(0x5678, 0x80), 200), "read");
+        assert!(!a.listed(&w(0x9999, 0x80), 200), "never seen");
+    }
+
+    #[test]
+    fn censuses_add_up_and_a_lock_in_any_of_them_unlists() {
+        let one = Makers::new(1, 2).with_run(&[(w(0x10, 0x80), 5, 0, 0)], 120);
+        assert!(!one.listed(&w(0x10, 0x80), 200), "one short census is not a whole film");
+        let two = one.with_run(&[(w(0x10, 0x80), 4, 0, 0)], 120);
+        assert_eq!((two.seconds, two.runs, two.rows[&w(0x10, 0x80)]), (240, 2, [9, 0, 0]));
+        assert!(two.listed(&w(0x10, 0x80), 200));
+        let three = two.with_run(&[(w(0x10, 0x80), 1, 1, 0)], 240);
+        assert!(!three.listed(&w(0x10, 0x80), 200));
     }
 
     #[test]

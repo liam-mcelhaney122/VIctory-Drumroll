@@ -1619,3 +1619,100 @@ the first 1.2 GB of `0x9b6000000`. pool-a is `0xa_...`: the rest of `0x9b6000000
 
 **Not split**: refreshes, write watch and landings inside heaps-9 by declared region (the
 account's regions are coarser). It needs the account to take the declared regions as its rows.
+
+## 20. After the check run: failures counted, the card UA rule revised with a maker census, the account by declared region (2026-11-28, built, not run)
+
+### 20.1 The tiled heap's failure flag, counted (`VICTORY_PIECE_SPLIT`; in before the merge)
+
+- **The flag.** title+0x98d26d0 (one byte) has three stores of 1 (read, `riprefs.py`), each
+  `mov byte [rip+disp32], 1`, 7 bytes, one instruction nothing jumps into:
+  - title+0x14c6db, the chunk allocator's own check against the page limit;
+  - title+0x221c101 in title+0x221c0c0;
+  - title+0x4f9a5dc in title+0x4f9a3d0.
+
+  Two stores clear it: title+0x220ffbd and title+0x2279a60. Sampling the byte once a frame would
+  miss a failure set and cleared inside the frame, so the stores themselves are counted.
+- **The patch** (`piece_split::apply_failures`, with `VICTORY_PIECE_SPLIT`):
+  - each store goes to a stub that does the same store to the same absolute address, counts it in
+    one of three `u64` of ours, and comes back;
+  - the flags and `rax` are kept (`pushfq` / `popfq`);
+  - each store is checked by its bytes alone, and a test checks that its target is the flag.
+- **The line.** `piece split a frame` gives `allocation_failures` since the last line, by store,
+  and `allocation_failures_since_start`.
+
+### 20.2 `VICTORY_CARD_UA` revised: the lock check for every rule, and a maker table from a census
+
+**The rule** (`cardua::decide`, tested):
+- usage 0x80;
+- no read-back or dynamic row;
+- **no buffer of the way locked in this run** (now for every rule; the check run's locked buffer
+  came by the write-combined rule);
+- size;
+- then one of three rules (counted apart, `made_by_rule`):
+  - **listed** in the maker table;
+  - **write-combined** memory;
+  - **ended**: three buffers of the way ended in this run.
+
+**The maker table** (`cardua::Makers`, pure, tested):
+- **Where it lives and how it is keyed.**
+  - File `makers.txt` in the cache folder's `card-ua` (`cfg.cache_subdir`, as the shaders' and
+    images' folders).
+  - First line: `# card-ua makers 1 build <TimeDateStamp> <SizeOfImage> seconds <film watched>
+    runs <censuses>`. The identity is read from the mapped image's header; a file of another
+    build, or one that does not read, is ignored (said once).
+  - One row per way of making with unordered access: the `port_classes::Made` key (path, place,
+    usage, memory flags, initialiser, the object's class table, as the warnings print it), then
+    buffers made, buffers locked, reads by the processor.
+- **A maker is listed** if it was made, **never locked and never seen read** in every census
+  together, and the censuses together watched at least `VICTORY_CARD_UA_CENSUS_SECONDS` (200) of
+  film. Censuses add up; a lock or read in any one of them unlists the maker for good.
+- **The census** (`VICTORY_CARD_UA_CENSUS=1`, diagnostics builds; nothing is placed unless
+  `VICTORY_CARD_UA` is also set):
+  - It puts in the buffer creation's and lock's hooks.
+  - Every ten seconds it writes the table anew: what it held at the start plus this run's counts
+    (`port_classes::ways_unordered`), through a temporary file and a rename.
+  - The seconds are wall seconds from the first frame, so loading is included in them.
+- **Reads by the processor.** `readsites` now gives each read of a title instruction to
+  `port_classes::processor_read` (counted per way). So a census run also sets
+  `VICTORY_READ_SITES=written` with windows over the film (`VICTORY_READ_SITES_AT`, e.g.
+  `20,60,100,140,180,220`, 40 frames each).
+- **What a census costs.**
+  - Locks: nothing new (the lock hook is in for the classes already).
+  - Reads: the read diagnostic's guard pages over every shader-written buffer's copy during its
+    windows. Frames are slow in them, by its own notes, and each first touch of a page in a frame
+    is a fault.
+  - A census run is a diagnostic run, never a time. One whole film satisfies the default seconds.
+  - Between windows a read is not seen: the census lists what it did not see read. Six windows of
+    40 frames sample about a fifth of the film's frames. **Assumed**: the title's readers read
+    every frame (the ones `readers.md` found do).
+- **What remains open.** Whether the kept landers' makers are lock-free and read-free: the census
+  says it.
+
+### 20.3 The account by the title's declared regions (`ownbuf/account.rs`, the owned buffer's file, in my copy)
+
+- **The rows** (`crate::declared`, new, tested):
+  - The reservation's four parts, below 4 GiB, the tiled heap's two sides and other: as before.
+  - **Every region the title declares with `XMemVirtualAlloc`**: xmem tells
+    `title_memory_declared(at, size, flags, protection)` after each successful call.
+    - A region of 16 MB or more gets its own row, named by base and kind
+      (`x900000000-gfx-coherent`, `x948a00000-gfx-wc`, `x9b6000000-gfx-cached`); there are 22
+      such rows.
+    - Smaller ones share a row per kind (`small-cpu`, `small-gfx-wc`...).
+    - A later declaration over the same addresses replaces the earlier one.
+  - heaps-9 and pool-a are gone; their memory falls into the declared rows.
+- **Kinds from the kit's names** (`declared::kind_of`):
+  - `XMEM_CPU`: `cpu`, or `cpu-wc` with `PAGE_WRITECOMBINE`;
+  - `XMEM_GRAPHICS` with write-combine: `gfx-wc`;
+  - with `PAGE_GRAPHICS_COHERENT`: `gfx-coherent`;
+  - with `PAGE_GRAPHICS_NOACCESS`: `gfx-reserved`;
+  - else `gfx-cached`.
+- **Every account line** (watch, refresh, guard, land, send, copy, root, fill) is now split this
+  way. `region_map.py` reads the new names as they come.
+
+### 20.4 What the combined branch merges
+
+`fast/ownres` at the commit below: the unit copies and the flags patch (as before), the piece split
+with its failure count, the revised card UA (off unless set), the census (off), and the account by
+declared region (on wherever the account is). Settings for the combined run: 18.0 plus
+`VICTORY_PIECE_SPLIT=1`. `VICTORY_CARD_UA` stays unset until a census has filled the table and a
+check run shows 0 touches.

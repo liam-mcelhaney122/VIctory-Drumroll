@@ -282,6 +282,10 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && asked & 0x400 != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
     }
+    // Every region as the title declared it (the account's rows, `victory_gpu::declared`).
+    if !at.is_null() {
+        victory_gpu::title_memory_declared(at as usize, size, flags, asked);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
 }
