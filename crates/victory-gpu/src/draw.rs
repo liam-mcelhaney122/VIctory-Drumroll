@@ -6160,6 +6160,8 @@ pub(crate) fn table_line(frames: f64) {
     crate::viewstore::line(frames);
     crate::tablefill::line(frames);
     crate::bindholders::line(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::descriptor::views_line(frames);
     crate::tablereads::line(frames);
     crate::drawcensus::line(frames);
     crate::tablecosts::places_line(frames);

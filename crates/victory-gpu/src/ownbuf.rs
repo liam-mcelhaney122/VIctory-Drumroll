@@ -282,6 +282,13 @@ pub fn redirect_reserved_high(base: usize, size: usize) {
     redirect::reserved_high(base, size);
 }
 
+/// For `crate::descriptor`: the title's graphics reservation where the
+/// redirect moved it (start, end; zeros: nothing is moved).
+#[inline]
+pub(crate) fn redirect_moved() -> (usize, usize) {
+    redirect::moved()
+}
+
 /// For `xmem`: whether `at` lies in the mapping the title's buffer is.
 pub fn redirect_in_mapping(at: usize) -> bool {
     redirect::in_mapping(at)
