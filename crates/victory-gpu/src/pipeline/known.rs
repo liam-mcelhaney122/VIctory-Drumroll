@@ -401,6 +401,17 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
+    // Under `VICTORY_TITLE_ROOTS`: how many took a fixed layout and why others did not (a line
+    // per process, appended beside the book: a warm step has no frame lines).
+    if crate::rootlayout::on() && !which.is_empty() {
+        use std::io::Write;
+        let line = format!("{} asked: {}\n", which.len(), crate::rootlayout::summary());
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("warm-roots.txt"))
+            .and_then(|mut f| f.write_all(line.as_bytes()));
+    }
 }
 
 #[allow(clippy::type_complexity)]

@@ -1157,6 +1157,12 @@ fn root_view_at(list: &HostList, address: u64, srv: bool) -> Option<(u64, bool)>
     list.fill_scratch(address as *const u8, len).map(|gpu| (gpu, false))
 }
 
+thread_local! {
+    /// Whether the last [`State::table_constant`] of this thread gave the title's bytes in
+    /// place (`crate::rootlayout::table_views_in_place`), for the count of such binds.
+    static PLACED_VIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 macro_rules! once {
     ($($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2261,6 +2267,8 @@ impl State {
             // (Tables for their views alone, while that is on: `crate::rootcb`.)
             let plan = match &t.rooted {
                 Some(rooted) if crate::rootcb::tables_on() => rooted,
+                // (`VICTORY_TITLE_ROOTS_CBV`: a title-roots translation has one only then.)
+                Some(rooted) if stage.titled && crate::toggled!("VICTORY_ROOT_TABLES") => rooted,
                 _ => &t.tables,
             };
             let made = self.tables(list, plan, compute);
@@ -2343,7 +2351,8 @@ impl State {
             }
             // Tables' constant buffers as root views (`crate::rootcb`).
             if !stage.table_cbvs.is_empty() {
-                let raw = victory_shader::emit::table_constants_raw();
+                // (A fixed layout's are raw root views: `VICTORY_TITLE_ROOTS_CBV`.)
+                let raw = stage.titled || victory_shader::emit::table_constants_raw();
                 for (c, param) in &stage.table_cbvs {
                     let Some(gpu) = self.table_constant(list, compute, c, raw) else {
                         once!("a draw whose constant buffer found no memory for its copy is dropped");
@@ -2351,8 +2360,14 @@ impl State {
                     };
                     let skip = filter && self.given.same_address(*param, u8::from(raw), gpu);
                     crate::samestate::count(crate::samestate::What::OwnViews, skip);
-                    if skip {
+                    if skip || (stage.titled && !self.send_view(compute, *param, gpu)) {
                         continue;
+                    }
+                    if stage.titled {
+                        crate::rootlayout::count(crate::rootlayout::Count::TableViews, 1);
+                        if PLACED_VIEW.replace(false) {
+                            crate::rootlayout::count(crate::rootlayout::Count::TableViewsInPlace, 1);
+                        }
                     }
                     // SAFETY: an open list; the address is in memory the list holds.
                     unsafe {
@@ -2544,6 +2559,23 @@ impl State {
     /// else a copy of them in the list's memory, filled when it is submitted.
     fn table_constant(&self, list: &HostList, compute: bool, c: &victory_shader::emit::TableCbv, raw: bool) -> Option<u64> {
         let (address, size) = self.table_constant_at(compute, c);
+        // `VICTORY_TITLE_ROOTS_CBV_PLACE`: the title's bytes where a host buffer has them in
+        // place (renderer port 1's memory), on any 4 bytes: no copy. Not where the program reads
+        // past the title's view (the copy is as long as the program reads).
+        if raw
+            && size > 0
+            && c.bytes <= size
+            && crate::rootlayout::table_views_in_place()
+            && let Some(shadow) = crate::shadow::find(address, u64::from(size))
+            && shadow.in_place()
+            && shadow.gpu(address).is_multiple_of(4)
+        {
+            shadow.refresh(list, address, u64::from(size));
+            crate::rootcb::count(crate::rootcb::Count::Placed);
+            PLACED_VIEW.set(true);
+            return Some(shadow.gpu(address));
+        }
+        PLACED_VIEW.set(false);
         if size > 0
             && c.bytes <= size
             && let Some((buffer, gpu)) = crate::rootcb::placed(address, size.max(c.bytes), raw, crate::frame::current())

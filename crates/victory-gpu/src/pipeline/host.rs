@@ -631,6 +631,7 @@ impl HostPipeline {
                 let views = |list: &[u8]| -> Option<Vec<(u8, u32)>> {
                     list.iter().map(|&slot| Some((slot, layout.view_param(slot)?))).collect()
                 };
+                crate::rootlayout::note_table_views(t.table_cbvs.root.len(), t.table_cbvs.heap.len());
                 bound.push(Stage {
                     shader: shader.clone(),
                     titled: true,
@@ -640,7 +641,14 @@ impl HostPipeline {
                     root_cbvs: views(&t.root_cbvs)?,
                     root_srvs: views(&t.root_srvs)?,
                     root_uavs: views(&t.root_uavs)?,
-                    table_cbvs: Vec::new(),
+                    // (`VICTORY_TITLE_ROOTS_CBV`: the layout's raw root view of each; `fits`
+                    // let none through that has none.)
+                    table_cbvs: t
+                        .table_cbvs
+                        .root
+                        .iter()
+                        .map(|c| Some((*c, layout.cbv_param(c.slot, c.descriptor)?)))
+                        .collect::<Option<Vec<_>>>()?,
                     table_cbv_rest: None,
                 });
             }
