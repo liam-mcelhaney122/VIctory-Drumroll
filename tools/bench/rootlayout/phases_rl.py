@@ -182,9 +182,9 @@ def main():
     base = sets[0]
     for bits in sets[1:]:
         print()
-        print(f"bits {bits} [{names[bits]}] against bits {base} around it (difference of a phase from the mean of the two neighbours; median, and how many phases lower):")
+        print(f"bits {bits} [{names[bits]}] against bits {base} around it (by pairs, a phase and the mean of its two neighbours of the other set: over those pairs the neighbours' mean, the phases' mean and the mean difference; then the median difference, the median ratio, and how many phases lower):")
         for k in keys:
-            diffs, ratios = [], []
+            diffs, ratios, refs, vals = [], [], [], []
             for i, r in enumerate(rows):
                 if r["bits"] != bits or k not in r:
                     continue
@@ -195,11 +195,14 @@ def main():
                     continue
                 ref = statistics.mean(q[k] for q in around)
                 diffs.append(r[k] - ref)
+                refs.append(ref)
+                vals.append(r[k])
                 if ref:
                     ratios.append(r[k] / ref)
             if diffs:
                 ratio = f"{statistics.median(ratios):.3f}" if ratios else "-"
-                print(f"  {k:14s} {statistics.median(diffs):+10.2f}  ratio {ratio}  ({sum(1 for d in diffs if d < 0)} of {len(diffs)} lower)")
+                # (The two medians are over the same pairs: the same stretches of the film.)
+                print(f"  {k:18s} {statistics.mean(refs):10.2f} {statistics.mean(vals):10.2f} {statistics.mean(diffs):+10.2f}   median {statistics.median(diffs):+10.2f}  ratio {ratio}  ({sum(1 for d in diffs if d < 0)} of {len(diffs)} lower)")
     return 0
 
 
