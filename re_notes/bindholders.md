@@ -831,15 +831,15 @@ needs a run to prove; proposed as the next step with a check of its own.
   under `cfg(test)`); `State::constant_from_run` (it needs `VICTORY_BIND_HOLDERS` and
   `VICTORY_BIND_NO_COMPARE` on); the check's causes (`stale_causes`); two threads at one table.
 
-**7. The one run this build needs (`bh-s4`, a check run; script `benchindholders-exe\s4chain.sh`).**
+**7. The one run this build needs (`bh-s4`, a check run; script `bench\bindholders-exe\s4chain.sh`).**
 
-Binary of this commit staged at `benchindholders-exeictory.exe` (the one of `ea1acc7fa` kept
+Binary of this commit staged at `bench\bindholders-exe\victory.exe` (the one of `ea1acc7fa` kept
 beside it as `victory-ea1acc7fa.exe` / `.pdb`), a warm step with `--again` into `cache-own`, then:
-`--console series-s`, 240 s, `VICTORY_CACHE_DIR=benchindholders-exe\cache-own`,
+`--console series-s`, 240 s, `VICTORY_CACHE_DIR=bench\bindholders-exe\cache-own`,
 `VICTORY_BIND_HOLDERS=1`, `VICTORY_BIND_HOLDERS_CHECK=1`, `VICTORY_TABLE_READS=1`,
 `VICTORY_BIND_FROM_HOLDERS=1`, `VICTORY_BIND_NO_COMPARE=1`, `VICTORY_BIND_UNMARK=1`,
 `VICTORY_AB=8,VICTORY_BIND_OUTSIDE,VICTORY_BIND_AT_RECORD` (four sets, 8 s each, 7 times),
-frames to `frames-s4`. Read with `benchindholders-exeh4lines.py <run.log>`:
+frames to `frames-s4`. Read with `bench\bindholders-exe\bh4lines.py <run.log>`:
 
 - outside on: records changed since the fill by cause and by caller (the writers, if any are
   left: this is item 1's answer), the check's differences (0 needed), slots taken from the device's
