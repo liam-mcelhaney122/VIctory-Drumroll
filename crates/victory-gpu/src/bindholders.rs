@@ -201,11 +201,22 @@ pub(crate) struct SlotView {
     pub(crate) words: [u32; 3],
     pub(crate) word: u32,
     pub(crate) texture: bool,
+    /// The check's samples: the resource the stored descriptor names (its
+    /// address, 0 for none; never followed).
+    #[cfg(feature = "diagnostics")]
+    kept_at: usize,
 }
 
 impl SlotView {
     fn of(side: &Side) -> SlotView {
-        SlotView { view: side.view.clone(), words: side.words, word: side.word, texture: side.texture }
+        SlotView {
+            view: side.view.clone(),
+            words: side.words,
+            word: side.word,
+            texture: side.texture,
+            #[cfg(feature = "diagnostics")]
+            kept_at: side.kept.as_ref().map_or(0, |kept| windows::core::Interface::as_raw(kept) as usize),
+        }
     }
 }
 
@@ -229,23 +240,32 @@ pub(crate) struct Run {
     /// card since, and a view of it shows another copy than the run's.
     cards: u64,
     /// `crate::host::copies_gone` at the fill: a host copy let go since (a
-    /// texture's replaced by one with more levels, a buffer's), and a making
-    /// now would find another than the one a slot's descriptor names. The
-    /// store makes such an entry again at its next fill; a run kept before
-    /// is not bound as it is (measured, run `bh-s3`: the three lines with
-    /// differences, 9, 210 and 99 slots, all "bytes" of holders outside the
-    /// context, in the seconds with the most copies let go).
+    /// texture's replaced by one with more levels, a buffer's). Looked at
+    /// only with `VICTORY_BIND_GONE` (measured, run `bh-s4`: with it the
+    /// lines with byte differences stayed).
     gone: u64,
     /// Whether a slot holds a constant buffer's record (it reads nothing
     /// through the run: such a table is bound so only where constant buffers
     /// are root views, `crate::rootcb`).
     pub(crate) constants: bool,
     pub(crate) slots: Vec<RunSlot>,
+    /// A table of the second filler: the table as our device writes it, and
+    /// its count of writes when the run's slots were taken from its notes
+    /// (under its lock). The run is the table's while that count stands: no
+    /// record of the table is read to know it.
+    outside: Option<(Arc<OutsideTable>, u64)>,
 }
 
 impl Run {
-    /// Whether the table's first `n` records are still those of the run: the
-    /// first and the last always, every one in the check.
+    /// Whether our device has written the run's table since the run was
+    /// taken from its notes (one load; a table of the first fillers: never).
+    pub(crate) fn behind(&self) -> bool {
+        self.outside.as_ref().is_some_and(|(table, seen)| table.writes.load(Acquire) != *seen)
+    }
+
+    /// Whether the table's first `n` records are still those of the run. A
+    /// table of the second filler: by its count of writes, nothing read. Any
+    /// other: the first and the last record. Every one in the check.
     pub(crate) fn current(&self, n: u32) -> (bool, u32) {
         if self.cards != crate::cardonly::promotions() {
             count(Count::Promoted, 1);
@@ -261,6 +281,17 @@ impl Run {
         let n = (n as usize).min(self.slots.len());
         if n == 0 {
             return (false, 0);
+        }
+        if let Some((table, seen)) = &self.outside {
+            if table.writes.load(Acquire) != *seen {
+                count(Count::OutsideBehind, 1);
+                return (false, 0);
+            }
+            #[cfg(feature = "diagnostics")]
+            if check() {
+                return self.outside_checked(table, *seen, n);
+            }
+            return (true, 0);
         }
         // (The run is the table's while the allocator does not hand its
         // address out again, which it does only after the lists recorded
@@ -296,6 +327,70 @@ impl Run {
         }
         let same = read(0) == self.slots[0].words && read(n - 1) == self.slots[n - 1].words;
         (same, u32::from(!same))
+    }
+
+    /// The check of a run of a table of the second filler, under the table's
+    /// lock (no write of our device is under way, and the count is the
+    /// run's): each of the table's first `n` records against our device's
+    /// note of the slot, and the run's slot against the note. The table's
+    /// record not being the note is a writer that does not go through our
+    /// device, nothing else; the run's slot not being the note is a fault of
+    /// the run's keeping.
+    #[cfg(feature = "diagnostics")]
+    fn outside_checked(&self, table: &Arc<OutsideTable>, seen: u64, n: usize) -> (bool, u32) {
+        let tag = crate::descriptor::VIEW_TAG;
+        let mut found: Vec<(Count, usize, [u32; 3], [u32; 3], [u32; 3], [usize; 3], Option<[u32; 3]>)> = Vec::new();
+        let mut changed = 0u32;
+        {
+            let slots = lock_slots(table, false);
+            if table.writes.load(Acquire) != seen {
+                count(Count::OutsideBehind, 1);
+                return (false, 0);
+            }
+            for k in 0..n {
+                let at = self.table + k as u64 * 32;
+                crate::tablereads::read(crate::tablereads::Site::Bind, at, 12);
+                // SAFETY: a slot of the table (the run's), which our device
+                // does not write while the lock is held.
+                let there = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                let kept = self.slots[k].words;
+                changed += u32::from(there != kept && (there[0] == tag || kept[0] == tag));
+                match slots.get(k).and_then(|s| s.last.words().map(|note| (note, s.wrote, s.before))) {
+                    Some((note, who, before)) => {
+                        if there != note {
+                            found.push((Count::StaleDirect, k, there, kept, note, who, before));
+                        } else if kept != note {
+                            found.push((Count::StaleRunNotNote, k, there, kept, note, who, before));
+                        }
+                    }
+                    None if there != kept && (there[0] == tag || kept[0] == tag) => found.push((Count::StaleNeverDevice, k, there, kept, [0; 3], [0; 3], None)),
+                    None => {}
+                }
+            }
+            count(Count::OutsideLockedCompared, n as u64);
+        }
+        for (cause, k, there, kept, note, who, before) in found {
+            let at = self.table + k as u64 * 32;
+            cause_seen(cause, who, (at, there, kept, note));
+            if cause != Count::StaleNeverDevice {
+                static SAID: AtomicU32 = AtomicU32::new(0);
+                said(&SAID, 64, || {
+                    tracing::info!(
+                        table = %format_args!("{:#x}", self.table),
+                        k,
+                        cause = ?cause,
+                        table_holds = %format_args!("{there:08x?}"),
+                        note = %format_args!("{note:08x?}"),
+                        noted_before = %format_args!("{before:08x?}"),
+                        run_has = %format_args!("{kept:08x?}"),
+                        writes = seen,
+                        noted_writer = %crate::callers::names(&who),
+                        "bind holders: at a bind, under the table's lock and at the run's count of writes, a record is not our device's note (check sample)"
+                    );
+                });
+            }
+        }
+        (changed == 0, changed)
     }
 }
 
@@ -865,6 +960,17 @@ fn keep_run(run: Run) -> Arc<Run> {
     let mut gone: Vec<Arc<Run>> = Vec::new();
     {
         let mut runs = runs_of(table).lock().unwrap_or_else(|e| e.into_inner());
+        // A run of a table of the second filler is kept only over one taken
+        // at a lower count of the table's writes: several threads make runs
+        // of one table (a fill's hook each, a bind that found its run
+        // behind), and the one kept last is not always the one taken last.
+        if let (Some((_, new)), Some(before)) = (&run.outside, runs.map.get(&table))
+            && let Some((_, old)) = &before.outside
+            && (old > new || (old == new && before.frame > frame))
+        {
+            count(Count::OutsideOlderRun, 1);
+            return before.clone();
+        }
         if let Some(before) = runs.map.insert(table, run) {
             if before.frame == frame {
                 RUNS_REPLACED.fetch_add(1, Release);
@@ -894,27 +1000,39 @@ fn drop_run(table: u64) {
     drop(gone);
 }
 
+/// The run kept at `table`, if it is recent.
+fn kept_run(table: u64) -> Option<Arc<Run>> {
+    let run = runs_of(table).lock().unwrap_or_else(|e| e.into_inner()).map.get(&table).cloned()?;
+    (run.frame + RUN_FRAMES > crate::frame::current()).then_some(run)
+}
+
 /// Whether a run starts within 64 slots before `table` (a table bound past
 /// a fill's first slot; diagnostics, for the count of tables without a run).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn run_before(table: u64) -> bool {
-    (1..=64u64).any(|k| table.checked_sub(k * 32).is_some_and(|at| run(at).is_some_and(|r| r.slots.len() as u64 > k)))
+    (1..=64u64).any(|k| table.checked_sub(k * 32).is_some_and(|at| kept_run(at).is_some_and(|r| r.slots.len() as u64 > k)))
 }
 
-/// The run the fill left at `table`, if it is recent.
+/// The run the fill left at `table`, if it is recent. A run of a table of
+/// the second filler that our device has written since the run was taken
+/// (its count of writes moved: one load here), or, with `VICTORY_BIND_GONE`,
+/// one taken before a host copy was let go, is made up again from the
+/// device's notes first.
 pub(crate) fn run(table: u64) -> Option<Arc<Run>> {
-    let run = runs_of(table).lock().unwrap_or_else(|e| e.into_inner()).map.get(&table).cloned()?;
-    if run.frame + RUN_FRAMES <= crate::frame::current() {
-        return None;
-    }
-    // A host copy was let go since the fill: a table of the second filler
-    // (bound all through its frame) is made up again from what our device
-    // wrote in it; any other goes the old way (`Run::current`).
-    if gone_on()
-        && run.gone != crate::host::copies_gone()
-        && let Some(fresh) = refreshed(&run)
-    {
-        return Some(fresh);
+    let run = kept_run(table)?;
+    if run.outside.is_some() {
+        let why = if run.behind() {
+            Some(Count::OutsideMadeUp)
+        } else if gone_on() && run.gone != crate::host::copies_gone() {
+            Some(Count::OutsideRefreshed)
+        } else {
+            None
+        };
+        if let Some(why) = why
+            && let Some(fresh) = made_up(&run, why)
+        {
+            return Some(fresh);
+        }
     }
     Some(run)
 }
@@ -1110,21 +1228,63 @@ fn fill_now(fill: Fill, context: u64, kind: u32) {
     #[cfg(not(test))]
     let by_record = from_holders && at_record();
     // A table of the second filler: what our device last wrote at each slot
-    // (the filler's own copies among them, made just now).
-    let device: Vec<Last> = if outside {
+    // (the filler's own copies among them, made just now), taken under the
+    // table's lock with its count of writes.
+    let (device, known): (Vec<Last>, Option<(Arc<OutsideTable>, u64)>) = if outside {
         let known = outside_known(table, slots);
+        let written = lock_slots(&known, false);
+        let seen = known.writes.load(Acquire);
+        let lasts: Vec<Last> = written.iter().take(slots).map(|s| s.last.clone()).collect();
+        // The check, under the lock (no write of our device is under way):
+        // the table's record at every noted slot is the note. Anything else
+        // is a writer that does not go through our device.
         #[cfg(feature = "diagnostics")]
-        known.filled.store(OUTSIDE_SEQUENCE.fetch_add(1, Relaxed), Relaxed);
-        let written = known.slots.lock().unwrap_or_else(|e| e.into_inner());
-        written.iter().take(slots).map(|s| s.last.clone()).collect()
+        let mut not_noted = Vec::new();
+        #[cfg(feature = "diagnostics")]
+        if check() {
+            for (k, slot) in written.iter().enumerate().take(slots) {
+                let Some(note) = slot.last.words() else { continue };
+                let handle = table + k as u64 * 32;
+                crate::tablereads::read(crate::tablereads::Site::FillCheck, handle, 32);
+                // SAFETY: a slot of the table the filler has just written.
+                let there = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+                let there_words = [there[0] as u32, (there[0] >> 32) as u32, there[1] as u32];
+                count(Count::HookNoteCompared, 1);
+                if there_words != note {
+                    count(Count::HookNotNote, 1);
+                    not_noted.push((k, there_words, note, slot.wrote, slot.before));
+                } else if matches!(&slot.last, Last::Copied(_, record) if *record != there) {
+                    // (The 20 bytes past the words: nothing of ours reads them.)
+                    count(Count::HolderTail, 1);
+                }
+            }
+        }
+        drop(written);
+        #[cfg(feature = "diagnostics")]
+        for (k, there, note, who, before) in not_noted {
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            said(&SAID, 64, || {
+                tracing::info!(
+                    table = %format_args!("{table:#x}"),
+                    k,
+                    table_holds = %format_args!("{there:08x?}"),
+                    note = %format_args!("{note:08x?}"),
+                    noted_before = %format_args!("{before:08x?}"),
+                    writes = seen,
+                    noted_writer = %crate::callers::names(&who),
+                    "bind holders: at the fill's hook, under the table's lock, a record is not our device's note (check sample)"
+                );
+            });
+        }
+        (lasts, Some((known, seen)))
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     count(Count::NameCycles, cycles().wrapping_sub(began));
     let words_of = |record: &[u64; 4]| [record[0] as u32, (record[0] >> 32) as u32, record[1] as u32];
     // (Read before the slots are looked up: a copy let go meanwhile sends
     // the run to be made up again.)
-    let mut run = Run { table, frame: now, cards: crate::cardonly::promotions(), gone: crate::host::copies_gone(), constants: false, slots: Vec::with_capacity(slots) };
+    let mut run = Run { table, frame: now, cards: crate::cardonly::promotions(), gone: crate::host::copies_gone(), constants: false, slots: Vec::with_capacity(slots), outside: known.clone() };
     // Slots of a table of the second filler whose copy's source is the
     // record the layout's holder has: that holder is the store's key.
     let mut keyed: Vec<(usize, u64, u64, bool)> = Vec::new();
@@ -1181,6 +1341,13 @@ fn fill_now(fill: Fill, context: u64, kind: u32) {
                 class = Holder::Default;
                 (shown_of(store, 0, false, made_record(*words), Some(view), now).map(|shown| (*words, shown)), None)
             }
+            // A slot the layout names in a table of the second filler, and
+            // no note of it: the table's first fill (its copies came before
+            // the table was known). What it holds is what the last of the
+            // threads filling it copied, which this thread's holder need not
+            // have (measured, run `bh-s4`): no run until a fill finds every
+            // such slot noted.
+            _ if outside && slot.named => (Err(Count::OutsideUnnoted), None),
             // The record where the holder has it (ordinary memory), or read
             // back out of the table.
             _ => {
@@ -1201,16 +1368,17 @@ fn fill_now(fill: Fill, context: u64, kind: u32) {
             }
         };
         count(Count::SlotCycles, cycles().wrapping_sub(looked));
+        // (A slot our device has noted was compared under the table's lock,
+        // above: here only those taken from the layout's holder.)
         #[cfg(feature = "diagnostics")]
-        if from_holders && check() && let Ok((words, _)) = &found {
+        if from_holders && check() && matches!(device.get(k), None | Some(Last::Nothing)) && let Ok((words, _)) = &found {
             crate::tablereads::read(crate::tablereads::Site::FillCheck, handle, 32);
             // SAFETY: the slot of the table the filler has just written.
             let there = unsafe { (handle as *const [u64; 4]).read_unaligned() };
             let there_words = words_of(&there);
             let tag = crate::descriptor::VIEW_TAG;
             if there_words != *words && (there_words[0] == tag || words[0] == tag) {
-                let written = !matches!(device.get(k), None | Some(Last::Nothing));
-                count(if slot.named || written { Count::HolderDiffers } else { Count::UnnamedView }, 1);
+                count(if slot.named { Count::HolderDiffers } else { Count::UnnamedView }, 1);
                 sample(|| {
                     tracing::info!(
                         table = %format_args!("{table:#x}"),
@@ -1222,7 +1390,6 @@ fn fill_now(fill: Fill, context: u64, kind: u32) {
                         holder = %format_args!("{:#x}", slot.holder),
                         own = slot.own,
                         record = %format_args!("{:#x}", slot.record),
-                        device = written,
                         table_holds = %format_args!("{there_words:08x?}"),
                         run_has = %format_args!("{words:08x?}"),
                         "bind holders: at the fill's hook a slot's record is not what the table holds (check sample)"
@@ -1271,9 +1438,9 @@ fn fill_now(fill: Fill, context: u64, kind: u32) {
         if outside {
             count(Count::OutsideRuns, 1);
             if !keyed.is_empty()
-                && let Some((known, 0)) = outside_at(table)
+                && let Some((known, _)) = &known
             {
-                let mut written = known.slots.lock().unwrap_or_else(|e| e.into_inner());
+                let mut written = lock_slots(known, false);
                 for (k, src, holder, own) in keyed {
                     if let Some(slot) = written.get_mut(k)
                         && matches!(slot.last, Last::Copied(at, _) if at == src)
@@ -1366,27 +1533,39 @@ struct OutsideSlot {
     /// The holder the fill's layout named for a copy's source (0: none
     /// known), and whether it is the context's own: the store's key.
     key: (u64, bool),
-    /// The check: the write's number among the writes and fills of these
-    /// tables, and who asked for it (the title's return addresses).
+    /// The check: who asked for the write (the title's return addresses),
+    /// and the words the slot was noted to hold before it.
     #[cfg(feature = "diagnostics")]
-    wrote: (u64, [usize; 3]),
+    wrote: [usize; 3],
+    #[cfg(feature = "diagnostics")]
+    before: Option<[u32; 3]>,
 }
 
+/// A table of the second filler as our device writes it. This is the
+/// device's side: the lock and the count are taken at the device's write
+/// ([`copy_noted`], [`made_noted`]); a run only carries the count it was
+/// taken at.
 struct OutsideTable {
     start: u64,
-    len: usize,
+    /// Slots known (it only grows).
+    len: AtomicUsize,
+    /// What our device last wrote at each slot. Held over the store of a
+    /// record's bytes into the table and their note here, so that stores and
+    /// notes are in one order for every writer that goes through our device
+    /// (measured, run `bh-s4`: several threads of the title fill one table
+    /// together, each from its own context; with the note taken after the
+    /// store, 50-126 slots a frame held another record than the one noted
+    /// last).
     slots: Mutex<Vec<OutsideSlot>>,
-    /// The check: [`OUTSIDE_SEQUENCE`] at the table's last fill.
-    #[cfg(feature = "diagnostics")]
-    filled: AtomicU64,
+    /// Writes of our device that changed what a slot holds, since the table
+    /// is known: moved under `slots`' lock.
+    writes: AtomicU64,
 }
 
 /// The tables of the second filler known so far, by their first byte.
 static OUTSIDE: std::sync::RwLock<Vec<Arc<OutsideTable>>> = std::sync::RwLock::new(Vec::new());
 /// The span they lie in (first byte, end): what a write outside it costs.
 static OUTSIDE_SPAN: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(0)];
-#[cfg(feature = "diagnostics")]
-static OUTSIDE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 fn device_on() -> bool {
     #[cfg(test)]
@@ -1410,6 +1589,33 @@ pub(crate) fn outside_slot(handle: u64) -> bool {
     handle >= OUTSIDE_SPAN[0].load(Relaxed) && handle < OUTSIDE_SPAN[1].load(Relaxed) && device_on()
 }
 
+/// Whether a write of `len` bytes at `dst` may reach such a slot (two loads:
+/// for our device's every copy).
+pub(crate) fn outside_span(dst: u64, len: u64) -> bool {
+    dst < OUTSIDE_SPAN[1].load(Relaxed) && dst.saturating_add(len) > OUTSIDE_SPAN[0].load(Relaxed) && device_on()
+}
+
+/// A take of a table's lock, counted: by our device's write (`write`: every
+/// write into a known table takes it) or by anything else (a fill's hook, a
+/// run made up again, the check); a take that had to wait, and how long.
+fn lock_slots(table: &OutsideTable, write: bool) -> std::sync::MutexGuard<'_, Vec<OutsideSlot>> {
+    if write {
+        count(Count::OutsideWriteLocks, 1);
+    }
+    match table.slots.try_lock() {
+        Ok(slots) => slots,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let began = cycles();
+            let slots = table.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let waited = cycles().wrapping_sub(began);
+            count(if write { Count::OutsideWriteWaited } else { Count::OutsideOtherWaited }, 1);
+            count(if write { Count::OutsideWriteWaitCycles } else { Count::OutsideOtherWaitCycles }, waited);
+            slots
+        }
+    }
+}
+
 /// The table of the second filler `address` is a slot of, and which slot.
 fn outside_at(address: u64) -> Option<(Arc<OutsideTable>, usize)> {
     if address < OUTSIDE_SPAN[0].load(Relaxed) || address >= OUTSIDE_SPAN[1].load(Relaxed) {
@@ -1418,103 +1624,79 @@ fn outside_at(address: u64) -> Option<(Arc<OutsideTable>, usize)> {
     let tables = OUTSIDE.read().unwrap_or_else(|e| e.into_inner());
     let table = tables.get(tables.partition_point(|t| t.start <= address).checked_sub(1)?)?;
     let offset = address - table.start;
-    (offset % 32 == 0 && offset / 32 < table.len as u64).then(|| (table.clone(), (offset / 32) as usize))
+    (offset % 32 == 0 && offset / 32 < table.len.load(Acquire) as u64).then(|| (table.clone(), (offset / 32) as usize))
 }
 
 /// The table of `slots` slots at `table`, known from now on (what our device
-/// wrote in it while it was known shorter is kept).
+/// wrote in it while it was known shorter is kept: a table is never made
+/// anew, so a run's count and a write under way stay those of one table).
 fn outside_known(table: u64, slots: usize) -> Arc<OutsideTable> {
+    let grown = |known: &Arc<OutsideTable>| {
+        if known.len.load(Acquire) < slots {
+            let mut all = lock_slots(known, false);
+            if all.len() < slots {
+                all.resize(slots, OutsideSlot::default());
+            }
+            // (After the slots are there: a write that finds the slot known
+            // finds its note's place.)
+            known.len.fetch_max(slots, Release);
+            drop(all);
+            OUTSIDE_SPAN[1].fetch_max(table + slots as u64 * 32, Relaxed);
+        }
+        known.clone()
+    };
     {
         let tables = OUTSIDE.read().unwrap_or_else(|e| e.into_inner());
-        if let Ok(i) = tables.binary_search_by_key(&table, |t| t.start)
-            && tables[i].len >= slots
-        {
-            return tables[i].clone();
+        if let Ok(i) = tables.binary_search_by_key(&table, |t| t.start) {
+            return grown(&tables[i]);
         }
     }
     let mut tables = OUTSIDE.write().unwrap_or_else(|e| e.into_inner());
-    let made = |before: Vec<OutsideSlot>| {
-        let mut all = before;
-        all.resize(slots, OutsideSlot::default());
-        Arc::new(OutsideTable {
-            start: table,
-            len: slots,
-            slots: Mutex::new(all),
-            #[cfg(feature = "diagnostics")]
-            filled: AtomicU64::new(0),
-        })
-    };
     let known = match tables.binary_search_by_key(&table, |t| t.start) {
-        Ok(i) if tables[i].len >= slots => return tables[i].clone(),
-        Ok(i) => {
-            let before = tables[i].slots.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            tables[i] = made(before);
-            tables[i].clone()
-        }
+        Ok(i) => tables[i].clone(),
         Err(i) => {
-            tables.insert(i, made(Vec::new()));
+            tables.insert(i, Arc::new(OutsideTable { start: table, len: AtomicUsize::new(0), slots: Mutex::new(Vec::new()), writes: AtomicU64::new(0) }));
             tables[i].clone()
         }
     };
+    drop(tables);
     OUTSIDE_SPAN[0].fetch_min(table, Relaxed);
-    OUTSIDE_SPAN[1].fetch_max(table + slots as u64 * 32, Relaxed);
-    known
-}
-
-/// Slot `k` of the run of the table at `table` shows `shown` (words
-/// `words`) from now on: the run is replaced by one with that slot, if it
-/// has another there.
-fn patch_run(table: u64, k: usize, words: [u32; 3], shown: impl FnOnce() -> Result<Shown, Count>) {
-    let Some(run) = run(table) else { return };
-    if k >= run.slots.len() || run.slots[k].words == words {
-        return;
-    }
-    let nothing = RunSlot { place: NULL_PLACE, stamp: 0, holder: Holder::Nothing, words, side: None };
-    let mut constants = run.constants;
-    let slot = match shown() {
-        Ok(Shown::View(place, stamp, side)) => RunSlot { place, stamp, holder: Holder::Default, words, side: Some(side) },
-        Ok(Shown::Constant) => {
-            constants = true;
-            nothing
-        }
-        Ok(Shown::Null | Shown::Dead) => nothing,
-        Err(_) => {
-            drop_run(table);
-            count(Count::OutsideDropped, 1);
-            return;
-        }
-    };
-    let mut slots = run.slots.clone();
-    slots[k] = slot;
-    keep_run(Run { table, frame: run.frame, cards: run.cards, gone: run.gone, constants, slots });
-    count(Count::OutsidePatched, 1);
+    grown(&known)
 }
 
 /// The run of a table of the second filler made up again from what our
-/// device last wrote at each of its slots, after a host copy was let go
-/// (`run.gone`): each slot asked of the store again, which makes an entry
-/// anew whose copy went. `None`: not such a table, or a slot of it that shows
-/// a view our device has not written since the table is known.
-fn refreshed(run: &Arc<Run>) -> Option<Arc<Run>> {
+/// device last wrote at each of its slots (`why`: a bind found the table's
+/// count of writes past the run's, or, with `VICTORY_BIND_GONE`, a host copy
+/// was let go since the run's fill). A slot whose note is the run's record
+/// keeps what the run has while nothing was let go; any other is asked of the
+/// store. `None`: no such table, or a slot that cannot be made.
+fn made_up(run: &Arc<Run>, why: Count) -> Option<Arc<Run>> {
+    let (table, _) = run.outside.as_ref()?;
     if !outside_used() {
         return None;
     }
-    let (table, 0) = outside_at(run.table)? else {
-        return None;
-    };
     let store = STORE.get().and_then(Option::as_ref)?;
-    let written: Vec<OutsideSlot> = table.slots.lock().unwrap_or_else(|e| e.into_inner()).iter().take(run.slots.len()).cloned().collect();
+    let (written, seen): (Vec<OutsideSlot>, u64) = {
+        let slots = lock_slots(table, false);
+        (slots.iter().take(run.slots.len()).cloned().collect(), table.writes.load(Acquire))
+    };
     if written.len() < run.slots.len() {
         return None;
     }
     let now = crate::frame::current();
     let (cards, gone) = (crate::cardonly::promotions(), crate::host::copies_gone());
+    let stands = cards == run.cards && gone == run.gone;
     let mut constants = run.constants;
     let mut slots = Vec::with_capacity(run.slots.len());
     for (was, slot) in run.slots.iter().zip(&written) {
+        if stands && slot.last.words().is_none_or(|words| words == was.words) {
+            slots.push(was.clone());
+            continue;
+        }
         let (words, shown) = match &slot.last {
             Last::Copied(_, record) => ([record[0] as u32, (record[0] >> 32) as u32, record[1] as u32], shown_of(store, slot.key.0, slot.key.1, *record, None, now)),
             Last::Made(words, view) => (*words, shown_of(store, 0, false, made_record(*words), Some(view), now)),
+            // (Not written since the table is known, and showing nothing.)
             Last::Nothing if was.side.is_none() => {
                 slots.push(was.clone());
                 continue;
@@ -1523,7 +1705,7 @@ fn refreshed(run: &Arc<Run>) -> Option<Arc<Run>> {
         };
         let nothing = RunSlot { place: NULL_PLACE, stamp: 0, holder: Holder::Nothing, words, side: None };
         slots.push(match shown.ok()? {
-            Shown::View(place, stamp, side) => RunSlot { place, stamp, holder: was.holder, words, side: Some(side) },
+            Shown::View(place, stamp, side) => RunSlot { place, stamp, holder: if words == was.words { was.holder } else { Holder::Default }, words, side: Some(side) },
             Shown::Constant => {
                 constants = true;
                 nothing
@@ -1531,66 +1713,97 @@ fn refreshed(run: &Arc<Run>) -> Option<Arc<Run>> {
             Shown::Null | Shown::Dead => nothing,
         });
     }
-    count(Count::OutsideRefreshed, 1);
-    Some(keep_run(Run { table: run.table, frame: run.frame, cards, gone, constants, slots }))
+    count(why, 1);
+    Some(keep_run(Run { table: run.table, frame: run.frame, cards, gone, constants, slots, outside: Some((table.clone(), seen)) }))
 }
 
+/// The check: who asks our device for a write (the title's return addresses).
 #[cfg(feature = "diagnostics")]
-fn wrote_now() -> (u64, [usize; 3]) {
-    if check() { (OUTSIDE_SEQUENCE.fetch_add(1, Relaxed), crate::callers::outside::<3>()) } else { (0, [0; 3]) }
+fn wrote_now() -> [usize; 3] {
+    if check() { crate::callers::outside::<3>() } else { [0; 3] }
 }
 
-/// Our device copied the record at `src` into `dst` (`CopyDescriptors
-/// (Simple)`): if `dst` is a slot of a table of the second filler, that is
-/// what the slot holds from now on, and a run the table has is brought up to
-/// date from the copy's source (read: the 32 bytes our device has just
-/// copied from, never the table).
-pub(crate) fn copied_into(dst: u64, src: u64) {
+/// Our device copies `record`, the 32 bytes at `src`, into the slot at
+/// `dst`. If `dst` is a slot of a known table of the second filler, `put`
+/// stores them and they are noted as what the slot holds, both under the
+/// table's lock, and the table's count of writes moves if the slot holds
+/// something else now. `false`: no such slot, and nothing was done (the
+/// caller stores the bytes).
+pub(crate) fn copy_noted(dst: u64, src: u64, record: [u64; 4], put: impl FnOnce(&[u64; 4])) -> bool {
     if !device_on() {
-        return;
+        return false;
     }
-    let Some((table, k)) = outside_at(dst) else { return };
-    // SAFETY: the record our device has just copied from.
-    let record = unsafe { (src as *const [u64; 4]).read_unaligned() };
-    {
-        let mut slots = table.slots.lock().unwrap_or_else(|e| e.into_inner());
-        slots[k] = OutsideSlot {
-            last: Last::Copied(src, record),
-            key: (0, false),
-            #[cfg(feature = "diagnostics")]
-            wrote: wrote_now(),
-        };
+    let Some((table, k)) = outside_at(dst) else { return false };
+    let began = cycles();
+    // (Before the lock: it is held for the store and the note only.)
+    #[cfg(feature = "diagnostics")]
+    let wrote = wrote_now();
+    let mut slots = lock_slots(&table, true);
+    put(&record);
+    if let Some(slot) = slots.get_mut(k) {
+        match &mut slot.last {
+            // The same bytes from the same record: the slot holds what it held.
+            Last::Copied(at, old) if *old == record && *at == src => {}
+            // The same bytes from another record (another thread's holder):
+            // the slot shows the same; whose record it is, is not known.
+            Last::Copied(at, old) if *old == record => {
+                *at = src;
+                slot.key = (0, false);
+                #[cfg(feature = "diagnostics")]
+                {
+                    slot.wrote = wrote;
+                }
+            }
+            _ => {
+                #[cfg(feature = "diagnostics")]
+                let before = slot.last.words();
+                *slot = OutsideSlot {
+                    last: Last::Copied(src, record),
+                    key: (0, false),
+                    #[cfg(feature = "diagnostics")]
+                    wrote,
+                    #[cfg(feature = "diagnostics")]
+                    before,
+                };
+                table.writes.fetch_add(1, Release);
+            }
+        }
     }
-    if !outside_used() {
-        return;
-    }
-    let Some(store) = STORE.get().and_then(Option::as_ref) else { return };
-    let words = [record[0] as u32, (record[0] >> 32) as u32, record[1] as u32];
-    patch_run(table.start, k, words, || shown_of(store, 0, false, record, None, crate::frame::current()));
+    drop(slots);
+    count(Count::OutsideWriteCycles, cycles().wrapping_sub(began));
+    true
 }
 
-/// Our device made `view` (record words `words`) in the slot at `handle`
-/// itself: as [`copied_into`], from the view (nothing is read).
-pub(crate) fn made_into(handle: u64, view: &View, words: [u32; 3]) {
+/// Our device makes `view` (record words `words`) in the slot at `handle`
+/// itself: as [`copy_noted`], `write` storing the words. `false`: no such
+/// slot, and nothing was done.
+pub(crate) fn made_noted(handle: u64, view: &View, words: [u32; 3], write: impl FnOnce()) -> bool {
     if !device_on() {
-        return;
+        return false;
     }
-    let Some((table, k)) = outside_at(handle) else { return };
+    let Some((table, k)) = outside_at(handle) else { return false };
+    #[cfg(feature = "diagnostics")]
+    let wrote = wrote_now();
+    let mut slots = lock_slots(&table, true);
+    write();
+    if let Some(slot) = slots.get_mut(k)
+        && !matches!(&slot.last, Last::Made(old, _) if *old == words)
     {
-        let mut slots = table.slots.lock().unwrap_or_else(|e| e.into_inner());
-        slots[k] = OutsideSlot {
+        #[cfg(feature = "diagnostics")]
+        let before = slot.last.words();
+        *slot = OutsideSlot {
             last: Last::Made(words, view.clone()),
             key: (0, false),
             #[cfg(feature = "diagnostics")]
-            wrote: wrote_now(),
+            wrote,
+            #[cfg(feature = "diagnostics")]
+            before,
         };
+        table.writes.fetch_add(1, Release);
     }
+    drop(slots);
     count(Count::OutsideMadeInto, 1);
-    if !outside_used() {
-        return;
-    }
-    let Some(store) = STORE.get().and_then(Option::as_ref) else { return };
-    patch_run(table.start, k, words, || shown_of(store, 0, false, made_record(words), Some(view), crate::frame::current()));
+    true
 }
 
 /// The store's key for a view made in a slot itself: its words (the rest of
@@ -1602,26 +1815,41 @@ fn made_record(words: [u32; 3]) -> [u64; 4] {
 // The check: why a bound table's records are not its run's.
 
 /// Per cause and writer: slots counted, and one of them (the slot's address,
-/// the table's words, the run's, our device's last).
+/// the table's words, the run's, our device's note).
 #[cfg(feature = "diagnostics")]
 type StaleSample = (u64, [u32; 3], [u32; 3], [u32; 3]);
 #[cfg(feature = "diagnostics")]
 static STALE_CAUSES: Mutex<Vec<((Count, [usize; 3]), u64, StaleSample)>> = Mutex::new(Vec::new());
 
-/// The first `n` slots of `run` against the table now, each difference put
-/// down to a cause (`VICTORY_BIND_HOLDERS_CHECK=1`):
-/// - neither record is a view's (nothing shown either way);
-/// - the table holds what our device last wrote at the slot and the run has
-///   something else: a write the run missed, by the title's caller of our
-///   device, before or after the fill's hook;
-/// - the table holds something else than our device last wrote there: a
-///   writer that does not go through our device;
-/// - our device never wrote the slot since the table is known;
-/// - the table is none of the second filler's.
+/// One slot of a bound table that is not its run's, put down to `cause` and
+/// to the title's caller of our device that wrote the slot last.
+#[cfg(feature = "diagnostics")]
+fn cause_seen(cause: Count, who: [usize; 3], sample: StaleSample) {
+    count(cause, 1);
+    let mut causes = STALE_CAUSES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = causes.iter().position(|(key, _, _)| *key == (cause, who)) {
+        causes[i].1 += 1;
+    } else if causes.len() < 256 {
+        causes.push(((cause, who), 1, sample));
+    }
+}
+
+/// The check's samples of one kind: the first `most` are said in the log.
+#[cfg(feature = "diagnostics")]
+fn said(so_far: &AtomicU32, most: u32, say: impl FnOnce()) {
+    if check() && so_far.fetch_add(1, Relaxed) < most {
+        say();
+    }
+}
+
+/// The first `n` slots of a run of a table that is none of the second
+/// filler's against the table now, each difference put down to a cause
+/// (`VICTORY_BIND_HOLDERS_CHECK=1`): neither record a view's (nothing shown
+/// either way), or a record changed since the fill. (A table of the second
+/// filler is compared under its lock, [`Run::outside_checked`].)
 #[cfg(feature = "diagnostics")]
 fn stale_causes(run: &Run, n: usize) {
     let tag = crate::descriptor::VIEW_TAG;
-    let outside = outside_at(run.table);
     for k in 0..n.min(run.slots.len()) {
         let at = run.table + k as u64 * 32;
         // SAFETY: as the compare's read (`Run::current`).
@@ -1630,31 +1858,8 @@ fn stale_causes(run: &Run, n: usize) {
         if there == kept {
             continue;
         }
-        let (cause, who, last) = if there[0] != tag && kept[0] != tag {
-            (Count::StaleNoView, [0; 3], [0; 3])
-        } else {
-            match &outside {
-                None => (Count::StaleElsewhere, [0; 3], [0; 3]),
-                Some((table, _)) => {
-                    let slots = table.slots.lock().unwrap_or_else(|e| e.into_inner());
-                    match slots.get(k).map(|s| (s.last.words(), s.wrote)) {
-                        Some((Some(words), (number, who))) if words == there => {
-                            let after = number > table.filled.load(Relaxed);
-                            (if after { Count::StaleMissedAfter } else { Count::StaleMissedBefore }, who, words)
-                        }
-                        Some((Some(words), (_, who))) => (Count::StaleDirect, who, words),
-                        _ => (Count::StaleNeverDevice, [0; 3], [0; 3]),
-                    }
-                }
-            }
-        };
-        count(cause, 1);
-        let mut causes = STALE_CAUSES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = causes.iter().position(|(key, _, _)| *key == (cause, who)) {
-            causes[i].1 += 1;
-        } else if causes.len() < 256 {
-            causes.push(((cause, who), 1, (at, there, kept, last)));
-        }
+        let cause = if there[0] != tag && kept[0] != tag { Count::StaleNoView } else { Count::StaleElsewhere };
+        cause_seen(cause, [0; 3], (at, there, kept, [0; 3]));
     }
 }
 
@@ -1755,7 +1960,7 @@ pub(crate) fn check_run(run: &Run, n: u32) {
         SCRATCH.with(|scratch| {
             let Some((_, at)) = scratch else { return };
             let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: *at };
-            let (_kept, word) = crate::descriptor::host::make_beside(&view, at);
+            let (kept, word) = crate::descriptor::host::make_beside(&view, at);
             let (mut made, mut stored) = ([0u8; 64], [0u8; 64]);
             let read = crate::host::read_into(at.ptr as *const u8, &mut made[..step]) && crate::host::read_into(store.at(slot.place).ptr as *const u8, &mut stored[..step]);
             count(Count::CheckCompared, 1);
@@ -1764,6 +1969,37 @@ pub(crate) fn check_run(run: &Run, n: u32) {
             }
             if made[..step] != stored[..step] {
                 count_differ(slot.holder, Differ::Bytes);
+                // The first of them whole: which resource each descriptor
+                // names, and the counts a stored descriptor is tested by.
+                static SAID: AtomicU32 = AtomicU32::new(0);
+                said(&SAID, 64, || {
+                    let made_names = kept.as_ref().map_or(0, |r| windows::core::Interface::as_raw(r) as usize);
+                    // SAFETY: a query of a resource held here.
+                    let described = kept.as_ref().map(|r| unsafe { r.GetDesc() });
+                    let described = described.map(|d| format!("dimension {} {}x{}x{} levels {} format {} flags {:#x}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0));
+                    tracing::info!(
+                        table = %format_args!("{:#x}", run.table),
+                        k,
+                        holder = ?slot.holder,
+                        words = %format_args!("{:08x?}", slot.words),
+                        view = ?view,
+                        made_names = %format_args!("{made_names:#x}"),
+                        stored_names = %format_args!("{:#x}", side.kept_at),
+                        made_resource = described.as_deref().unwrap_or("none"),
+                        made = %format_args!("{:02x?}", &made[..step]),
+                        stored = %format_args!("{:02x?}", &stored[..step]),
+                        word_made = word,
+                        word_stored = side.word,
+                        run_frame = run.frame,
+                        frame = crate::frame::current(),
+                        run_gone = run.gone,
+                        gone = crate::host::copies_gone(),
+                        run_cards = run.cards,
+                        cards = crate::cardonly::promotions(),
+                        releases = crate::descriptor::forgets(),
+                        "bind holders: a bound slot's stored descriptor is not the one a making gives now (check sample)"
+                    );
+                });
             } else if word != side.word {
                 count_differ(slot.holder, Differ::Word);
             }
@@ -1976,8 +2212,7 @@ pub(crate) enum Count {
     RecordHere,
     NameCycles,
     StaleNoView,
-    StaleMissedBefore,
-    StaleMissedAfter,
+    StaleRunNotNote,
     StaleDirect,
     StaleNeverDevice,
     StaleElsewhere,
@@ -1987,9 +2222,25 @@ pub(crate) enum Count {
     // Host copies let go between a run's fill and its bind.
     CopiesMoved,
     OutsideRefreshed,
+    // The second filler's tables as our device writes them: the lock taken
+    // at the device's write, the count of writes a run carries, and the
+    // check under the lock.
+    OutsideWriteLocks,
+    OutsideWriteWaited,
+    OutsideWriteWaitCycles,
+    OutsideWriteCycles,
+    OutsideOtherWaited,
+    OutsideOtherWaitCycles,
+    OutsideBehind,
+    OutsideMadeUp,
+    OutsideOlderRun,
+    OutsideUnnoted,
+    OutsideLockedCompared,
+    HookNoteCompared,
+    HookNotNote,
 }
 
-const COUNTS: usize = Count::OutsideRefreshed as usize + 1;
+const COUNTS: usize = Count::HookNotNote as usize + 1;
 static SUMS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 thread_local! {
@@ -2078,7 +2329,7 @@ pub(crate) fn line(frames: f64) {
          check: {:.0} compared, {:.0} stale records, differ: {:.0} outside {:.0} own {:.0} default ({:.0} bytes, {:.0} words, {:.0} views, {:.0} gone); \
          own holders at the fill: same {:.0} graphics {:.0} compute, changed {:.0} graphics {:.0} compute: record moved {:.0}, made by our device {:.0}, copied by our device {:.0}, no device write seen {:.0}; \
          our device's writes: {:.0} slots of the second filler's tables taken from them ({:.0} copied from another record than the layout's holder has, {:.0} views made in a slot itself), check: {:.0} records differing only past their words; {:.3} ms of the fill naming slots, {:.0} records asked of the store taken as this thread's device call wrote them (not read); \
-         records changed since the fill by cause (check), slots: {:.0} neither a view, {:.0} a device write before the fill's hook the run has not, {:.0} one after it, {:.0} not what our device last wrote there, {:.0} never written by our device, {:.0} in no table of the second filler; {:.0} constant buffers of draws taken from the table's run (not read in the table), {:.0} of them not the table's now (check; taken from the table); host copies let go between a run's fill and its bind (VICTORY_BIND_GONE now {}): {:.0} tables gone the old way for it, {:.0} runs of the second filler's tables made up again from our device's writes",
+         records changed since the fill by cause (check), slots: {:.0} neither a view, {:.0} the run's slot not our device's note at the run's count of writes, {:.0} the table's record not our device's note under the table's lock (a writer outside our device), {:.0} never written by our device, {:.0} in no table of the second filler; {:.0} constant buffers of draws taken from the table's run (not read in the table), {:.0} of them not the table's now (check; taken from the table); host copies let go between a run's fill and its bind (VICTORY_BIND_GONE now {}): {:.0} tables gone the old way for it, {:.0} runs of the second filler's tables made up again from our device's writes",
         if used() { "on" } else { "off" },
         if from_holders() { "on" } else { "off" },
         if no_compare() { "on" } else { "off" },
@@ -2168,8 +2419,7 @@ pub(crate) fn line(frames: f64) {
         c(Count::NameCycles) / per_ms(),
         c(Count::RecordHere),
         c(Count::StaleNoView),
-        c(Count::StaleMissedBefore),
-        c(Count::StaleMissedAfter),
+        c(Count::StaleRunNotNote),
         c(Count::StaleDirect),
         c(Count::StaleNeverDevice),
         c(Count::StaleElsewhere),
@@ -2178,6 +2428,22 @@ pub(crate) fn line(frames: f64) {
         if gone_on() { "on" } else { "off" },
         c(Count::CopiesMoved),
         c(Count::OutsideRefreshed),
+    );
+    tracing::info!(
+        "bind holders, the second filler's tables as our device writes them, per frame: the tables' lock taken by {:.0} writes of our device, {:.0} of them waited for it ({:.4} ms waited; {:.4} ms in those writes with their store and note), {:.0} other takes waited ({:.4} ms); {:.0} binds found the table written since their run was taken, {:.0} runs made up again from the notes for it, {:.0} runs not kept over one taken later, {:.0} fills that kept no run for a named slot not noted yet; check under the lock: {:.0} noted slots compared at the fills' hooks, {:.0} of them not the note (a writer outside our device), {:.0} slots compared at binds",
+        c(Count::OutsideWriteLocks),
+        c(Count::OutsideWriteWaited),
+        c(Count::OutsideWriteWaitCycles) / per_ms(),
+        c(Count::OutsideWriteCycles) / per_ms(),
+        c(Count::OutsideOtherWaited),
+        c(Count::OutsideOtherWaitCycles) / per_ms(),
+        c(Count::OutsideBehind),
+        c(Count::OutsideMadeUp),
+        c(Count::OutsideOlderRun),
+        c(Count::OutsideUnnoted),
+        c(Count::HookNoteCompared),
+        c(Count::HookNotNote),
+        c(Count::OutsideLockedCompared),
     );
     #[cfg(feature = "diagnostics")]
     stale_line(frames);
@@ -2189,8 +2455,108 @@ mod tests {
 
     #[test]
     fn counts_fit_their_table() {
-        assert_eq!(COUNTS, Count::OutsideRefreshed as usize + 1);
+        assert_eq!(COUNTS, Count::HookNotNote as usize + 1);
 
+    }
+
+    /// A table of `n` slots in memory of the test's own (never freed: the
+    /// list of known tables keeps its address).
+    fn table_of(n: usize) -> u64 {
+        Box::leak(vec![[0u64; 4]; n].into_boxed_slice()).as_ptr() as u64
+    }
+
+    #[test]
+    fn several_threads_writing_one_table_leave_what_was_noted_last() {
+        TEST_FROM_HOLDERS.set(true);
+        let at = table_of(4);
+        let known = outside_known(at, 4);
+        let threads: Vec<_> = (1..=4u64)
+            .map(|seed| {
+                std::thread::spawn(move || {
+                    TEST_FROM_HOLDERS.set(true);
+                    let source = table_of(1);
+                    for i in 0..20_000u64 {
+                        let record = [seed << 32 | i, i, seed, !i];
+                        let slot = at + (i % 4) * 32;
+                        // SAFETY: the test's own memory, written under the table's lock.
+                        assert!(copy_noted(slot, source, record, |r| unsafe { (slot as *mut [u64; 4]).write_volatile(*r) }));
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("a writer");
+        }
+        let slots = known.slots.lock().expect("the notes");
+        for k in 0..4usize {
+            // SAFETY: the test's own memory.
+            let there = unsafe { ((at + k as u64 * 32) as *const [u64; 4]).read() };
+            assert!(matches!(&slots[k].last, Last::Copied(_, record) if *record == there), "slot {k}");
+        }
+        // (Every write stored other bytes than the slot held.)
+        assert_eq!(known.writes.load(Acquire), 80_000);
+    }
+
+    #[test]
+    fn a_table_s_count_moves_only_when_a_slot_holds_something_else() {
+        TEST_FROM_HOLDERS.set(true);
+        let at = table_of(3);
+        let known = outside_known(at, 2);
+        let (a, b) = (table_of(1), table_of(1));
+        // SAFETY: the test's own memory.
+        let put = |slot: u64| move |r: &[u64; 4]| unsafe { (slot as *mut [u64; 4]).write(*r) };
+        assert!(copy_noted(at, a, [1, 2, 3, 4], put(at)));
+        assert_eq!(known.writes.load(Acquire), 1);
+        // The same bytes again, from the same record and from another: no move.
+        assert!(copy_noted(at, a, [1, 2, 3, 4], put(at)));
+        assert!(copy_noted(at, b, [1, 2, 3, 4], put(at)));
+        assert_eq!(known.writes.load(Acquire), 1);
+        assert!(matches!(&known.slots.lock().expect("the notes")[0].last, Last::Copied(src, _) if *src == b));
+        // Other bytes: one move.
+        assert!(copy_noted(at + 32, a, [5, 6, 7, 8], put(at + 32)));
+        assert_eq!(known.writes.load(Acquire), 2);
+        // A slot past the table as it is known: not noted, nothing done.
+        assert!(!copy_noted(at + 64, a, [5, 6, 7, 8], |_| panic!("stored past the table")));
+        // The table known longer is the same table: its notes and its count stay.
+        let longer = outside_known(at, 3);
+        assert!(Arc::ptr_eq(&known, &longer));
+        assert_eq!(known.writes.load(Acquire), 2);
+        assert!(copy_noted(at + 64, a, [5, 6, 7, 8], put(at + 64)));
+        assert_eq!(known.writes.load(Acquire), 3);
+        assert!(matches!(&known.slots.lock().expect("the notes")[1].last, Last::Copied(_, record) if *record == [5, 6, 7, 8]));
+    }
+
+    #[test]
+    fn a_run_is_kept_only_over_one_taken_at_a_lower_count() {
+        TEST_FROM_HOLDERS.set(true);
+        let at = table_of(1);
+        let known = outside_known(at, 1);
+        let frame = crate::frame::current();
+        let run = |seen: u64| Run { table: at, frame, cards: 0, gone: 0, constants: false, slots: Vec::new(), outside: Some((known.clone(), seen)) };
+        let first = keep_run(run(5));
+        let older = keep_run(run(3));
+        assert!(Arc::ptr_eq(&first, &older));
+        assert!(Arc::ptr_eq(&kept_run(at).expect("the run"), &first));
+        let later = keep_run(run(7));
+        assert!(!Arc::ptr_eq(&later, &first));
+        assert!(Arc::ptr_eq(&kept_run(at).expect("the run"), &later));
+    }
+
+    #[test]
+    fn a_run_is_behind_once_our_device_writes_something_else() {
+        TEST_FROM_HOLDERS.set(true);
+        let at = table_of(1);
+        let known = outside_known(at, 1);
+        let source = table_of(1);
+        // SAFETY: the test's own memory.
+        let put = |r: &[u64; 4]| unsafe { (at as *mut [u64; 4]).write(*r) };
+        assert!(copy_noted(at, source, [1, 0, 0, 0], put));
+        let run = Run { table: at, frame: crate::frame::current(), cards: 0, gone: 0, constants: false, slots: Vec::new(), outside: Some((known.clone(), known.writes.load(Acquire))) };
+        assert!(!run.behind());
+        assert!(copy_noted(at, source, [1, 0, 0, 0], put));
+        assert!(!run.behind());
+        assert!(copy_noted(at, source, [2, 0, 0, 0], put));
+        assert!(run.behind());
     }
 
     #[test]

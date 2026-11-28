@@ -1027,3 +1027,74 @@ a frame (74,300).
 3. `VICTORY_BIND_GONE` stays a switch, off.
 Then one check run of the same form (`VICTORY_AB=8,VICTORY_BIND_OUTSIDE,VICTORY_BIND_AT_RECORD`,
 without `VICTORY_BIND_GONE`), and the timing run only after it.
+
+### 10.17 The second filler's tables: store and note under one lock, a count of writes a run carries (built 2026-11-28; unit-tested; run `bh-s5` to follow)
+
+Decided by the orchestrating agent after 10.16: built on `fast/bindholders` for the proof; the merge
+target is the owned buffer's side store (one store, the redirect's), with runs, cells and the count
+on top of it. So the lock and the count sit at the device's write, not in the run.
+
+**Built.**
+- **At our device's write** (`descriptor::copy_simple`, and `copy` through it; `descriptor::record`
+  for a view made in a slot itself): a record that goes into a slot of a known table of the second
+  filler is stored and noted under that table's lock (`bindholders::copy_noted`, `made_noted`). The
+  32 bytes are read from the source once, stored from that copy and noted from it (before, the note
+  read the source a second time after the store). The table's count of writes (`OutsideTable.writes`)
+  moves under the lock when the slot holds other bytes than before; the same bytes again, from the
+  same record or another, move nothing. A table is never made anew (it grows in place), so a count
+  and a write under way are always one table's.
+- **A run carries the count it was taken at** (`Run.outside`: the table and the count, read under
+  the lock with the notes). A bind knows its run is the table's from one load (`Run::behind`), with
+  no read of the table, with or without `VICTORY_BIND_NO_COMPARE`. A run behind is made up again from
+  the notes at the bind (`made_up`: slots whose note is the run's record keep what the run has).
+  `patch_run` is gone (it read a run, changed it and kept it with no order between threads). A run
+  is kept only over one taken at a lower count (`keep_run`): hooks of several threads and binds make
+  runs of one table.
+- **A fill keeps no run while a slot its layout names has no note** (the table's first fill: its
+  copies came before the table was known; `bh-s4`: such runs had this thread's holders' records where
+  the table held another thread's). The table goes the old way until its next fill.
+- **A draw's constant buffers** are not taken from a run the table has left behind.
+- **The check, exact now.** At every fill hook and at every bind of a table of the second filler,
+  under the table's lock (no write of our device under way) and at the run's count: the table's
+  record at every noted slot against the note, and the run's slot against the note. The table not
+  being the note can only be a writer that does not go through our device ("not the note" at hooks,
+  "the table's record not our device's note under the table's lock" at binds; the first 64 of each
+  logged whole with the note before it and the noted writer's callers). The run not being the note
+  is a fault of the run's keeping. "Before / after the hook" are gone as causes.
+- **The lock's cost is counted in every run** (a second line, "the second filler's tables as our
+  device writes them"): takes by our device's writes, those that waited and for how long, ms in the
+  noted writes (store and note), other takes that waited; binds that found their run behind, runs
+  made up again, runs not kept over a later one, fills that kept no run. In a check run the check
+  itself holds the lock at every bind and hook, so its waits are an upper bound; the timing run's
+  line has the lock as it would ship. The notes are kept in every phase of an A/B (as before), so
+  both sides of a timing pay the noted write.
+- **The first 64 byte differences of bound runs are logged whole** (`check_run`): the view, the
+  resource the descriptor made now names and its description, the resource the stored one names
+  (its address, kept with the run's slot in diagnostics builds), both descriptors' bytes, and the
+  run's and the present frame and counts (copies let go, copies gone to the card, releases).
+- `VICTORY_BIND_GONE` stays a switch, off (10.16).
+
+**Tests** (`diag`, `--features diagnostics`, through `cargo_slot.py`): `victory-gpu` 733 passed, 0
+failed, 45 ignored; new: four threads writing one table through `copy_noted` leave in every slot
+what was noted last, and the count is the number of writes that changed a slot; the count does not
+move for the same bytes and the table known longer is the same table; a run is kept only over one
+of a lower count; a run is behind once another record is written. The device test (ran whole): the
+first fill of the second filler's table keeps no run, the next one does; a copy after the fill and
+a view made in a slot are in the run a bind gets (made up again from the notes). The build without
+`diagnostics` compiles. Not covered by a test: the check under the lock (`outside_checked`, the
+hook's compare), the byte samples, `made_up` under several threads.
+
+**Read, on the question whether the title itself reads a table's record bytes** (decompiled C):
+in the second filler's family (`+0x4fd29e0`, its copiers `+0x4fd2b50` / `+0x4fd2c60` / `+0x4fd2bf0`,
+`+0x4e310f0`, `+0x4e31b30`, `+0x4e31bb0`, `+0x317a0`, the callers `+0x4d5880`, `+0x102830`,
+`+0x123950`, the binds `+0x4fa8620` / `+0x4fa9380`) a table's slot is only ever a destination: the
+copiers pass it to our device (`[device]+0xc0`), their direct store (taken when the device object's
+byte at `+0x18` is 0: not ours) writes it too, and `+0x4e31b30` reads the layout's entries, not the
+table. No read of a slot found. Not a proof: readers that reach the memory another way cannot be
+found by a text search. Port 2's warnings "a view record in the title's heap that no store told of"
+(10,194 in `bh-s4`, with title instructions named as writers) are not record copies: `+0x18849c`
+(in `+0x188430`) and `+0x4e9b4e2` (in `+0x4e9b480`) write 0x18-byte list nodes, `+0x4d9f25f` (in
+`+0x4d9f200`) copies a holder's constants, each into memory of the frame allocator, which hands out
+the tables' memory too (read). What would prove it: `VICTORY_READ_SITES=<address>+<length>` over the
+view heap (`0x3ea00000`, 1,245,184 slots in `bh-s4`) in a mirror build: the title's instructions
+that read a page first, each with the address touched. Not run.

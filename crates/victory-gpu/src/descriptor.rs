@@ -1538,16 +1538,19 @@ fn record(handle: u64, view: View) {
     #[cfg(windows)]
     let kept = crate::bindholders::outside_slot(handle).then(|| view.clone());
     let [i, generation] = words_for(view);
+    let words = [VIEW_TAG, i, generation];
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    let write = move || unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
+    // (In a slot of such a table: stored and noted under the table's lock.)
     #[cfg(windows)]
-    {
-        // (After the write: answers kept by this record's address end here.)
-        crate::bindholders::record_made(handle, [VIEW_TAG, i, generation]);
-        if let Some(kept) = kept {
-            crate::bindholders::made_into(handle, &kept, [VIEW_TAG, i, generation]);
-        }
+    if !kept.as_ref().is_some_and(|kept| crate::bindholders::made_noted(handle, kept, words, write)) {
+        write();
     }
+    #[cfg(not(windows))]
+    write();
+    // (After the write: answers kept by this record's address end here.)
+    #[cfg(windows)]
+    crate::bindholders::record_made(handle, words);
     #[cfg(windows)]
     mirror(handle);
 }
@@ -1791,11 +1794,32 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     };
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
+        // A copy that may reach a table of the title's second filler: each
+        // record is stored and noted under that table's lock
+        // (`crate::bindholders::copy_noted`), from the source as it is now
+        // (all of it read first: the ranges may meet).
+        #[cfg(windows)]
+        let noted = step == 32 && crate::bindholders::outside_span(dst, len);
+        // SAFETY: a record of the source range, descriptor slots the title owns.
+        #[cfg(windows)]
+        let read = |i: u64| unsafe { ((src + i * 32) as *const [u64; 4]).read_unaligned() };
+        #[cfg(windows)]
+        let (one, many);
+        #[cfg(windows)]
+        let records: &[[u64; 4]] = if !noted {
+            &[]
+        } else if count == 1 {
+            one = [read(0)];
+            &one
+        } else {
+            many = (0..u64::from(count)).map(read).collect::<Vec<_>>();
+            &many
+        };
         // SAFETY: both ranges are descriptor slots the title owns.
         #[cfg(windows)]
-        unsafe {
-            crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize)
-        };
+        if !noted {
+            unsafe { crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize) };
+        }
         // SAFETY: as above.
         #[cfg(not(windows))]
         unsafe {
@@ -1803,11 +1827,18 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         };
         #[cfg(windows)]
         for i in 0..u64::from(count) {
+            let (to, from) = (dst + i * step, src + i * step);
+            if let Some(record) = records.get(i as usize) {
+                // SAFETY: a slot of the destination range, and 32 bytes of ours.
+                let put = |record: &[u64; 4]| unsafe { crate::titlewrite::put(to as *mut u8, record.as_ptr().cast(), 32) };
+                if !crate::bindholders::copy_noted(to, from, *record, put) {
+                    put(record);
+                }
+            }
             #[cfg(feature = "diagnostics")]
-            crate::bindholders::device_wrote(dst + i * step, crate::bindholders::Writer::Copied);
-            crate::bindholders::record_changed(dst + i * step);
-            crate::bindholders::copied_into(dst + i * step, src + i * step);
-            mirror(dst + i * step);
+            crate::bindholders::device_wrote(to, crate::bindholders::Writer::Copied);
+            crate::bindholders::record_changed(to);
+            mirror(to);
         }
     }
 }

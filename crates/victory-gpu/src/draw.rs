@@ -2416,10 +2416,15 @@ impl State {
         }
         let (frame, replaced) = (crate::frame::current(), crate::bindholders::runs_replaced());
         let mut kept = self.constant_run.borrow_mut();
-        if !matches!(&*kept, Some((t, f, r, _)) if (*t, *f, *r) == (table, frame, replaced)) {
+        // (A run of a table our device has written since is taken again.)
+        if !matches!(&*kept, Some((t, f, r, run)) if (*t, *f, *r) == (table, frame, replaced) && !run.as_ref().is_some_and(|run| run.behind())) {
             *kept = Some((table, frame, replaced, crate::bindholders::run(table)));
         }
         let run = kept.as_ref()?.3.as_ref()?;
+        // (Written since, and not made up again: the table's record is read.)
+        if run.behind() {
+            return None;
+        }
         let view = crate::descriptor::view_of(run.slots.get(k as usize)?.words);
         // The check: the table's record now names the same view.
         #[cfg(feature = "diagnostics")]
@@ -7450,6 +7455,14 @@ mod in_place_tests {
                 layout2[0x18 + 4 * k as usize..][..4].copy_from_slice(&entry.to_le_bytes());
             }
             let object = [0u64, layout2.as_ptr() as u64, other];
+            for k in 0..SLOTS as u64 {
+                crate::descriptor::copy_simple(std::ptr::null(), 1, other + k * 32, table + k * 32, 0);
+            }
+            // The first fill only makes the table known (its copies came
+            // before that: no slot is noted, so no run is kept); the next
+            // fill's copies are noted, and its run is the notes'.
+            crate::bindholders::filled_outside_for_test(object.as_ptr() as u64, context.as_ptr() as u64);
+            assert!(crate::bindholders::run(other).is_none(), "no run of a table whose named slots our device was not seen to write");
             for k in 0..SLOTS as u64 {
                 crate::descriptor::copy_simple(std::ptr::null(), 1, other + k * 32, table + k * 32, 0);
             }
