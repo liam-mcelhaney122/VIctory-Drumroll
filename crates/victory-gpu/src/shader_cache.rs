@@ -222,6 +222,10 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         h.update(&key);
         // (2: a pixel program's tables in a space of their own.)
         h.update(b"title-roots form 2");
+        // (`VICTORY_TITLE_ROOTS_SAMPLERS=static`: immediate samplers static again.)
+        if victory_shader::emit::title_roots_static() {
+            h.update(b" static samplers");
+        }
         *h.finalize().as_bytes()
     } else {
         key

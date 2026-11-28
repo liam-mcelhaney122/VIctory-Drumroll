@@ -2909,7 +2909,7 @@ impl<'a> Lower<'a> {
         self.fill_phis()?;
         let user_data = self.user_reads.values().chain(self.title_reads.values()).copied().collect();
         // (In the title-roots form they are heap samplers: no static ones are declared.)
-        self.s.samplers = if super::shader::title_roots() { 0 } else { self.samplers.len() as u32 };
+        self.s.samplers = if super::shader::heap_samplers() { 0 } else { self.samplers.len() as u32 };
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
@@ -3401,7 +3401,7 @@ impl<'a> Lower<'a> {
     /// The handle of immediate sampler `n`: a static sampler, or in the title-roots form the
     /// host's heap sampler at the slot a host word gives ([`super::shader::USER_SAMPLER`]).
     fn sampler_at(&mut self, block: usize, n: u32) -> V {
-        if !super::shader::title_roots() {
+        if !super::shader::heap_samplers() {
             return self.s.sampler_handle(block, n);
         }
         let index = self.host_word(RootType::Other(super::shader::USER_SAMPLER), 0, n);

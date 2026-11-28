@@ -127,6 +127,7 @@ pub use shader::{
 };
 pub use shader::{TABLE_CBV_SPACE, table_constants_form, table_constants_raw, table_constants_root};
 pub use shader::{HOST_WORD_SPACE, TITLE_PIXEL_TABLE_SPACE, TITLE_ROOT_SPACE, USER_SAMPLER, host_word_register, title_roots, title_roots_switch, with_title_roots};
+pub use shader::{heap_samplers, title_roots_static};
 
 /// The most constant buffers of tables one program reads through registers of their own
 /// ([`table_constants_root`]); a further one is read through the heap. (A register is a byte in
@@ -362,6 +363,9 @@ pub fn translation_fingerprint() -> Vec<u8> {
     // The title-roots form (only when it is the form: other fingerprints keep their bytes).
     if title_roots() {
         out.extend_from_slice(b"title-roots");
+        if title_roots_static() {
+            out.extend_from_slice(b" static samplers");
+        }
     }
     out
 }

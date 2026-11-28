@@ -167,6 +167,22 @@ pub fn with_title_roots<R>(on: bool, f: impl FnOnce() -> R) -> R {
     out
 }
 
+/// `VICTORY_TITLE_ROOTS_SAMPLERS=static` (with `VICTORY_TITLE_ROOTS`; diagnostics of
+/// `re_notes/rootlayout.md` 11): the title-roots form keeps each program's immediate samplers as
+/// static samplers (`s<n>` in `SAMPLER_SPACE`, as the other form has them) instead of reading
+/// heap samplers at [`USER_SAMPLER`] words, so that a run tells a fault of the heap samplers from
+/// one of the rest of the fixed layout. A form of its own: the shader cache keys on it.
+pub fn title_roots_static() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TITLE_ROOTS_SAMPLERS").is_ok_and(|v| v.trim() == "static"))
+}
+
+/// Whether the translation on this thread reads its immediate samplers from the sampler heap
+/// ([`title_roots`] without [`title_roots_static`]).
+pub fn heap_samplers() -> bool {
+    title_roots() && !title_roots_static()
+}
+
 /// The placeholder size of the title constant buffer of `slot` until `finish` knows it.
 const TITLE_SIZE_PLACEHOLDER: u32 = 0xfffe_0000;
 /// The same for the host words' block.
