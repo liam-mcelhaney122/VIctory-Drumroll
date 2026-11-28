@@ -203,13 +203,20 @@ pub fn run(
     // descriptor records tell the layer their slots.
     #[cfg(windows)]
     if execute && victory_hle::port_descriptors::on() {
-        use victory_loader::descriptor_sites::{Hooked, SITES, apply};
+        use victory_loader::descriptor_sites::{Hooked, SITES, apply_with};
         let size = image.info().size_of_image as usize;
+        // (With the title's graphics reservation on card memory the stores
+        // put their records into a side store too, `port_descriptors`.)
+        let side = victory_hle::port_descriptors::side_wanted();
         // SAFETY: the image stays mapped, nothing of it has run yet, and the
-        // marks are a static.
-        let done = unsafe { apply(image.base(), size, victory_hle::port_descriptors::marks_address(), &SITES) };
+        // marks are a static (with the side store's cell).
+        let done = unsafe { apply_with(image.base(), size, victory_hle::port_descriptors::marks_address(), &SITES, side) };
         let patched = done.iter().filter(|d| **d == Hooked::Done).count();
-        println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
+        println!(
+            "renderer port 2: {patched} of {} descriptor record stores of the title patched{}",
+            SITES.len(),
+            if side { ", each putting its record into the side store too" } else { "" }
+        );
         victory_hle::port_descriptors::hooked(image.base(), size, patched);
     }
     // The table fill (VICTORY_TABLE_FILL): the title's calls of its

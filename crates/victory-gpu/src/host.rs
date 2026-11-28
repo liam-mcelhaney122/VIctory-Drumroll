@@ -7438,9 +7438,18 @@ impl HostList {
         let found = coming.wait();
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
-        deferred
-            .copies
-            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        // (A copy over the owned buffer's memory while the title's buffer is
+        // `B`'s mapping, `crate::ownbuf::coming`: `B` itself needs nothing,
+        // a copy beside it gets its bytes from `B` on the card, ahead of the
+        // submission's lists; neither is read out of the mapping.)
+        deferred.copies.splice(
+            at..at,
+            found.into_iter().filter_map(|(shadow, from, to)| match crate::ownbuf::coming(&shadow, from, to) {
+                crate::ownbuf::Coming::Refresh => Some(Step::Refresh(shadow, from as usize, (to - from) as usize)),
+                crate::ownbuf::Coming::Nothing => None,
+                crate::ownbuf::Coming::Card => Some(Step::Host(Box::new(move || crate::ownbuf::card_refresh(&shadow, from, to)), (0, 0))),
+            }),
+        );
     }
 
     /// Only after the list's last submission finished (every one is waited
@@ -8746,6 +8755,15 @@ impl HostList {
                     let bus = crate::ownbuf::bus_begin(src);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     crate::ownbuf::bus_end(crate::ownbuf::Bus::Copy, len, bus);
+                    // (Into the view heap: its records beside it get the
+                    // bytes too, `crate::port_descriptors::side_at`.)
+                    if crate::port_descriptors::side_at(dst as u64, 0).is_some() || crate::port_descriptors::side_at((dst + len.max(1) - 1) as u64, 0).is_some() {
+                        let mut bytes = vec![0u8; len];
+                        if read_into(src as *const u8, &mut bytes) {
+                            // SAFETY: the bytes just read.
+                            unsafe { crate::port_descriptors::side_copied_as(dst as u64, bytes.as_ptr(), src as u64, len) };
+                        }
+                    }
                     crate::ownbuf::cpu_copied(dst, src, len);
                     crate::ownbuf::beside(crate::ownbuf::Beside::CopyOut, src as u64, dst as u64, len as u64);
                     // With the submission's one asking: the journal learns it.

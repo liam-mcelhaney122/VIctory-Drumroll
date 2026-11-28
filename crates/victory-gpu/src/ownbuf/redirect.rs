@@ -57,7 +57,7 @@
 //! With the mapping in place nothing of the mirror runs (`super`: no
 //! telling, no compare, no batch of copies into `B`, no hook of the title's
 //! does anything). What the layer still reads of the mapping is counted here
-//! ([`bus_begin`], [`record_begin`]), and where the processor's threads are
+//! ([`bus_begin`], `super::records`), and where the processor's threads are
 //! while a register of theirs points into the mapping is sampled
 //! ([`sampler`], `VICTORY_OWN_BUFFER_SAMPLE=<ms>`).
 
@@ -494,7 +494,7 @@ const BUS_NAMES: [&str; BUSES] = [
     "fills at the submission",
     "title copies at the submission",
     "title copies at their place",
-    "descriptor records (record_at, view)",
+    "descriptor records (every reading site, see the records' line)",
     "every copy of title memory out of it (the first four among them)",
     "the view heap's records compared where they lie (runs of marked slots)",
 ];
@@ -522,32 +522,14 @@ pub(crate) fn bus_end(what: Bus, len: usize, began: Option<std::time::Instant>) 
     cells[2].0.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
 }
 
-/// A descriptor record at `handle` is about to be read: counted if it lies
-/// in the mapping, and every sixteenth of a thread timed.
-#[inline]
-pub(crate) fn record_begin(handle: u64) -> Option<std::time::Instant> {
-    if !in_mapping(handle as usize) {
-        return None;
-    }
+/// `reads` descriptor records were read out of the mapping, in `ns`
+/// nanoseconds (of every sixteenth, times sixteen): `super::records` adds a
+/// thread's counts up now and then.
+pub(super) fn records_read(reads: u64, ns: u64) {
     let cells = &BUS[Bus::Record as usize];
-    cells[0].0.fetch_add(1, Relaxed);
-    cells[1].0.fetch_add(12, Relaxed);
-    thread_local! {
-        static NTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    }
-    let nth = NTH.try_with(|n| {
-        n.set(n.get().wrapping_add(1));
-        n.get()
-    });
-    (nth.unwrap_or(1) % 16 == 0).then(std::time::Instant::now)
-}
-
-/// The record read begun at `began` is done.
-#[inline]
-pub(crate) fn record_end(began: Option<std::time::Instant>) {
-    if let Some(began) = began {
-        BUS[Bus::Record as usize][2].0.fetch_add(began.elapsed().as_nanos() as u64 * 16, Relaxed);
-    }
+    cells[0].0.fetch_add(reads, Relaxed);
+    cells[1].0.fetch_add(reads * 12, Relaxed);
+    cells[2].0.fetch_add(ns, Relaxed);
 }
 
 /// Since the last line: calls of the title's hooks that did nothing
@@ -674,6 +656,8 @@ pub(super) fn log(frames: f64) {
         answered[1],
         answered[2],
     );
+    super::records::log(frames);
+    super::beside_log(frames);
     sampler::log();
 }
 
@@ -964,7 +948,6 @@ mod tests {
         assert_eq!(low_end(), 0);
         assert_eq!(watched_len(0x1000_0000, 0x260_0000), 0x260_0000);
         assert!(bus_begin(0x1eb_69ef_0000).is_none());
-        assert!(record_begin(0x1eb_69ef_0000).is_none());
     }
 
     /// A placeholder can be put directly below a reservation of ours, and not

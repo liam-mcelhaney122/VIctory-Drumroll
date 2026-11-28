@@ -71,8 +71,132 @@ use crate::shadow::Shadow;
 #[path = "ownbuf/redirect.rs"]
 mod redirect;
 
+#[path = "ownbuf/records.rs"]
+mod records;
+
+pub(crate) use records::{Run as RecordsRun, copy_source as records_copy_source, run as records_run, run_check as records_run_check, words as record_words};
 pub use redirect::Reserved;
-pub(crate) use redirect::{Bus, bus_begin, bus_end, record_begin, record_end, redirected, watched_len};
+pub(crate) use redirect::{Bus, bus_begin, bus_end, redirected, watched_len};
+
+/// `VICTORY_OWN_BUFFER_REDIRECT=1` (with the owned buffer): the reservation
+/// is to lie on `B`'s mapping in card memory.
+pub fn redirect_mapped() -> bool {
+    redirect::mode() == 1
+}
+
+/// What becomes of a refresh the heap pass found for a list
+/// (`HostList::take_coming`).
+pub(crate) enum Coming {
+    /// A refresh step, as ever (no redirect, or not the buffer's memory).
+    Refresh,
+    /// Nothing: the copy is `B`, which the title writes itself.
+    Nothing,
+    /// [`card_refresh`] at the submission: a copy beside `B`.
+    Card,
+}
+
+/// Since the last line: refreshes of the heap pass left out for `B`; copies
+/// beside `B` given their bytes from `B` on the card, and the bytes; copies
+/// read whole out of the mapping all the same, and the bytes.
+static BESIDE_B: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The heap pass asks for `[from, to)` of `copy` to be current for a list.
+///
+/// The pass's refreshes do not go through `Shadow::refresh`, where `B` is
+/// left out and a copy beside it is taken from `B` on the card
+/// ([`from_owned`]). With the title's buffer on `B`'s mapping they would
+/// read the mapping whole on the processor (no write watch answers there):
+/// 5.6 MB and 203 ms a frame in run 22, six copies of views off their
+/// elements at the top of the fifth placeholder (`crate::shadow::exact`).
+pub(crate) fn coming(copy: &Arc<Shadow>, from: u64, to: u64) -> Coming {
+    if !redirected() || from >= to {
+        return Coming::Refresh;
+    }
+    if is_owned(copy.id()) {
+        BESIDE_B[0].fetch_add(1, Relaxed);
+        return Coming::Nothing;
+    }
+    if !inside(from, to - from) || copy.offset_in(from).is_none() {
+        return Coming::Refresh;
+    }
+    Coming::Card
+}
+
+/// At a submission, in the order of its steps: `[from, to)` of `copy`, a
+/// copy beside `B` over the buffer's memory, gets its bytes from `B` on the
+/// card, in the list of ours that runs ahead of the submission's lists (the
+/// fills' list, [`card_fill`]). Nothing is read on the processor. What the
+/// card copies is what `B` holds when it runs the copy, as a draw that named
+/// `B` there would read it.
+pub(crate) fn card_refresh(copy: &Arc<Shadow>, from: u64, to: u64) {
+    let Some(o) = OWNED.get() else { return };
+    let n = (to - from).min(copy.left(from)).min(o.extent.end.saturating_sub(from));
+    if n == 0 {
+        return;
+    }
+    let mut guard = state();
+    let Some(st) = guard.as_mut() else { return };
+    st.fills.push((Some(copy.buffer.clone()), copy.offset(from), from - o.extent.start, n));
+    drop(guard);
+    BESIDE_B[1].fetch_add(1, Relaxed);
+    BESIDE_B[2].fetch_add(n, Relaxed);
+    beside_named(copy, from, n, "the heap pass (views shaders pick by index): from B on the card");
+}
+
+/// `[from, to)` of `copy` is about to be copied whole out of title memory
+/// that is not watched (`Shadow::update_free`): if that is the mapping, a
+/// read through the bus that nothing above took away; counted and named.
+pub(crate) fn whole_read(copy: &Shadow, from: usize, to: usize) {
+    if !redirect::in_mapping(from) {
+        return;
+    }
+    BESIDE_B[3].fetch_add(1, Relaxed);
+    BESIDE_B[4].fetch_add((to - from) as u64, Relaxed);
+    beside_named(copy, from as u64, (to - from) as u64, "a refresh step: READ WHOLE out of the mapping on the processor");
+}
+
+/// Each copy beside `B` (its start, its length, how it gets its bytes) is
+/// written out once, the first 64 of them.
+fn beside_named(copy: &Shadow, from: u64, n: u64, how: &'static str) {
+    static NAMED: Mutex<Option<std::collections::HashSet<(u64, u64, usize)>>> = Mutex::new(None);
+    let (start, len) = copy.span();
+    {
+        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        let named = named.get_or_insert_with(Default::default);
+        if named.len() >= 64 || !named.insert((start, len, how.as_ptr() as usize)) {
+            return;
+        }
+    }
+    let part = match OWNED.get() {
+        Some(o) if start >= o.extent.p5 => format!("the fifth placeholder +{:#x}", start - o.extent.p5),
+        Some(o) if start >= o.extent.p4 => format!("the fourth placeholder +{:#x}", start - o.extent.p4),
+        Some(o) if start >= o.extent.start => format!("the pool +{:#x}", start - o.extent.start),
+        _ => "not in the buffer".to_owned(),
+    };
+    tracing::warn!(
+        copy = format_args!("{start:#x}+{len:#x}"),
+        id = copy.id(),
+        part = %part,
+        asked = format_args!("{from:#x}+{n:#x}"),
+        how,
+        thread = std::thread::current().name().unwrap_or("?"),
+        "own buffer redirect: a host copy beside B over the buffer's memory"
+    );
+}
+
+/// For the frame-rate line (with the redirect's).
+fn beside_log(frames: f64) {
+    let f = frames.max(1e-9);
+    let v: Vec<u64> = BESIDE_B.iter().map(|c| c.swap(0, Relaxed)).collect();
+    tracing::info!(
+        "own buffer redirect, copies beside B per frame: {:.1} refreshes of the heap pass left out (B itself); {:.1} copies given their bytes from B on the card, {:.1} KB (nothing read on the processor);          {:.1} refreshes READ WHOLE out of the mapping, {:.1} KB (each copy is named once above)",
+        v[0] as f64 / f,
+        v[1] as f64 / f,
+        v[2] as f64 / 1024.0 / f,
+        v[3] as f64 / f,
+        v[4] as f64 / 1024.0 / f,
+    );
+}
 
 /// `VICTORY_OWN_BUFFER_REDIRECT` (`1`, or `high`): the title's graphics
 /// reservation is moved ([`redirect`]).

@@ -1666,6 +1666,72 @@ title memory into those copies without B's telling (derived, not looked at furth
 The lines of this section are added up by `tools/bench/ownbuf/redirect.py` (frames from the capture,
 the redirect's and the allocators' lines in the world) and `tools/bench/ownbuf/sampler.py`.
 
+### 30. Run 23, before it is made: the redirect without its two largest readers
+
+**What it is for** (the orchestrator's brief after run 22): the same whole-film run with the two
+readers that made run 22 slow taken away, both in one run, and the table of what is left read off
+the log instead of derived.
+
+**The change it carries** (on `0e542f59f`; nothing changes without `VICTORY_OWN_BUFFER_REDIRECT=1`):
+
+1. **The six copies.** Settled by reading before the run: they are **copies beside `B`**, not `B`.
+   `draw::heap_buffer_pass` keeps one span for each host copy its views show (a map by the copy),
+   and `descriptor::host::copy_of` gives a view that is off its elements (`off_elements`: a
+   structured view whose offset in its buffer is no multiple of 16 nor of its stride) a copy of its
+   own bytes (`shadow::exact`); `B` itself would have come as one span. Naming `B` at its offset
+   in the draw is not open to these views as they are (a D3D12 structured view counts its first
+   element in elements, read in `off_elements`' reason), so the copy stays, but its bytes no longer
+   pass the processor: `HostList::take_coming` asks `ownbuf::coming`, and a copy beside `B` becomes
+   a step that queues `CopyBufferRegion(copy, B)` in the list of ours that runs ahead of the
+   submission's lists (`ownbuf::card_refresh`, the fills' list); a span of `B` itself becomes
+   nothing. 0 bytes read. Every such copy is written out once (`a host copy beside B over the
+   buffer's memory`: its start and length, its part of the buffer, what was asked, how it gets its
+   bytes, the thread), and a refresh that still reads the mapping whole (`Shadow::update_free`) is
+   written out the same way with `READ WHOLE` and counted on the line `copies beside B per frame`.
+   Not changed: the mirror's runs (no redirect) go the old way.
+2. **The records.** A side store in ordinary memory beside the title's view heap
+   (`port_descriptors`: 32 bytes a slot, the heap's length; kept whenever the redirect is asked
+   for). Fed by: the title's six patched stores (the stub puts `ymm0` at the slot's offset after
+   the heap's store: `descriptor_sites::apply_with`, a fifth cell behind the marks; byte-checked as
+   before, the stub tested in code of a test's for all six sites); **our device's descriptor calls**
+   (`descriptor::record`: every make-view and make-sampler call; `copy_simple` and with it
+   `copy`); the title's `memcpy`/`memmove` imports into the heap (port 2's hook, which no longer
+   reads the words back out of the heap); the layer's own copies of title memory into the heap
+   (title buffer copies at the submission and at their place). Not fed: any other store of the
+   title's into the heap. So the second filler `+0x4fd29e0`, the copying writer `+0x4e310f0` and
+   its third way (`+0x317a0` to `+0x4fd2b50`) need no hook of mine: all of them write through our
+   device's `CopyDescriptorsSimple` or `0x230` (read in `re_notes/bindholders.md` 10.13-10.15 of
+   `fast/bindholders`; **nothing was cherry-picked**, the feed is at our device's calls as the
+   binding-by-holder agent's new form has it).
+   Readers: every read of a record's three words goes through `ownbuf::records::words` now
+   (`record_at`, `view`, and the twelve places that read a slot directly: `descriptor/host.rs` 4,
+   `draw.rs` 5, `tablefill.rs` 3), counted by the reading place (`#[track_caller]`), and the heap
+   sync's runs through `records::run`. Only the heap's part on the mapping (the pool) goes this
+   way; its first two parts are ordinary memory.
+   `VICTORY_OWN_BUFFER_REDIRECT_RECORDS` (alternated by `VICTORY_AB`, 8 s phases): **on**, readers
+   take the side store and the mapping is not read; **off**, they read the mapping as in run 22 and
+   each record read is compared with the side store (three words; the sync's runs slot by slot),
+   differences counted by reading place and by range of 4,096 slots, the first 24 written out in
+   full. A record that differs is looked at once more after the thread gives up its turn (a patched
+   store writes the heap, then the side store): what agrees then is counted apart.
+3. **Instruments.** Sampler off, allocator counters off (M13 is not a cost: 0.03 ms each, run 22).
+   The by-site counters stay (thread-local, added up every 2,048 reads).
+
+Also in it: a placed title copy whose destination is the mapping is no longer read back to see
+whether its memory was there (the mapping is).
+
+**Assumed, to be shown by the run:** the side store starts as zeros and the heap's pool as fresh
+card memory (zeros); the trailing 20 bytes of a slot play no part (the layer reads three words).
+
+**What will be read off it, in this order:** driver background figure and `slow_loads`; the
+reservation moved and the stores patched with the side store (6 of 6); per set of the switch:
+frame time over the same film windows against run 17 (`windows.py`), submitting-thread time, the
+line `copies beside B per frame` (read whole: 0 expected), the records' line (reads from the side
+store and out of the mapping, their time, differences), strays per phase; the named copies; the
+table of remaining readers. If the differences are 0 or in slots no draw uses, the side store
+stands; if not, the lines name the reader and the slots, and `REDIRECT=high` with a write watch
+is the later run that catches the writer.
+
 ### What the fault looks like (measured: saved frames against a run without the switch)
 
 Reference without the switch: `C:\Users\Liam\AppData\Local\Temp\claude\0a4fa67e713e57f0\

@@ -5704,6 +5704,8 @@ impl Shadow {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let _why = crate::bufmap::why(crate::bufmap::Why::Unwatched);
+        // (Out of the owned buffer's mapping: the copy is named, once.)
+        crate::ownbuf::whole_read(self, from, to);
         let taken = if self.card.is_some() && unwatched_compare() && !crate::host::upcheck::on() {
             self.take_compared(from, to)
         } else {
