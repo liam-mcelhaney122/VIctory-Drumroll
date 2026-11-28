@@ -215,6 +215,19 @@ impl Names {
     }
 }
 
+/// A name for `address` outside a timeline's report (a function of ours
+/// by its name, anything else by its module and place in it): the symbol
+/// library is asked for at the first call and kept.
+pub(crate) fn name_of(address: usize) -> String {
+    struct Kept(Names);
+    // SAFETY: the library's functions and the process's pseudo handle; used
+    // under the lock alone.
+    unsafe impl Send for Kept {}
+    static NAMES: std::sync::Mutex<Option<Kept>> = std::sync::Mutex::new(None);
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    names.get_or_insert_with(|| Kept(Names::new())).0.of(address)
+}
+
 /// A part of a chain: what was done, or waited for, from when to when.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Part {

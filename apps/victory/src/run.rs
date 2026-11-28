@@ -203,13 +203,20 @@ pub fn run(
     // descriptor records tell the layer their slots.
     #[cfg(windows)]
     if execute && victory_hle::port_descriptors::on() {
-        use victory_loader::descriptor_sites::{Hooked, SITES, apply};
+        use victory_loader::descriptor_sites::{Hooked, SITES, apply_with};
         let size = image.info().size_of_image as usize;
+        // (With the title's graphics reservation on card memory the stores
+        // put their records into a side store too, `port_descriptors`.)
+        let side = victory_hle::port_descriptors::side_wanted();
         // SAFETY: the image stays mapped, nothing of it has run yet, and the
-        // marks are a static.
-        let done = unsafe { apply(image.base(), size, victory_hle::port_descriptors::marks_address(), &SITES) };
+        // marks are a static (with the side store's cell).
+        let done = unsafe { apply_with(image.base(), size, victory_hle::port_descriptors::marks_address(), &SITES, side) };
         let patched = done.iter().filter(|d| **d == Hooked::Done).count();
-        println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
+        println!(
+            "renderer port 2: {patched} of {} descriptor record stores of the title patched{}",
+            SITES.len(),
+            if side { ", each putting its record into the side store too" } else { "" }
+        );
         victory_hle::port_descriptors::hooked(image.base(), size, patched);
     }
     // The table fill (VICTORY_TABLE_FILL): the title's calls of its
@@ -361,6 +368,91 @@ pub fn run(
                 });
             }
             Err(what) => println!("allocator census: not read, the title's bytes differ at {what} (another build?)"),
+        }
+    }
+    // The owned graphics buffer (VICTORY_OWN_BUFFER=1): the title's
+    // give-backs and write-back tell the layer, and where its buffer lies is
+    // read from its globals. Needs the pool's description just above.
+    #[cfg(windows)]
+    if execute && victory_hle::ownbuf::wanted() {
+        use victory_loader::own_buffer::{GIVE_BACK, GIVE_BACK_2, Hooked, WRITE_BACK, apply, find};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped.
+        match unsafe { find(image.base(), size) } {
+            Ok(g) => {
+                let at = |offset: usize| image.base() + offset;
+                victory_hle::ownbuf::found(victory_hle::ownbuf::Globals {
+                    pool_base: at(g.pool_base),
+                    pool_size: at(g.pool_size),
+                    p4_base: at(g.p4_base),
+                    p4_size: at(g.p4_size),
+                    p5_base: at(g.p5_base),
+                    p5_size: at(g.p5_size),
+                    slices: at(g.slices),
+                    slice_bytes: at(g.slice_bytes),
+                    slice_counts: at(g.slice_counts),
+                    current: at(g.current),
+                    packed: at(g.packed),
+                    tail: at(g.tail),
+                    tail_bytes: at(g.tail_bytes),
+                    slab_count: at(g.slab_count),
+                    slab_table: at(g.slab_table),
+                    slab_2: at(g.slab_2),
+                    heap_base: at(g.heap_base),
+                    heap_bytes: at(g.heap_bytes),
+                    heap_range: at(g.heap_range),
+                    heap_range_bytes: at(g.heap_range_bytes),
+                    heap_bitmap: at(g.heap_bitmap),
+                });
+                // SAFETY: the image stays mapped, nothing of it has run yet,
+                // and the hooks are the layer's.
+                let (give, give_2, back) = unsafe {
+                    (
+                        apply(image.base(), size, victory_hle::ownbuf::give_back_hook(), &GIVE_BACK) == Hooked::Done,
+                        apply(image.base(), size, victory_hle::ownbuf::give_back_2_hook(), &GIVE_BACK_2) == Hooked::Done,
+                        apply(image.base(), size, victory_hle::ownbuf::write_back_hook(), &WRITE_BACK) == Hooked::Done,
+                    )
+                };
+                let said = |done: bool| if done { "patched" } else { "not patched" };
+                println!("own buffer: the give-backs {} and {}, the write-back {}", said(give), said(give_2), said(back));
+                victory_hle::ownbuf::hooked(give, give_2, back);
+                // The material heap told by its four writers
+                // (VICTORY_OWN_BUFFER_HEAP_HOOKS, off unless asked for).
+                if victory_hle::ownbuf::heap_hooks_wanted() {
+                    // SAFETY: as above.
+                    let placed = victory_loader::own_buffer::HEAP_WRITERS
+                        .iter()
+                        .filter(|entry| unsafe { apply(image.base(), size, victory_hle::ownbuf::heap_writer_hook(), entry) } == Hooked::Done)
+                        .count();
+                    println!("own buffer: {placed} of the material heap's 4 writers patched");
+                    victory_hle::ownbuf::heap_hooked(placed);
+                }
+            }
+            Err(what) => println!("own buffer: not owned, the title's bytes differ at {what} (another build?)"),
+        }
+    }
+    // The graphics reservation moved (VICTORY_OWN_BUFFER_REDIRECT): the
+    // routine that makes it tells the layer its five sizes before it asks
+    // for the memory. One place, compared before it is written; not patched,
+    // nothing is moved.
+    #[cfg(windows)]
+    if execute && victory_hle::ownbuf::redirect_wanted() {
+        use victory_loader::own_buffer::{Hooked, MAKE, apply};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // hook is the layer's.
+        let done = unsafe { apply(image.base(), size, victory_hle::ownbuf::making_hook(), &MAKE) } == Hooked::Done;
+        println!("own buffer: the making of the graphics buffer {} (VICTORY_OWN_BUFFER_REDIRECT)", if done { "tells its sizes" } else { "is not patched: nothing is moved" });
+        victory_hle::ownbuf::redirect_hooked(done);
+        // The title's allocator routines that read bookkeeping in the buffer
+        // count their calls (VICTORY_OWN_BUFFER_ALLOC_COUNT=1): each one on
+        // its own, one that is not patched is not counted.
+        if done && victory_hle::ownbuf::alloc_counts_wanted() {
+            let hooks = victory_hle::ownbuf::alloc_reader_hooks();
+            // SAFETY: as above.
+            let placed = victory_loader::own_buffer::ALLOC_READERS.iter().zip(hooks).map(|(entry, hook)| unsafe { apply(image.base(), size, hook, entry) } == Hooked::Done).collect::<Vec<_>>();
+            println!("own buffer: {} of the 5 allocator routines that read bookkeeping in the buffer count their calls", placed.iter().filter(|p| **p).count());
+            victory_hle::ownbuf::alloc_readers_hooked(&placed);
         }
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame

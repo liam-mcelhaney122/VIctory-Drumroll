@@ -36,6 +36,8 @@ pub mod port_locks;
 pub mod table_fill;
 #[cfg(windows)] pub mod draw_census;
 pub mod alloc_sites;
+#[cfg(windows)]
+pub mod own_buffer;
 pub mod port_writes;
 pub mod frame_rate;
 pub mod prepare;

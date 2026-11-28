@@ -168,6 +168,9 @@ struct Named {
     /// `written`: every host copy shaders were ever declared to write
     /// (`crate::shadow::written_spans`), as it is when a window begins.
     written: bool,
+    /// `owned`: the owned graphics buffer past its pool (`crate::ownbuf`),
+    /// memory shaders write that the title's memory no longer shows.
+    owned: bool,
 }
 
 /// `<address>+<length>`, `*+<length>` and `written` items, with commas
@@ -175,7 +178,11 @@ struct Named {
 fn named(text: &str) -> Named {
     let items: Vec<&str> = text.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
     let written = items.iter().any(|t| t.eq_ignore_ascii_case("written"));
-    let (by_length, by_address): (Vec<&str>, Vec<&str>) = items.into_iter().filter(|t| !t.eq_ignore_ascii_case("written")).partition(|t| t.starts_with('*'));
+    let owned = items.iter().any(|t| t.eq_ignore_ascii_case("owned"));
+    let (by_length, by_address): (Vec<&str>, Vec<&str>) = items
+        .into_iter()
+        .filter(|t| !t.eq_ignore_ascii_case("written") && !t.eq_ignore_ascii_case("owned"))
+        .partition(|t| t.starts_with('*'));
     let mut lengths = Vec::new();
     for item in by_length {
         match item.strip_prefix("*+").and_then(crate::cardonly::number).filter(|&n| n > 0) {
@@ -184,7 +191,7 @@ fn named(text: &str) -> Named {
             None => tracing::warn!(item, "read sites (VICTORY_READ_SITES): a length not understood (*+<length>, hex with 0x or decimal): left out"),
         }
     }
-    Named { fixed: crate::cardonly::parse(&by_address.join(",")), lengths, written }
+    Named { fixed: crate::cardonly::parse(&by_address.join(",")), lengths, written, owned }
 }
 
 /// `ranges` with the whole pages of `more` (start, bytes) that none of them
@@ -363,6 +370,12 @@ fn begin(named: &Named) -> &'static Sites {
     let mut spans: Vec<(u64, u64)> = crate::shadow::spans().into_iter().map(|(start, bytes, _)| (start, bytes)).collect();
     spans.extend(crate::shadow::carded_copies().iter().map(|copy| copy.span()));
     let mut ranges = resolved(named, &spans);
+    if named.owned
+        && let Some(past) = crate::ownbuf::past_pool()
+    {
+        tracing::info!("read sites (VICTORY_READ_SITES): the owned buffer past its pool, {:#x}+{:#x} (`owned`)", past.0, past.1 - past.0);
+        ranges.push(past);
+    }
     let by_length: Vec<String> = ranges[named.fixed.len().min(ranges.len())..].iter().map(|&(a, b)| format!("{a:#x}+{:#x}", b - a)).collect();
     if !named.lengths.is_empty() {
         tracing::info!(
@@ -1340,8 +1353,9 @@ mod tests {
     #[test]
     fn ranges_named_by_length_are_the_copies_of_that_length() {
         let n = named("0x1000+0x2000, *+0x1412200,*+4096,*+0x1412200,*nonsense,*+0");
-        assert_eq!(n, Named { fixed: vec![(0x1000, 0x3000)], lengths: vec![0x141_2200, 4096], written: false });
-        assert_eq!(named("Written, 0x1000+0x2000"), Named { fixed: vec![(0x1000, 0x3000)], lengths: Vec::new(), written: true });
+        assert_eq!(n, Named { fixed: vec![(0x1000, 0x3000)], lengths: vec![0x141_2200, 4096], written: false, owned: false });
+        assert_eq!(named("Written, 0x1000+0x2000"), Named { fixed: vec![(0x1000, 0x3000)], lengths: Vec::new(), written: true, owned: false });
+        assert!(named("owned").owned);
         // The pages of what shaders wrote, without what is named already.
         let mut ranges = vec![(0x1000, 0x3000), (0x9000, 0xa800)];
         with_pages_of(&mut ranges, &[(0x2800, 0x1900), (0x4100, 0x10), (0x4ff0, 0x20), (0x8000, 0x4000), (0x2_0000, 1)]);

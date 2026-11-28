@@ -90,7 +90,10 @@ impl Placed {
         }
         let mut bytes = vec![0u8; self.len];
         // (What is not there reads as zeros, as any copy's source.)
+        let bus = crate::ownbuf::bus_begin(self.src);
         copy_mapped(bytes.as_mut_ptr(), self.src as *const u8, self.len, false);
+        crate::ownbuf::bus_end(crate::ownbuf::Bus::Placed, self.len, bus);
+        crate::ownbuf::bus_probe(self.src, self.len);
         if let Some(to) = self.from {
             // SAFETY: the list's own upload memory of that many bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
@@ -99,7 +102,14 @@ impl Placed {
             return None;
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
+        // (Into the view heap: its records beside it get the bytes too.)
+        // SAFETY: the bytes just copied.
+        unsafe { crate::port_descriptors::side_copied_as(self.dst as u64, bytes.as_ptr(), self.src as u64, self.len) };
         crate::watch::wrote(self.dst, self.len);
+        // (The owned buffer's mapping is all there, and is not read back.)
+        if self.len > 0 && crate::ownbuf::redirect_in_mapping(self.dst) && crate::ownbuf::redirect_in_mapping(self.dst + self.len - 1) {
+            return Some(bytes);
+        }
         // Title memory that is not all there was left alone.
         let mut there = vec![0u8; self.len];
         (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
@@ -174,7 +184,7 @@ pub(super) static READERS: [std::sync::atomic::AtomicU64; 5] = [const { std::syn
 ///
 /// # Safety
 /// An open list.
-unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+pub(crate) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
     static ENHANCED: OnceLock<bool> = OnceLock::new();
     let enhanced = *ENHANCED.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
@@ -231,8 +241,12 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
 
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
+///
+/// And the owned buffer, with `VICTORY_OWN_BUFFER_COPIES_CARD`: the card
+/// copies out of it at the copy's place, so the layer does not read the
+/// source on the processor (`crate::ownbuf::copies_card`).
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
-    crate::shadow::peek(src as u64, len as u64).filter(|s| s.written() && !s.in_place())
+    crate::shadow::peek(src as u64, len as u64).filter(|s| (s.written() && !s.in_place()) || crate::ownbuf::copies_card(src as u64, len as u64))
 }
 
 impl HostList {
@@ -246,9 +260,13 @@ impl HostList {
             return false;
         };
         let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
+            crate::ownbuf::beside(crate::ownbuf::Beside::PlacedIn, dst as u64, src as u64, len as u64);
             return false;
         };
         let own = shaders_own(src, len);
+        if own.is_none() {
+            crate::ownbuf::beside(crate::ownbuf::Beside::PlacedOut, src as u64, dst as u64, len as u64);
+        }
         let scratch = match &own {
             Some(_) => None,
             None if len <= MOST => match self.scratch_at(len as u64) {

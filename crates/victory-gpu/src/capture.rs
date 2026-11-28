@@ -132,6 +132,7 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
         && drawn.saturating_sub(before) >= 500
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
     {
+        let _ = WORLD_AT.set(std::time::Instant::now());
         tracing::info!(frame, "the first frame of 500 draws or more: frames {} and {} are captured", frame + 2, frame + 6);
         #[cfg(feature = "diagnostics")]
         if let Some(folder) = folder() {
@@ -158,6 +159,63 @@ pub(crate) fn wanted(n: u64) -> bool {
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
+    full(n, width, height, pitch, bgra, rows);
+}
+
+/// When the world's first frame was presented ([`frame_drew`]).
+static WORLD_AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// The seconds of a list like `15,20.5,98`, in order; what is no number, or
+/// negative, is left out.
+fn seconds(text: &str) -> Vec<f64> {
+    let mut list: Vec<f64> = text.split(',').filter_map(|t| t.trim().parse::<f64>().ok()).filter(|t| t.is_finite() && *t >= 0.0).collect();
+    list.sort_by(f64::total_cmp);
+    list
+}
+
+/// `VICTORY_CAPTURE_FULL=<seconds>[,<seconds>..]` (seconds since the world's
+/// first frame, so with `VICTORY_CAPTURE_WORLD`): the first frame saved at or
+/// after each of them is saved once more **at its full size**, as
+/// `full-<frame>-<second>s.png`. (The frames saved otherwise are every other
+/// pixel of every other row: half size, not averaged, too small to judge fine
+/// detail by.) The rows are copied here and made a file by a thread of its
+/// own, so the thread that saves is held for one copy of the picture.
+fn full(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static TIMES: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let times = TIMES.get_or_init(|| seconds(&std::env::var("VICTORY_CAPTURE_FULL").unwrap_or_default()));
+    let (Some(at), Some(folder)) = (WORLD_AT.get(), folder()) else { return };
+    let now = at.elapsed().as_secs_f64();
+    let i = NEXT.load(Relaxed);
+    if i >= times.len() || now < times[i] || rows.len() < pitch * height as usize || pitch < width as usize * 4 {
+        return;
+    }
+    // One picture for all the seconds that have passed.
+    NEXT.store(times.iter().position(|&t| t > now).unwrap_or(times.len()), Relaxed);
+    let path = folder.join(format!("full-{n}-{:.0}s.png", times[i]));
+    let rows = rows[..pitch * height as usize].to_vec();
+    let made = std::thread::Builder::new().name("victory-full-frame".into()).spawn(move || {
+        let (w, h) = (width as usize, height as usize);
+        let mut raw = Vec::with_capacity((w * 3 + 1) * h);
+        for y in 0..h {
+            raw.push(0);
+            for p in rows[y * pitch..][..w * 4].chunks_exact(4) {
+                if bgra {
+                    raw.extend([p[2], p[1], p[0]]);
+                } else {
+                    raw.extend_from_slice(&p[..3]);
+                }
+            }
+        }
+        match std::fs::write(&path, encode(width, height, &raw)) {
+            Ok(()) => tracing::info!(path = %path.display(), width, height, "frame saved at full size (VICTORY_CAPTURE_FULL)"),
+            Err(e) => tracing::warn!(error = %e, path = %path.display(), "full-size frame not saved"),
+        }
+    });
+    if let Err(e) = made {
+        tracing::warn!(error = %e, "full-size frame not saved: no thread");
+    }
 }
 
 /// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size.
@@ -1231,6 +1289,14 @@ fn dense_thread(from: &std::sync::mpsc::Receiver<DenseJob>) {
 
 #[cfg(test)]
 mod tests {
+    /// The seconds of full-size frames: in order, what is no time left out.
+    #[test]
+    fn seconds_of_full_frames_are_sorted_numbers() {
+        assert_eq!(super::seconds("98, 15,20.5"), vec![15.0, 20.5, 98.0]);
+        assert_eq!(super::seconds("a,-3,7,inf,"), vec![7.0]);
+        assert!(super::seconds("").is_empty());
+    }
+
     /// The stream `tools/bench/flashes.py` reads: a box of pixels becomes
     /// their mean in RGB whatever the order in the source, row padding and
     /// what is left over at the edges are left out, and the header says the

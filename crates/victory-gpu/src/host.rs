@@ -4390,6 +4390,7 @@ fn late_line(frames: f64) {
     crate::port::log(frames);
     crate::port_alloc::log(frames);
     crate::port_alloc::log_heap(frames);
+    crate::ownbuf::log(frames);
     crate::pool_cpu::log(frames);
     ask_cut_log(frames);
     crate::port_cbv::log(frames);
@@ -4431,7 +4432,7 @@ mod card_steps;
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
-mod place;
+pub(crate) mod place;
 pub(crate) mod resting;
 pub(crate) mod rec;
 mod send;
@@ -6654,6 +6655,18 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // The owned buffer (`crate::ownbuf`): what the title told since the
+        // last submission goes into it first, on this queue, in a submission
+        // of its own; the fence after this one's first lists says it ran.
+        stage.next("submit: copies into the owned buffer");
+        // SAFETY: a plain query.
+        if let Some(batch) = crate::ownbuf::take_batch(&self.device, unsafe { self.fence.GetCompletedValue() }, runs) {
+            if let Ok(copies) = batch.list.cast::<ID3D12CommandList>() {
+                // SAFETY: a closed list of ours; live buffers.
+                unsafe { self.queue.ExecuteCommandLists(&[Some(copies)]) };
+            }
+            crate::ownbuf::sent(batch, *submitted + 1);
+        }
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
@@ -7293,6 +7306,16 @@ impl Drop for HostList {
     }
 }
 impl HostList {
+    /// A number that names the list while it lives, wherever the value is
+    /// moved to (its command allocator's address): for `crate::ownbuf`'s
+    /// check, which notes reads while the list is recorded and compares them
+    /// when it is submitted.
+    pub(crate) fn key(&self) -> usize {
+        windows::core::Interface::as_raw(&self.allocator) as usize
+    }
+}
+
+impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
@@ -7427,9 +7450,18 @@ impl HostList {
         let found = coming.wait();
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
-        deferred
-            .copies
-            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        // (A copy over the owned buffer's memory while the title's buffer is
+        // `B`'s mapping, `crate::ownbuf::coming`: `B` itself needs nothing,
+        // a copy beside it gets its bytes from `B` on the card, ahead of the
+        // submission's lists; neither is read out of the mapping.)
+        deferred.copies.splice(
+            at..at,
+            found.into_iter().filter_map(|(shadow, from, to)| match crate::ownbuf::coming(&shadow, from, to) {
+                crate::ownbuf::Coming::Refresh => Some(Step::Refresh(shadow, from as usize, (to - from) as usize)),
+                crate::ownbuf::Coming::Nothing => None,
+                crate::ownbuf::Coming::Card => Some(Step::Host(Box::new(move || crate::ownbuf::card_refresh(&shadow, from, to)), (0, 0))),
+            }),
+        );
     }
 
     /// Only after the list's last submission finished (every one is waited
@@ -8162,10 +8194,15 @@ impl HostList {
         // Constants out of the title's pool of frame blocks are final when
         // the draw is recorded (`VICTORY_POOL_EARLY`, `crate::pool_cpu`).
         let pooled = size > 0 && crate::pool_cpu::early(src as usize, size as usize);
-        if size > 0 && (pooled || crate::rootcb::early_on()) {
+        // (Out of the owned buffer's memory that shaders write: on the card
+        // at the submission, `crate::ownbuf::card_fill`.)
+        let owned = crate::ownbuf::card_fill_wanted(src as usize, size as usize, shared);
+        if size > 0 && !owned && (pooled || crate::rootcb::early_on()) {
             // Now, on the thread that records the list, and no step at the
             // submission (`crate::rootcb::early_on` says what that leans on).
+            let bus = crate::ownbuf::bus_begin(src as usize);
             copy_mapped(data, src, size as usize, false);
+            crate::ownbuf::bus_end(crate::ownbuf::Bus::EarlyFill, size as usize, bus);
             crate::rootcb::count(crate::rootcb::Count::Early);
             crate::rootcb::add(crate::rootcb::Count::Bytes, u64::from(size));
             if pooled && crate::pool_cpu::check_due() {
@@ -8269,6 +8306,23 @@ impl HostList {
     /// that may answer it without a step (`crate::port_classes`).
     pub(crate) fn refresh_new(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) -> bool {
         self.deferred().refreshed.insert((std::sync::Arc::as_ptr(shadow) as usize, address, len))
+    }
+
+    /// The list's shaders write the owned buffer (`crate::ownbuf`, a test):
+    /// the list forgets the refreshes of other copies of memory in `[from,
+    /// to)`, so that what reads them next takes them again. Whether there
+    /// was one to forget (the draws ask again then, as after a title write).
+    pub(crate) fn owned_written(&self, from: usize, to: usize) -> bool {
+        let forgot = {
+            let mut deferred = self.deferred();
+            let before = deferred.refreshed.len();
+            deferred.refreshed.retain(|key| key.1 == usize::MAX || key.1 < from || key.1 >= to);
+            deferred.refreshed.len() != before
+        };
+        if forgot {
+            self.wrote_title();
+        }
+        forgot
     }
 
     /// The refresh step itself, of a range [`HostList::refresh_new`] said
@@ -8695,6 +8749,11 @@ impl HostList {
                     {
                         copies += 1;
                     }
+                    // Within the owned buffer: on the card, from `B` to `B`
+                    // (what shaders wrote there is in `B` alone).
+                    if crate::ownbuf::card_copy(dst, src, len) {
+                        continue;
+                    }
                     batch.fill();
                     batch.title_written();
                     crate::port::copied(dst, src, len);
@@ -8705,7 +8764,20 @@ impl HostList {
                     }
                     #[cfg(feature = "diagnostics")]
                     crate::bufmap::copied(dst, src, len);
+                    let bus = crate::ownbuf::bus_begin(src);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    crate::ownbuf::bus_end(crate::ownbuf::Bus::Copy, len, bus);
+                    // (Into the view heap: its records beside it get the
+                    // bytes too, `crate::port_descriptors::side_at`.)
+                    if crate::port_descriptors::side_at(dst as u64, 0).is_some() || crate::port_descriptors::side_at((dst + len.max(1) - 1) as u64, 0).is_some() {
+                        let mut bytes = vec![0u8; len];
+                        if read_into(src as *const u8, &mut bytes) {
+                            // SAFETY: the bytes just read.
+                            unsafe { crate::port_descriptors::side_copied_as(dst as u64, bytes.as_ptr(), src as u64, len) };
+                        }
+                    }
+                    crate::ownbuf::cpu_copied(dst, src, len);
+                    crate::ownbuf::beside(crate::ownbuf::Beside::CopyOut, src as u64, dst as u64, len as u64);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although
@@ -8715,10 +8787,19 @@ impl HostList {
                     }
                     (started, len)
                 }
-                &Step::Fill(dst, src, len, _) => {
+                &Step::Fill(dst, src, len, ref to) => {
                     #[cfg(feature = "diagnostics")]
                     {
                         copies += 1;
+                    }
+                    // Out of the owned buffer past its pool (memory shaders
+                    // write): on the card, from `B`, ahead of the lists.
+                    let card = match to {
+                        Some(card_steps::FillTo::Buffer(buffer, at)) => Some((buffer, *at)),
+                        _ => None,
+                    };
+                    if crate::ownbuf::card_fill(src, len, card) {
+                        continue;
                     }
                     crate::port::filled(src, len);
                     #[cfg(feature = "diagnostics")]
@@ -8731,7 +8812,9 @@ impl HostList {
                         continue;
                     }
                     let started = std::time::Instant::now();
+                    let bus = crate::ownbuf::bus_begin(src);
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    crate::ownbuf::bus_end(crate::ownbuf::Bus::Fill, len, bus);
                     (started, len)
                 }
                 Step::Placed(p) => {
@@ -10386,6 +10469,15 @@ fn stream_refresh() -> bool {
 }
 
 fn copy_mapped_as(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, stream: bool) {
+    // Out of the mapping the title's graphics buffer is
+    // (`VICTORY_OWN_BUFFER_REDIRECT`): a read through the bus, counted and
+    // timed (one load of a flag when nothing is moved).
+    let bus = crate::ownbuf::bus_begin(src as usize);
+    copy_mapped_now(dst, src, len, title_dst, stream);
+    crate::ownbuf::bus_end(crate::ownbuf::Bus::Copied, len, bus);
+}
+
+fn copy_mapped_now(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, stream: bool) {
     // A card-only copy there gives its bytes back first (`crate::cardonly`).
     crate::cardonly::touch2(dst as usize, src as usize, len);
     #[cfg(feature = "diagnostics")]
