@@ -1098,3 +1098,154 @@ found by a text search. Port 2's warnings "a view record in the title's heap tha
 the tables' memory too (read). What would prove it: `VICTORY_READ_SITES=<address>+<length>` over the
 view heap (`0x3ea00000`, 1,245,184 slots in `bh-s4`) in a mirror build: the title's instructions
 that read a page first, each with the address touched. Not run.
+
+### 10.18 Check run `bh-s5` (2026-11-28): no writer outside our device, under the lock; the lock's cost; the byte differences are a title buffer's host copy made anew
+
+Run `20261128-101542-bh-s5` (launched 15:15:42Z), binary of `232d1c971` staged at
+`bench\bindholders-exe\victory.exe` (sha256 begins `08d07a27cc28aa62456edec3`), check on
+(`VICTORY_BIND_HOLDERS_CHECK=1`), `VICTORY_BIND_GONE` not set, `VICTORY_AB=8,VICTORY_BIND_OUTSIDE,
+VICTORY_BIND_AT_RECORD` (four sets), the other parts on for the whole film. Chain: warm step
+(`warm.py cache-own`, `--again`; 10:04:20-10:13:33 local, 3,265 pipelines in the library, 0 not
+saved), then the run.
+
+**Cache and library.** `VICTORY_CACHE_DIR=bench\bindholders-exe\cache-own`; its
+`pipelines\host-pipelines.bin` is 293,650,886 bytes, last written 2026-11-28 03:30:31 local. This
+cache is one of those known to band (`re_notes/picture.md` sections 13-15 on `fast/picture`: a
+copied library's lineage); the user saw the banding in this run. **Its frames are no picture
+result**; the counts and gates are what the run is for. Not re-warmed (decided by the orchestrating
+agent); the timing run keeps the same cache.
+
+**Gates (measured): clean.** Driver background threads 0.3 ms CPU a frame in the mean, median 0.0,
+max 5.0 (47 lines); last `slow_loads` 4 (604 ms); draws dropped "being made" only at 15:15:58,
+before the world (at +77 s); no device removal. Headline 67.84 ms a frame: a check run, not a time.
+Lines per set: outside on / at record on 62, off / off 71, on / off 71, off / on 69 (273 in sets;
+316 lines in all as `s5diff.py` counts them).
+
+**The verdict on "a writer outside our device": none, proven for this run.** With the store and the
+note under one lock and the compare under the same lock:
+
+| compared under the table's lock | slots compared (sum of the per-frame figures of the lines) | not our device's note |
+|---|---|---|
+| at the fills' hooks, every noted slot of the table | 507,537 | 0 |
+| at binds, every slot of the run's table | 67,775,471 | 0 |
+| the run's slot against the note at the run's count (a fault of the run's keeping) | the same slots | 0 |
+| slots of a bound run our device was never seen to write | the same slots | 0 |
+
+All four are 0 in every one of the 316 lines. So the 50-126 slots a frame of `bh-s4` that "held
+something else than the note" were the order of store and note between threads, as derived in
+10.16, and nothing writes a slot of these tables without our device. The cause-by-caller table of
+10.16 stands as the list of writers: all of them our device's `copy_simple` (called by the
+copiers `+0x4fd2b50` / `+0x4fd2c60` / `+0x4fd2bf0` out of `+0x4fd29e0`) and `record` (a view made
+in a slot by `[device]+0x230` out of `+0x4d9f200`).
+
+**The lock's cost (measured, per frame, median / max of the lines; this is a check run, whose
+check holds the lock at every bind and hook):**
+
+| set | takes by our device's writes | of them waited | ms waited by writes | ms in the noted writes (store and note) | other takes that waited | ms those waited |
+|---|---|---|---|---|---|---|
+| outside on, at record on | 3,720 / 17,482 | 33.5 / 76 | 1.17 / 3.81 | 6.97 / 34.46 | 199 / 557 | 0.65 / 5.16 |
+| outside on, at record off | 3,804 / 4,181 | 35 / 81 | 1.16 / 7.03 | 7.03 / 12.16 | 247 / 493 | 0.70 / 4.44 |
+| outside off, at record on | 3,580 / 4,014 | 35 / 72 | 0.14 / 1.96 | 5.59 / 7.69 | 0 | 0 |
+| outside off, at record off | 3,526 / 7,788 | 28 / 91 | 0.14 / 1.93 | 5.86 / 12.41 | 0 | 0 |
+
+With the runs off nothing but the device's writes takes the lock: about 1 write in 100 waits, 0.14
+ms a frame in all (all title threads together). With the runs and the check on, the check's
+compares hold the lock and the writes wait 1.2 ms a frame: an upper bound. The noted write costs
+about 1.6 us (5.6-7.0 ms over 3,500-3,800 writes), which in this build includes the diagnostics'
+time stamps and the note kept from before. The timing run's line (no check) has the cost as it
+would ship.
+
+**The runs of the second filler's tables (measured, sets with them on, per frame):** 41 tables
+filled, 36-37 runs kept, 4 fills too long; 22 runs made up again from the notes at a bind (the
+table was written after the hook's run: other threads filling the same table); 0 binds that found
+their run behind after that; 3 and 4 runs in a whole set not kept over one taken later; cells
+answered 26,622 (asked of the store 10,019), 0 not their record's words; constants taken from the
+run 12,490-15,614, 0 not the table's.
+
+**What still differs in the check, and where it is placed.**
+- `check: stale records` (the table's record at the check's own later read is not the run's): 3
+  slots in the set outside on / at record on and 2 in outside on / at record off, of 7.68 million
+  compared; 0 in both sets with the second filler's runs off. Derived, not proven: a write of our
+  device between the bind's decision under the lock and `check_run`'s read, which is not under the
+  lock (the title's own race between a fill and a bind of one table, 10.16).
+- **Byte differences: two lines** (three in `bh-s4`). 15:19:36Z (234 s after launch; outside on, at
+  record on): 5 slots. 15:22:08Z (386 s; outside off, at record on): 56 slots. Both "outside
+  holders, bytes". The 64 samples logged whole (58 at 15:19:35, 6 at 15:22:07): every one an
+  `Unordered` view of one of three title buffers, in a table of the **first** fillers (60 tables in
+  `0xa2fbfc0..0xadcfd40`, frame-allocated), the record's words and the view the same at fill and at
+  bind, run frame == frame, card promotions equal, and the descriptor a making gives now names
+  **another host buffer** than the stored one. Copies let go since the run's fill: 64 (52 samples),
+  32 (6), **0 (the 6 at 15:22:07)**: so `VICTORY_BIND_GONE` could not have caught those, which is
+  why `bh-s4` kept its three lines with the switch on.
+- **Placed (measured by time stamps):** each of the three buffers got a host copy made anew just
+  before its samples (`shadow::lookup` logs "a buffer's host copy is in the card's memory" when it
+  makes one for an entry that has none):
+
+  | title buffer (start, bytes) | host buffer | copies made in the run, at | samples at |
+  |---|---|---|---|
+  | `0x579e1e000`, 7,856 | 65,536 | 8: ... 15:19:35.149, **15:19:35.476**, ... | 15:19:35.544 (6) |
+  | `0x580800000`, 4,545,920 | 4,587,520 | 6: ... **15:19:35.480**, ... | 15:19:35.5 (52) |
+  | `0x6fd800000`, 465,600 | 524,288 | 3: 15:22:04.672, 15:22:06.347, **15:22:07.206292** | 15:22:07.206359 on (6): 67 us later |
+
+  126 of 4,976 buffers with a copy in the card's memory had one made more than once in the run.
+- **Derived (read, `shadow.rs`, `resource.rs`, `descriptor.rs`):** the copies of title buffers are
+  kept by `(start, resource object)`; `lookup` gives the copy of the innermost entry holding the
+  range, which among entries of one start is the one with the highest object address. An entry gets
+  its copy at its first ask, so a copy made anew means a new entry: another buffer object made over
+  the same memory. The view's own buffer object was not released between fill and bind (a release
+  frees the view's record and moves its generation, `descriptor::forget`; the words were the same).
+  So the title holds more than one buffer object over the same memory, and a new one changes the
+  copy every view of that memory is made on; so does its release. Neither moves a count that a
+  stored descriptor is tested by: `shadow::unregister` drops an entry's copy without
+  `host::retire` (`copies_gone` stands), and `register` counts nothing. The store's entry and the
+  runs made before go on naming the old copy until `copies_gone` moves for another reason (13 times
+  a frame in the median) and, for a run, until its table is filled again (the next frame).
+- **Not measured:** which objects (no line names the entries), and whether the second object is
+  made by a unified-memory habit of the title that a patch would remove. Fastest proof: one
+  diagnostics line in `lookup` where a copy is made for an entry while another entry over the same
+  range has one, naming both objects and where the title made them (`bufsites`).
+- **What it is not:** nothing of the second filler's runs, cells or notes (it lies in the first
+  fillers' tables and in a set with the second filler's runs off as well); the old way has no such
+  window, since it makes each descriptor at the bind.
+
+**Reads of the view heap by the layer (measured, records a frame, median; check run):**
+
+| site | outside on, at record on | outside on, at record off | outside off, at record on | outside off, at record off |
+|---|---|---|---|---|
+| fill | 2,135 | 22,462 | 2,092 | 22,021 |
+| own_table | 2,969 | 5,045 | 58,524 | 66,680 |
+| made afresh | 0 | 0 | 0 | 0 |
+| sync_heaps | 11,469 | 10,858 | 13,984 | 17,935 |
+| fill (check) (the check's own) | 57,144 | 47,917 | 60,648 | 44,341 |
+
+In the first set `record_at` 66,029 and `view` 65,367, of which the check's own are 50,947 and
+50,943 (`bindholders.rs:1938`, `:1952`); the largest that remain: `view draw.rs:2432` 12,440,
+`record_at draw.rs:756` 10,740, `record_at draw.rs:4222` 1,260, `view host.rs:2558` 945,
+`view function.rs:250` 766.
+
+**Port 2's warnings, a correction of 10.17.** "A view record in the title's heap that no store told
+of (found by the fallback; made now)": 9,931 in this run, 10,194 in `bh-s4`. 10.17 said they name
+title instructions as writers; that holds for a third of them. Counted by writer:
+
+| writer | `bh-s4` | `bh-s5` |
+|---|---|---|
+| `title+0x18849c` (list nodes, 10.17) | 2,482 | 2,902 |
+| `title+0x2474afc` (not read) | 478 | 414 |
+| `title+0x4e9b4e2` (list nodes) | 400 | 322 |
+| `title+0x4d9f25f` (a holder's constants) | 87 | 31 |
+| other title instructions (twelve in all, none above 36) | 136 | 88 |
+| "not the title's": `0x7ffbe50caf11`, `0x7ffbe50cb02f`, `0x7ffbe50caf93`, `0x7ffbe50cb08a`, `0x7ffbe50cb06b` and others of `0x7ffbe50c....` | 4,733 | 4,375 |
+| "not the title's": `0x7ffb421f0000`, `+0x40`, `+0xc0` | 1,497 | 1,420 |
+| "not the title's", in our own image | 3 | 1 |
+| no writer in the line | 378 | 378 |
+
+The writers that are not the title's lie at handles of the second filler's tables (`bh-s5`: 1,196
+in the 64 KiB at `0xa050000`, 1,137 at `0xa150000`; `bh-s4`: 1,402 at `0x3f500000`, 1,308 at
+`0x3f400000`). The modules of those addresses are not resolved. They were as many before the lock
+build as after it, so the noted store did not bring them. Derived, not read to the end: writes of
+our device (a copy routine of the runtime, and a page of made code) that port 2's fallback finds
+before the store is told. Not placed; it belongs to port 2's telling, not to the runs.
+
+**Decision.** The check is 0 for everything of the second filler's runs, and the byte differences
+are placed (not theirs): the timing run `bh-s5t` was queued under the orchestrating agent's rule
+(`VICTORY_AB=8,VICTORY_BIND_HOLDERS`, parts on, no check, frames saved, same cache).
