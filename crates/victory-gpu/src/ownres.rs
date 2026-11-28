@@ -2094,6 +2094,19 @@ mod proof {
                 per(in_object[1]) / 1024.0
             );
         }
+        {
+            let looks = crate::port_writes::flag_counts();
+            if looks.iter().any(|&(n, _)| n != 0) {
+                let names = ["+0x4e9d2ae", "+0x4e9d821", "+0x4e9d84f", "+0x4e9d87d", "+0x4e9d8aa"];
+                let text = names
+                    .iter()
+                    .zip(&looks)
+                    .map(|(n, &(r, s))| format!("{n} {:.1} looked, {:.1} left out", per(r), per(s)))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                tracing::info!("the title's flag stores a frame (VICTORY_PORT_WRITES_FLAGS): {text}");
+            }
+        }
         if crate::cardonly::land_at_lock() {
             tracing::info!(
                 "own resources: copies kept off card-only for a buffer the title locks (VICTORY_LAND_AT_LOCK) {:.1} a frame",
