@@ -1398,7 +1398,54 @@ pub(crate) fn views_kept() -> [u64; 8] {
 /// The per-frame line of the views' writes and looks (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn views_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
     views::line(frames);
+    let [checked, none, other] = [0, 1, 2].map(|k| ROUND_TRIP[k].load(Relaxed));
+    if checked != 0 {
+        tracing::info!(
+            "views table, the round trip (every {ROUND_TRIP_EVERY}th view a thread writes: its record's words turned back into a view at once), since the start: {checked} checked, {none} named no view (a resource released meanwhile, or a fault), {other} named another view than the one written (a fault)"
+        );
+    }
+}
+
+/// The check of the views' naming in the title (diagnostics): every so many
+/// views a thread writes, the words just made for a record are turned back
+/// into a view and compared with the view written.
+#[cfg(feature = "diagnostics")]
+const ROUND_TRIP_EVERY: u32 = 64;
+/// Since the start: views checked so, those whose words named no view, those
+/// whose words named another view.
+#[cfg(feature = "diagnostics")]
+static ROUND_TRIP: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    static ROUND_TRIP_NTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the view this thread writes now is one the round trip looks at.
+#[cfg(feature = "diagnostics")]
+fn round_trip_now() -> bool {
+    ROUND_TRIP_NTH.try_with(|nth| {
+        nth.set(nth.get().wrapping_add(1));
+        nth.get().is_multiple_of(ROUND_TRIP_EVERY)
+    })
+    .unwrap_or(false)
+}
+
+/// The round trip of one view: `words` were made for `written`.
+#[cfg(feature = "diagnostics")]
+fn round_trip(written: &View, words: [u32; 2]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    ROUND_TRIP[0].fetch_add(1, Relaxed);
+    let back = view_at(words[0], words[1]);
+    if back.as_ref() == Some(written) {
+        return;
+    }
+    let other = usize::from(back.is_some());
+    if ROUND_TRIP[1 + other].fetch_add(1, Relaxed) < 16 {
+        tracing::warn!(words = %format_args!("{:08x} {:08x}", words[0], words[1]), written = ?written, back = ?back, "views table, the round trip: a record's words do not name the view written");
+    }
 }
 
 impl View {
@@ -1530,7 +1577,13 @@ fn record(handle: u64, view: View) {
     // table's run is told what the slot shows now.)
     #[cfg(windows)]
     let kept = crate::bindholders::outside_slot(handle).then(|| view.clone());
+    #[cfg(feature = "diagnostics")]
+    let looked_at = round_trip_now().then(|| view.clone());
     let [i, generation] = words_for(view);
+    #[cfg(feature = "diagnostics")]
+    if let Some(written) = &looked_at {
+        round_trip(written, [i, generation]);
+    }
     let words = [VIEW_TAG, i, generation];
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     let write = move || {
@@ -2309,6 +2362,22 @@ mod tests {
             assert_eq!(entries(), 2 + more, "{placed:#x}");
         }
         TEST_MOVED.set((0, 0));
+        // The round trip (diagnostics): words that name the view written
+        // count as checked only; words of another view as a fault.
+        #[cfg(feature = "diagnostics")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let written = view(at).expect("the view just written");
+            // SAFETY: a slot of 32 bytes above.
+            let words = unsafe { *(at as *const [u32; 3]) };
+            let before = [0, 1, 2].map(|k| ROUND_TRIP[k].load(Relaxed));
+            round_trip(&written, [words[1], words[2]]);
+            // (Other tests' threads write views meanwhile: at least this one.)
+            assert!(ROUND_TRIP[0].load(Relaxed) > before[0]);
+            assert_eq!(ROUND_TRIP[2].load(Relaxed), before[2], "its own words name it");
+            round_trip(&View::Constant(0x1000, 64), [words[1], words[2]]);
+            assert_eq!(ROUND_TRIP[2].load(Relaxed) - before[2], 1, "another view's words");
+        }
         // A record's words are the same for the same view (the host knows
         // a slot's view by them), and differ with the address.
         // SAFETY: both handles are slots of 32 bytes above.
