@@ -108,6 +108,64 @@ fn changing() -> Option<u32> {
     None
 }
 
+/// `VICTORY_OWN_RESOURCES_COPIES=1` (with the switch): every final unit of a
+/// kind answered for is a title buffer of the layer's own
+/// (`crate::shadow::register`): its copy is of the unit's extent, made at its
+/// first use, found by the unit at bind time, and let go at the title's
+/// release. Read once.
+fn own_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_OWN_RESOURCES_COPIES").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The smallest unit given a copy of its own
+/// (`VICTORY_OWN_RESOURCES_COPIES_MIN`, bytes; 256 KiB unless given): a copy
+/// is rounded up to 64 KiB, so a 4 KiB piece would cost sixteen times its
+/// size; those under it stay in the windows (69 % of the loaded chunks of
+/// run ownres-census fit in one 64 KiB block).
+fn copies_min() -> u64 {
+    static MIN: OnceLock<u64> = OnceLock::new();
+    *MIN.get_or_init(|| std::env::var("VICTORY_OWN_RESOURCES_COPIES_MIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256 << 10))
+}
+
+/// `VICTORY_OWN_RESOURCES_TOLD=1`: R5's writers tell the layer at the write
+/// (`victory_loader::own_resources::TOLD`), and R5 is answered for again.
+pub fn told_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| wanted() && std::env::var("VICTORY_OWN_RESOURCES_TOLD").is_ok_and(|v| v.trim() == "1"))
+}
+
+static TOLD_WORKING: AtomicBool = AtomicBool::new(false);
+
+/// Told by the launcher: whether R5's writers are patched.
+pub fn told_hooked(working: bool) {
+    TOLD_WORKING.store(working, Relaxed);
+    if told_wanted() && !working {
+        tracing::warn!("own resources: R5's writers do not tell the layer; R5 stays out of the answers");
+    }
+}
+
+/// Where the R5 writers' hooks are, in the order of `own_resources::TOLD`.
+pub fn told_hook_addresses() -> [usize; 3] {
+    [r5_hide as *const () as usize, r5_tint as *const () as usize, matrix_store as *const () as usize]
+}
+
+/// `VICTORY_OWN_RESOURCES_UNLOCKED=1`: a buffer or texture made with bytes
+/// that the title locks is final again at its unlock (per-frame data told
+/// at the unlock), not taken out for good at the first lock.
+fn unlocked_final() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_OWN_RESOURCES_UNLOCKED").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The keys units are registered under: above every user-space address,
+/// so no resource of the device's has one (`shadow::register` keys by it).
+const UNIT_KEY: usize = 0x7e00_0000_0000_0000;
+
+fn unit_key(epoch: u64) -> usize {
+    UNIT_KEY | (epoch as usize & 0x00ff_ffff_ffff_ffff)
+}
+
 /// Whether the launcher is to patch the title for it.
 pub fn wanted() -> bool {
     mode() != 0 || changing().is_some()
@@ -133,6 +191,11 @@ pub(crate) fn acting() -> bool {
 #[cfg(feature = "diagnostics")]
 fn checking() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    static BIT: OnceLock<Option<u32>> = OnceLock::new();
+    // It can change while the title runs too (`VICTORY_AB`).
+    if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_OWN_RESOURCES_CHECK")) {
+        return crate::ab::on(bit);
+    }
     *ON.get_or_init(|| std::env::var("VICTORY_OWN_RESOURCES_CHECK").is_ok_and(|v| v.trim() == "1"))
 }
 
@@ -305,6 +368,12 @@ pub(crate) struct Unit {
     /// offset; 0: not a write-back).
     #[allow(dead_code)]
     by: u32,
+    /// Registered as a title buffer of its own ([`own_copies`]).
+    registered: bool,
+    /// Not answered before this frame: a write was told just before it
+    /// happened ([`Life::told`]); its copies go the old way meanwhile, and
+    /// take it anew after.
+    hot_until: u64,
     taken: [AtomicU64; SLOTS],
 }
 
@@ -421,6 +490,17 @@ pub(crate) struct Life {
     pages: HashMap<u64, Page>,
     /// Kinds (bit `1 << kind`) and pages ([`PAGES_BIT`]) not answered for.
     refused: u8,
+    /// Whether final units of kinds answered for get a copy of their own
+    /// ([`own_copies`]), and from what size on ([`copies_min`]).
+    copies: bool,
+    copies_min: u64,
+    /// Copies of units to register (true) or let go (false), as (start,
+    /// length, epoch): done by [`flush`] once the table's lock is let go.
+    pub(crate) todo: Vec<(bool, u64, u64, u64)>,
+    /// The frame answers are given in (for [`Unit::hot_until`]).
+    pub(crate) now: AtomicU64,
+    /// Whether the unlock makes a locked unit final again ([`unlocked_final`]).
+    pub(crate) unlock_final: bool,
     /// The tiled heap's card base and size (the pages' addresses).
     page_base: u64,
     page_span: u64,
@@ -443,9 +523,31 @@ impl Life {
         self.generation
     }
 
-    /// Whether `u` is answered for: owned, of a kind not refused.
+    /// Whether `u` is answered for: owned, of a kind not refused, no write
+    /// told just now.
     fn answers(&self, u: &Unit) -> bool {
-        u.owned() && self.refused & (1 << u.kind as u8) == 0
+        u.owned() && self.refused & (1 << u.kind as u8) == 0 && u.hot_until <= self.now.load(Relaxed)
+    }
+
+    /// A write of the title's into `[from, to)` is about to happen, told by
+    /// the code that makes it: the units there are at a new generation and
+    /// not answered for `frames` frames (the write lands meanwhile; a copy
+    /// that took them before it would hold the old bytes at the new
+    /// generation). The bytes of units it fell in.
+    pub(crate) fn told(&mut self, from: u64, to: u64, frames: u64) -> u64 {
+        let until = self.now.load(Relaxed) + frames;
+        let mut bytes = 0;
+        for start in self.over(from, to) {
+            let generation = self.next();
+            if let Some(u) = self.units.get_mut(&start) {
+                u.generation = generation;
+                u.hot_until = u.hot_until.max(until);
+                bytes += (start + u.len).min(to) - start.max(from);
+            }
+        }
+        // Written pages under it are new too (an R5 piece can lie in them).
+        self.changed(from, to, true);
+        bytes
     }
 
     /// The units that share a byte with `[from, to)`, by their starts.
@@ -465,6 +567,9 @@ impl Life {
 
     fn remove(&mut self, start: u64) -> Option<Unit> {
         let unit = self.units.remove(&start)?;
+        if unit.registered {
+            self.todo.push((false, start, unit.len, unit.epoch));
+        }
         if unit.object != 0 && self.objects.get(&unit.object) == Some(&start) {
             self.objects.remove(&unit.object);
         }
@@ -486,7 +591,7 @@ impl Life {
         }
         self.units.insert(
             start,
-            Unit { len, kind, state: State::Filling, inflight: 0, generation, epoch, object, since: 0, by: 0, taken: fresh() },
+            Unit { len, kind, state: State::Filling, inflight: 0, generation, epoch, object, since: 0, by: 0, registered: false, hot_until: 0, taken: fresh() },
         );
         epoch
     }
@@ -499,12 +604,20 @@ impl Life {
             self.counts[1] += 1;
         }
         let generation = self.next();
+        let refused = self.refused;
+        let copies = self.copies;
+        let min = self.copies_min;
         let Some(u) = self.units.get_mut(&start) else {
             return 0;
         };
         u.state = State::Final;
         u.generation = generation;
         u.since = frame;
+        if copies && !u.registered && len >= min && refused & (1 << u.kind as u8) == 0 {
+            u.registered = true;
+            let epoch = u.epoch;
+            self.todo.push((true, start, len, epoch));
+        }
         len
     }
 
@@ -564,6 +677,9 @@ impl Life {
             return false;
         }
         u.generation = generation;
+        if self.unlock_final {
+            u.state = State::Final;
+        }
         true
     }
 
@@ -581,6 +697,13 @@ impl Life {
             return None;
         }
         u.state = State::Ending;
+        // Its copy is let go now: no list asks for it again (those that hold
+        // it keep it alive); the unit itself waits for its burial.
+        if u.registered {
+            u.registered = false;
+            let (len, epoch) = (u.len, u.epoch);
+            self.todo.push((false, start, len, epoch));
+        }
         Some(u.epoch)
     }
 
@@ -853,13 +976,40 @@ fn life_mut() -> LifeMut {
     let mut guard = LIFE.write().unwrap_or_else(|e| e.into_inner());
     // R5 is left out unless the switch names what to leave out itself
     // (run ownres-check3: its memory changed after creation, 13 of 7,712 looks).
-    let life = guard.get_or_insert_with(|| Life { refused: refused_of(&std::env::var("VICTORY_OWN_RESOURCES_NOT").unwrap_or_else(|_| "brought".into())), ..Life::default() });
+    let life = guard.get_or_insert_with(|| Life {
+        refused: refused_of(&std::env::var("VICTORY_OWN_RESOURCES_NOT").unwrap_or_else(|_| if told_wanted() { "pages".into() } else { "brought,pages".into() })),
+        copies: own_copies(),
+        copies_min: copies_min(),
+        unlock_final: unlocked_final(),
+        ..Life::default()
+    });
     if let Some(h) = h
         && life.page_span == 0
     {
         life.set_pages(h.card, h.size);
     }
     LifeMut(guard)
+}
+
+/// Registers and lets go the units' own copies the table asked for, with
+/// its lock let go (`crate::shadow`'s map has its own).
+fn flush() {
+    let todo = {
+        let mut guard = LIFE.write().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(life) if !life.todo.is_empty() => std::mem::take(&mut life.todo),
+            _ => return,
+        }
+    };
+    for (add, start, len, epoch) in todo {
+        if add {
+            crate::shadow::register(unit_key(epoch), start, len);
+            count(N_COPIES, 1);
+        } else {
+            crate::shadow::unregister(unit_key(epoch), start);
+            count(N_COPIES_GONE, 1);
+        }
+    }
 }
 
 fn with<T>(f: impl FnOnce(&Life) -> T) -> Option<T> {
@@ -876,6 +1026,7 @@ struct Burial {
 impl Drop for Burial {
     fn drop(&mut self) {
         life_mut().bury(self.start, self.epoch);
+        flush();
     }
 }
 
@@ -898,7 +1049,7 @@ static GONE: [AtomicU64; 2 * CLASSES] = [const { AtomicU64::new(0) }; 2 * CLASSE
 /// card part; pages being written, written, bytes made final by batches;
 /// textures given a resource later; video frames final; locks and unlocks
 /// of owned units; our writes into final units and their bytes.
-static N: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+static N: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
 const N_CHUNKS_A: usize = 0;
 const N_CHUNKS_B: usize = 1;
 const N_BYTES_A: usize = 2;
@@ -920,6 +1071,12 @@ const N_OURS_AFTER_BYTES: usize = 16;
 const N_HELD: usize = 17;
 const N_TAKEN: usize = 18;
 const N_TAKEN_BYTES: usize = 19;
+/// Units registered as title buffers of their own, and let go.
+const N_COPIES: usize = 20;
+const N_COPIES_GONE: usize = 21;
+/// Writes told by the title's code into units (R5's writers), and their bytes.
+const N_TOLD: usize = 22;
+const N_TOLD_BYTES: usize = 23;
 
 /// Classes of buffers (first half) and textures (second), counted by
 /// creation site.
@@ -1021,6 +1178,7 @@ extern "system" fn chunks(kept: *const [usize; 15], _stack: usize) {
         life.fill(start, len, Kind::Chunk, 0);
     }
     drop(life);
+    flush();
     #[cfg(feature = "diagnostics")]
     for (part, list) in [(0u64, &virtual_part), (1, &physical)] {
         for &(at, len) in list.iter().filter(|c| plausible(c.0, c.1)) {
@@ -1047,7 +1205,7 @@ extern "system" fn chunks_free(kept: *const [usize; 15], _stack: usize) {
     };
     for (start, len, epoch) in ends {
         ended(start, len, epoch);
-    }
+    }    flush();
 }
 
 /// The calls of title+0x50f75c0: the map in `rcx` is placed; its physical
@@ -1078,6 +1236,7 @@ extern "system" fn done(kept: *const [usize; 15], stack: usize) {
             life.finished_by(start, by);
         }
     }
+    flush();
     count(N_DONE_BYTES, bytes);
     #[cfg(feature = "diagnostics")]
     for &(at, len) in physical.iter().filter(|c| plausible(c.0, c.1)) {
@@ -1102,6 +1261,7 @@ extern "system" fn pages(kept: *const [usize; 15], _stack: usize) {
     }
     count(if writing { N_WRITING } else { N_WRITTEN }, n);
     let made = life_mut().batch(first, n, writing);
+    flush();
     count(N_PAGE_BYTES, made);
     #[cfg(feature = "diagnostics")]
     if !writing && let Some(h) = heap() {
@@ -1124,6 +1284,63 @@ extern "system" fn video(kept: *const [usize; 15], _stack: usize) {
     if u64::from_le_bytes(a) == 0 && b[0] == 9 {
         count(N_VIDEO, 1);
     }
+}
+
+/// Frames a unit told written is left out of the answers.
+const TOLD_FRAMES: u64 = 2;
+
+/// A write the title's code tells of, of `len` bytes at `at` (its own
+/// address): the units there are new and held out a moment ([`Life::told`]).
+/// A look first, shared: most matrices stored are no unit's.
+fn told_write(at: u64, len: u64) {
+    if !TOLD_WORKING.load(Relaxed) || at < 0x1_0000 {
+        return;
+    }
+    let from = to_card(at);
+    let to = from.saturating_add(len);
+    if !with(|life| !life.over(from, to).is_empty()).unwrap_or(false) {
+        return;
+    }
+    let bytes = life_mut().told(from, to, TOLD_FRAMES);
+    if bytes != 0 {
+        count(N_TOLD, 1);
+        count(N_TOLD_BYTES, bytes);
+    }
+}
+
+/// title+0xa12529: `rax` the parent definition, `rcx` the instance's index;
+/// the item is `[[rax+0x110]+0x90] + rcx*0x40`.
+extern "system" fn r5_hide(kept: *const [usize; 15], _stack: usize) {
+    if kept.is_null() {
+        return;
+    }
+    // SAFETY: the stub's kept registers, on this thread's stack.
+    let (parent, index) = unsafe { ((*kept)[RAX] as u64, (*kept)[RCX] as u64) };
+    let Some(list) = read::<8>(parent + 0x110).map(u64::from_le_bytes) else {
+        return;
+    };
+    if let Some(items) = read::<8>(list + 0x90).map(u64::from_le_bytes) {
+        told_write(items + index * 0x40, 0x40);
+    }
+}
+
+/// title+0x55c772e: `rdx` the item array, `rax` the index.
+extern "system" fn r5_tint(kept: *const [usize; 15], _stack: usize) {
+    if kept.is_null() {
+        return;
+    }
+    // SAFETY: the stub's kept registers, on this thread's stack.
+    let (items, index) = unsafe { ((*kept)[RDX] as u64, (*kept)[RAX] as u64 & 0xffff_ffff) };
+    told_write(items + index * 0x40, 0x40);
+}
+
+/// title+0x4f14830: a 3x4 matrix stored at `rcx` (48 bytes).
+extern "system" fn matrix_store(kept: *const [usize; 15], _stack: usize) {
+    if kept.is_null() {
+        return;
+    }
+    // SAFETY: the stub's kept registers, on this thread's stack.
+    told_write(unsafe { (*kept)[RCX] } as u64, 0x30);
 }
 
 /// What the texture creation's beginning saw, for its end on this thread.
@@ -1212,6 +1429,7 @@ extern "system" fn texture_made(kept: *const [usize; 15], _stack: usize) {
     {
         let start = to_card(memory);
         life_mut().own(start, len, Kind::Texture, began.object, crate::frame::current());
+        flush();
     }
 }
 
@@ -1243,6 +1461,7 @@ extern "system" fn texture_gone(kept: *const [usize; 15], _stack: usize) {
     if let Some((start, len, epoch)) = end {
         ended(start, len, epoch);
     }
+    flush();
 }
 
 /// `crate::port_classes`: the title made the buffer `object` over
@@ -1277,6 +1496,7 @@ pub(crate) fn buffer_made(object: u64, start: u64, len: u64, made: &crate::port_
     PLACES.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(object, (made.path, made.place, len));
     if plausible(start, len) {
         life_mut().own(start, len, kind, object, crate::frame::current());
+        flush();
     }
 }
 
@@ -1291,6 +1511,7 @@ pub(crate) fn buffer_gone(object: u64, start: u64) {
     if let Some((start, len, epoch)) = end {
         ended(start, len, epoch);
     }
+    flush();
 }
 
 /// `crate::port_locks`: the title locked its object `object` (a buffer or
@@ -1335,6 +1556,7 @@ pub(crate) fn ours_wrote(at: usize, len: usize) {
     disarm(at as u64, at.saturating_add(len) as u64, false);
     let from = to_card(at as u64);
     let after = life_mut().changed(from, from.saturating_add(len as u64), false);
+    flush();
     if after != 0 {
         count(N_OURS_AFTER, 1);
         count(N_OURS_AFTER_BYTES, after);
@@ -1375,7 +1597,11 @@ pub(crate) fn answer(id: u64, window: (usize, usize), address: usize, len: usize
     if !acting() || len == 0 {
         return Own::No;
     }
-    let own = with(|life| life.answer(id as u32, (window.0 as u64, window.1 as u64), address as u64, address.saturating_add(len) as u64)).unwrap_or(Own::No);
+    let own = with(|life| {
+        life.now.store(crate::frame::current(), Relaxed);
+        life.answer(id as u32, (window.0 as u64, window.1 as u64), address as u64, address.saturating_add(len) as u64)
+    })
+    .unwrap_or(Own::No);
     match &own {
         Own::Held => count(N_HELD, 1),
         Own::Take(t) => {
@@ -1400,7 +1626,11 @@ pub(crate) fn texture_generation(at: usize, len: usize) -> Option<u64> {
         return None;
     }
     let from = to_card(at as u64);
-    with(|life| life.generation(from, from.saturating_add(len as u64))).flatten()
+    with(|life| {
+        life.now.store(crate::frame::current(), Relaxed);
+        life.generation(from, from.saturating_add(len as u64))
+    })
+    .flatten()
 }
 
 // ---------------------------------------------------------------------------
@@ -1678,6 +1908,25 @@ mod proof {
         TRIPS[4].store(armed.len() as u64, Relaxed);
     }
 
+    /// The proof is off (a phase of `VICTORY_AB`): every page it made
+    /// read-only is writable again, and armed anew when it is back on.
+    fn disarm_all() {
+        let pages: Vec<u64> = {
+            let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+            if armed.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *armed).into_keys().collect()
+        };
+        for page in pages {
+            protect(page, PAGE_READWRITE);
+        }
+        if let Some(units) = ARMED_UNITS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            units.clear();
+        }
+        TRIPS[4].store(0, Relaxed);
+    }
+
     /// The pages of `[from, to)` (either side) are no longer armed; made
     /// writable again unless `gone` (unmapped or mapped anew: a new view).
     pub(crate) fn disarm(from: u64, to: u64, gone: bool) {
@@ -1743,6 +1992,8 @@ mod proof {
         }
         if checking() {
             arm();
+        } else {
+            disarm_all();
         }
         static LAST: AtomicU64 = AtomicU64::new(0);
         static FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -1808,7 +2059,7 @@ mod proof {
             counts[3]
         );
         tracing::info!(
-            "own resources a frame: chunks given addresses {:.1} processor ({:.1} KB) {:.1} card ({:.1} KB), given back {:.1}; write-backs (done) {:.2} ({:.1} KB made final, {:.2} with no card part); pages being written {:.1}, written {:.1} ({:.1} KB final); video frames final {:.2}; locks of owned {:.2}, unlocks {:.2}; our writes into final units {:.2} ({:.1} KB); answers held {:.1}, taken {:.1} ({:.1} KB)",
+            "own resources a frame: chunks given addresses {:.1} processor ({:.1} KB) {:.1} card ({:.1} KB), given back {:.1}; write-backs (done) {:.2} ({:.1} KB made final, {:.2} with no card part); pages being written {:.1}, written {:.1} ({:.1} KB final); video frames final {:.2}; locks of owned {:.2}, unlocks {:.2}; our writes into final units {:.2} ({:.1} KB); answers held {:.1}, taken {:.1} ({:.1} KB); units given copies of their own {:.2}, let go {:.2}; writes told into units {:.2} ({:.2} KB)",
             per(n[N_CHUNKS_A]),
             per(n[N_BYTES_A]) / 1024.0,
             per(n[N_CHUNKS_B]),
@@ -1828,6 +2079,10 @@ mod proof {
             per(n[N_HELD]),
             per(n[N_TAKEN]),
             per(n[N_TAKEN_BYTES]) / 1024.0,
+            per(n[N_COPIES]),
+            per(n[N_COPIES_GONE]),
+            per(n[N_TOLD]),
+            per(n[N_TOLD_BYTES]) / 1024.0,
         );
         let unreadable = UNREADABLE.swap(0, Relaxed);
         if all_lies != 0 || unreadable != 0 {
@@ -1950,6 +2205,86 @@ mod tests {
         l.refused = PAGES_BIT;
         assert_eq!(l.generation(p, p + PAGE), None);
         assert!(l.generation(a, a + 0x100).is_some());
+    }
+
+    /// With copies of their own: a unit made final is registered once (not
+    /// again at a later done of the same life), let go at its end, and one
+    /// replaced by a unit made over it is let go too; kinds refused never
+    /// get one.
+    #[test]
+    fn units_get_copies_of_their_own_and_let_them_go() {
+        let mut l = life();
+        l.copies = true;
+        // Under the smallest size: none.
+        l.copies_min = 0x4000;
+        l.fill(BASE + 0x90_0000, 0x1000, Kind::Chunk, 0);
+        l.finish(BASE + 0x90_0000, 0x1000, 1);
+        assert!(l.todo.is_empty(), "too small for a copy of its own");
+        l.copies_min = 0;
+        let a = BASE + 0x80_0000;
+        let e = l.fill(a, 0x2000, Kind::Chunk, 0);
+        assert!(l.todo.is_empty(), "not before done");
+        l.finish(a, 0x2000, 1);
+        assert_eq!(std::mem::take(&mut l.todo), vec![(true, a, 0x2000, e)]);
+        l.finish(a, 0x2000, 2);
+        assert!(l.todo.is_empty(), "once a life");
+        assert_eq!(l.end(a), Some(e));
+        assert_eq!(std::mem::take(&mut l.todo), vec![(false, a, 0x2000, e)]);
+        l.bury(a, e);
+        assert!(l.todo.is_empty(), "let go at the end, not again at the burial");
+        // Replaced before its end: let go then.
+        let e2 = l.fill(a, 0x1000, Kind::Chunk, 0);
+        l.finish(a, 0x1000, 3);
+        l.todo.clear();
+        let e3 = l.fill(a, 0x3000, Kind::Chunk, 0);
+        assert_eq!(std::mem::take(&mut l.todo), vec![(false, a, 0x1000, e2)]);
+        assert_ne!(e2, e3);
+        // A refused kind: kept, no copy.
+        l.refused = 1 << Kind::Brought as u8;
+        l.own(BASE, 0x100, Kind::Brought, 7, 1);
+        assert!(l.todo.is_empty());
+        assert_ne!(unit_key(e3), unit_key(e2));
+        assert!(unit_key(e3) > 0x7fff_ffff_ffff, "above user space");
+    }
+
+    /// A write told just before it happens: the unit is new and held out
+    /// for the frames given, then taken anew; units it does not touch stay held.
+    #[test]
+    fn a_write_told_holds_the_unit_out_then_it_is_taken_anew() {
+        let mut l = life();
+        let (a, b) = (0x9_3000_0000u64, 0x9_3000_1000u64);
+        l.own(a, 0x1000, Kind::Brought, 1, 1);
+        l.own(b, 0x1000, Kind::Brought, 2, 1);
+        l.now.store(10, Relaxed);
+        take_all(&l, 1, a, a + 0x1000);
+        take_all(&l, 1, b, b + 0x1000);
+        assert_eq!(l.told(a + 0x40, a + 0x80, 2), 0x40);
+        assert_eq!(l.answer(1, (0, u64::MAX), a, a + 0x1000), Own::No, "held out");
+        assert!(held(&l, 1, b, b + 0x1000), "the other one stays held");
+        l.now.store(11, Relaxed);
+        assert_eq!(l.answer(1, (0, u64::MAX), a, a + 0x1000), Own::No);
+        l.now.store(12, Relaxed);
+        assert!(take_all(&l, 1, a, a + 0x1000).is_some(), "taken anew after");
+        assert!(held(&l, 1, a, a + 0x1000));
+        assert_eq!(l.told(0x9_4000_0000, 0x9_4000_0040, 2), 0, "no unit there");
+    }
+
+    /// With the unlock as the moment: a locked unit is final again at its
+    /// unlock, at a new generation.
+    #[test]
+    fn the_unlock_can_be_the_moment() {
+        let mut l = life();
+        l.unlock_final = true;
+        let a = 0x9_5000_0000;
+        l.own(a, 0x400, Kind::Buffer, 0xb0b, 1);
+        take_all(&l, 1, a, a + 0x400);
+        let g = l.generation(a, a + 0x400).unwrap();
+        assert!(l.lock(0xb0b));
+        assert_eq!(l.answer(1, (0, u64::MAX), a, a + 0x400), Own::No, "under the lock");
+        assert!(l.unlock(0xb0b, 2));
+        assert!(l.generation(a, a + 0x400).unwrap() > g);
+        assert!(take_all(&l, 1, a, a + 0x400).is_some());
+        assert!(held(&l, 1, a, a + 0x400));
     }
 
     #[test]

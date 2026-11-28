@@ -146,6 +146,98 @@ pub const DONE_CALLS: [usize; 31] = [
     0x23c5047, 0x23c55c3, 0x23c6ac4, 0x23cd6a4, 0x2994ad7, 0x2baec84, 0x4e8b2af, 0x50ea7f3, 0x582eabb, 0x583ed40, 0x58c1b00, 0x591ad00, 0x5966dc0, 0x5ad030a, 0x5aeb5ad,
 ];
 
+/// R5's writers, told at the write (`VICTORY_OWN_RESOURCES_TOLD=1`;
+/// `re_notes/ownres.md` 10.F): the instance lists the title edits in place.
+
+/// In `+0xa124e0` (hide or show one prop instance by adding +-1700.0):
+/// `mov rax, [rax+0x110]` (taken, 7 bytes) / `mov rax, [rax+0x90]`. There
+/// `rax` is the parent definition, `rcx` the instance's index (not
+/// negative); the item is `[[rax+0x110]+0x90] + rcx*0x40`. Taken here, not at
+/// the store: below this the constant to add is in `xmm0`, which the hook may
+/// change. A leaf with no frame: the stack is as at its entry.
+pub const R5_HIDE: Entry = Entry {
+    at: 0xa12529,
+    bytes: &[0x48, 0x8b, 0x80, 0x10, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x80, 0x90, 0x00],
+    taken: 7,
+    what: "a prop instance hidden or shown",
+    even: false,
+};
+
+/// In `+0x55c76f0` (one instance's half float from an entity): `shl rax, 6`
+/// / `vcvtsi2ss xmm0, xmm0, ecx` (taken, 8 bytes) / `vcvtps2ph`. There `rdx`
+/// is the item array, `rax` the index; the item is `rdx + rax*0x40`. Only
+/// the lowest lane of `xmm0` is used below, which the taken instruction
+/// writes. A leaf: the stack is as at its entry.
+pub const R5_TINT: Entry = Entry {
+    at: 0x55c772e,
+    bytes: &[0x48, 0xc1, 0xe0, 0x06, 0xc5, 0xfa, 0x2a, 0xc1, 0xc4, 0xe3, 0x79, 0x1d],
+    taken: 8,
+    what: "an instance's field set from its entity",
+    even: false,
+};
+
+/// `+0x4f14830(out, in)`, a 3x4 matrix stored at `rcx` (48 bytes): the way
+/// in of `+0x4fbbec0` (an instance's transform), `+0x5000690`, `+0x66d780`
+/// and four others. `vbroadcastss xmm0, [rdx+4]` (taken, 6 bytes).
+pub const MATRIX_STORE: Entry = Entry {
+    at: 0x4f14830,
+    bytes: &[0xc4, 0xe2, 0x79, 0x18, 0x42, 0x04, 0xc5, 0xf8, 0x14, 0x42, 0x30, 0xc5],
+    taken: 6,
+    what: "a 3x4 matrix stored (an instance's transform among others)",
+    even: false,
+};
+
+/// The R5 writers' places, in the order the hooks are given.
+pub const TOLD: [Entry; 3] = [R5_HIDE, R5_TINT, MATRIX_STORE];
+
+/// Patches `entries` with `hooks` in the image of `size` bytes at `base`, if
+/// it is the build `identity` names ((TimeDateStamp, SizeOfImage): [`STAMP`],
+/// [`SIZE_OF_IMAGE`] for 1.0.2.1) and every place holds its bytes; else
+/// nothing. One that cannot be made takes back those made before it.
+///
+/// # Safety
+/// As [`apply`]'s; the hooks are of the form [`Hooks`] says.
+pub unsafe fn apply_entries(base: usize, size: usize, identity: (u32, u32), entries: &[Entry], hooks: &[usize]) -> Result<usize, String> {
+    let read = |offset: usize, len: usize| -> Option<Vec<u8>> {
+        // SAFETY: inside the mapped image (checked against its size).
+        (offset.checked_add(len)? <= size).then(|| unsafe { std::slice::from_raw_parts((base + offset) as *const u8, len) }.to_vec())
+    };
+    let outcome = (|| {
+        let header = read(0, 0x400).ok_or("the image's header cannot be read")?;
+        match identity_of(&header) {
+            Some((stamp, image)) if (stamp, image) == identity && image as usize == size => {}
+            _ => return Err("another image".to_owned()),
+        }
+        if entries.len() != hooks.len() || hooks.contains(&0) {
+            return Err("a hook of the layer is missing".to_owned());
+        }
+        for e in entries {
+            if read(e.at, e.bytes.len()).as_deref() != Some(e.bytes) || e.taken < 5 || e.taken > e.bytes.len() {
+                return Err(format!("title+{:#x} ({}): the bytes there are not the ones expected", e.at, e.what));
+            }
+        }
+        let mut made: Vec<&Entry> = Vec::new();
+        for (e, &hook) in entries.iter().zip(hooks) {
+            // SAFETY: as this function's.
+            let done = unsafe { crate::buffer_hook::patch(base, size, hook, e) };
+            if done != Hooked::Done {
+                for m in made.iter().rev() {
+                    // SAFETY: the same place, its own bytes back; nothing runs yet.
+                    unsafe { write_code(base + m.at, &m.bytes[..m.taken]) };
+                }
+                return Err(format!("title+{:#x} ({}) could not be patched: {done:?}; nothing is", e.at, e.what));
+            }
+            made.push(e);
+        }
+        Ok(made.len())
+    })();
+    match &outcome {
+        Ok(n) => tracing::info!(places = n, "own resources: the title's writers of R5's instance lists tell the layer (VICTORY_OWN_RESOURCES_TOLD)"),
+        Err(why) => tracing::warn!(why = why.as_str(), "own resources: R5's writers not patched (VICTORY_OWN_RESOURCES_TOLD)"),
+    }
+    outcome
+}
+
 /// A table of places: what [`apply`] checks and patches.
 #[derive(Debug, Clone, Copy)]
 pub struct Table {
@@ -426,6 +518,45 @@ mod tests {
         static MOVED: [usize; 1] = [0x23c425];
         let shifted = Table { done_calls: &MOVED, ..TABLE };
         assert!(check(&shifted, SIZE_OF_IMAGE as usize, &read).unwrap_err().contains("0x23c425"));
+    }
+
+    /// R5's writers' rows take whole instructions with no address of their
+    /// own, and hold the build's bytes; a patched one tells and goes on.
+    #[test]
+    fn r5_writers_rows_and_patches() {
+        assert_eq!(&R5_HIDE.bytes[..7], &[0x48, 0x8b, 0x80, 0x10, 0x01, 0x00, 0x00]);
+        assert_eq!(&R5_TINT.bytes[..8], &[0x48, 0xc1, 0xe0, 0x06, 0xc5, 0xfa, 0x2a, 0xc1]);
+        assert_eq!(&MATRIX_STORE.bytes[..6], &[0xc4, 0xe2, 0x79, 0x18, 0x42, 0x04]);
+        assert!(TOLD.iter().all(|e| !e.even));
+        // Against the build's own file, if it is here.
+        let path = std::env::var("VICTORY_TITLE_EXE").unwrap_or_else(|_| "C:/Users/Liam/Downloads/GTA6.Xbox.v1.0.2.1/game_scarlett_master.exe".into());
+        if let Ok(file) = std::fs::read(&path) {
+            let word = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+            let pe = word(0x3c);
+            let sections = u16::from_le_bytes([file[pe + 6], file[pe + 7]]) as usize;
+            let table_at = pe + 0x18 + u16::from_le_bytes([file[pe + 0x14], file[pe + 0x15]]) as usize;
+            for e in TOLD {
+                let at = (0..sections)
+                    .map(|i| table_at + 40 * i)
+                    .map(|s| (word(s + 12), word(s + 8).max(word(s + 16)), word(s + 20)))
+                    .find(|&(va, n, _)| e.at >= va && e.at + e.bytes.len() <= va + n)
+                    .map(|(va, _, raw)| raw + e.at - va)
+                    .unwrap();
+                assert_eq!(&file[at..at + e.bytes.len()], e.bytes, "title+{:#x}", e.at);
+            }
+        }
+        // A routine laid out as a row is patched; another stamp patches nothing.
+        let table = rows_for_test(&table());
+        let img = image(&table, STAMP);
+        let row = Entry { at: table.entries[1].at, ..TEXTURE_GIVEN };
+        // SAFETY: an image of our own.
+        unsafe {
+            assert_eq!(apply_entries(img.base, img.size, (STAMP, SIZE as u32), &[row], &[nothing as *const () as usize]), Ok(1));
+            assert_eq!(*((img.base + row.at) as *const u8), 0xe9);
+            let other = image(&table, STAMP ^ 2);
+            assert!(apply_entries(other.base, other.size, (STAMP, SIZE as u32), &[row], &[nothing as *const () as usize]).is_err());
+            assert_eq!(*((other.base + row.at) as *const u8), row.bytes[0], "left alone");
+        }
     }
 
     #[test]

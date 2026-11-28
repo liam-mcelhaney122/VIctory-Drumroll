@@ -333,6 +333,14 @@ pub fn run(
             Err(why) => println!("own resources: nothing patched: {why}"),
         }
         victory_hle::ownres::hooked(applied.is_ok(), victory_hle::ownres::TILED_HEAP);
+        // R5's writers tell the layer at the write (VICTORY_OWN_RESOURCES_TOLD=1).
+        if applied.is_ok() && victory_hle::ownres::told_wanted() {
+            use victory_loader::own_resources::{SIZE_OF_IMAGE, STAMP, TOLD, apply_entries};
+            // SAFETY: as above.
+            let told = unsafe { apply_entries(image.base(), size, (STAMP, SIZE_OF_IMAGE), &TOLD, &victory_hle::ownres::told_hook_addresses()) };
+            println!("own resources: R5's writers {}", if told.is_ok() { "patched" } else { "not patched" });
+            victory_hle::ownres::told_hooked(told.is_ok());
+        }
     }
     // The allocator census (VICTORY_ALLOC_CENSUS=1, diagnostics): where the
     // title's pool of frame blocks is described. Nothing is patched.
