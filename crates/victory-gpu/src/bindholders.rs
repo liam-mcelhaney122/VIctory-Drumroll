@@ -1168,6 +1168,10 @@ fn fill_now(fill: Fill, context: u64, kind: u32) {
         return;
     }
     let Some(store) = store() else { return };
+    // (A span of ours: with a timeline, a present's chain says whether it
+    // goes through a fill on a thread of the title's, where it would else be
+    // counted as the title's own time outside our spans.)
+    let _span = crate::timeline::span("bind holders: a table's fill kept as a run");
     let began = cycles();
     #[cfg(feature = "diagnostics")]
     let _in_fill = InFill::enter(began);
