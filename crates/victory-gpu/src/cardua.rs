@@ -491,10 +491,14 @@ pub(crate) fn locked(at: usize, len: usize) {
     static SAID: AtomicU64 = AtomicU64::new(0);
     LOCKS.fetch_add(1, Relaxed);
     if SAID.fetch_add(1, Relaxed) < 8 {
-        let way = crate::port_classes::way_at(at as u64);
+        // The way's name is the diagnostics build's (`port_classes::way_at` is there only).
+        #[cfg(feature = "diagnostics")]
+        let way = crate::port_classes::way_at(at as u64).map(|w| w.0);
+        #[cfg(not(feature = "diagnostics"))]
+        let way: Option<String> = None;
         tracing::warn!(
             buffer = format_args!("{at:#x}+{len:#x}"),
-            way = ?way.map(|w| w.0),
+            way = ?way,
             "card UA buffers: the title locks a buffer of the pool (its processor reads card memory through the bus; no more buffers of its way go to the pool)"
         );
     }
