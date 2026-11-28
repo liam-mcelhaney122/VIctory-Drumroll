@@ -2250,6 +2250,174 @@ the 20 largest wait places, the title functions touching the mapping, the guard 
 instruction and region. The sampler's cost: its own thread's ms a frame, and the frame time
 against run 24's.
 
+### 35. Run 25, as it ran: one title job that reads `B`'s fifth part, our views table's lock, a poll with `Sleep`
+
+`20261128-131656-ownbuf-25-chain-sample`, binary `a6cca7d1c` staged at the same path (run 24's
+beside it as `victory-1832d4df1.exe`), cache `cache-own` (plain warm: 0 to make; `--again`: 3,263
+in the library in 21 s, 0 not saved). The sampler's table, the timelines' summaries and the sums
+below are kept in `bench\ownbuffer-exe\out\tl25` (`chain.tsv`, `timeline.N.txt`,
+`chain25_world.txt`, `chainparts25.txt`, `chainexact25.txt`). **Measured** in that run unless
+marked.
+
+**Self-check: the run's times are not measurements.** `being made`: 0 from the world's first
+frame line on. No device loss, exit code 0, the film whole. But the driver's background threads
+used 51-130 ms of processor a frame through the whole film (run 24: 0-5 in the world; 465 s in all
+against 24 s), and `slow_loads=394` (run 24: 210). That is the case `re_notes/drivercomp.md`
+knows (the driver making again what it has, cause not found; its rule: run the same binary again
+rather than explain the run). **Not determined** whether stopping threads inside driver calls
+adds to it; a run of this binary without `VICTORY_CHAIN_SAMPLE` tells. One frame line of 5,360 ms at 232 s (none in run 24);
+in the ten seconds around it the title's presenting path stood in `title+0x4fb0ad0` (below).
+
+**What the sampler cost, and what it could not do.**
+
+- It asked for 1,000 looks a second at each thread and made about 250-300: a round over the
+  title's threads (24 at the start, 51 from the world on) took 3-4 ms. **Derived:** a thread that
+  waits has to be given a processor to be stopped, so every look at a waiting thread is two
+  switches of that thread; 963 of the 982 samples a frame found a thread waiting.
+- Its own thread used 11.2 ms of processor a frame. The title's threads used 80.5 ms a frame of
+  cycles in intervals that ended in a wait (their short runs between two looks, and the stops'
+  own cost: not separated).
+- 27 % of the threads' time was not counted (more than 20 ms between two looks at a thread: the
+  sampler stood waiting for a thread to stop).
+- The frame: 62.7 ms mean over 80-220 s since the sampler began (2,240 frames), against run 24's
+  53.6 ms over its film. With the driver's threads busy and the capture off this difference is not
+  the sampler's price alone.
+- **Two things the design got wrong.** (1) The cycles of an interval go to what the thread is
+  found at when the interval ends; with runs shorter than the interval that says little, so "on a
+  processor" below is a lower bound of little use, and **time standing ready without a processor
+  was not measured**. (2) The summary credited a chain part with every sample interval that
+  overlaps it, by what the thread was found at afterwards. Corrected after the run
+  (`report.rs`, `Trace::sampled`: the samples taken inside the part alone); the run's files were
+  taken apart both ways offline (`chainparts25.py`: as the summary did; `chainexact25.py`: samples
+  taken inside, parts of 0.15 ms or more).
+- The unwinder held on the title's threads for the whole film (no fault of the sampler's own; the
+  walk reached the thread's first function often enough to name each thread's function).
+
+**The processors.** The process used 592 ms of processor a frame = 9.45 of 12 logical processors
+busy on average (80-220 s), with the driver's threads in it.
+
+**Where the title's threads were, 80-220 s, per frame of 62.7 ms, all 51 added up (wall time by
+where a look found them):**
+
+| ms a frame | where |
+|---|---|
+| 53.5 | title code |
+| 35.6 | our descriptor writes: 8.4 in `descriptor::*` itself, 19.5 waiting for its lock, 7.7 in the system's calls that hand the lock over |
+| 17.4 | our `Present` waiting for the line of submissions (`queue::behind::Lane::wait_presents`; a span) |
+| 3.7 | other code of ours (the card-only check at the present and the write watch 1.2, the audio decoder 1.0, list calls 0.5, owned resources' hooks 0.4) |
+| 4.9 | other system calls (under title code 2.1, `xmem` mapping calls 0.8, present 0.9) |
+| 1.0 | a guard fault being handled |
+| 202 | the title's own `Sleep` calls |
+| 2,020 | the title's own waits (idle workers) |
+
+**Title code by function (the largest of 4,442; ms a frame, of it on a processor):**
+
+| ms | on a processor | function < the frames above |
+|---|---|---|
+| 11.52 | 9.35 | `title+0x3261fd0` < `+0x16ef290` < `+0x93cd30` < `+0x43c4370` |
+| 1.19 | 0.01 | `title+0x55ae100` < `+0x2578290` < `+0x25785c0` |
+| 1.16 | 0.80 | `title+0x4f13a50` < `+0x2677880` < `+0x26777b0` |
+| 0.71 | 0.25 | `title+0x4fb0ad0` < `+0x4fb0a90` < `+0x2474740` |
+| 0.48 | 0.19 | `title+0x4d9efd0` |
+| 0.42 | 0.06 | `title+0x25d8590` < `+0x47e1b0` |
+| 0.40 | 0.15 | `title+0x50ebad0` < `+0x50eb750` |
+| 0.34 | 0.09 | `title+0x4e5eb50` < `+0x4e59960` |
+
+All others are under 0.34 ms each and make 32 ms together: beside the first there is no second
+large function.
+
+**`title+0x3261fd0` reads `B`'s fifth part through the mapping.** The question run 24 left "not
+determined".
+
+- **Read** (disassembly; 16,523 bytes, one caller `title+0x16ef290`, which the job loop
+  `title+0x43c4370` of the threads with the function `title+0x43c4140` reaches through
+  `title+0x93cd30`): a loop from `+0x326488f` to `+0x326589c` over records of 0x40 bytes (`add
+  rbp, 0x40`), their pointer taken from `[object + 0x298]` and their count from `[object + 0x228]`
+  (`+0x32644f4`, `+0x3264555`); of each record it loads `+0x20`, `+0x1c`, `+0x00`, `+0x30`,
+  `+0x38`, `+0x3c` and does vector arithmetic. Its caller runs it for each of the entries of 0x460
+  bytes of a table at `image+0x840a500` (count at `image+0x840a4f4`) that `title+0x4fd8590` says
+  yes to. What the records are is not read.
+- **Measured:** of its 11.52 ms a frame, 10.2 ms are samples with a register pointing into the
+  mapping (inside that loop), and 3.28 ms stand at an instruction that reads `res-p5`: 1.68 ms at
+  `+0x32648e6` and 1.29 ms at `+0x3264967`, each the instruction behind a first load of a record
+  (`vmovaps xmm0, [rbp+0x20]` at `+0x32648e1`, `vmovss xmm1, [rbp+0x30]` at `+0x3264962`). Two
+  instructions of some nine hundred hold a third of the loop's time: the loads from card memory
+  are what is slow (memory note: 0.8-3.4 us a load). **Sure** that at least 3.3 ms a frame is
+  the mapping's read time; **not determined** how much of the other 6.9 ms in the loop is the same
+  stall seen later and how much is the loop's own arithmetic.
+- Other title code that reads the mapping is small: `title+0x50ebad0` 0.10, `title+0x4eea4xx`
+  (several instructions) 0.4 together, `title+0x4d9d73x` 0.16, `title+0x4e9b480` (the block take)
+  0.05 ms a frame.
+
+**In the present's chain** (ten windows of 24 frames; frames of 40.6-93.3 ms). Outside our spans
+on the title's threads: 9.3 / 14.7 / 16.4 / 18.8 / 23.6 / 18.6 / 20.5 / 31.5 / 19.9 / 14.5 ms a
+frame, mean 18.8 (run 24: 20-48). Window 224's 31.5 holds 357 ms (14.9 ms a frame) that is no
+work. 238 ms at its beginning: an idle worker whose wait began before the recording and so was
+never recorded (the wrappers record nothing while the timeline is off); the same flaw can stand at
+the beginning of any window, run 24's included (its windows 216 and 224 begin with parts of 34.6
+and 24.8 ms). And 119 ms in which thread 2808 stood at `title+0x1484dd0`, an instruction that
+reads the image's own data, without a processor (0.006 of it on one): **derived, not shown:** a
+page of the image fetched from the disk.
+
+- The long parts are single jobs: 15-52 ms on one of the five workers with the function
+  `title+0x43c4140` (run 24: 36-52 ms parts in window 200 on its workers; run 25: 15-47 ms on
+  3156, 23460, 24992, 15824, 11360).
+- By the samples taken inside the parts (4.0 of 14.8 ms a frame covered): title code 67 %,
+  `title+0x3261fd0` alone 38 % of all; the idle wait of window 224 27 %; our code 4 %; system
+  calls 3 %.
+- As the summary credited them (13.7 of 18.8 ms covered; biased towards what follows a part):
+  waits 7.6 ms (the title's own 4.3, its `Sleep` 2.2, our descriptor lock 1.1), title code 4.1
+  (`title+0x3261fd0` 1.67), our code 1.1 (descriptor writes 0.98), system calls 0.75 (under
+  descriptor writes 0.54).
+- Beside "outside our spans" the chains hold "a wait nobody seen here ended (Sleep)": 6.7-20.5 ms
+  a frame in run 25, 0.4-8.8 in run 24. It is one thread (14800, function `title+0x23cefe0`) that calls
+  `Sleep` 47-97 times a frame from `title+0x4fb0c27` (in `title+0x4fb0ad0`, called from
+  `+0x4fb0a90` < `+0x2474740` < `+0x24846d0`), 4.7-13.4 ms a frame slept: a poll. **Read:** our
+  `Sleep` passes it to the host's unless it is 0 and the quick yield applies. **Not read:** what
+  the poll waits for and with which argument.
+
+**Our descriptor writes on the title's threads.** `descriptor::record` under
+`descriptor::create_placed_srv`, called from `title+0x4d9f200` (< `+0x4d9efd0`) and
+`title+0x4d9dce0` (< `+0x4ebd630`, `+0x35a4d50`, `+0x50cee60`, `+0x4efbd20`, `+0x4e51a90`).
+**Read:** `record` makes the record's words in `words_for`, which reads the views table under
+`VIEWS: RwLock<Views>` and, for a view not in it, takes the same lock for writing and inserts
+into two ordered maps. **Measured:** 35.6 ms a frame of the title's threads' wall time: 8.4 in
+our code (`record` 3.6, the lock's slow paths 2.1, `mirror` 0.6, the maps' inserts 0.5), 19.5
+waiting for the lock (`NtWaitForAlertByThreadId` under `record` 15.4, under `mirror`'s queue and
+`view_at` 4.0), 7.7 in the calls that hand it over. None of it is a span, so in a chain it is the
+title's time. The lock's waits are wrapped, so a chain goes through the thread that holds the
+lock.
+
+**Guard faults.** 114.4 a frame: 108.8 on the tiled heap's processor side, 5.6 on the
+reservation's first two parts. In the handler until it is done with one: 7.41 ms a frame, 64.8 us
+a fault (this build's diagnostics in the handler included); the kernel's way in and out of a
+fault nothing is done about: 1,966 ns (measured once at the start), so 66.7 us from fault to
+resume. The samples found the title's threads in a fault's dispatch 1.0 ms a frame (most of it
+waiting for the guards' lock): the two figures do not agree and the difference is not explained.
+By faulting instruction (faults a frame, us a fault in the handler): `title+0x4e9d2ae` 30.5 / 81;
+`title+0x4dd1d87` 13.4 / 85; `title+0x4e9d821` 9.1 / 169; `title+0x4da6341` 5.8 / 24;
+`title+0x4e4e3d4` 4.4 / 23; `title+0x17dc6a` 4.3 / 16; our own `descriptor::record` 3.0 / 20 (on
+`res-low`); `title+0x5537db7` 2.8 / 39; `title+0x993e52` 2.8 / 20; the video module
+(`victory-image-cb71456919aada87`, 53 instructions) 14.6 together, the largest of them at 44-167;
+171 instructions of the title's image in all, the rest in `chain25_world_all.txt`.
+
+**The answer, and how sure.**
+
+1. **The title's own job `title+0x16ef290` -> `title+0x3261fd0`, slowed by reading `B`'s fifth
+   part through the mapping**: 11.5 ms a frame of one worker, the chain's long parts; at least 3.3
+   ms of it is the mapping's read time (sure), up to 10.2 (not determined). The title's own work,
+   not at native speed: on the console and without the redirect those records are ordinary
+   memory.
+2. **Our descriptor writes**: 35.6 ms a frame of thread time on the title's threads, 19.5 of it a
+   wait we cause (the views table's lock). Sure of the size on the threads; in the chain it showed
+   as 4-19 % of the sampled time (not sure: the sampling was too coarse for parts under a
+   millisecond).
+3. **The title's poll with `Sleep`** in `title+0x4fb0ad0`: 6.7-20.5 ms a frame of the chain as a
+   named wait of its own. The title's own design; what it costs here depends on how long a
+   `Sleep` takes with 9-11 of 12 processors busy. Not determined what it waits for.
+
+Not measured: how much of the chain is a thread standing ready without a processor.
+
 ### What the fault looks like (measured: saved frames against a run without the switch)
 
 Reference without the switch: `C:\Users\Liam\AppData\Local\Temp\claude\0a4fa67e713e57f0\

@@ -328,16 +328,19 @@ impl Trace {
         trace
     }
 
-    /// The samples of `thread` that hold for a part of `[from, to)`: each
-    /// with the ticks of it that lie there.
+    /// The samples of `thread` taken in `(from, to]`: each with the ticks
+    /// of `[from, to)` it holds for. A sample taken behind `to` says where
+    /// the thread was then, not in the part (run 25: a thread that ran a
+    /// millisecond and then waited was found waiting), so the part's end
+    /// behind its last sample stays without one.
     fn sampled(&self, thread: u32, from: u64, to: u64) -> Vec<(&Event, u64)> {
         let samples = self.samples.get(&thread).map_or(&[][..], |s| s);
         let first = samples.partition_point(|&i| self.events[i].t1 <= from);
         samples[first..]
             .iter()
             .map(|&i| &self.events[i])
-            .take_while(|e| e.t0 < to)
-            .map(|e| (e, e.t1.min(to).saturating_sub(e.t0.max(from))))
+            .take_while(|e| e.t1 <= to)
+            .map(|e| (e, e.t1.saturating_sub(e.t0.max(from))))
             .collect()
     }
 
@@ -775,7 +778,7 @@ fn sampled_parts(trace: &Trace, stacks: &[[usize; DEPTH]], chain: &[Part], windo
     }
     let _ = writeln!(
         text,
-        "\nwhat the title's threads were found at in that chain's parts outside our spans, per frame (samples cover {:.2} of {:.2} ms): ms, of it on a \
+        "\nwhat the title's threads were found at in that chain's parts outside our spans, per frame (samples taken inside them cover {:.2} of {:.2} ms): ms, of it on a \
          processor; beside it all sampled threads in all of these frames",
         ms(covered) / frames,
         ms(outside) / frames
@@ -861,12 +864,13 @@ pub(super) fn chrome(
                 write!(
                     out,
                     ",\n{{\"ph\":\"X\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"cat\":\"sample\",\"name\":\"{}\",\"args\":{{\"kind\":\"{}\",\
-                     \"above\":\"{}\",\"touched\":\"{}\",\"on a processor\":{:.2}}}}}",
+                     \"above\":\"{}\",\"touched\":\"{}\",\"on a processor\":{:.2},\"at\":\"{:#x}\"}}}}",
                     escaped(&said.leaf),
                     crate::chainsample::KINDS[said.kind],
                     escaped(&said.site),
                     said.touched,
-                    crate::chainsample::share(e.b)
+                    crate::chainsample::share(e.b),
+                    e.a
                 )?;
             }
             Kind::Sample => {
