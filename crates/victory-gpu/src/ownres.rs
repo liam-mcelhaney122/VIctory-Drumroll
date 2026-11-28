@@ -2094,6 +2094,12 @@ mod proof {
                 per(in_object[1]) / 1024.0
             );
         }
+        if crate::cardonly::land_at_lock() {
+            tracing::info!(
+                "own resources: copies kept off card-only for a buffer the title locks (VICTORY_LAND_AT_LOCK) {:.1} a frame",
+                per(crate::cardonly::KEPT_FOR_LOCK.swap(0, Relaxed))
+            );
+        }
         if let Some((by, seen)) = LOCKED.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let mut rows: Vec<_> = by.into_iter().collect();
             rows.sort_by(|a, b| b.1.0.cmp(&a.1.0));
