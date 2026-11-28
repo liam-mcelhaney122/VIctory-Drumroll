@@ -968,6 +968,7 @@ at and 4.1 MB sent** (arenas 28 MB named, give-backs 16, the bulk write-back 17)
 - **The heap told by reads does not stray more than the bitmap compare, as far as four events can
   say** (4-5 against 4-5.5 in 1,000), and with the reads beside the hooks the hooks' surplus is not
   seen (3-5.5). So the assumption of section 12 is **not contradicted**; it is not shown either.
+  (Corrected in section 16: 3332 and 4409 are the film's change of cards, not strays.)
   I take `HEAP_READS` as the heap's telling from here on and leave the hooks off.
 - **The base rate is not the heap's**: with every compare on the run strays at 4-5.5 in 1,000 (run
   14: 2 in 1,000; run 10, the first design: 3 in 1,000; switch off: 0 in 4,653). This is the
@@ -1005,6 +1006,138 @@ count and was too short for.
   heap by reads**; hooks off. No tripwire, no verifier. Timelines at 200, 208, 216 and 224 s (32 s
   behind those of runs 14 and 15, which fell in phases 20-23: so phases 24-27, the sets 0 to 3:
   `WIDE` off and on without and with `ARENAS_LEFT`). Dense capture and full-size frames as before.
+
+### 15. Run 17 (as it starts): the reference with the switch off
+
+- **Question 1**: the frame time of the same staged binary (built from `4471f0692`) with
+  `VICTORY_OWN_BUFFER` unset, on tonight's driver and this cache: runs 14 to 16 have nothing of
+  the same night to stand against (run 11 is from before the restart).
+- **Question 2**: the stray count of the path in place by the same sheet, on this binary and
+  driver (run 11: 0 in 4,653).
+- **Beside** (plan item V7): the full-size frames at the same seconds with the switch off.
+- No switch of mine is set; no `VICTORY_AB`. Timelines at the same seconds as run 16. It carries no
+  change.
+
+### 16. Run 17: what it says (`20261128-021905-ownbuf-17-off-reference`, `4471f0692`, switch off)
+
+Ran to its end; no `being made` in the world; the driver's background threads at 1 ms a frame.
+
+- **Frame time** (**measured**): 53.5 ms mean and median over the harness's 29 lines; 4,833 world
+  frames in 247.7 s. Timelines of 8 frames at 208, 216 and 224 s: frame 42.8, 48.7, 48.0 ms,
+  `submissions joined` 28.9, 35.2, 31.9 ms, the card running 28.1, 39.6, 29.7 ms (the one at 200 s
+  holds a stall: 176 ms a frame, the card idle 131 ms; not used).
+- **The film runs on the clock** (**measured**: the world lasts 247.7 s here, 246.5 and 247.6 s in
+  runs 15 and 16), so the same milliseconds of the world are the same shots. **A set's time is from
+  here on compared with this run over the same windows** (`windows.py` in my scratchpad: window
+  over frames in it, the first second of a phase left out):
+
+  | run, set | phases | ms a frame | run 17 in the same windows | ratio |
+  |---|---|---|---|---|
+  | 14, bitmap compare, pool fills on the processor | 8 | 74.5 | 56.2 | 1.33 |
+  | 14, hooks | 8 | 60.9 | 50.3 | 1.21 |
+  | 14, fills on the card | 7 | 67.6 | 51.1 | 1.32 |
+  | 14, hooks and fills on the card | 7 | 58.2 | 48.0 | 1.21 |
+  | 15, bitmap compare | 7 | 68.5 | 51.8 | 1.32 |
+  | 15, hooks | 8 | 64.0 | 52.2 | 1.23 |
+  | 15, **heap by reads** | 8 | 56.6 | 50.6 | **1.12** |
+  | 15, hooks and reads | 7 | 56.0 | 47.0 | 1.19 |
+
+- **Stray frames: none** in 4,833 world frames (54 candidates on the sheet `thumbs17.png`, each
+  looked at). Two things on that sheet change how the other sheets are read:
+  1. **A title card with a second shape over it is the film's own change of cards** (seen here at
+     3805, 5054 and 6486 with the switch off). Run 15's 3332 (hooks) and 4409 (reads) were such
+     frames, counted as strays in section 13: **that count is corrected** to 6 with the hooks
+     (6.9 in 1,000) and 3 clear with the reads (3-4 in 1,000). Run 14's sheet was looked at
+     again: its strays are all in shots of the world, none on a card.
+  2. **The dark patch in the sky of the beach shot is there with the switch off too** (5119, 5461,
+     5462): it is not the owned buffer's. Closed for this branch.
+- The full-size frames with the switch off (plan item V7) are in `cap17` of my scratchpad
+  (`full-<frame>-<second>s.png`, 14 of them), beside those of runs 13 to 16 with the switch on.
+
+### 17. Run 16: what it says (`20261128-021313-ownbuf-16-wide-arenas-left`, `4471f0692`)
+
+Ran to its end; no `being made` in the world; no device loss; the driver's background threads at
+17.6 ms a frame in the mean, 0 in the median.
+
+**The compare on several threads** (**measured**; per frame, median over a set's lines, and one
+timeline in each of sets 0 to 3):
+
+| set | joined telling: MB looked at | ms | tellings at the submission (span) | `take_batch` (span) |
+|---|---|---|---|---|
+| 0, none | 45.9 | 10.5 | 16.0 | 22.0 |
+| 1, `WIDE` | 50.4 | 8.6 | 11.2 | 17.4 |
+| 2, `ARENAS_LEFT` | 49.5 | 12.2 | 20.1 | 25.8 |
+| 3, `WIDE` and `ARENAS_LEFT` | 51.1 | 8.4 | 13.6 | 20.9 |
+| 4, `READS_FULL+ARENAS_WHOLE` | 109.6 | 20.3 | | |
+| 5, with `WIDE` | 123.8 | 13.3 | | |
+| 6, `ARENAS_LEFT` and bit 2 | 115.5 | 23.0 | | |
+| 7, all three | 103.1 | 10.0 | | |
+
+With it 6 tellings a frame are spread, 46 MB in 96 parts. **It takes about 5 ms a frame off the
+submitting thread** in the set that counts (16.0 to 11.2 by the span), and 7-13 ms where more is
+compared; not the factor of three four threads could give (the compare is 1 million calls of a
+64-byte compare a frame and 100 MB of cold memory; which of the two bounds it is **not measured**).
+
+Against run 17 over the same windows (3-4 phases a set, so each ratio is rough): without `WIDE`
+1.28, 1.25, 1.34, 1.48; with it 1.00, 1.08, 1.24, 1.26. **In every pair the set with `WIDE` is the
+faster one.** The two sets that are the candidate (the heap by reads, `WIDE`, nothing of the tests)
+ran at 1.00 and 1.08 of the switch-off run's time in 8 phases together; the same without `WIDE`
+at 1.12 in run 15's 8 phases and 1.25-1.28 in this run's 7. A whole run of the candidate is owed
+before I name its cost.
+
+**Stray frames** (79 candidates, each looked at, cards left out by run 17's rule):
+
+| set | frames | clear | uncertain |
+|---|---|---|---|
+| 0, none | 384 | 2 (3749, 3768) | |
+| 1, `WIDE` | 426 | 1 (3870) | |
+| 2, `ARENAS_LEFT` | 471 | 1 (4002) | 3953 in a phase's first second |
+| 3, `WIDE` and `ARENAS_LEFT` | 481 | 0 | |
+| 4, `READS_FULL+ARENAS_WHOLE` | 424 | 3 (2269, 2291, 2339) | 3 (2327, 2351, 4289) |
+| 5, with `WIDE` | 436 | 1 (3455) | |
+| 6, `ARENAS_LEFT` and bit 2 | 340 | 3 (2600, 2604, 2623) | |
+| 7, all three | 473 | 1 (2646) | |
+
+- **Neither test removes them** (**measured**): 5-6 with `ARENAS_LEFT` on in 1,765 frames against
+  7-10 off in 1,670; 8-11 with `READS_FULL+ARENAS_WHOLE` on in 1,673 against 4-5 off in 1,762; one
+  with all three on. So the strays are **not** the slice an arena has left, and **not** what the
+  first megabyte of a read or the whole of arenas 1-3's current slices would bring. Stage 2's
+  "likeliest" is ruled out as the whole cause.
+- **Not to be read as a cause**: more strays with bit 2 on and fewer with `WIDE` (3 in 1,816
+  against 9-13 in 1,619). The strays crowd in one stretch of the film (the street and the raised
+  hands, about 90-134 s of the world: 7 of this run's 12 clear ones, and the same stretch in runs 14
+  and 15), and a set is in that stretch or not by where its phases fall: phases 12 and 14 (bit 2
+  on, `WIDE` off) lay in it. Counts by set are confounded by the shot; the next run uses shorter
+  phases for that reason.
+- **What is ruled out by now** (strays stayed with each of these on): the whole pool compared at
+  each submission (12c), the heap compared whole by its bitmap (14, 15, 16's base before the reads),
+  arenas 1-3's current slices whole and a read's first megabyte, the slice just left (16). And no
+  upload was ever found missing or out of order by the verifier (section 13). So **what is stale
+  in `B` is nothing a wider compare of the processor's side brings**.
+
+### 18. Run 18 (as it starts): bytes a telling takes away, or a store the compare leaves out
+
+**The change it carries**: `VICTORY_OWN_BUFFER_P5_DWORDS` (off unless set, a test): in the fifth
+placeholder a telling sends the dwords that differ, not the 64-byte lines they lie in. A line goes
+up from the mirror, the processor's side; where a shader wrote other bytes of the same line in `B`
+(arena 1's top ends are written by both, `writers-buffer.md` 4), the upload puts the processor's
+old bytes over the shader's. On the console both are one memory. The fourth placeholder is sent by
+dwords for that reason (**read**, `unit_at`); the fifth never was.
+
+- **Question 1** (bit 0, `P5_DWORDS`): do the strays go when a telling in the fifth placeholder
+  no longer carries a line's other bytes?
+- **Question 2** (bit 1, `FORCE`, stage 2's switch, run 12c too short to count it): or when the
+  ranges the title writes back and what an arena handed out go up whatever the mirror holds (the
+  opposite case: a store of bytes the mirror already holds, over bytes a shader wrote since)?
+- **How it is judged**: strays by bit; phases of 6 s, so the stretch where they crowd (about 90-134 s)
+  holds six or seven phases and every set lies in it at least once. At 4 in 1,000 about 6 a side
+  are expected; 0 against 6 or more would be a result, less is not.
+- Fixed on: `B` mapped, notes, pool lines, direct tellings, fills and copies on the card, the heap
+  by reads, `WIDE`. No tripwire, no verifier. Timelines at 200-224 s as in run 16.
+- Tests for this build: `victory-gpu` 689 passed on the third run of the suite; the first two had
+  one failure each, a different test each time (`watch::tests::askings_are_cut_where_one_was_refused`,
+  `writers::tests::the_first_write_to_each_page_is_noted_with_its_callers`), both passing alone:
+  guard-page tests of other modules, not touched by this change. `victory-loader` 77 passed.
 
 ## HAND-OVER of the first agent (2026-11-27, 18:20)
 

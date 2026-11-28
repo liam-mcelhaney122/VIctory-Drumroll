@@ -1755,8 +1755,26 @@ fn unit_at(off: u64, e: &Extent) -> (usize, usize) {
     } else if off < e.p5 - e.start {
         (4, gap())
     } else {
-        (LINE, gap())
+        (if p5_dwords() { 4 } else { LINE }, gap())
     }
+}
+
+/// Whether a telling in the fifth placeholder sends only the dwords that
+/// differ (`VICTORY_OWN_BUFFER_P5_DWORDS=1`; off: the 64-byte lines they lie
+/// in, as the console's `clwb` writes back). A test, with `VICTORY_AB` on
+/// and off while the title runs.
+///
+/// What it is for: a whole line goes up from the mirror, the processor's
+/// side. If a shader wrote other bytes of that line in `B` (arena 1's top
+/// ends are written by both, `re_notes/writers-buffer.md` 4), the upload
+/// puts the processor's old bytes over them; on the console both are the
+/// same memory and the shader's bytes stay. Stray frames stayed with the
+/// pool, the heap, the arenas' slices and the reads' first megabyte all
+/// compared at every submission (runs `ownbuf-12c`, `ownbuf-15-heap-reads`,
+/// `ownbuf-16-wide-arenas-left`), so what is missing may be not a telling
+/// but bytes a telling takes away.
+fn p5_dwords() -> bool {
+    crate::opted!("VICTORY_OWN_BUFFER_P5_DWORDS")
 }
 
 /// The title's bytes `[at, at + len)` are the card's now: what of them
