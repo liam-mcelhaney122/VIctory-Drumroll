@@ -4396,7 +4396,7 @@ impl State {
         group.entries.iter().all(|u| {
             let index = first + u.table_offset_dwords / 8;
             // SAFETY: a slot of a table of the bound heap, in title memory.
-            let words = unsafe { ((at + u64::from(u.table_offset_dwords) * 4) as *const [u32; 3]).read_unaligned() };
+            let words = crate::ownbuf::record_words(at + u64::from(u.table_offset_dwords) * 4);
             if words[0] == crate::descriptor::VIEW_TAG {
                 host.quick_shows(index, crate::listcost::key_of(words))
             } else {
@@ -4663,7 +4663,7 @@ impl State {
             let handle = table + u64::from(u.table_offset_dwords) * 4;
             let index = heap.index(handle)?;
             // SAFETY: a descriptor slot of a bound heap, in title memory.
-            let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            let words = crate::ownbuf::record_words(handle);
             hash.add(words);
             shown &= if words[0] == crate::descriptor::VIEW_TAG {
                 host.shows_record(index, u64::from(words[2]) << 32 | u64::from(words[1]))
@@ -5145,7 +5145,7 @@ impl State {
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
-                    let words = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                    let words = crate::ownbuf::record_words(at);
                     if rooted && crate::descriptor::constant_record(words).is_some() {
                         h.add([k, u32::MAX, 0]);
                     } else {
@@ -5310,7 +5310,7 @@ impl State {
                 let mut records = [[0u32; 3]; crate::descriptor::host::BATCH_SLOTS];
                 for (k, record) in records.iter_mut().enumerate().take(n as usize) {
                     // SAFETY: a descriptor slot in title memory.
-                    *record = unsafe { ((table + k as u64 * 32) as *const [u32; 3]).read_unaligned() };
+                    *record = crate::ownbuf::record_words(table + k as u64 * 32);
                     // (Bound as a root view: the slot reads nothing.)
                     if rooted && crate::descriptor::constant_record(*record).is_some() {
                         *record = [0; 3];
@@ -5508,7 +5508,7 @@ impl State {
                 for k in 0..n {
                     let handle = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
-                    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                    let words = crate::ownbuf::record_words(handle);
                     if let Some(constant) = crate::descriptor::constant_record(words) {
                         constants.push(constant);
                         views.add([k, u32::MAX, 0]);

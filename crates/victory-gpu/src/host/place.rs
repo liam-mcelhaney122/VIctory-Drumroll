@@ -90,7 +90,9 @@ impl Placed {
         }
         let mut bytes = vec![0u8; self.len];
         // (What is not there reads as zeros, as any copy's source.)
+        let bus = crate::ownbuf::bus_begin(self.src);
         copy_mapped(bytes.as_mut_ptr(), self.src as *const u8, self.len, false);
+        crate::ownbuf::bus_end(crate::ownbuf::Bus::Placed, self.len, bus);
         crate::ownbuf::bus_probe(self.src, self.len);
         if let Some(to) = self.from {
             // SAFETY: the list's own upload memory of that many bytes.
@@ -100,7 +102,14 @@ impl Placed {
             return None;
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
+        // (Into the view heap: its records beside it get the bytes too.)
+        // SAFETY: the bytes just copied.
+        unsafe { crate::port_descriptors::side_copied_as(self.dst as u64, bytes.as_ptr(), self.src as u64, self.len) };
         crate::watch::wrote(self.dst, self.len);
+        // (The owned buffer's mapping is all there, and is not read back.)
+        if self.len > 0 && crate::ownbuf::redirect_in_mapping(self.dst) && crate::ownbuf::redirect_in_mapping(self.dst + self.len - 1) {
+            return Some(bytes);
+        }
         // Title memory that is not all there was left alone.
         let mut there = vec![0u8; self.len];
         (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)

@@ -1410,6 +1410,438 @@ frame, and the tripwire (reads of B by submitted lists compared with what was to
 frame of untold bytes, against 24.5 KB before the second slab was handled. That residue is far too
 small to explain the picture. The fault lies in something the tripwire does not see.
 
+
+### 27. The redirect (`VICTORY_OWN_BUFFER_REDIRECT`), 2026-11-28: what was read, what is built
+
+Asked for by the orchestrator: the title's processor base redirected to `B`'s mapping, run as an
+experiment before its preconditions are in. Built on `fast/ownbuffer` at `613d3bcc5`, not on the
+merge with `fast/next` (that merge is kept as `fast/ownbuffer-next` `3242b83f1`: binaries of the
+integration branch keep the driver's background threads busy, the orchestrator's correction).
+
+**Read** (decompiled C of title+0x1e86440 and its disassembly, `dis.py`; uses of the globals by
+text search over the decompiled C, each named by its routine):
+
+- title+0x1e86440(five sizes): `XMemVirtualAlloc(0, sum, 0x42000, 7)` at +0x1e8649a; the result to
+  `[+0x75df188]`, the first two sizes' sum to `[+0x75df190]`; `VirtualFree(.., 0x8002)` four times
+  (the import, bound to the layer's `title_virtual_free`); the third part's start to
+  `[+0x75df140]` (+0x1e86513) and `[+0x75df138]` (+0x1e8651a), the fourth's to `[+0x75df148]`
+  (+0x1e86547), the fifth's to `[+0x75df150]` (+0x1e86578); five `XMemVirtualAlloc(part, size,
+  0x20406000, 0x27)` with protections 0x1004, 0x1404, 0x8404, 0x2404, 0x2004; one
+  `XMemAllocatePhysicalPages`, the page numbers copied to `[+0x75df180]`; five
+  `XMemMapPhysicalPages` (fourth, fifth, first, second, third part); then the device's method at
+  +0x428 with the third part's start and a buffer of the last three parts' bytes (the placed
+  resource, kept at `[+0x75df108]`), and `[+0x75df120] = [+0x75df138]`.
+- **The title keeps a processor's base and a card's base apart, and turns one into the other by a
+  difference of 32 bits**: `card = [+0x75df138] + (uint)(pointer - [+0x75df1b8])` in +0x378c0,
+  +0x4c100, +0x248d6d0, +0x248d780, +0x517a290, +0x555e570 (`(int)pointer - (int)base`: the low
+  halves subtracted, right for any two addresses less than 4 GiB apart); `offset = pointer -
+  [+0x75df140]` with the resource `[+0x75df108]` in +0x248cbe0, +0x248cd20, +0x248d1b0, +0x248d500,
+  +0x555e800, +0x4da8e10; `[+0x75df138]` stored whole (8 bytes) in +0x1b4d9f0, +0x4d9f510,
+  +0x4eeccb0. Block numbers by `(pointer - [+0x75df1b8]) / [+0x75df1cc]` in +0x188430, +0x2474a90,
+  +0x4d9f510, +0x4da9f50. The fourth and fifth parts' bases and sizes are copied once to
+  `[+0x77aeb08]`, `[+0x77aeb10]`, `[+0x77aeb18]`, `[+0x77aeb20]` (+0x5eb2480). **No use found that
+  keeps one of these addresses in 32 bits**; this is a search of the globals' uses, not of every
+  pointer worked out from them (the arenas', slabs' and heap's own globals are 8 bytes each: section
+  1 and `own_buffer.rs`).
+- The view heap is `FUN_145cabb00([+0x75df188], [+0x75df190] + [+0x75df168])` in +0x2478440: the
+  reservation's start, the first two parts' and the pool's bytes. So the pool's records are heap
+  slots counted from the reservation's start, and the pool must lie where it lies behind the first
+  two parts.
+- The shutdown +0x2473090 unmaps and frees each part by its global (`XMemMapPhysicalPages(part, n,
+  0)`, `VirtualFree(part, 0, 0x8000)`).
+
+**Why the redirect moves the whole reservation and patches no store** (my decision; it differs
+from the brief, which named the stores of the pool's, the fourth's and the fifth's base and kept
+the card's base): with the processor's base on the mapping and the card's base where it was, every
+place of the layer that reads the title's memory at an address the title gave the card would have
+to turn the address first (the records of tables, the fills' sources, the copies, the heap's sync:
+the layer takes the two for one address throughout, as the console does), and the view heap would
+be two ranges. Moved whole, with the pool directly behind the first two parts as the title's own
+arithmetic puts it, **no pointer of the title's is rewritten and none can be missed**; the layer
+reads what it read, through the bus. What it costs: the card's addresses leave the low 4 GiB too,
+so the address-width question covers them as well. The end state (card addresses those of a
+resource of ours, processor pointers into the mapping) has the bases apart; this is the experiment
+that says what reads the mapping.
+
+**Measured** (the test `ownbuf::redirect::tests::the_mapping_gets_its_low_part_below_it`, this PC,
+three rounds):
+
+- `ID3D12Resource::Map` has no address argument; `B`'s mapping lay at 0x22babe20000, 0x22bc2680000,
+  0x22bcdf80000 (and at 0x1581e2e0000, 0x1eb69ef0000, 0x2603f7b0000, 0x279d7400000 in four runs):
+  above 4 GiB, on 64 KiB, another place each time.
+- The system reports it as one allocation of its own base, 0xae00000 bytes, committed, type
+  0x20000 (private), protection 0x404 (read-write, write-combined).
+- `VirtualProtect` on it fails for read-only and for the guard flag alike (error 87): its pages can
+  be neither protected nor guarded, so no write watch and no read tripwire on it.
+- **What can be chosen is what lies beside it.** A placeholder of the first two parts' 11 MiB
+  directly below the mapping: the first mapping had other memory below it in all three rounds; with
+  a hole for both found first and its low end reserved, the next mapping landed directly behind
+  that placeholder in all three (2 tries, 0.2 s). The system puts the mapping at the lowest free
+  place that fits (derived from these three).
+- The title's second cut of that placeholder is refused (error 487: the part is whole already);
+  `xmem` answers it as done.
+
+**Built** (all behind `VICTORY_OWN_BUFFER_REDIRECT`; nothing changes without it):
+
+- `victory_loader::own_buffer::MAKE`: the entry of title+0x1e86440 (19 bytes compared, 5 taken:
+  three pushes) tells the five sizes. The one patch of the title's for the redirect; not placed,
+  nothing is moved.
+- `victory_gpu::ownbuf::redirect` (`ownbuf/redirect.rs`): at the reservation `B` is made in card
+  memory the processor maps with the placeholder below it ([`place`], 8 tries, else nothing is
+  moved and the run goes on as without the switch), the title is given `mapping - 11 MiB`, and `B`
+  stands for the buffer from that moment. Where an address of the reservation cut to 32 or to 40
+  bits would lie is reserved without access where free (a use of a cut pointer faults at its
+  instruction).
+- `xmem`: `VirtualFree`, `VirtualProtect` and `XMemMapPhysicalPages` of the title's on memory of
+  the mapping are answered as done and counted; the second cut below it likewise.
+- With the reservation on the mapping nothing of the mirror runs: no mirror is allocated, no
+  telling (`tell_all`, `told`), no compare, no reads' telling, no fills' sources told, no net; the
+  give-backs', write-back's and heap writers' hooks return at once (counted); a submission's batch
+  holds only the fills and copies the card does from `B`.
+- The view heap's write watch covers the first two parts only (`watched_len`); the pool's records
+  are known by the title's patched stores alone (renderer port 2). **A writer of records in the
+  pool that those patches miss is not found in this mode.**
+- `VICTORY_OWN_BUFFER_REDIRECT=high`: the reservation above 0x30000000000 as ordinary memory,
+  everything else as before (for the address-width question alone, without the mapping).
+
+**How the remaining readers are counted in the run:**
+
+- the layer's own reads of the mapping on the processor, per frame, in reads, KB and ms: every copy
+  of title memory out of it (`copy_mapped`), of them the fills at the recording, the fills at the
+  submission, the title copies at the submission and at their place; descriptor records through
+  `record_at` and `view` (every read counted, one in 16 timed). Not counted one by one: the records
+  read at the other places of `draw.rs`, `tablefill.rs` and the heap's sync (their time is in the
+  timeline's spans and in the sampler);
+- the title's reads cannot be counted one by one (no guard on a mapping). **The sampler**
+  (`VICTORY_OWN_BUFFER_SAMPLE=<ms>`): every thread stopped for a look every so many ms; a look
+  counts for its instruction if a general register holds an address of the mapping, by the part
+  that address lies in. A load through the bus is a thousand times an ordinary one, so a thread
+  that reads the mapping is found at its loads. Derived, not exact (the module says how it errs);
+- the title's allocator routines that read bookkeeping in the buffer count their calls
+  (`VICTORY_OWN_BUFFER_ALLOC_COUNT=1`, five byte-checked entries: the two slab pops, the two takes
+  of a pool block, the fixed-size pool's take with whether the pool's elements lie in the mapping).
+  `VICTORY_GFX_ALLOC=count` of `fast/gfxalloc` is not in this binary (it came with `fast/next`).
+
+**Assumed, not shown:** that what the title's processor stores into the write-combined mapping is
+in card memory when the card runs the list that reads it (as every Direct3D 12 program assumes of
+its upload memory: a locked instruction or a call into the system empties the processor's
+write-combining buffers, and many lie between a store and a submission).
+
+### 28. Run 22, before it is made: the bare redirect, whole film
+
+- What for: the first measurement with the title writing `B` itself. Frame time and the
+  submitting thread's time against run 17 (switch off) and run 20 (the mirror's best set); the
+  picture by stray frames against both; and the table of what still reads the mapping, by cost:
+  the layer's reads (the counters), the title's (the sampler, the allocators' call counts).
+- It carries: `VICTORY_OWN_BUFFER_REDIRECT=1` on run 20's set (`MAPPED`, `DIRECT`, `MARKS`,
+  `POOL_LINES`, `FILLS_CARD`, `COPIES_CARD`, `HEAP_READS`, `WIDE`, `FORCE`: if the reservation
+  cannot be moved the run is run 20 again and says so in its log), `VICTORY_OWN_BUFFER_SAMPLE=10`,
+  `VICTORY_OWN_BUFFER_ALLOC_COUNT=1`. No `VICTORY_AB`: one suspect. Not P4's joint, not binding
+  by holder (the orchestrator's choice: bare first). Timelines at 200, 208, 216, 224 s as before;
+  frames dense and full-size as before; own warmed cache, warmed with `--again` directly before
+  the run with the binary staged before the warm.
+- What I expect (**derived**, section 26): slow. Renderer port 2 compares about 50,000 slots a
+  frame where they lie and the draws read about 18,000 records: at 0.8-3.4 us a load 40-170 ms
+  and 14-61 ms a frame. If so, the run says which of the two is the larger and what else is beside
+  them; the film runs on the clock, so a slow run has fewer frames, not a longer film.
+- What would make it no result: the reservation not moved (log: "nothing is moved"); a fault at a
+  cut address (the log names the range; then `VICTORY_OWN_BUFFER_REDIRECT=high` is the next run,
+  to tell the address width from the mapping); `being made` drops or busy driver threads.
+
+### 29. Run 22, as it ran: the bare redirect works, and costs 187 ms a frame as it stands
+
+`20261128-080402-ownbuf-22-redirect`, binary `0e542f59f` staged at `bench\ownbuffer-exe\victory.exe`
+(the old one beside it as `victory-3950c6a9b.exe`), library warmed with `--again` (3,263 made in
+674 s, 7 without a host pipeline; 3,263 in the library), cache `cache-own`, frames in `cap22`,
+timeline in `tl22`. Everything below is **measured** in that run unless marked.
+
+**Self-check first.** `being made` drops in the world: 0. Driver background threads: 1.4 ms a frame
+(mean of 27 lines, most 8.0); 42,059 ms since the start at the world's beginning and 42,089 ms at
+its end, so the driver worked before the world and rested in it. `slow_loads=65`,
+`slow_loads_ms=29794` (run 17: 23 and 17,698; run 20: 15 and 2,019; run 21: 24 and 3,441): more
+than a handful, all before the world (library saved 13:05:28, the world's first line 13:05:46). No
+device loss, exit code 0, the film whole (world 247.3 s). **The instruments were on**: the sampler
+(a pass over 135 threads every 12.6 ms, 5.16 ms a pass, one thread stopped at a time), the five
+allocator counters, the redirect's counters (one record read in 16 timed). The times are those of
+this configuration: an upper bound for the redirect alone, by how much is not measured.
+
+**The reservation was moved.** `0x1d648470000+0xb900000`: the first two parts
+`0x1d648470000+0xb00000` in ordinary memory, the pool, the fourth and the fifth placeholder on B's
+mapping `0x1d648f70000+0xae00000` (third try, 359 ms; the ignored test needed two). The title's
+globals named that buffer two seconds later (`the title's globals name the buffer where the
+reservation was moved to`). Its 2 `VirtualFree` and 3 `XMemMapPhysicalPages` on the mapping were
+answered as done. The view heap's write watch covers the first two parts only.
+
+**The address width (ask 1).** Both cut images of the reservation were free and reserved without
+access (32 bits: `0x48470000+0xb900000`, 40 bits: `0xd648470000+0xb900000`; 189,440 KB each, 0 KB
+taken already). The film ran whole without a fault: no instruction this film runs used an address
+of the reservation cut to 32 or 40 bits. (Code the film does not run is not covered.) Run `22h`
+(`REDIRECT=high`) is not needed for this question any more.
+
+**Frame time** (dense capture, the film on the clock):
+
+| run | world frames | seconds | ms a frame | harness mean | list calls, all threads | per list call |
+|---|---|---|---|---|---|---|
+| 17 (switch off) | 4,833 | 247.7 | 51.3 | 53.5 | 160.3 ms | 6.1 us |
+| 20 (mirror, best set) | 4,290 | 241.5 | 56.3 | 60.1 | 155.4 ms | 5.8 us |
+| 22 (redirect) | 1,326 | 247.3 | **186.6** | 206.1 | 407.5 ms | 15.0 us |
+
+By 30 s of the world, run 22: 215.6, 182.4, 187.7, 218.4, 206.6, 200.1, 157.7, 157.8, 143.6 ms.
+
+**The submitting thread** (timeline, 8 frames each at 200, 208, 216 and 224 s of the run; 207.6,
+163.1, 248.4 and 178.8 ms a frame there): `submissions joined` 182.2, 146.6, 221.0, 161.5 ms a
+frame (run 17: 28.9-35.2; run 20: 42-50). `a copy's refresh` 223.4, 183.5, 263.8, 206.0 ms of span
+time a frame, each long one 103-115 ms, on the submitting thread or on one wide thread it waits
+for. `own buffer: the batch's list` 5.1, 2.9, 3.1, 2.7 ms (run 20's `take_batch`: 18-20 ms). The
+card runs 34.8, 28.1, 29.4, 25.1 ms a frame and is idle 173, 135, 219, 154 ms between submissions.
+
+**The picture.** `oneframe.py`: 230 candidates in 1,323 frames (run 17: 362 in 4,831; run 20: 555
+in 4,287); at 5 frames a second two neighbours lie 187 ms apart, so motion counts and the rate is
+not comparable. The sheet of the 37 the candidates' rule keeps (`thumbs.py`), viewed: **no stray
+region in any**; scenes and credits cards whole, the beach with its known dark patch. The other 193
+candidates were not viewed singly. The full frame at 126 s beside run 17's: the same shot, whole,
+the tone banding in both (expected from this folder, not counted).
+
+**What still reads the mapping, by cost** (per world frame; means of the log's lines in the world):
+
+| reader | reads | bytes | ms a frame | thread | known by |
+|---|---|---|---|---|---|
+| six host copies of ranges at the top of the fifth placeholder, refreshed whole (`memory not watched`) | 191 pieces, each range 1.23 times | 5.6 MB (5.9 by the copy's counter) | **202.8** (`copystat`), 210.8 (the copy's counter); 27.5 MB/s | submitting thread, or a wide thread it waits for | measured |
+| descriptor records read where they lie (`record_at`, `view`) | 66,539 | 780 KB | **100.5** summed over the threads (1.5 us a read) | the title's recording threads | measured, 1 in 16 timed |
+| the view heap's sync (runs of marked slots, port 2) | 2,445 | 508 KB | 12.4 | submitting | measured |
+| title copies at their place | 28 | 166 KB | 5.2 | submitting | measured |
+| title copies at the submission | 6 | 37 KB | 1.2 | submitting | measured |
+| fills (root constants early, fills at submission) | 0 | 0 | 0 | | measured: all done on the card from B |
+| the title's own code with a register in the mapping | | | 4.3 at 10 ms a look (5.4 at the passes' 12.6 ms) | title | derived from the sampler |
+
+The six ranges (the same in every line; start in the fifth placeholder, bytes, ms a frame):
+`P5+0x5cef384` 3,160,000, 131.7; `P5+0x5c5a9b8` 608,000, 25.7; `P5+0x56ed698` 300,000, 14.0;
+`P5+0x54f1224` 280,028, 12.6; `P5+0x5736b68` 104,000, 5.0; `P5+0x54aee88` 80,000, 3.7.
+
+Against what was expected (section 27, derived): port 2's slots 40-170 ms and the records at draws
+14-61 ms. Found: the sync 12.4 ms (it reads runs, not slots) and the records 100.5 ms; the largest
+reader was not on the list.
+
+**The title's own reads (ask 4)**, by the sampler (336 s since the reservation, 26,627 passes;
+3,412,057 looks, 17,384 in the title's code, 571 of them with a register in the mapping; ms a frame
+at 10 ms a look over the world's 1,326 frames, so the 90 s before the world are in, and a register
+that points into the mapping is not a read: rough): `+0x4f13a50` 2.1 (fifth placeholder; 276 of its
+looks at `+0x4f141a9`), `+0x3261fd0` 1.0 (fifth placeholder, 16 places), `+0x35a3b80` 0.15,
+`+0x50ebad0` 0.14, `+0x51fc140` 0.11, `+0x4da33f0` 0.09, `+0x5244d50` 0.08, the rest under 0.07
+each. **The three allocators (M13)**, calls a frame (mean, median, most): slab pops `+0x4f3f960`
+294.5, 259.8, 833.5; the second slab's `+0x4f3fad0` 138.2, 142.0, 378.4; pool-block takes
+`+0x4e9b480` 66.5, 68.7, 85.5 and `+0x50b8970` 13.9, 16.5, 20.0; fixed-size pool takes `+0x1377e0`
+104.5, 84.3, 719.5, of them 0.5 from a pool whose elements lie in the mapping. In the sampler:
+`+0x4f3f960` 0.03, `+0x4e9b480` 0.02, `+0x4f3fad0` 0.02 ms a frame. The layer's functions with a
+register in the mapping, same measure: `victory_safe_stream_at` 127.7 (fifth placeholder: the whole
+copies), `draw::State::tables` 48.3, `descriptor::record_at` 30.4, `HostHeap::mirror` 18.1,
+`draw::State::bind` 15.5, `victory_safe_copy` 4.7, `draw::heap_look` 3.4, `descriptor::view` 2.5,
+`victory_safe_changed_at` 1.7, `port_descriptors::copy` 1.3 (all in the pool but the first).
+
+**Where the six copies come from** (read in the code; that this path is theirs is derived, no line
+of the log names the copy): `draw::State::heap_buffers` makes every buffer view of the view heap
+ready once a frame for shaders that pick a view by a computed index. With `VICTORY_MAPS_ASIDE=1`
+(installed) it hands the pass to `HostList::refreshes_coming`, and `take_coming` (`host.rs`) makes
+`Step::Refresh` of what the pass found. `Shadow::refresh`, where the owned buffer's two tests stand
+(`is_owned`: B itself needs no refresh; `from_owned`: another copy of the buffer's memory is taken
+from B on the card), is not passed; the other branch of `heap_buffers` does pass it. In run 20 the
+same steps asked the write watch and copied nothing whole (its log: 0 ranges); on the mapping there
+is no watch, so `Shadow::update_free` copies the range whole out of card memory. **Not determined**:
+whether the six are B's own copy (then each piece is read from the mapping and written back to the
+same place, and a title write that falls between the two is undone) or copies beside B (exact
+copies). One log line where the steps are made tells. In the mirror's runs the same path copied
+title memory into those copies without B's telling (derived, not looked at further).
+
+**What follows** (my reading, for the orchestrator to decide):
+- `VICTORY_GFX_ALLOC=check` is not the next run by cost: the allocators read the mapping about 620
+  times a frame and stand at under 0.1 ms a frame in the sampler.
+- The next run is the redirect again with the heap pass's refreshes passing the two tests (expected
+  to take about 200 ms a frame away: derived, to be measured) and the sampler off, the counters
+  left on. Then the records are first: 100 ms a frame over the recording threads and 12 ms on the
+  submitting thread, and 15.0 against 6 us a list call. Their remedy is port 2's (the pool's
+  records, slots 360,448 on, kept where the processor reads cheaply; the first two parts of the
+  heap already are ordinary memory).
+- Not looked at in this turn: what a folded-in run needs of `fast/next` and of P4's joint.
+
+The lines of this section are added up by `tools/bench/ownbuf/redirect.py` (frames from the capture,
+the redirect's and the allocators' lines in the world) and `tools/bench/ownbuf/sampler.py`.
+
+### 30. Run 23, before it is made: the redirect without its two largest readers
+
+**What it is for** (the orchestrator's brief after run 22): the same whole-film run with the two
+readers that made run 22 slow taken away, both in one run, and the table of what is left read off
+the log instead of derived.
+
+**The change it carries** (on `0e542f59f`; nothing changes without `VICTORY_OWN_BUFFER_REDIRECT=1`):
+
+1. **The six copies.** Settled by reading before the run: they are **copies beside `B`**, not `B`.
+   `draw::heap_buffer_pass` keeps one span for each host copy its views show (a map by the copy),
+   and `descriptor::host::copy_of` gives a view that is off its elements (`off_elements`: a
+   structured view whose offset in its buffer is no multiple of 16 nor of its stride) a copy of its
+   own bytes (`shadow::exact`); `B` itself would have come as one span. Naming `B` at its offset
+   in the draw is not open to these views as they are (a D3D12 structured view counts its first
+   element in elements, read in `off_elements`' reason), so the copy stays, but its bytes no longer
+   pass the processor: `HostList::take_coming` asks `ownbuf::coming`, and a copy beside `B` becomes
+   a step that queues `CopyBufferRegion(copy, B)` in the list of ours that runs ahead of the
+   submission's lists (`ownbuf::card_refresh`, the fills' list); a span of `B` itself becomes
+   nothing. 0 bytes read. Every such copy is written out once (`a host copy beside B over the
+   buffer's memory`: its start and length, its part of the buffer, what was asked, how it gets its
+   bytes, the thread), and a refresh that still reads the mapping whole (`Shadow::update_free`) is
+   written out the same way with `READ WHOLE` and counted on the line `copies beside B per frame`.
+   Not changed: the mirror's runs (no redirect) go the old way.
+2. **The records.** A side store in ordinary memory beside the title's view heap
+   (`port_descriptors`: 32 bytes a slot, the heap's length; kept whenever the redirect is asked
+   for). Fed by: the title's six patched stores (the stub puts `ymm0` at the slot's offset after
+   the heap's store: `descriptor_sites::apply_with`, a fifth cell behind the marks; byte-checked as
+   before, the stub tested in code of a test's for all six sites); **our device's descriptor calls**
+   (`descriptor::record`: every make-view and make-sampler call; `copy_simple` and with it
+   `copy`); the title's `memcpy`/`memmove` imports into the heap (port 2's hook, which no longer
+   reads the words back out of the heap); the layer's own copies of title memory into the heap
+   (title buffer copies at the submission and at their place). Not fed: any other store of the
+   title's into the heap. So the second filler `+0x4fd29e0`, the copying writer `+0x4e310f0` and
+   its third way (`+0x317a0` to `+0x4fd2b50`) need no hook of mine: all of them write through our
+   device's `CopyDescriptorsSimple` or `0x230` (read in `re_notes/bindholders.md` 10.13-10.15 of
+   `fast/bindholders`; **nothing was cherry-picked**, the feed is at our device's calls as the
+   binding-by-holder agent's new form has it).
+   Readers: every read of a record's three words goes through `ownbuf::records::words` now
+   (`record_at`, `view`, and the twelve places that read a slot directly: `descriptor/host.rs` 4,
+   `draw.rs` 5, `tablefill.rs` 3), counted by the reading place (`#[track_caller]`), and the heap
+   sync's runs through `records::run`. Only the heap's part on the mapping (the pool) goes this
+   way; its first two parts are ordinary memory.
+   `VICTORY_OWN_BUFFER_REDIRECT_RECORDS` (alternated by `VICTORY_AB`, 8 s phases): **on**, readers
+   take the side store and the mapping is not read; **off**, they read the mapping as in run 22 and
+   each record read is compared with the side store (three words; the sync's runs slot by slot),
+   differences counted by reading place and by range of 4,096 slots, the first 24 written out in
+   full. A record that differs is looked at once more after the thread gives up its turn (a patched
+   store writes the heap, then the side store): what agrees then is counted apart.
+3. **Instruments.** Sampler off, allocator counters off (M13 is not a cost: 0.03 ms each, run 22).
+   The by-site counters stay (thread-local, added up every 2,048 reads).
+
+Also in it: a placed title copy whose destination is the mapping is no longer read back to see
+whether its memory was there (the mapping is).
+
+**Assumed, to be shown by the run:** the side store starts as zeros and the heap's pool as fresh
+card memory (zeros); the trailing 20 bytes of a slot play no part (the layer reads three words).
+
+**What will be read off it, in this order:** driver background figure and `slow_loads`; the
+reservation moved and the stores patched with the side store (6 of 6); per set of the switch:
+frame time over the same film windows against run 17 (`windows.py`), submitting-thread time, the
+line `copies beside B per frame` (read whole: 0 expected), the records' line (reads from the side
+store and out of the mapping, their time, differences), strays per phase; the named copies; the
+table of remaining readers. If the differences are 0 or in slots no draw uses, the side store
+stands; if not, the lines name the reader and the slots, and `REDIRECT=high` with a write watch
+is the later run that catches the writer.
+
+### 31. Run 23, as it ran: 54.8 ms a frame with the side store read, against 50.2 without the switch
+
+`20261128-090914-ownbuf-23-redirect-records`, binary `250a252f2` staged at the same path (the two
+older ones beside it as `victory-0e542f59f.exe` and `victory-3950c6a9b.exe`), warmed with `--again`
+(3,263 made in 32 s, 7 without a host pipeline; 3,263 in the library), cache `cache-own`, frames in
+`cap23`, timeline in `tl23`. **Measured** in that run unless marked.
+
+**Self-check.** `being made` drops: only before the world (the last at 14:10:09, 9 draws a frame);
+0 in the world's lines. Driver background threads 0.7 ms a frame (mean of 29 lines, most 7).
+`slow_loads=50`, 7,595 ms, before the world. No device loss, exit code 0, the film whole (247.2 s).
+Sampler and allocator counters off.
+
+**In place.** The reservation `0x169ce540000+0xb900000`, the mapping `0x169cf040000+0xae00000`; the
+title's globals named it; 6 of 6 record stores patched, each with the side store; the side store
+38 MB beside the heap.
+
+**Frame time by set of the switch, over the same film windows** (`windows.py`, 8 s phases, the
+first second of a phase left out):
+
+| set | phases | ms a frame | run 17 there | ratio | run 20 there | ratio |
+|---|---|---|---|---|---|---|
+| mapping read and compared (switch off) | 15 | 78.3 | 50.4 | 1.55 | 55.4 | 1.41 |
+| **side store read** (`VICTORY_OWN_BUFFER_REDIRECT_RECORDS`) | 16 | **54.8** | 50.2 | **1.09** | 55.7 | 0.99 |
+
+Whole film, both sets mixed: 3,815 world frames in 247.2 s (64.8 ms). Run 22 was 186.6 ms.
+
+**The submitting thread** (timeline, 8 frames each): in the two windows at 52.2 and 45.8 ms a frame
+(208 and 224 s; the side store's phases by their frame time and by `the heaps' records: pages read
+and compared` at 0.7 and 0.9 ms: derived) `submissions joined` is 37.2 and 31.7 ms a frame (run 17:
+28.9-35.2; run 20: 42-50; run 22: 147-221), `own buffer: the batch's list` 3.4 and 3.3 ms, the card
+runs 26.6 and 27.4 ms and is idle 25.6 and 16.6 ms. In the other two (99.6 and 99.9 ms a frame):
+`submissions joined` 64.9 and 36.8, the heaps' records 5.8 and 10.1 ms. `a copy's refresh` is
+6.8-12.5 ms a frame of span time in all four, the longest 1.5-1.9 ms (run 22: 184-264 ms, each
+103-115 ms).
+
+**Part 1, the six copies: gone as a read.** `copies beside B per frame`: 0.0 refreshes read whole
+out of the mapping in every line of the run; 99-119 copies a frame (median by set) given their bytes
+from `B` on the card, 4.6 MB a frame; 1.0 refresh of `B` itself left out. 64 copies were named (the
+log's limit), all with `from B on the card`, none with `READ WHOLE`: run 22's six among them
+(`P5+0x5cef384` 3,160,000 bytes, `P5+0x5c5a9b8`, `P5+0x56ed698`, `P5+0x5736b68`, `P5+0x54aee88`),
+smaller ones at the top of the fifth placeholder, many of 4 to 0x214 bytes in the fourth
+placeholder and one in the pool (`+0x12df30`, 0x1f8 bytes); the thread that asks is the submitting
+one. So the copies of run 22 were copies beside `B` (now also measured, not only read).
+
+**Part 2, the records.** Per frame, median of the lines of each set (`byset.py`):
+
+| | mapping read and compared | side store read |
+|---|---|---|
+| records read out of the mapping | 165,800, 225.9 ms over the threads (1.36 us each) | 0 |
+| records read from the side store | 0 | 163,840, 7.5 ms over the threads |
+| the sync out of the mapping | 17.5 ms | 0 (2,427 runs from the side store) |
+| all counted reads of the mapping | 168,185 reads, 2.7 MB, 251.5 ms | **29 reads, 182 KB, 6.0 ms** |
+
+(Run 22 counted 66,539 record reads a frame: only `record_at` and `view` were counted then; the
+twelve direct reads are in now. The 225.9 ms are summed over the recording threads and the
+submitting thread, not a frame's time.)
+
+**The compare** (mapping phases; 149 lines, every record read compared):
+
+- **Every reading place of a draw's or dispatch's table: 0 differences in the whole film.**
+  `draw.rs:4703` (20,956 reads a frame), `:4868` and `:4898` (12,303 each), `:4163` (9,844),
+  `:2368` (8,602), `:4243` and `:4775` (5,445), `:4778`, `:4966`, `:1811`, `:5156`: all 0.
+- **The sync's runs: 0 slots differed.**
+- **4,469,655 differences, all at the heap pass's reading places** (the pass that goes over the
+  heap's slots in rounds for shaders that pick a view by index, not through a table):
+  `host.rs:3827` (`HostHeap::mirror`) 2,232,185; `draw.rs:739` (`heap_look`, the pass's census,
+  diagnostics) 2,124,719; `function.rs:250` (the pass's `record_at` in a closure) 43,261;
+  `host.rs:2301` and `:2468` (the pass's texture slots) 19,176 and 19,173; `draw.rs:3256`
+  (`heap_textures`) 19,114. About 3,000 a frame (derived: the sum over the mapping phases' roughly 1,500 frames) of the 41,600 records a frame these places read. Spread
+  evenly over the pool's slot ranges (the twelve largest of range and place all near 30,000).
+  201 more agreed at the second look (the store's two writes a few instructions apart).
+- **The 24 written out are all of one kind**: the heap holds no view record (`00000000 00000000
+  bf800000`: other data of the frame allocator) and the side store holds a view record (first word
+  `45495676`, the tag) that one of the fed writers put there earlier. That is port 2's own stated
+  assumption ("a slot whose view record the title overwrote with other data keeps showing its old
+  view"), now counted. **Not measured: the kinds of the other 4.47 million** (the line counts
+  places and ranges, not whether the heap's or the side store's words are a view). A difference
+  where the heap holds a view and the side store another would be a writer of records that is not
+  fed; none was written out, and no table's read differed, but the count by kind is missing.
+- Descriptor copies with their source on the mapping: 0.
+
+**The picture.** `oneframe.py`: 140 candidates in 1,977 frames with the side store read (70.8 per
+1,000; run 17: 75), 213 in 1,348 in the mapping's phases (158; fewer frames a second, so motion
+counts more). The sheet of the 53 the candidates' rule keeps, viewed: **no stray region**; two are
+cross-fades between a scene and a credits card and between two cards (card changes, not faults);
+the beach with its known dark patch.
+
+**What still reads the mapping with the side store read** (per frame, median of its lines):
+
+| reader | reads | bytes | ms a frame | known by |
+|---|---|---|---|---|
+| title copies at their place (source in the mapping) | 24 | 142 KB | 4.65 | measured |
+| title copies at the submission | 6 | 37 KB | 1.35 | measured |
+| descriptor records, the sync, fills, copies beside `B`, descriptor copies | 0 | 0 | 0 | measured |
+| the title's own code | | | 4-5 | run 22's sampler (derived; not measured again) |
+
+**What it comes to.** The redirect with both readers taken away runs the film at 54.8 ms a frame
+where run 17 (no owned buffer) has 50.2 and run 20 (the mirror's best set) 55.7: the mirror's cost
+is gone and 4.6 ms a frame are left over run 17, of which 6 ms of counted reads are the title's
+copies out of the buffer (30 a frame; the card can do them, `card_copy` does so for copies within
+`B`). The side store is right for everything a table's reader read in this film. What is open is
+the heap pass: with the side store it sees old view records where the heap has other data (about
+3,000 slots a frame) and makes them; the next run should count the differences by kind (view or
+not, on either side) at the heap pass's places, which settles whether any of them is a record the
+side store lacks, and say whether the pass has any business in the pool at all (whether a view a
+shader picks by index ever lies in the frame allocator's memory: not read yet).
+
+Scripts: `tools/bench/ownbuf/records.py <run.log>` adds the records' line up by reading place;
+`byset.py` has the redirect's lines by set; `windows.py`, `oneframe.py`, `thumbs.py` as before.
+
 ### What the fault looks like (measured: saved frames against a run without the switch)
 
 Reference without the switch: `C:\Users\Liam\AppData\Local\Temp\claude\0a4fa67e713e57f0\

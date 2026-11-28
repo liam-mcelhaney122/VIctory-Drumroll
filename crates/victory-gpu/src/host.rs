@@ -7494,9 +7494,18 @@ impl HostList {
         let found = coming.wait();
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
-        deferred
-            .copies
-            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        // (A copy over the owned buffer's memory while the title's buffer is
+        // `B`'s mapping, `crate::ownbuf::coming`: `B` itself needs nothing,
+        // a copy beside it gets its bytes from `B` on the card, ahead of the
+        // submission's lists; neither is read out of the mapping.)
+        deferred.copies.splice(
+            at..at,
+            found.into_iter().filter_map(|(shadow, from, to)| match crate::ownbuf::coming(&shadow, from, to) {
+                crate::ownbuf::Coming::Refresh => Some(Step::Refresh(shadow, from as usize, (to - from) as usize)),
+                crate::ownbuf::Coming::Nothing => None,
+                crate::ownbuf::Coming::Card => Some(Step::Host(Box::new(move || crate::ownbuf::card_refresh(&shadow, from, to)), (0, 0))),
+            }),
+        );
     }
 
     /// Only after the list's last submission finished (every one is waited
@@ -8235,7 +8244,9 @@ impl HostList {
         if size > 0 && !owned && (pooled || crate::rootcb::early_on()) {
             // Now, on the thread that records the list, and no step at the
             // submission (`crate::rootcb::early_on` says what that leans on).
+            let bus = crate::ownbuf::bus_begin(src as usize);
             copy_mapped(data, src, size as usize, false);
+            crate::ownbuf::bus_end(crate::ownbuf::Bus::EarlyFill, size as usize, bus);
             crate::rootcb::count(crate::rootcb::Count::Early);
             crate::rootcb::add(crate::rootcb::Count::Bytes, u64::from(size));
             if pooled && crate::pool_cpu::check_due() {
@@ -8797,7 +8808,18 @@ impl HostList {
                     }
                     #[cfg(feature = "diagnostics")]
                     crate::bufmap::copied(dst, src, len);
+                    let bus = crate::ownbuf::bus_begin(src);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    crate::ownbuf::bus_end(crate::ownbuf::Bus::Copy, len, bus);
+                    // (Into the view heap: its records beside it get the
+                    // bytes too, `crate::port_descriptors::side_at`.)
+                    if crate::port_descriptors::side_at(dst as u64, 0).is_some() || crate::port_descriptors::side_at((dst + len.max(1) - 1) as u64, 0).is_some() {
+                        let mut bytes = vec![0u8; len];
+                        if read_into(src as *const u8, &mut bytes) {
+                            // SAFETY: the bytes just read.
+                            unsafe { crate::port_descriptors::side_copied_as(dst as u64, bytes.as_ptr(), src as u64, len) };
+                        }
+                    }
                     crate::ownbuf::cpu_copied(dst, src, len);
                     crate::ownbuf::beside(crate::ownbuf::Beside::CopyOut, src as u64, dst as u64, len as u64);
                     // With the submission's one asking: the journal learns it.
@@ -8834,7 +8856,9 @@ impl HostList {
                         continue;
                     }
                     let started = std::time::Instant::now();
+                    let bus = crate::ownbuf::bus_begin(src);
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    crate::ownbuf::bus_end(crate::ownbuf::Bus::Fill, len, bus);
                     (started, len)
                 }
                 Step::Placed(p) => {
@@ -10489,6 +10513,15 @@ fn stream_refresh() -> bool {
 }
 
 fn copy_mapped_as(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, stream: bool) {
+    // Out of the mapping the title's graphics buffer is
+    // (`VICTORY_OWN_BUFFER_REDIRECT`): a read through the bus, counted and
+    // timed (one load of a flag when nothing is moved).
+    let bus = crate::ownbuf::bus_begin(src as usize);
+    copy_mapped_now(dst, src, len, title_dst, stream);
+    crate::ownbuf::bus_end(crate::ownbuf::Bus::Copied, len, bus);
+}
+
+fn copy_mapped_now(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, stream: bool) {
     // A card-only copy there gives its bytes back first (`crate::cardonly`).
     crate::cardonly::touch2(dst as usize, src as usize, len);
     #[cfg(feature = "diagnostics")]
