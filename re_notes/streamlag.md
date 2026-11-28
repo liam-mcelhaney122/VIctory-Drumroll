@@ -163,3 +163,29 @@ worker count (`dstorage.rs` `work`/`read_into_now`); `Io::Overlapped` waits for 
 on the issuing worker, so it adds no depth; retries and page-list waits can hold a worker
 1.5 s; the streaming log's single mutex and 100 MB of writes perturb what it measures; the
 working-set ceiling shares the drive with the reads; `slow_loads` is a pipeline count.
+
+## 8. Run streamlag-1 (20261128-181525, granted; combined2's set + lag line + read-ahead A/B)
+
+Binary fd1c4c6ef staged in bench\bindholders-exe (kept: victory-sha-ad902f3fb1ac.exe), cache
+bindholders-exe\cache-own. Library key 29052ceff9eaa572 (bh-l1) became 94e57b128fdccbc5: the key
+is the translation key plus the driver (pipeline/known.rs `fingerprint`, shader_cache.rs `build`),
+which holds VICTORY_ROOT_CONSTANTS (bh-l1 1, combined2's set 2); commit, profile and folder are
+not in it [code]. Warm: 3,268 made in 1,004 s, stored in 1,471 s (bh-l1: 69 s); plan after: 0 to
+make, 0 to store [log]. Drops "being made" at world 0-11 s (57, 18, 4), none from 16 s [log].
+
+- Read-bound stretches [log, lag lines]: 27-44 s and 169-188 s (workers on a processor 1-15 %).
+- In them the disks answered reads in 5-442 ms and writes in 9-439 ms while moving 2-35 MB/s
+  read and 0.2-27 MB/s written, queue 1-55; pages written out 0 all run; hard-fault pages in
+  229-6,430/s (57,270/s at 157 s with reads at 4.7 ms: hard faults are not the trigger).
+- Most-written process every second of the stretch: victory.exe itself, 3.6-12.1 MB/s (capture);
+  T3 Code under 2 MB/s; no build, no copy. Outcome: none of the four writers; the drive is slow
+  at light load.
+- Read-ahead (32 threads, A/B 10 s): read-bound seconds on 14 (331 requests/s, submit-to-done
+  p95 2.5 s mean, disk read 139 ms) against off 16 (928/s, 0.76 s, 42 ms); other seconds on 101
+  (1,029/s, 76 ms) against off 94 (955/s, 67 ms). No gain; in the stall it did not help and may
+  have added load (the stall deepened in on-phases, also at 36-37 s when it queued nothing).
+- Picture: the bar scene (frames 4135-4151, 164.6-166.3 s, before the stall) whole: counter,
+  neon, patrons, palm, the bar clothes; kitchen inside the stall (4335, 4463) whole. Bar draws
+  3,861 (158 s line) against run 24's 4,045.
+- The 18:19:58 notes copy = world 194.6 s, outside the stretch; the census cannot see a process
+  that lives under a second.
