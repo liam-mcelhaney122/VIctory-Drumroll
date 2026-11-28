@@ -1406,3 +1406,203 @@ failed, 45 ignored (one new: `shadow::shares_tests::another_object_over_the_same
 the device test ran whole; the build without `diagnostics` compiles; `victory` built. Not covered
 by a test: `register` and `unregister` moving the count (they need a host copy), the run's test of
 it. The staged binary is still the build of `232d1c971`: staged anew only directly before a run.
+
+### 10.22 Check run `bh-s6` (2026-11-28): `VICTORY_BIND_ANSWERS` on for the whole film; which objects share memory; the fill by thread
+
+Run `20261128-124635-bh-s6` (launched 17:46:35Z), binary of `24d77a611` (sha256 begins
+`5b3835b4f5dd6f9ffb0d5a5`; before staging: `victory-gpu` 734 passed, 0 failed, 45 ignored, the
+device test whole, the build without diagnostics compiles). Granted by the orchestrating agent in
+the `s5chain.sh` form: check on, the second filler's runs, the record cells and
+`VICTORY_BIND_ANSWERS=1` for the whole film, no `VICTORY_AB`, the cache of before. Added by me:
+`VICTORY_BUFFER_SITES=1` (the record of where the title makes its buffers, for the new lines).
+Warm step 12:39-12:43:57 local, then a 20-second `cargo check` of the merged tree that stood in the
+queue ahead of the run, then the run, launched 12:46:35 local.
+
+**Cache and library.** `bench\bindholders-exe\cache-own`; loaded `host-pipelines.bin` of
+293,665,836 bytes (as `bh-s5t` saved it, 11:22 local); nothing made in the run ("host pipelines all
+made made=0"). The cache bands: **the frames are no picture result.**
+
+**Gates (measured): clean.** Driver background threads 0.0 ms CPU a frame in the mean and median,
+max 1.0 (47 lines); last `slow_loads` 1 (219 ms); no pipeline queued in any frame line, "dropped
+while being made: 0"; drops only for the seven refused compute pipelines and the ray-tracing
+structure builder; no device removal. Headline 64.14 ms a frame: a check run, not a time.
+
+**The byte differences of 10.18 are gone (measured).** In all 313 lines the check's "differ"
+figures are 0 (outside, own, default; bytes, words, views, gone), 17.6 million compared as the sum
+of the lines' per-frame figures. (Those figures are per-frame means printed without decimals: one
+slot in a line does not show. The samples are exact: each differing slot is logged, the first 64.)
+One sample in the whole film, of another kind:
+- 17:52:39.99Z, table `0x2c16d780` slot 1, holder own, a view of placed memory (`Placed`, a raw
+  view of 128 bytes): the making gives the **same** host buffer as the stored descriptor
+  (`0x201e65a9ba0`, 182,452,224 bytes, flags 0x14) at **another place in it** (the descriptor's
+  address field differs), run frame == frame, no copy let go, card promotions equal. Derived, not
+  read to the end: the view's bytes have a place of their own in that buffer (a copy of the view's
+  own bytes, or the owned buffer's window) that was taken anew between the fill and the check's
+  making. Not an unordered buffer view and not cured by the switch; once in 410 s.
+- `check: stale records` (the check's later read of the table, not under the lock): 11 in 10
+  lines (max 2 a frame); as in 10.18.
+
+**The count (measured).** `shadow::answers_moved` moved 26 times in the film (all 26 logged), in 12
+of 313 lines: 14 times a buffer object came over memory another has a copy of, 12 times one that
+had its copy went from memory another holds. Binds whose run was taken before a move and went the
+old way: 4,664 as the sum of the lines' per-frame figures, in 11 lines (the largest 2,016 a
+frame in one line), against 3.28 million bound by a run: 0.14 %. The switch costs nothing that
+shows.
+
+**Which objects share memory, and how the title made the second one (measured).**
+- All 26: the other object lies over **exactly the same range** (start and length). Seven ranges:
+  `0x570cdd000` of 7,856 bytes (6 came, 4 went), `0x52c000000` of 4,545,920 (2 and 2),
+  `0x50b800000` of 4,745,040 (2 and 2), `0x5e6c80000` of 465,664, `0x647c00000` of 465,600,
+  `0x673d00000` and `0x5ccb00000` of 793,296 (1 and 1 each): the kinds of 10.18's three buffers.
+  They come in bursts: frames 1673-1685, 1780, 4107-4111, 4194-4198, 7127-7133.
+- Every object, old and new, is made at one place, site 395 of the record: `title+0x6dd8b <
+  title+0x6ebb35 < title+0x6eb603 < title+0x6eb520 < title+0x6eb19c < title+0x6e9b55 <
+  title+0x6e93c6 < title+0x48b1594` (13 of the 14 that came over; one from `title+0x48b1659`
+  instead of the last). `+0x6dd8b` is behind the device call in the title's one buffer creation
+  (`+0x6dc20`, `crate::port_buffers`). What it asks for: memory at an address of its own (no
+  heap of ours), resource flags 0x4 (unordered access), never mapped; the title's buffer object in
+  front of the pointer's place: vtable `title+0x61e0360`, the element count (3,928 for the 7,856
+  bytes), size word 0x2, usage 0x88, memory flags 0x1c80, and an **index that is another one for
+  each object** (0x120e, 0x1296, 0x128f, 0x12b4, ...).
+- An object with a copy goes 3 to 5 frames after the new one came in 8 of the 12 goings
+  (`0x570cdd000`: the new one in frame 1674, the old one released in frame 1677; `0x5e6c80000`:
+  1673 and 1678; the three ranges of frame 4107 in 4111, of 4194 in 4198), and 42 to 176 frames
+  after in the other 4 (`0x673d00000` 4194 and 4236; `0x5ccb00000` 7127 and 7277; `0x647c00000`
+  7133 and 7274; `0x570cdd000` 1685/1780 and 1861). All 12 from `title+0x4fafe20 <
+  title+0x4fafdf6 < title+0x4fafd84 < title+0x4faf66f < title+0x646d8b < title+0x646c25 <
+  title+0x21f80e9 < title+0x63e78`. (An object that goes without a copy of its own is not
+  counted, so the lines do not say how many objects lie over a range at one time.)
+- Derived: the title gives a buffer's memory to a new buffer object at once and lets the old
+  resource object go some frames later (a release it puts off). For those frames two of our
+  resource objects lie over the same bytes; `lookup` gives the copy of the one with the higher
+  object address, so a view of the new buffer is made on the old object's copy until that one
+  goes, and on a copy of its own from then on. That flip is what a descriptor stored before does
+  not show; in `bh-s5` the copy "made anew" 67 us before the samples was made by the check's own
+  making, the first ask after the old object went.
+- Not read: the two call chains in the image (whether the release that is put off can be told
+  apart, and whether the new object is to show the old one's bytes; on the console both are the
+  same memory).
+
+**The fill by thread (measured; check on, so the times hold the check's compares):**
+- **Six threads of the title fill tables, and none of them is one of the four threads that run the
+  list calls.** The fill's hook runs on the thread that calls the title's filler. With
+  `VICTORY_THIN=1` the title's threads only write their list calls down, and
+  `copystat`'s "list calls by thread: 4 threads" are the **four threads of ours** that translate
+  them (`list::with_state`; ids 12132, 25060, 4320, 9044 in this run). The fill's threads are
+  others (14704, 19128, 23368, 24680, 25328, and 20824).
+- Per frame, median of the lines of the world: five threads with 9.9, 9.9, 10.0, 10.4 and 10.5 ms
+  in 584-985 fills each, and one with 0.6 ms in 6 fills. With binding by holder off the hook
+  returns at once: these threads then spend none of it.
+- How many at once: of the fills, 17.8 % begin with no other thread in a fill, 25.1 % with one,
+  29.1 % with two, 22.5 % with three, 6.9 % with four or more (median of the lines): three threads
+  in a fill at once is the usual case.
+- **A correction of what I told the orchestrating agent before this run** (not in these notes): the
+  per-thread figures of `bh-s5t` (34 ms a frame on, 39 off, 3.5-4.4 ms less on each of four
+  threads, 14 of 20 phases lower) are of our four translating threads, not of the title's. So
+  binding by holder, as built, takes about 4 ms a frame from each of four threads of ours and puts
+  about 10-12 ms a frame on each of five threads of the title (59.5 ms in all in `bh-s5t`, without
+  the check). If the title's threads are the frame's chain (the owned buffer's run 24: the present
+  waits on the title's own threads, the card idle), that is why the frame's time does not follow
+  the translation's.
+
+**As before (measured):** 0 slots that are not our device's note under the table's lock (1.19
+million compared at the fills' hooks, 156 million at binds, sums of the lines' per-frame figures),
+0 of a run not its note, 0 never written, 0 cells not their record's words, 0 constants not the
+table's.
+
+### 10.23 The merge with the owned buffer's redirect (2026-11-28): one write path; built and unit-tested, not run in the title
+
+`fast/ownbuffer` at `d6c042d90` merged into `fast/bindholders` as `d45a0c7cf` (parents `24d77a611`
+and `d6c042d90`); conflicts in `descriptor.rs` alone (four hunks), as the trial merge of 10.20 said.
+Then `64a0e9eae`: the search of a pool block's take (below). Nothing of the owned buffer's agent's
+worktree or staged folder was written.
+
+**What the merged tree does, by the points of 10.20:**
+
+1. **`descriptor::record`** (a view made in a slot): as planned. The `write` closure stores the
+   three words and puts the same 12 bytes into the side store (`side_put`); for a slot of a known
+   table of the second filler it runs inside `made_noted`, under the table's lock, else as it is.
+2. **`descriptor::copy_simple`**: a copy that reaches a known table reads every source record once,
+   before any store (`source_record`: out of the side store where the source lies on the mapping
+   and the readers take the side store, `ownbuf::records_from_side`; else from memory, counted by
+   `records_copy_source`). Then per record, under the table's lock (`copy_noted`):
+   `titlewrite::put` of the 32 bytes, `side_put` of **the same 32 bytes**, the note. **Other than
+   planned:** `side_put`, not `side_copied_as`. `side_copied_as` takes the bytes from the side
+   store's place of the source once more where the source is on the mapping, which is a second
+   read of a source that another thread may have written since; with `side_put` the heap, the side
+   store and the note get one read's bytes. What it changes in the owned buffer's line: such
+   copies count as records put (`SIDE_FED[0]`), not as bytes copied (`SIDE_FED[1]`). Every other
+   copy goes the owned buffer's way unchanged (`titlewrite::put`, then `side_copied`).
+3. **`record_at` and `view`**: the count by caller (`tablereads::read_by`), then
+   `ownbuf::record_words`.
+4. **One store: not as planned.** The notes still keep a copy's 32 bytes and a made view's words.
+   Reasons: without the redirect there is no side store (it exists only with port 2 on and the
+   redirect asked for), so the notes are the only store then; and with it, the note is what the
+   side store is held against. In its place: **a fill's snapshot and `made_up` compare, under the
+   table's lock, every noted slot with the side store's bytes of it** (`side_agrees`,
+   `side_holds`: 32 bytes for a copy, 12 for a made view). A table with a noted slot that is not
+   its side-store record **gets no run** (the old way reads the side store) and is counted
+   ("tables without a run for a noted slot that is not its record"). So a writer of the side store
+   that is not our device (point 5) is not assumed away: it is found at the next fill and costs
+   that table's run. Not found by it: such a write between a fill and the binds of the run that
+   fill kept (the run stands until our device writes the table); the check counts those (below).
+5. **`port_descriptors::forget`** (the title takes a pool block again): after the side store's
+   part is zeroed it calls `bindholders::forgotten(base, size)`: every known table with a noted
+   slot in the block loses those notes and its count of writes moves, so no run of before is the
+   table's (`Run::behind`). Order: the side store first, the notes after, each table under its own
+   lock; a fill between the two finds the difference of point 4 and keeps no run.
+   - **The search (`64a0e9eae`).** As merged, `forgotten` looked at every known table for each
+     block; run 24 measured 81 blocks taken a frame (1.19 ms a frame for the zeroing), on the
+     title's threads. Now the tables that can reach the block are found by their order
+     (`partition_point` on the first byte, with the longest table known as the reach:
+     `OUTSIDE_LONGEST`). Its time and the number of tables known are in the per-frame line ("ms in
+     the takes' look for them among N tables known"). Not measured yet: N, and that time.
+6. **The mapping's write stays under the lock** (`titlewrite::put` inside `put`). Whether it can
+   lie outside it is the question of 10.20 point 6, still open.
+7. **The check's reads** of a table's records and of a holder's record go the readers' way
+   (`record_read` for 32 bytes, `ownbuf::record_words` for the words): under the redirect with the
+   side store read, the check compares the side store with the note and loads nothing through the
+   bus; mapping against side store is the owned buffer's own compare (its sentinel).
+
+**The per-frame line** ("the second filler's tables as our device writes them") ends with: the
+tables without a run for a side-store difference, the tables whose notes went with a block, the
+takes' time, the tables known.
+
+**Tests** (`diag`, `--features diagnostics`, through `cargo_slot.py`), of the merge commit:
+`victory-gpu` 746 passed, 0 failed, 46 ignored; the device test
+`a_table_bound_by_its_run_is_the_table_made_from_its_records` whole; `victory-loader` 91 + 2 + 1
+passed; `cargo check` without `diagnostics` and the build of `victory` finish. Of `64a0e9eae`:
+`victory-gpu` 747 passed, 0 failed, 46 ignored; the device test whole; `victory-loader` 91 + 2 + 1; the check without `diagnostics` and the build finish (binary sha256 begins `6d7c6f4c789d3e1a1ad4499b`, 21,067,776 bytes; not staged). New tests: `bindholders::tests::a_note_is_held_against_the_side_stores_bytes`,
+`a_block_taken_again_drops_the_notes_of_a_table_in_it`,
+`a_block_taken_again_finds_a_table_that_begins_in_front_of_it`.
+
+**Not covered by any test, and not run in the title:**
+- Everything that needs the side store itself: it exists only in the title with port 2 and the
+  redirect (`MARKS.side`). `side_put` inside the two closures, `source_record`'s and
+  `record_read`'s side-store branch, `side_agrees` with a store present, `forget` calling
+  `forgotten` from the title's stub: read, compiled, not executed.
+- Binding by holder under the redirect at all: `VICTORY_BIND_UNMARK` beside the redirect's heap
+  pass, the fills' hooks on tables in pool blocks that are forgotten 81 times a frame, the store's
+  epoch beside the redirect's card copies.
+- `VICTORY_OWN_RESOURCES=1` together with binding by holder: never run together.
+
+**The one run it needs** (asked of the orchestrating agent; not started): a check run, the
+redirect on for the whole film, binding by holder alternated in-run.
+- Binary of `64a0e9eae`, staged at `bench\bindholders-exe\victory.exe` (the check run's binary
+  kept beside it as `victory-24d77a611.exe`), `warm.py` with `--again` directly before, cache
+  `bench\bindholders-exe\cache-own`. Read-only compare of the two caches' lists: every pipeline of
+  the owned buffer's `early-pipelines.txt` (3,263) is in this cache's (3,267), so the redirect's
+  runs so far used no pipeline this library lacks.
+- Run 24's settings: `VICTORY_OWN_BUFFER=1`, `VICTORY_OWN_BUFFER_MAPPED=1`, `_MARKS=1`,
+  `_POOL_LINES=1`, `_DIRECT=1`, `_FILLS_CARD=1`, `_COPIES_CARD=1`, `_HEAP_READS=1`, `_WIDE=1`,
+  `_FORCE=1`, `VICTORY_OWN_BUFFER_REDIRECT=1`, `VICTORY_OWN_BUFFER_REDIRECT_RECORDS=1`;
+  `VICTORY_OWN_RESOURCES` not set (as installed), unless the orchestrating agent wants it on.
+- Binding by holder: `VICTORY_AB=8,VICTORY_BIND_HOLDERS`, `VICTORY_BIND_FROM_HOLDERS=1`,
+  `VICTORY_BIND_NO_COMPARE=1`, `VICTORY_BIND_UNMARK=1`, `VICTORY_BIND_OUTSIDE=1`,
+  `VICTORY_BIND_AT_RECORD=1`, `VICTORY_BIND_ANSWERS=1`, `VICTORY_BIND_HOLDERS_CHECK=1`,
+  `VICTORY_TABLE_READS=1`; capture as in `bh-s6` (`VICTORY_CAPTURE_WORLD=1`).
+- What it is read for: the gates; the film whole with no device removal; the check's counts under
+  the redirect (side store against note at the fills' hooks and at binds, the differ figures and
+  samples); the two new counts and the takes' time; by phase, the redirect's counted reads of the
+  mapping and its sentinel's kinds with binding by holder on and off. With the check on its frame
+  times are no time result: the time under the redirect is a second run, without the check.
