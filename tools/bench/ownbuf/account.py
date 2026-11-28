@@ -21,7 +21,7 @@ world, top, start_at = opt("--world", 1000.0), int(opt("--top", 14)), opt("--fro
 ansi = re.compile(r"\x1b\[[0-9;]*m")
 stamp = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+)Z")
 phase = re.compile(r"A/B phase (\d+) bits (\d+) on \[([^\]]*)\]: (\d+) frames, mean ([\d.]+) ms, median ([\d.]+), p90 ([\d.]+), (\d+) draws a frame")
-account = re.compile(r"own buffer account \[(\w+)\] per frame \(([^)]*)\): (.*)$")
+account = re.compile(r"own buffer account \[(\w+)\] per frame \((.*?)\): (.*)$")
 
 
 def when(line):

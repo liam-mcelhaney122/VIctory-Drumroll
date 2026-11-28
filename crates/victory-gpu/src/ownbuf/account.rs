@@ -291,7 +291,8 @@ pub(crate) fn landed(at: usize, len: usize) {
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn guarded(at: usize, len: usize) {
     if on() {
-        add(&GUARD_CELLS[region(at)], [1, len as u64, 0]);
+        // (Blocks of 64 KiB, as the log's own line counts them.)
+        add(&GUARD_CELLS[region(at)], [(len as u64).div_ceil(64 << 10), len as u64, 0]);
     }
 }
 

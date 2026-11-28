@@ -1955,6 +1955,188 @@ the film as a whole: frame time over the same film windows against runs 17 and 2
 reads of the mapping: the placed copies' share gone or not); the sentinel's counts by kind and
 place; the forgetting's blocks, MB and ms; the account's sections; strays.
 
+### 33. Run 24, as it ran: 53.6 ms a frame over the film; the account
+
+`20261128-112633-ownbuf-24-redirect-account`, binary `1832d4df1` staged at the same path (the older
+ones beside it as `victory-250a252f2.exe`, `victory-0e542f59f.exe`, `victory-3950c6a9b.exe`), cache
+`cache-own` (plain warm: 0 to make; `--again`: 3,263 in the library in 22 s, 0 not saved), frames in
+`cap24`, timelines in `tl24`. `VICTORY_OWN_BUFFER_REDIRECT_RECORDS=1` for the whole film,
+`VICTORY_AB=8,VICTORY_OWN_RESOURCES`. **Measured** in that run unless marked.
+
+**Self-check.** `being made`: 0 in every frame line (the lines' drops are the pipelines without a
+host pipeline, as before). `made=0`. `slow_loads=210`, 68,618 ms, all before the world (run 23:
+50, 7,595 ms): the driver's own cache was colder at the start; the driver's background threads
+used 22.5 s of processor before the world (most 103 ms a frame in one line there) and 1.8 s over
+the world's 215 s (0-5 ms a frame in its lines). No device loss, exit code 0, the film whole.
+
+**In place.** 6 of 6 record stores patched with the side store; both takes of a pool block patched
+(`the takes of a pool block tell the side store`); the first block taken: `size=0x20000` (the
+pool's block size, 128 KiB = 4,096 slots: measured at the take); the title's globals name the
+buffer where the reservation was moved to.
+
+**Frame time.** Whole film: **4,621 world frames in 247.7 s = 53.6 ms a frame** (run 17: 4,833 in
+247.7 s = 51.3; run 20: 4,290 in 241.5 s = 56.3; run 22: 186.6; run 23's side-store phases 54.8).
+By set over the same film windows (`windows.py`, 8 s phases, the first second left out):
+
+| set | phases | ms a frame | run 17 there | ratio | run 20 there | ratio |
+|---|---|---|---|---|---|---|
+| owned resources off | 15 | 53.4 | 49.2 | 1.09 | 54.9 | 0.97 |
+| `VICTORY_OWN_RESOURCES` | 16 / 15 | 53.6 / 54.2 | 53.3 | **1.01** | 58.0 | 0.93 |
+
+So with the owned resources off the redirect stands where run 23 had it (1.09 of run 17): taking
+the placed copies' reads away (below) did not move the frame time. With the owned resources on it
+is at run 17's time in the same windows (one run, in-run alternation).
+
+**The timeline** (8 frames each; the windows lie in the last 1.6 s of phases 24-27 by the log's
+time stamps: 200 s and 216 s owned resources off, 208 s and 224 s on). The new report follows the
+chain back from each present by cause (the title threads' column adds up the report's rows of
+its first eighteen):
+
+| window | ms a frame | the title's own threads outside our spans | recording in our list calls + long list calls | streaming request | the card running (in the chain) | steps of the submission (in the chain) | the card: running / idle |
+|---|---|---|---|---|---|---|---|
+| 200 s (off) | 79.3 | 47.7 | 3.5 | 5.4 | 2.1 | 0.7 | 34.8 / 42.8 |
+| 208 s (on) | 49.3 | 25.3 | 5.5 | 7.2 | under 0.3 | 0.9 | 28.3 / 21.0 |
+| 216 s (off) | 49.5 | 20.4 | 8.2 | under 0.4 | 1.9 | 1.4 | 27.6 / 21.9 |
+| 224 s (on) | 57.7 | 38.3 | 5.1 | under 0.4 | 1.3 | 0.7 | 30.2 / 27.5 |
+
+**Verdict:** what the present waits for is, in all four windows, mostly time of the title's own
+threads outside our spans (20-48 ms of 49-79 ms a frame), not the card (1.3-2.1 ms of the chain;
+it is idle 21-43 ms a frame) and not the submitting thread's steps (0.7-1.4 ms of the chain;
+`the line: submissions joined` is 57.3, 32.0, 31.4, 37.9 ms of span time a frame). **Not
+determined:** how much of the title threads' time is the title's code reading `B`'s mapping
+(run 22's sampler: 4-5 ms, derived) against its ordinary work: no run without the redirect has
+this chain report (run 17's timeline is the older form), and "outside our spans" also holds
+whatever of the layer is not wrapped on those threads.
+
+**Part 1a, the placed copies.** Counted reads of the mapping: **11 reads, 38 KB, 1.5 ms a frame**
+(run 23: 29, 182 KB, 6.0 ms). 18.0 / 18.5 placed copies a frame (134 / 141 KB) left to the
+landing; 5.0 a frame (1.0 KB, 0.04 ms) read on the processor all the same because a step of the
+submission reads their destination. Left: the 6 title copies at the submission (36.7 KB,
+1.43 ms): by the account their source is the pool and their destination a title buffer in the
+general heaps of class "written once" with no host copy, not in the shader-visible heap.
+
+**Part 1b, the heap pass, and part 2's sentinel.** In the lines of the world's phases: 61 sentinel frames, **29,372
+records compared, 24,032 agreed, 0 more at a second look**; by kind:
+
+| kind | count | where |
+|---|---|---|
+| (1) both hold a device record, not the same | **0** | |
+| (2) the mapping holds a device record, the side store none | 4,187 | the heap pass's places only |
+| (3) the mapping holds other data, the side store an old device record (run 23's kind) | **0** | |
+| (4) neither holds a device record | 1,153 | the heap pass's places only |
+
+Since the start, by place: `draw.rs:752` (`heap_look`) kind 2 3,833 and kind 4 1,259;
+`host.rs:3869` (`HostHeap::mirror`) 630 and 24; `function.rs:250` 159 and 10; `draw.rs:3269` 86
+and 5; `host.rs:2468` 82 and 4; `host.rs:2301` 68 and 11. **No table's reading place has a
+difference of any kind** (about two thirds of the compares are theirs: derived from the reads'
+shares by place, 34 % at the heap pass's places).
+- **Kind 3 is gone**: the pass no longer sees an old view record in the side store where the heap
+  has other data. The forgetting: 81 blocks, 10.2 MB, **1.19 ms a frame** (summed over the
+  title's threads; 0 takes left alone).
+- **Kind 2 is the forgetting's other face, derived, not measured apart:** the heap keeps a taken
+  block's old records until the title writes over them, the side store dropped them at the take.
+  The ones written out are of that sort (constant-buffer records `45495676 26f994f0 40f001d5`,
+  a plain view `45495676 00000e0a 00000001`; the side store zeros): records only our device's
+  calls write, which feed the side store in the same call. The sentinel cannot tell them from a
+  record some unfed writer put there after the take. What would measure it: the forgetting keeps
+  the bytes it drops in a second store, and a kind-2 record is compared with it (equal: from
+  before the take).
+- **Assumed, held only by the picture:** nothing of ours reads a block's records after the title
+  took the block again (the title takes a block only when it is free or its fence passed).
+- **The binding-by-holder agent's races (bh-s4):** kind 1 is 0 of 29,372 here, and run 23 compared
+  every table read of 15 phases with 0 differing. So no draw read a slot whose two stores stood
+  in another order than their two notes. Whether the raced slots are settled before a draw reads
+  them or are not read by draws at all is **not determined**; the feed itself orders nothing
+  (read: a patched store writes the heap, then the side store, with no lock).
+
+**The picture.** `oneframe.py`: 150 candidates in 1,967 frames with the owned resources off (76.3
+per 1,000), 153 in 2,063 on (74.2); run 17: 75. The sheet of the 48 the candidates' rule keeps,
+viewed: no stray region; credits cards and their cross-fades (one between a scene and a card at
+frame 6841), the room scenes.
+
+**Part 3, the account** (per frame, mean over the lines of each set's phases in the world;
+`account.py`; owned resources off | on). The kernel's figures agree with the log's own line
+(226.14 askings over 840.26 MB in both).
+
+*(a) Copies to the card, by source.*
+
+| | what | a frame, off | on | processor time |
+|---|---|---|---|---|
+| in the reservation | root constants out of pool, fourth, fifth placeholder | 3,087 copies, 879 KB | 3,217, 941 KB | none: on the card from `B` |
+| | copies beside `B` (views off their elements) | 4.45 MB | 4.44 MB | none: on the card from `B` |
+| | title copies at their place out of the mapping | 18.0, 134 KB | 18.5, 141 KB | none; they land |
+| | title copy commands on the processor (pool to general heaps) | 6.0, 36.7 KB | 6.2, 36.8 KB | 2.48 ms (the mapping read) |
+| outside | **root constants out of title buffer objects in the general heaps** | **1,226 copies, 13.64 MB** | 1,202, 13.24 MB | 0.94 ms (the batch's wall time, several threads) |
+| | root constants out of objects on the tiled heap's card side | 37, 4 KB | 30, 3 KB | in the same batch |
+| | fills out of region "other" | 3.0, 150 KB | 3.0, 150 KB | in the same batch |
+| | **refreshes of windows over the tiled heap's card side** | 99 refreshes, 256 MB asked, **10.01 MB copied** | 108, 278 MB, 12.10 MB | **11.3 ms** / 13.3 ms (summed over threads) |
+| | by the read that asked last: heap views / root views / table views | 5.01 / 3.40 / 1.60 MB | 6.04 / 4.37 / 1.69 MB | 5.2 / 4.1 / 2.0 ms |
+| | refreshes of card copies in the general heaps | 582, 507 MB asked, 3.47 MB copied | 574, 498 MB, 3.41 MB | 2.0 ms |
+| | refreshes of windows in the general heaps (table and heap views; index 190 KB, vertex 24 KB) | 67, 55 MB asked, 2.14 MB copied | 66, 54 MB, 2.20 MB | 0.65 ms |
+| | refreshes of card copies in the transient pool `0xa` | 314, 962 MB asked, 0 copied | 314, 940 MB, 0 | 0.06 ms |
+| | sends to copies in the card's memory (general heaps) | 115 ranges, 2.11 MB | 113, 2.13 MB | not timed apart |
+| | textures (the frame line's own; not in the account, first upload against rewrite not split) | 9.3 MB, 0.29 ms | 5.5 MB, 0.02 ms | |
+
+All refreshes: 1,066 a frame, 1,810 MB asked, 15.6 MB copied, 14.0 ms summed over threads (on:
+17.8 MB, 16.1 ms). (MB of copied bytes are the account's KB by 1,024.) **The title's copy commands done on the processor are 8.5 a frame and 37 KB**
+(6.0 pool to general heaps, 2.5 within the general heaps of 0.02 KB), not thousands: the "4,237
+copies, 14.5 MB" read off run 23 as title copy commands are the fills (the step counter counts
+copies and fills in one number: read in `run_deferred`), that is the root-constant copies again
+(derived: 4,329 fills of 14.64 MB a frame here against 4,349 root-constant copies of 14.50 MB).
+
+*(b) The write watch.* Askings 1,205 a frame over 660 MB (on: 699 over 446 MB). Kernel askings:
+226 a frame walking 840 MB, 3.13 ms, 2,110 pages of 4 KiB found written (8.2 MB: 99 % unchanged);
+on: 191, 833 MB, 2.64 ms.
+
+| range | askings | MB asked about | kernel askings, MB walked | who |
+|---|---|---|---|---|
+| general heaps `0x9`, outside a refresh | 154 (on: 108) | 28.4 | **220.6, 624.5 MB** (on: 185.5, 622.6) | the submission's asking ahead of its refreshes |
+| general heaps, card copies | 397 | 55.2 | 0.1 | refreshes for table views (126, 29.2 MB), heap views (229, 24.9 MB), others |
+| general heaps, windows | 67 | 54.8 | 0 | refreshes for table views (36, 29.7 MB), heap views (24, 22.0 MB), index, vertex, root views |
+| tiled heap's card side, outside a refresh | **488 (on: 21.6)** | 246.5 (on: 10.3) | 0 (view memory: the guards answer) | not a copy's refresh (textures and checks: not split further) |
+| tiled heap's card side, windows | 99 | 255.9 | 0 | refreshes for root views (40, 110 MB), heap views (39, 93 MB), table views (19, 53 MB) |
+| region "other" | 0 | 0 | 5.4, **215.7 MB** | the asking ahead; the range itself is not named by the account |
+| the reservation | 0.13 | 1.4 (its first two parts) | 0 | |
+
+*(c) Guards and the relay.* Blocks made read-only: 198 a frame, 12.4 MB (on: 244, 15.2 MB);
+guard faults 119 (on: 132); 3.85 ms waiting for the guards' lock and 2.46 ms changing protections
+(on: 4.33 and 2.74; the log's own, all threads).
+
+| region | blocks made read-only | faults |
+|---|---|---|
+| tiled heap's processor side | 136.5 (8.53 MB) | **113.5** |
+| tiled heap's card side | 29.8 (1.86 MB) | 0 |
+| transient pool `0xa` | 19.2 | 0 |
+| general heaps | 7.5 | 0 |
+| the reservation's first two parts | 5.4 (0.34 MB) | 5.4 |
+
+(The account's first number in `guard` counts calls, not blocks, in this binary; the blocks above
+are its MB at 64 KiB. Corrected after the run.)
+Landings: 147.6 pieces, 1,418 KB a frame (on: 144.6, 1,367 KB), **all into the general heaps**: title
+buffers of class unknown 999 KB (123.6 pieces), read back 345 KB (14.0), card-only 70 KB, written
+once 4 KB. Landing in all 8.2 ms a frame on the relay thread, copying back 5.6 ms (on: 6.1).
+
+**What the owned resources change under the redirect** (this switch alone): the askings outside a
+refresh on the tiled heap's card side fall from 488 to 22 a frame, textures from 9.3 to 5.5 MB and
+0.29 to 0.02 ms, kernel askings from 226 to 191; the refreshes of windows over the tiled heap's
+card side do **not** fall (99 to 108 a frame, 10.0 to 12.1 MB; the sets' film windows differ), nor
+do guards or landings.
+
+**The order the account gives** (off): (1) windows over the tiled heap's card side: 10 MB and
+11 ms of refreshes a frame, and 113 of 119 guard faults on its processor side; (2) root constants
+out of title buffer objects in the general heaps: 13.6 MB a frame (94 % of the root constants'
+bytes; those in the reservation are 0.9 MB and already on the card); (3) the kernel's write
+watch: 840 MB walked for 8 MB written, three quarters of it in the general heaps; (4) landings:
+1.4 MB, a quarter of it into read-back buffers, 70 % into buffers of unknown class; (5) the title's own copy commands: 37 KB.
+
+**Not in the account** (said before the run): whether the title's processor reads a copy's
+destination later; the owned resources' own kind of a landing's destination; textures by first
+upload against rewrite; the kernel's askings by the read that needs the answer (they are made
+ahead of the refreshes).
+
+Scripts: `account.py <bench folder>` (the account by set), `byset.py` (the sentinel's and the
+forgetting's lines, sums beside medians).
+
 ### What the fault looks like (measured: saved frames against a run without the switch)
 
 Reference without the switch: `C:\Users\Liam\AppData\Local\Temp\claude\0a4fa67e713e57f0\
