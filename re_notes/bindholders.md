@@ -1572,9 +1572,21 @@ takes' time, the tables known.
 `victory-gpu` 746 passed, 0 failed, 46 ignored; the device test
 `a_table_bound_by_its_run_is_the_table_made_from_its_records` whole; `victory-loader` 91 + 2 + 1
 passed; `cargo check` without `diagnostics` and the build of `victory` finish. Of `64a0e9eae`:
-`victory-gpu` 747 passed, 0 failed, 46 ignored; the device test whole; `victory-loader` 91 + 2 + 1; the check without `diagnostics` and the build finish (binary sha256 begins `6d7c6f4c789d3e1a1ad4499b`, 21,067,776 bytes; not staged). New tests: `bindholders::tests::a_note_is_held_against_the_side_stores_bytes`,
+`victory-gpu` 747 passed, 0 failed, 46 ignored; the device test whole; `victory-loader` 91 + 2 + 1;
+the check without `diagnostics` and the build finish. Of `7c70cfeb2` (below): `victory-gpu` 747
+passed, 0 failed, 46 ignored; the device test whole; the check without `diagnostics` and the build
+finish (binary sha256 begins `3662914bbcf39073bf270346`, 21,068,288 bytes; not staged). New tests:
+`bindholders::tests::a_note_is_held_against_the_side_stores_bytes`,
 `a_block_taken_again_drops_the_notes_of_a_table_in_it`,
 `a_block_taken_again_finds_a_table_that_begins_in_front_of_it`.
+
+**The fill is a span of the timeline (`7c70cfeb2`).** The fill's hook runs on the title's threads
+and had no span: a run with `VICTORY_TIMELINE` counted its time in the row "the title's own threads
+outside our spans", the row run 24 found the present waiting on (run 24 itself had no fill: binding
+by holder was off in it). With the span ("bind holders: a table's fill kept as a run") a present's
+chain says whether it goes through a fill, and on which thread; the fill-by-thread line of 10.22
+gives the same threads' ids in the same run. Thread ids are a run's own: `bh-s6`'s ids cannot be
+set against run 24's.
 
 **Not covered by any test, and not run in the title:**
 - Everything that needs the side store itself: it exists only in the title with port 2 and the
@@ -1588,7 +1600,7 @@ passed; `cargo check` without `diagnostics` and the build of `victory` finish. O
 
 **The one run it needs** (asked of the orchestrating agent; not started): a check run, the
 redirect on for the whole film, binding by holder alternated in-run.
-- Binary of `64a0e9eae`, staged at `bench\bindholders-exe\victory.exe` (the check run's binary
+- Binary of `7c70cfeb2`, staged at `bench\bindholders-exe\victory.exe` (the check run's binary
   kept beside it as `victory-24d77a611.exe`), `warm.py` with `--again` directly before, cache
   `bench\bindholders-exe\cache-own`. Read-only compare of the two caches' lists: every pipeline of
   the owned buffer's `early-pipelines.txt` (3,263) is in this cache's (3,267), so the redirect's
@@ -1600,7 +1612,9 @@ redirect on for the whole film, binding by holder alternated in-run.
 - Binding by holder: `VICTORY_AB=8,VICTORY_BIND_HOLDERS`, `VICTORY_BIND_FROM_HOLDERS=1`,
   `VICTORY_BIND_NO_COMPARE=1`, `VICTORY_BIND_UNMARK=1`, `VICTORY_BIND_OUTSIDE=1`,
   `VICTORY_BIND_AT_RECORD=1`, `VICTORY_BIND_ANSWERS=1`, `VICTORY_BIND_HOLDERS_CHECK=1`,
-  `VICTORY_TABLE_READS=1`; capture as in `bh-s6` (`VICTORY_CAPTURE_WORLD=1`).
+  `VICTORY_TABLE_READS=1`; capture as in `bh-s6` (`VICTORY_CAPTURE_WORLD=1`); timelines as in run
+  24 (`VICTORY_TIMELINE=200+208+216+224,8,<file>`: two windows in phases with binding by holder
+  on, two off, if the phases fall as in run 24).
 - What it is read for: the gates; the film whole with no device removal; the check's counts under
   the redirect (side store against note at the fills' hooks and at binds, the differ figures and
   samples); the two new counts and the takes' time; by phase, the redirect's counted reads of the
