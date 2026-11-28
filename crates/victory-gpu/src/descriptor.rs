@@ -1529,11 +1529,23 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::bindholders::device_wrote(handle, crate::bindholders::Writer::Made);
     let [i, generation] = words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     #[cfg(windows)]
     mirror(handle);
+}
+
+/// Releases of resources that had views ([`forget`]) since the start: a
+/// descriptor made from a record before the count moved may name a view that
+/// is gone (`crate::bindholders`).
+static FORGETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`FORGETS`].
+pub(crate) fn forgets() -> u64 {
+    FORGETS.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// The title released `resource`: the views naming it go stale.
@@ -1547,6 +1559,7 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    FORGETS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1600,6 +1613,16 @@ pub(crate) fn records_live(keys: &[u64]) -> Vec<bool> {
             }
         })
         .collect()
+}
+
+/// For the draw census (`crate::drawcensus`), on a thread of ours: whether
+/// the record `words` names a view of buffer memory (`Some(true)`), another
+/// view (`Some(false)`), or nothing the layer knows now (`None`).
+pub(crate) fn record_is_buffer(words: [u32; 3]) -> Option<bool> {
+    if words[0] != VIEW_TAG {
+        return None;
+    }
+    view_at(words[1], words[2]).map(|view| view.is_buffer())
 }
 
 /// The words of the record at `handle`, if they are a view's.
@@ -1719,6 +1742,8 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         };
         #[cfg(windows)]
         for i in 0..u64::from(count) {
+            #[cfg(feature = "diagnostics")]
+            crate::bindholders::device_wrote(dst + i * step, crate::bindholders::Writer::Copied);
             mirror(dst + i * step);
         }
     }

@@ -227,6 +227,18 @@ pub fn run(
         println!("table fill: {patched} of {} calls of the title's table filler patched", SITES.len());
         victory_hle::tablefill::hooked(image.base(), patched, SITES.len());
     }
+    // The draw census (VICTORY_DRAW_CENSUS=1, diagnostics): counts only.
+    #[cfg(windows)]
+    if execute && victory_hle::drawcensus::wanted() {
+        let size = image.info().size_of_image as usize;
+        let [entry, pass_begin, pass_end, entity_begin, entity_end] = victory_hle::drawcensus::hooks();
+        let hooks = victory_loader::draw_census::Hooks { entry, pass_begin, pass_end, entity_begin, entity_end };
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // hooks are the layer's.
+        let done = unsafe { victory_loader::draw_census::apply(image.base(), size, hooks) };
+        println!("draw census: {}", if done.done { "every site patched".to_string() } else { format!("not patched ({})", done.why.unwrap_or("?")) });
+        victory_hle::drawcensus::hooked(image.base(), size, done.done);
+    }
     // The renderer port for writes (VICTORY_PORT_WRITES=1): the title's copy
     // of its table into its locked buffer copies only the pages that differ.
     #[cfg(windows)]
@@ -254,8 +266,9 @@ pub fn run(
     }
     // The buffer classes (VICTORY_PORT_CLASSES): the title's buffer creation
     // and destructor tell the layer of every buffer object.
+    // (The owned resources hear of buffers through them too.)
     #[cfg(windows)]
-    if execute && victory_hle::port_classes::wanted() {
+    if execute && (victory_hle::port_classes::wanted() || victory_hle::ownres::wanted()) {
         use victory_hle::port_classes::{Class, Row, Told, adopt, gone_hook, hooked, made_hook, making_hook};
         use victory_loader::buffer_hook::{GONE, Hooked, MADE, MAKING, apply};
         let size = image.info().size_of_image as usize;
@@ -289,7 +302,7 @@ pub fn run(
     // buffer lock and unlock tell the layer first. The buffer classes want
     // the lock too: a buffer the title locks is one it writes.
     #[cfg(windows)]
-    if execute && (victory_hle::port_locks::wanted() || victory_hle::port_classes::wanted()) {
+    if execute && (victory_hle::port_locks::wanted() || victory_hle::port_classes::wanted() || victory_hle::ownres::wanted()) {
         use victory_loader::port_locks::{Hooked, LOCK, UNLOCK, apply};
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, nothing of it has run yet, and the
@@ -302,6 +315,50 @@ pub fn run(
         };
         println!("lock census: the title's lock {}, its unlock {}", if lock { "patched" } else { "not patched" }, if unlock { "patched" } else { "not patched" });
         victory_hle::port_locks::hooked(lock, unlock);
+    }
+    // The owned resources (VICTORY_OWN_RESOURCES=census or 1): the title's
+    // texture creation and release, its loaded resources' chunks and their
+    // write-back, and its streamed pages tell the layer; all of them or none.
+    #[cfg(windows)]
+    if execute && victory_hle::ownres::wanted() {
+        use victory_loader::own_resources::{Hooks, TABLE, apply};
+        let size = image.info().size_of_image as usize;
+        let [texture_making, texture_made, texture_given, texture_gone, chunks, chunks_free, pages, video, done] = victory_hle::ownres::hook_addresses();
+        let hooks = Hooks { texture_making, texture_made, texture_given, texture_gone, chunks, chunks_free, pages, video, done };
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // hooks are the layer's.
+        let applied = unsafe { apply(image.base(), size, &hooks, &TABLE) };
+        match &applied {
+            Ok(a) => println!("own resources: the title's resource places patched ({} calls of its write-back)", a.done_calls),
+            Err(why) => println!("own resources: nothing patched: {why}"),
+        }
+        victory_hle::ownres::hooked(applied.is_ok(), victory_hle::ownres::TILED_HEAP);
+        // R5's writers tell the layer at the write (VICTORY_OWN_RESOURCES_TOLD=1).
+        if applied.is_ok() && victory_hle::ownres::told_wanted() {
+            use victory_loader::own_resources::{SIZE_OF_IMAGE, STAMP, TOLD, apply_entries};
+            // SAFETY: as above.
+            let told = unsafe { apply_entries(image.base(), size, (STAMP, SIZE_OF_IMAGE), &TOLD, &victory_hle::ownres::told_hook_addresses()) };
+            println!("own resources: R5's writers {}", if told.is_ok() { "patched" } else { "not patched" });
+            victory_hle::ownres::told_hooked(told.is_ok());
+        }
+    }
+    // The title's allocator bookkeeping in the graphics buffer
+    // (VICTORY_GFX_ALLOC=count, check or 1): its slab links, pool-block
+    // nodes, fixed-pool links and slot-block moves go through the layer; all
+    // of the rows or none.
+    #[cfg(windows)]
+    if execute && victory_hle::gfxalloc::wanted() {
+        use victory_loader::gfx_alloc::{TABLE, apply};
+        use victory_loader::own_resources::{SIZE_OF_IMAGE, STAMP};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // hooks are the layer's.
+        let applied = unsafe { apply(image.base(), size, &victory_hle::gfxalloc::hook_addresses(), &TABLE, STAMP, SIZE_OF_IMAGE) };
+        match &applied {
+            Ok(rows) => println!("gfx alloc: {rows} rows of the title's allocator bookkeeping patched"),
+            Err(why) => println!("gfx alloc: nothing patched: {why}"),
+        }
+        victory_hle::gfxalloc::hooked(applied.is_ok());
     }
     // The allocator census (VICTORY_ALLOC_CENSUS=1, diagnostics): where the
     // title's pool of frame blocks is described. Nothing is patched.

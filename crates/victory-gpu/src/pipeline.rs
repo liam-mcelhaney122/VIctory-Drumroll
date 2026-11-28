@@ -540,8 +540,17 @@ pub(crate) fn note_drop(this: This) {
             .or_else(|| make::missing(&p.host))
     };
     if let Some(why) = why {
+        if why == "being made" {
+            make::CREATION[make::DROPPED_BEING_MADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         note_why(why);
     }
+}
+
+/// The five-second line of title pipeline creations (`make::creation_line`).
+#[cfg(windows)]
+pub(crate) fn creation_report() {
+    tracing::info!("{}", make::creation_line());
 }
 
 /// Counts a draw or dispatch dropped for `why` (diagnostics).
@@ -586,7 +595,15 @@ fn hand_out(
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
-    make::early(&host);
+    {
+        let kind = if host.graphics.is_some() { make::CREATED_GRAPHICS } else { make::CREATED_COMPUTE };
+        make::CREATION[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if make::at_create_on() {
+            make::at_create(&host);
+        } else {
+            make::early(&host);
+        }
+    }
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]

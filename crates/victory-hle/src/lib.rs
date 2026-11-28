@@ -37,6 +37,7 @@ pub use victory_gpu::port_descriptors;
 /// The table fill's switch and hook, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::tablefill;
+#[cfg(windows)] pub use victory_gpu::drawcensus;
 /// Where the title's image is, for what the layer records or decides by the
 /// place in the title that called it.
 #[cfg(windows)]
@@ -47,6 +48,11 @@ pub use victory_gpu::port_buffers;
 /// The buffer classes' switch, hooks and table, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_classes;
+#[cfg(windows)]
+pub use victory_gpu::ownres;
+/// The title's allocator bookkeeping in the graphics buffer (VICTORY_GFX_ALLOC), for the launcher.
+#[cfg(windows)]
+pub use victory_gpu::gfxalloc;
 /// The renderer port for writes: its switch and cell, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_locks;

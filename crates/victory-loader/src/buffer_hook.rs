@@ -132,6 +132,22 @@ pub(crate) fn stub(to: usize, hook: usize, taken: &[u8], back: usize, even: bool
 /// `base` is the mapped image, nothing of which runs yet; `hook` is an
 /// `extern "system" fn(*const [usize; 15], usize)` that stays loaded.
 pub unsafe fn apply(base: usize, size: usize, hook: usize, entry: &Entry) -> Hooked {
+    // SAFETY: as this function's.
+    let done = unsafe { patch(base, size, hook, entry) };
+    let offset = format_args!("{:#x}", entry.at);
+    match done {
+        Hooked::Done => tracing::info!(site = %offset, what = entry.what, "buffer classes: the title's code at title+site tells the layer (VICTORY_PORT_CLASSES)"),
+        Hooked::Differs => tracing::warn!(site = %offset, what = entry.what, "buffer classes: not patched, the title's bytes there are not the ones expected (another build?)"),
+        Hooked::Failed(why) => tracing::warn!(site = %offset, what = entry.what, why, "buffer classes: not patched"),
+    }
+    done
+}
+
+/// [`apply`] without a word in the log (the caller says what came of it).
+///
+/// # Safety
+/// As [`apply`]'s.
+pub(crate) unsafe fn patch(base: usize, size: usize, hook: usize, entry: &Entry) -> Hooked {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -168,12 +184,6 @@ pub unsafe fn apply(base: usize, size: usize, hook: usize, entry: &Entry) -> Hoo
         }
         Hooked::Done
     })();
-    let offset = format_args!("{:#x}", entry.at);
-    match done {
-        Hooked::Done => tracing::info!(site = %offset, what = entry.what, "buffer classes: the title's code at title+site tells the layer (VICTORY_PORT_CLASSES)"),
-        Hooked::Differs => tracing::warn!(site = %offset, what = entry.what, "buffer classes: not patched, the title's bytes there are not the ones expected (another build?)"),
-        Hooked::Failed(why) => tracing::warn!(site = %offset, what = entry.what, why, "buffer classes: not patched"),
-    }
     done
 }
 
