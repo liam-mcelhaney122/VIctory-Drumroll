@@ -509,7 +509,7 @@ No title run yet (the turn is another agent's). Words as in the head of this not
   - `late`: as `rl-ab1` had it (registered on first use from the worker).
   - `static`: the fixed layout's parameters with the pipeline's own static samplers, no heap
     samplers (a third form of the translations, a store key and library names of its own; needs
-    its own book run and warm step). For the case that early registration does not end the fault.
+    a warm step of its own, no book run: 13.3). For the case that early registration does not end the fault.
 - **The sampler heap test of 11.2 item 4.**
 - **`VICTORY_TITLE_ROOTS_RESEND=1`** stays (every argument at every bind).
 
@@ -603,8 +603,8 @@ The runs, in order; each later one only if the earlier ones leave its question o
    the measured run: frame time, list threads, submitting thread and host root calls by phase
    (`abphases.py`), pictures by `picdiff.py`.
 3. If a removal comes with the device state "unknown", memory to spare and no late sampler:
-   **`rl2-static`** (`VICTORY_TITLE_ROOTS=1 VICTORY_TITLE_ROOTS_SAMPLERS=static`, after its own book
-   run and warm step): the fixed layout without one heap sampler. A removal there clears the
+   **`rl2-static`** (`VICTORY_TITLE_ROOTS=1 VICTORY_TITLE_ROOTS_SAMPLERS=static`, after its own warm
+   step): the fixed layout without one heap sampler. A removal there clears the
    heap samplers; none in two runs points at them.
 4. If a removal comes with little memory left: the same run with the per-pipeline layout's
    pipelines not made (`VICTORY_TITLE_ROOTS=1` alone is that already) against the alternation, to
@@ -629,3 +629,174 @@ The runs, in order; each later one only if the earlier ones leave its question o
 - `VICTORY_WINDOWS_VRAM=0` keeps the windows out of the card's memory altogether (the behaviour
   before the restart): the run to make if a removal comes back with the device state "unknown"
   and memory to spare, before the static-sampler run (it needs no book run or warm step).
+
+## 13. P4 under the fixed layout: tables' constant buffers as raw root views (built, not run on the title)
+
+Asked by the parent while the turn is elsewhere, because the owned buffer's end state needs it
+(`ownbuffer.md`, stage 4: "a constant buffer becomes an address in `B`"). No title run. Not part of
+the binary the fault runs use (`rl2-on1`, `rl2-ab2` run `d80bb0210`, staged before this; and in any
+binary the two switches below are off unless set). Its own binary is `rootlayout-exe\p4\victory.exe`
+and its own cache `rootlayout-exe\cache-p4` (the book of `cache-b` by hard links).
+
+### 13.1 What it is
+
+- **`VICTORY_TITLE_ROOTS_CBV=1`** (with `VICTORY_TITLE_ROOTS`; off by default; read once). A
+  constant buffer a program reads out of a descriptor table at a fixed place, at offsets the code
+  names, is read **as raw bytes through a root view of its own**: `t<n>` in space 6 for a vertex,
+  mesh or compute program and in space 7 for a pixel program (`title_cbv_space`), `n` the position
+  in the program's own list, 8 at most (`TITLE_CBV_MOST`; a ninth is read through the heap as
+  before). The host signature made from the title's blob has a block of 8 raw root SRVs for each
+  of the two stages, visible to every stage (`Layout::cbv_views`), fewer where the 64 dwords are
+  short (they give way before the least host words; a program that reads more than the block
+  keeps the per-pipeline layout, counted as "table constant buffers").
+- **Why not a register per constant buffer range of the title's signature** (11.5's proposal, and
+  what was built first): **the title's root signatures do not say where its programs read
+  constant buffers.** Measured on the title's own pipelines (13.6, the first warm step): of the
+  fixed-layout pipelines 202 of 242 in one worker and 140 of 160 in another had a program reading
+  a constant buffer at a table descriptor for which the signature has no constant buffer range. One case
+  in full (`VICTORY_TITLE_ROOTS_CBV_WHY` writes them): vertex program `e7aa1aa62089c50b` reads 12
+  bytes of a constant buffer at **descriptor 178 of table 0**; its pipeline's signature has two
+  tables and a single constant buffer range, at descriptor 6 of table 1. Pixel program
+  `995ba081f7e2b0cd` reads constant buffers at descriptors 11 and 12 of table 1, where the
+  signature has them at 2, 3 and 4. So a program's table layout is its own (compiled in: the
+  load's offset from the table's address), the console does not check it against the pipeline's
+  signature, and **nothing may be derived from the ranges of a title signature about what lies in
+  a table** (this also bears on P3: a table's contents are what programs read and the title
+  writes, not what the signature lists). The parameters' kinds and counts did hold in every run
+  (11.2), so the fixed layout itself stands.
+- **The translation form**: the title-roots form 2 with the translator's own form 2 of
+  `VICTORY_ROOT_CONSTANTS` (`table_constants_raw`: raw dwords "from the 4 bytes they lie in"), which
+  already existed for the per-pipeline layout; new are only the space by stage, the limit of 8,
+  and that a read at an offset the program computes does not take a register here (a root view
+  has no end: such a read stays in the heap, whose view has one, and its table keeps the
+  constant's view). `table_constants_form()` answers 2 inside a title-roots translation with the
+  sub-switch and 0 in every other translation under the switch, as before.
+- **`bind`** sends the view through `State::table_constant`, as `VICTORY_ROOT_CONSTANTS` does,
+  filtered by what the host list has under that signature (`sent`), and takes the table for its
+  views alone (`TablePlan::rooted`: the table is not made again when only its constants changed).
+  The address is found at the bind, from the table the title set: a table's constant buffer is not
+  a root argument of the title's, so there is no call of the title's to forward it at.
+- **`VICTORY_TITLE_ROOTS_CBV_PLACE=1`** (off by default; `opted!`, so `VICTORY_AB` can turn it on
+  and off in one run with the same translations): the view is bound **at the title's bytes where
+  a host buffer has them in place** (`shadow::find(..).in_place()`: renderer port 1's memory
+  today), on any 4 bytes, with no copy; where the program reads past the title's view the copy
+  stays (it is as long as the program reads). Off: always the list's copy, as form 2 binds it.
+  **This is the hook for the owned buffer**: `State::table_constant` is the one place that decides
+  the address; binding through `B`'s read path goes there, beside the in-place case.
+
+### 13.2 What `VICTORY_PORT_CBV` (port 5) already does of this, by reading
+
+- It reads constant buffers as raw bytes too, and with port 1 at the title's bytes in place on 16
+  bytes; a root CBV becomes the raw root SRV `t<slot>` (the fixed layout follows:
+  `Options::raw_cbvs`). But **a table's constant buffer stays in the heap**: on this card (no raw
+  twins: `raw_views()` is 0) the table's slot itself is made a raw view of the bytes
+  (`constants_in_slot`). So the constant buffer's address is a descriptor in a table: a table that
+  holds a constant buffer is made afresh for every draw (6,230 of the 6,504 tables a frame in
+  `rl-ab1`, which ran form 0), a descriptor written each time.
+- The translator does not do both: with port 5 on, `table_constant_root` gives no register. The
+  sub-switch is for runs with `VICTORY_PORT_CBV` unset (the installed settings and the `rl` runs
+  have it unset; no title signature has a root CBV parameter, so port 5 has nothing else to give
+  here).
+
+### 13.3 Keys, the library and the warm step
+
+- **Translations**: the shader store's key of a title-roots translation gets " table constants
+  raw by stage" (and the set's key the same, so `victory warm` lists what it made under another
+  fingerprint, `62f6224182328c84` here): a third set beside the per-pipeline one and the
+  title-roots one; nothing of the other two is overwritten.
+- **Pipeline keys do not change** (shaders, graphics state, the title signature's blob): the book
+  (`known-pipelines.bin`, `known-roots.bin`) and the early list serve as they are. **No book run
+  is needed, only a warm step.** (The same holds for `VICTORY_TITLE_ROOTS_SAMPLERS=static`: 11.3
+  and 12 said it needs a book run of its own; it does not.)
+- **Library**: the host root signature's blob is part of a pipeline's name and now has the root
+  views, so these pipelines are entries of their own in the same library file.
+- **The warm step**: measured on 800 pipelines of the early list (13.6): made in 232 s and stored
+  in 86 s with 4 processes, 0.4 s a pipeline. The fixed layout's forms of the whole early list
+  are about 3,200 (half of 5,199 + 1,263): **about 22 minutes**; with the per-pipeline forms too
+  (a cache that has them under no fingerprint of this set, or `VICTORY_AB` naming the layout
+  switch) about 45.
+
+### 13.4 Tests (all through the queue, `diag`, `--features diagnostics`)
+
+- `rootlayout::tests::a_tables_constant_buffers_are_raw_root_views`: the two blocks' parameters,
+  registers, spaces and visibility, `fits` (a read inside the block, one past it, one at a
+  computed offset, any without the sub-switch), smaller blocks and none against the 64 dwords.
+- **On the card**, `rootlayout::device_tests::a_raw_root_view_on_16_bytes_reads_what_a_constant_buffer_on_256_reads`:
+  a title signature serialized by the host (a table, a constants parameter) gives a host
+  signature with the raw root views; a compute program compiled by the PC's `dxc` reads four
+  vectors through `t0 space 6` at an address **on 16 bytes and not on 256** (offset 848 of a
+  buffer) and stores a weighted sum per thread; the same program through a constant buffer view
+  of the same bytes copied to an address on 256 (offset 2,048) stores the same bits, and both are
+  what the processor computes; with the bytes in the PC's memory shared with the card and in the
+  card's own. Passed; the device stayed.
+- `victory-gpu` 56 passed, 0 failed, 1 ignored (the timing below) with the filters `rootlayout`,
+  `known`, `pipeline::`, `rooted` (673 others not run); `victory-shader` 10 passed with the filters
+  `title_roots`, `sampler` on this head, and the whole suite 309 passed, 0 failed, 4 ignored one
+  commit before the registers changed.
+
+### 13.5 The cost side
+
+- **A raw read against a constant buffer read, on this card** (`device_tests::the_time_of_raw_reads_against_constant_buffer_reads`,
+  ignored, run by name; lists of 64 dispatches of 65,535 groups of 64 threads = 268 million
+  threads, the time `execute` took, shortest of 9; a list of one dispatch takes 0.28-0.33 ms):
+
+  | reads of 16 bytes a thread | raw root view on 16 bytes | constant buffer view on 256 bytes |
+  |---|---|---|
+  | 4 (as a translated program reads a buffer once) | 0.89 ms | 0.63 ms |
+  | 32 (the same four vectors eight times) | 3.3-3.6 ms | 0.72-0.73 ms |
+
+  The same figures with the constants in the card's own memory and in the PC's memory shared with
+  the card (where the title's memory in place lies): where the 64 bytes are makes no difference.
+  **Derived**: above the list's floor a raw read of 16 bytes costs about 0.4 picoseconds of card
+  time a thread and a constant buffer read about 0.05, and the card does not fold repeated raw
+  reads of one place as it does a constant buffer's (32 reads cost 5 times what 4 cost; for the
+  constant buffer nearly the same). So raw reads are **not free**: a frame whose shaders make 400
+  million such reads (an **assumed** count: 40 million pixel and vertex invocations of 10 reads
+  each; not measured) would spend about 0.15 ms more on the card of 28 ms. Two earlier attempts
+  of this test are not results: with outputs in shared memory the stores took seconds, and with
+  537 MB of stores a list all eight cases took 0.92 ms.
+- **Host root calls a frame**, derived from two runs' lines (not one run): with the per-pipeline
+  layout and `VICTORY_ROOT_CONSTANTS=1` draws bind 13,300 constant buffers of tables a frame, 9,400
+  of them a buffer the list had bound already (`bh-check`, the `constants as root views` lines);
+  the fixed layout's form 0 binds none and instead makes 6,500 tables a frame of 59,000 slots
+  against 3,000 of 18,000 (`rl-ab1` against `bh-check`), each new table a new offset to send. With
+  the sub-switch the offsets of tables whose views did not change stop changing, and up to 13,300
+  root view calls a frame come, less what `sent` leaves out (a view at the address the list has
+  under that signature). The per-frame line now counts them apart (`of them tables' constant
+  buffers as raw root views`, and those bound in place); the number is the run's to give.
+
+### 13.6 The warm steps on the title's own pipelines (card jobs, no title run)
+
+`python warm_p4.py <limit> ...` (scratchpad; the environment `bench.py` gives a run, the P4 binary,
+`cache-p4`), through `cargo_slot.py --all`. The host checks each pipeline's shaders against the
+signature's registers, so a pipeline made is a translation whose bindings the signature holds;
+`warm-roots.txt` in the cache counts per worker.
+
+1. **First design (a view per range of the title's signature), 800 pipelines**: all made, but of
+   the fixed-layout ones in the two library workers 202 of 242 and 140 of 160 were kept
+   per-pipeline for "table constant buffers" (13.1: the signature's ranges are not where programs
+   read). A sample of 120 more with `VICTORY_TITLE_ROOTS_CBV_WHY` gave the cases quoted in 13.1.
+2. **This design (a block of views a stage), 800 pipelines** (fingerprint `62f6224182328c84`):
+   800 made in 232 s, none without a host pipeline, 800 stored in 86 s. Of them **402 with fixed
+   layouts** (242 + 160; the others are the per-pipeline forms of the same list), **none kept
+   per-pipeline for any reason**; **1,524 constant buffers of tables as raw root views in 552
+   stages**, 98 tables still read through the heap (a read at a computed offset, or a ninth
+   buffer). Not yet done: the rest of the early list (about 2,800 fixed forms).
+
+### 13.7 The run it needs (a later turn; after `rl2-on1` and `rl2-ab2` have settled the removal)
+
+- Before it: the warm step for the whole early list in the cache the run uses (13.3).
+- `VICTORY_TITLE_ROOTS=1 VICTORY_TITLE_ROOTS_CBV=1 VICTORY_AB=8,VICTORY_TITLE_ROOTS_CBV_PLACE`,
+  `VICTORY_ROOT_CONSTANTS=0`, `VICTORY_PORT_CBV` unset, frames saved, `--stacks`: the phases with the
+  place switch on bind the title's bytes in place, those with it off the copies, from the same
+  translations. Read: the `root arguments per frame` line (views sent, of them in place), the
+  copies made (the port 1 line's "fills read out of them", 1,322 a frame in `rl-ab1`, should fall
+  to the reads past a buffer's size), the tables made a frame (should fall from 6,500 toward
+  3,000), frame time, the list threads and the submitting thread by phase, and the frames of
+  both phases for the picture. Against the fixed layout without the sub-switch it is another run
+  (the translations differ: no in-run switch).
+- **With the owned buffer**: the two are proven apart first. Then a binary of both branches, the
+  owned buffer's switches as its agent names them, and `State::table_constant` giving the address
+  in `B` (through `B`'s read path, its state in that list) where it now asks for a buffer in
+  place; the measure is the fills out of the pool a frame (1,262 in the owned buffer's run 10)
+  going to none but the reads past a buffer's size (470 a frame there).
