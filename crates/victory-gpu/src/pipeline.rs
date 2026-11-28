@@ -850,6 +850,13 @@ pub(crate) fn trim_library() {
     library::trim();
 }
 
+/// The folder the pipeline cache is kept in, if one is (`crate::rootlayout` keeps its known
+/// samplers there).
+#[cfg(windows)]
+pub(crate) fn library_folder() -> Option<std::path::PathBuf> {
+    library::folder()
+}
+
 /// The pipeline library's part of the report when the host device is
 /// removed (`library::removal_note`).
 #[cfg(windows)]

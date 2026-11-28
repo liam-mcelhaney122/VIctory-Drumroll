@@ -454,7 +454,9 @@ fn fixed_for(
             return None;
         }
         let mut mine = Vec::with_capacity(t.host.static_samplers.len());
-        for sampler in &t.host.static_samplers {
+        // (`VICTORY_TITLE_ROOTS_SAMPLERS=static`: static samplers in the signature, no slots.)
+        let heap = crate::rootlayout::sampler_mode() != crate::rootlayout::SamplerMode::Static;
+        for sampler in t.host.static_samplers.iter().filter(|_| heap) {
             let Some(slot) = crate::rootlayout::sampler_slot(sampler) else {
                 fell_back("samplers");
                 return None;
@@ -462,6 +464,24 @@ fn fixed_for(
             mine.push(slot);
         }
         slots.push(mine);
+    }
+    // A root SRV is one host parameter for both stages, and `bind` gives it the view the stage
+    // asks for: one that begins on the 16 bytes below the address where the program adds the
+    // rest itself (`USER_VIEW_BIAS`), else one from the address. Stages that read one slot
+    // differently cannot share the parameter.
+    let biased = |shader: &Arc<Shader>, slot: u8| {
+        shader.translated_in(true).is_some_and(|t| {
+            t.host.user_data.iter().any(|u| u.slot == slot && u.root == victory_shader::RootType::Other(victory_shader::emit::USER_VIEW_BIAS))
+        })
+    };
+    if let [(first, _), (second, _)] = stages
+        && let (Some(a), Some(b)) = (first.translated_in(true), second.translated_in(true))
+        && a.host.root_srvs.iter().any(|&slot| {
+            slot < victory_shader::emit::SLOT_FAULTS && b.host.root_srvs.contains(&slot) && biased(first, slot) != biased(second, slot)
+        })
+    {
+        fell_back("root view read two ways");
+        return None;
     }
     Some((fixed, slots))
 }
@@ -624,7 +644,39 @@ impl HostPipeline {
                     table_cbv_rest: None,
                 });
             }
-            (fixed.root.clone(), fixed.blob.clone(), bound, false)
+            if crate::rootlayout::sampler_mode() == crate::rootlayout::SamplerMode::Static {
+                // The layout's parameters with this pipeline's static samplers.
+                let mut samplers = Vec::new();
+                for &(shader, visibility) in &stages {
+                    let t = &shader.translated_in(true)?.host;
+                    for (n, s) in t.static_samplers.iter().enumerate() {
+                        samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                            Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
+                            AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+                            AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+                            AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+                            MipLODBias: s.mip_lod_bias,
+                            MaxAnisotropy: s.max_anisotropy,
+                            ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+                            BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+                            MinLOD: s.min_lod,
+                            MaxLOD: s.max_lod,
+                            ShaderRegister: n as u32,
+                            RegisterSpace: SAMPLER_SPACE,
+                            ShaderVisibility: visibility,
+                        });
+                    }
+                }
+                match crate::rootlayout::host_root_with(&host.device, layout, &samplers) {
+                    Ok((root, blob)) => (root, blob, bound, !samplers.is_empty()),
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "host refused a fixed root signature with static samplers");
+                        return None;
+                    }
+                }
+            } else {
+                (fixed.root.clone(), fixed.blob.clone(), bound, false)
+            }
         } else {
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();

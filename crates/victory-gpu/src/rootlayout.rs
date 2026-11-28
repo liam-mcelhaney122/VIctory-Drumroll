@@ -414,6 +414,18 @@ pub(crate) fn host_root(
     device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
     layout: &Layout,
 ) -> windows::core::Result<(windows::Win32::Graphics::Direct3D12::ID3D12RootSignature, Vec<u8>)> {
+    host_root_with(device, layout, &[])
+}
+
+/// The host root signature of a layout with a pipeline's static samplers
+/// ([`SamplerMode::Static`]: then one signature per title signature and sampler list; the host
+/// hands out one object for equal descriptions).
+#[cfg(windows)]
+pub(crate) fn host_root_with(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    layout: &Layout,
+    samplers: &[windows::Win32::Graphics::Direct3D12::D3D12_STATIC_SAMPLER_DESC],
+) -> windows::core::Result<(windows::Win32::Graphics::Direct3D12::ID3D12RootSignature, Vec<u8>)> {
     use windows::Win32::Graphics::Direct3D12::*;
     let ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = layout
         .params
@@ -471,7 +483,7 @@ pub(crate) fn host_root(
         })
         .collect();
     // (With an input layout allowed: the one signature serves graphics, mesh and compute.)
-    crate::pipeline::host::root_signature(device, &params, &[], false)
+    crate::pipeline::host::root_signature(device, &params, samplers, false)
 }
 
 /// Fixed layouts by the BLAKE3 of the title's blob (with the options of the run).
@@ -546,16 +558,157 @@ pub(crate) fn title_samplers(count: u32) -> u32 {
     if SAMPLER_ROOM_LOST.load(Relaxed) { count.min(SAMPLER_HEAP - 1) } else { count.min(SAMPLER_FIRST) }
 }
 
+/// How the fixed layouts keep the programs' immediate samplers (`VICTORY_TITLE_ROOTS_SAMPLERS`,
+/// `re_notes/rootlayout.md` 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SamplerMode {
+    /// Heap samplers; those earlier runs met (`known-samplers.bin` in the pipeline cache folder)
+    /// are written into every host sampler heap when it is made, so that a warmed run writes no
+    /// sampler into a heap lists already use. The default under the switch.
+    Early,
+    /// `late`: heap samplers registered on first use only, as the first runs had it (`rl-ab1`):
+    /// each new one is written from a pipeline worker into every live sampler heap.
+    Late,
+    /// `static`: no heap samplers; each pipeline's root signature is the fixed layout's
+    /// parameters with that pipeline's static samplers (`victory_shader::emit::title_roots_static`).
+    Static,
+}
+
+pub(crate) fn sampler_mode() -> SamplerMode {
+    static MODE: OnceLock<SamplerMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        if victory_shader::emit::title_roots_static() {
+            SamplerMode::Static
+        } else if std::env::var("VICTORY_TITLE_ROOTS_SAMPLERS").is_ok_and(|v| v.trim() == "late") {
+            SamplerMode::Late
+        } else {
+            SamplerMode::Early
+        }
+    })
+}
+
+/// The samplers earlier runs registered, kept beside the pipeline library.
+const SAMPLERS_FILE: &str = "known-samplers.bin";
+/// One sampler in that file: its ten fields as little-endian words.
+const SAMPLER_BYTES: usize = 40;
+
+fn sampler_bytes(s: &StaticSampler) -> [u8; SAMPLER_BYTES] {
+    let words = [
+        s.filter,
+        s.address[0],
+        s.address[1],
+        s.address[2],
+        s.mip_lod_bias.to_bits(),
+        s.max_anisotropy,
+        s.comparison,
+        s.border,
+        s.min_lod.to_bits(),
+        s.max_lod.to_bits(),
+    ];
+    let mut out = [0u8; SAMPLER_BYTES];
+    for (to, w) in out.chunks_exact_mut(4).zip(words) {
+        to.copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn sampler_of(bytes: &[u8]) -> Option<StaticSampler> {
+    let mut w = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+    let mut next = || w.next();
+    let s = StaticSampler {
+        filter: next()?,
+        address: [next()?, next()?, next()?],
+        mip_lod_bias: f32::from_bits(next()?),
+        max_anisotropy: next()?,
+        comparison: next()?,
+        border: next()?,
+        min_lod: f32::from_bits(next()?),
+        max_lod: f32::from_bits(next()?),
+    };
+    // (Never NaN: `StaticSampler` is `Eq`.)
+    (!s.mip_lod_bias.is_nan() && !s.min_lod.is_nan() && !s.max_lod.is_nan()).then_some(s)
+}
+
+/// The distinct samplers of a known-samplers file's bytes, in its order, at most the block's.
+fn samplers_listed(bytes: &[u8]) -> Vec<StaticSampler> {
+    let mut out: Vec<StaticSampler> = Vec::new();
+    for s in bytes.chunks_exact(SAMPLER_BYTES).filter_map(sampler_of) {
+        if out.len() < SAMPLER_BLOCK as usize && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
 #[cfg(windows)]
 struct Samplers {
     /// Distinct samplers, slot `SAMPLER_FIRST + k`.
     known: Vec<(StaticSampler, u32)>,
     /// Every host sampler heap: its CPU start and increment (kept alive).
     heaps: Vec<(windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap, usize, u32)>,
+    /// Whether the earlier runs' samplers were read ([`SamplerMode::Early`]).
+    read: bool,
+    /// How many of `known` came from the file.
+    early: u32,
+    /// Samplers written into heaps that lists may use already: how many, and when the last was
+    /// (`crate::host::now_ms`).
+    late: (u32, u64),
 }
 
 #[cfg(windows)]
-static SAMPLERS: Mutex<Samplers> = Mutex::new(Samplers { known: Vec::new(), heaps: Vec::new() });
+static SAMPLERS: Mutex<Samplers> =
+    Mutex::new(Samplers { known: Vec::new(), heaps: Vec::new(), read: false, early: 0, late: (0, 0) });
+
+#[cfg(windows)]
+impl Samplers {
+    /// Takes the earlier runs' samplers into `known`, once, before the first heap or sampler.
+    fn read(&mut self) {
+        if std::mem::replace(&mut self.read, true) || sampler_mode() != SamplerMode::Early {
+            return;
+        }
+        let Some(dir) = crate::pipeline::library_folder() else { return };
+        let listed = samplers_listed(&std::fs::read(dir.join(SAMPLERS_FILE)).unwrap_or_default());
+        for s in listed {
+            let slot = SAMPLER_FIRST + self.known.len() as u32;
+            // (Heaps made before the first asking have none of them yet.)
+            for &(_, cpu, step) in &self.heaps {
+                write_sampler(&s, cpu, step, slot);
+            }
+            self.known.push((s, slot));
+        }
+        self.early = self.known.len() as u32;
+        tracing::info!(
+            samplers = self.early,
+            "heap samplers known from earlier runs, in every host sampler heap from its making (VICTORY_TITLE_ROOTS)"
+        );
+    }
+}
+
+/// For the report when the host device is removed: the heap samplers and whether any was
+/// written into live heaps lately.
+#[cfg(windows)]
+pub(crate) fn removal_note() -> String {
+    if !on() {
+        return String::new();
+    }
+    let s = SAMPLERS.lock().unwrap_or_else(|e| e.into_inner());
+    let late = match s.late {
+        (0, _) => "none written into a live heap in this run".to_owned(),
+        (n, at) => format!(
+            "{n} written into live heaps in this run, the last {:.1} s ago",
+            crate::host::now_ms().saturating_sub(at) as f64 / 1000.0
+        ),
+    };
+    format!(
+        "fixed root layouts (VICTORY_TITLE_ROOTS) {}: samplers {:?}, {} heap samplers ({} known from earlier runs; {late}), {} host sampler heaps, {} title signatures",
+        if active() { "in use now" } else { "made, not in use now" },
+        sampler_mode(),
+        s.known.len(),
+        s.early,
+        s.heaps.len(),
+        SIGNATURES.load(Relaxed),
+    )
+}
 
 /// Whether the host takes anisotropic filtering with point mips (as `HostPipeline::new` asks).
 #[cfg(windows)]
@@ -607,9 +760,13 @@ fn write_sampler(s: &StaticSampler, cpu: usize, step: u32, slot: u32) {
 /// A host sampler heap was made: our block is written into it.
 #[cfg(windows)]
 pub(crate) fn sampler_heap(heap: &windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap, step: u32) {
+    if sampler_mode() == SamplerMode::Static {
+        return;
+    }
     // SAFETY: a live heap.
     let cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart().ptr };
     let mut s = SAMPLERS.lock().unwrap_or_else(|e| e.into_inner());
+    s.read();
     for &(sampler, slot) in &s.known {
         write_sampler(&sampler, cpu, step, slot);
     }
@@ -625,6 +782,7 @@ pub(crate) fn sampler_slot(sampler: &StaticSampler) -> Option<u32> {
         return None;
     }
     let mut s = SAMPLERS.lock().unwrap_or_else(|e| e.into_inner());
+    s.read();
     if let Some(&(_, slot)) = s.known.iter().find(|k| k.0 == *sampler) {
         return Some(slot);
     }
@@ -637,6 +795,31 @@ pub(crate) fn sampler_slot(sampler: &StaticSampler) -> Option<u32> {
         write_sampler(sampler, cpu, step, slot);
     }
     s.known.push((*sampler, slot));
+    // Into heaps that lists may be using (the slot itself is read by no pipeline yet: the one
+    // that asked is still being made). Said, and kept for the next run.
+    if !s.heaps.is_empty() {
+        s.late = (s.late.0 + 1, crate::host::now_ms());
+    }
+    tracing::info!(
+        slot,
+        heaps = s.heaps.len(),
+        known = s.known.len(),
+        "a heap sampler registered in the run and written into every live host sampler heap (VICTORY_TITLE_ROOTS)"
+    );
+    if sampler_mode() == SamplerMode::Early
+        && let Some(dir) = crate::pipeline::library_folder()
+    {
+        use std::io::Write;
+        let _ = std::fs::create_dir_all(&dir);
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(SAMPLERS_FILE))
+            .and_then(|mut f| f.write_all(&sampler_bytes(sampler)));
+        if let Err(e) = written {
+            tracing::warn!(error = %e, "a heap sampler was not written to the known samplers' file");
+        }
+    }
     Some(slot)
 }
 
@@ -994,6 +1177,27 @@ mod tests {
         // Out of range: sent, not recorded.
         assert_eq!(s.constants(9, &[1]), None);
         assert!(s.view(9, 1));
+    }
+
+    /// The known samplers' file holds each sampler's fields whole, in order, each once.
+    #[test]
+    fn known_samplers_read_back_as_written() {
+        let plain = StaticSampler::from_words([0; 4]);
+        let other = StaticSampler { filter: plain.filter | 0x80, comparison: 4, mip_lod_bias: -0.5, max_lod: 12.0, ..plain };
+        let mut file = Vec::new();
+        for s in [&plain, &other, &plain] {
+            file.extend(sampler_bytes(s));
+        }
+        // (A torn last record is left out.)
+        file.extend([1, 2, 3]);
+        assert_eq!(samplers_listed(&file), [plain, other]);
+        assert_eq!(sampler_of(&sampler_bytes(&other)), Some(other));
+        // No more than the block holds.
+        let mut many = Vec::new();
+        for n in 0..SAMPLER_BLOCK + 9 {
+            many.extend(sampler_bytes(&StaticSampler { max_anisotropy: n, ..plain }));
+        }
+        assert_eq!(samplers_listed(&many).len(), SAMPLER_BLOCK as usize);
     }
 
     /// The sampler block lies under the null slot, and title heaps are cut to stay below it.

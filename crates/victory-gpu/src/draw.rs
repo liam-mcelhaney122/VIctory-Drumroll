@@ -532,7 +532,8 @@ pub(crate) struct State {
     /// Under `VICTORY_TITLE_ROOTS=1`: what the host list has of the parameters of the fixed
     /// root signature it has (`crate::rootlayout::Sent`), graphics and compute.
     sent: [crate::rootlayout::Sent; 2],
-    /// The host list has our sampler heap (`crate::rootlayout::own_sampler_heap`).
+    /// The host list has a sampler heap holding the fixed layouts' heap samplers: the host
+    /// heap of the title's, or ours (`crate::rootlayout::own_sampler_heap`).
     own_samplers: bool,
 }
 
@@ -2154,9 +2155,11 @@ impl State {
         // heap of one slot for one the title did not set; else only those it
         // set, as before.)
         let fallback = crate::host::fallback_heaps();
-        // Heap samplers of a fixed layout with no sampler heap of the title's: ours.
-        let own_samplers = self.heaps[1] == 0 && p.stages.iter().any(|s| !s.sampler_slots.is_empty());
-        if (fallback && !self.host_heaps_set) || self.host_heaps != self.heaps || own_samplers && !self.own_samplers {
+        // Heap samplers of a fixed layout need a whole sampler heap on the host list: the
+        // title's, or ours where the list has none (also none with a host heap, whichever of the
+        // two places the title named it in).
+        let heap_samplers = p.stages.iter().any(|s| !s.sampler_slots.is_empty());
+        if (fallback && !self.host_heaps_set) || self.host_heaps != self.heaps || heap_samplers && !self.own_samplers {
             let mut view_heap: Option<ID3D12DescriptorHeap> = None;
             let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
             for &h in &self.heaps {
@@ -2175,9 +2178,15 @@ impl State {
             if fallback && view_heap.is_none() {
                 view_heap = crate::host::host().and_then(|h| h.fallback_view_heap().cloned());
             }
-            self.own_samplers = own_samplers && sampler_heap.is_none();
-            if self.own_samplers {
+            // (`own_samplers`: the host list has a sampler heap with our block, the title's or ours.)
+            self.own_samplers = sampler_heap.is_some();
+            if heap_samplers && sampler_heap.is_none() {
                 sampler_heap = crate::rootlayout::own_sampler_heap().cloned();
+                self.own_samplers = sampler_heap.is_some();
+                if !self.own_samplers {
+                    once!("a fixed root layout's heap samplers without a sampler heap: the draw is dropped");
+                    return false;
+                }
             } else if fallback && sampler_heap.is_none() {
                 sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
             }
