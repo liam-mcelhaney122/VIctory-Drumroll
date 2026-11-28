@@ -320,23 +320,52 @@ impl Io {
 struct Files {
     first: std::fs::File,
     others: Box<[OnceLock<Option<std::fs::File>>]>,
+    /// One for each read-ahead thread (`ahead`; none while that is off).
+    ahead: Box<[OnceLock<Option<std::fs::File>>]>,
     io: Io,
 }
 
 impl Files {
     fn new(first: std::fs::File, io: Io) -> Files {
+        Files::with_ahead(first, io, ahead::threads())
+    }
+
+    fn with_ahead(first: std::fs::File, io: Io, ahead: usize) -> Files {
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
             Io::Handles | Io::Direct => workers,
         };
-        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io }
+        Files {
+            first,
+            others: (0..others).map(|_| OnceLock::new()).collect(),
+            ahead: (0..ahead).map(|_| OnceLock::new()).collect(),
+            io,
+        }
     }
 
     #[cfg(test)]
     fn open_for_test(path: &str, io: Io) -> Files {
         Files::new(std::fs::File::open(path).unwrap(), io)
+    }
+
+    #[cfg(test)]
+    fn open_for_test_ahead(path: &str, io: Io, ahead: usize) -> Files {
+        Files::with_ahead(std::fs::File::open(path).unwrap(), io, ahead)
+    }
+
+    /// A read for read-ahead thread `k`, through a buffered handle of its
+    /// own (a synchronous handle does one read at a time: the workers'
+    /// handles are left to them).
+    fn read_ahead(&self, k: usize, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        let Some(slot) = self.ahead.get(k % self.ahead.len().max(1)) else {
+            return Err(std::io::Error::other("no read-ahead handle"));
+        };
+        match slot.get_or_init(|| reopen(&self.first, 0)) {
+            Some(file) => file.seek_read(out, offset),
+            None => Err(std::io::Error::other("the file could not be opened again")),
+        }
     }
 
     /// Reads at `offset`; as [`FileExt::seek_read`].
@@ -495,11 +524,17 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let done = status_result(this, index) != E_PENDING;
-    if done && stream_log::on() {
+    if done && (stream_log::on() || lag::on()) {
         // SAFETY: as above.
         let written = &unsafe { &*this }.state.written;
         if let Some(at) = written.get(index as usize).map(|w| w.swap(0, Ordering::Relaxed)).filter(|&at| at != 0) {
-            stream_log::line(format_args!("P\t{:x}\t{at}\t{}", this as usize, stream_log::now()));
+            let now = stream_log::now();
+            if stream_log::on() {
+                stream_log::line(format_args!("P\t{:x}\t{at}\t{now}", this as usize));
+            }
+            if lag::on() {
+                lag::seen(now.saturating_sub(at));
+            }
         }
     }
     done
@@ -639,7 +674,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn({
+                        let i = *i;
+                        move || work(scheduler, i)
+                    })
                     .is_ok()
             })
             .count();
@@ -852,21 +890,31 @@ mod steps {
         fn GetCurrentThread() -> *mut std::ffi::c_void;
     }
 
-    /// The calling thread's cycle count (0 unless the log is on).
+    /// Whether steps are timed: the streaming log or the lag line is on.
+    pub(super) fn on() -> bool {
+        super::stream_log::on() || super::lag::on()
+    }
+
+    /// The calling thread's cycle count (0 unless steps are timed).
     pub(super) fn cycles() -> u64 {
-        if !super::stream_log::on() {
+        if !on() {
             return 0;
         }
+        thread_cycles()
+    }
+
+    /// The calling thread's cycle count.
+    pub(super) fn thread_cycles() -> u64 {
         let mut cycles = 0;
         // SAFETY: the pseudo handle of this thread and a place for the count.
         unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
         cycles
     }
 
-    /// Runs `f`, adding its time to `step` while the log is on.
+    /// Runs `f`, adding its time to `step` while steps are timed.
     #[inline]
     pub(super) fn timed<R>(step: usize, f: impl FnOnce() -> R) -> R {
-        if !super::stream_log::on() {
+        if !on() {
             return f();
         }
         let started = std::time::Instant::now();
@@ -893,7 +941,7 @@ mod steps {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, number: usize) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -902,17 +950,36 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         let started = std::time::Instant::now();
+        if lag::on() {
+            lag::started(job.note.submitted, started);
+        }
         let traced = Traced::start(&job);
         let cycles = steps::cycles();
         let reading = victory_gpu::timeline::span("streaming: a request");
         let result = execute(&job.request);
         reading.end();
-        if stream_log::on() {
+        if steps::on() {
             let wall = started.elapsed();
             let cycles = steps::cycles().wrapping_sub(cycles);
             let (times, path) = steps::take();
-            stream_log::request(&job, started, &result);
-            stream_log::steps(&job, wall, cycles, times, path);
+            if stream_log::on() {
+                stream_log::request(&job, started, &result);
+                stream_log::steps(&job, wall, cycles, times, path);
+            }
+            if lag::on() {
+                let from_file = job.request.options & MEMORY_SOURCE == 0;
+                lag::finished(lag::Finished {
+                    submitted: job.note.submitted,
+                    started,
+                    failed: result.is_err(),
+                    bytes_out: u64::from(job.request.destination_size),
+                    bytes_in: if from_file { u64::from(job.request.source_size) } else { 0 },
+                    worker: number,
+                    wall_ns: wall.as_nanos() as u64,
+                    cycles,
+                    steps: [times[steps::READ], times[steps::INFLATE], times[steps::BCPACK]],
+                });
+            }
         }
         walls_request(&job.request, &result, started);
         if let Some(traced) = traced {
@@ -1046,6 +1113,22 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
+        let reads = || {
+            lane.unsubmitted.iter().filter_map(|c| match c {
+                Command::Read(read) => Some(&read.request),
+                Command::Status(_) => None,
+            })
+        };
+        if lag::on() {
+            lag::submitted(reads().count() as u64);
+        }
+        if ahead::threads() > 0 {
+            let ranges: Vec<(usize, u64, u32)> = reads()
+                .filter(|r| r.options & MEMORY_SOURCE == 0)
+                .map(|r| (r.source as usize, r.offset, r.source_size))
+                .collect();
+            ahead::offer(&ranges);
+        }
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -1095,9 +1178,11 @@ impl Lane {
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
-            if stream_log::on() {
+            if stream_log::on() || lag::on() {
                 let at = stream_log::now();
-                stream_log::line(format_args!("S\t{:x}\t{seq}\t{}\t{at}", status.array as usize, status.enqueued));
+                if stream_log::on() {
+                    stream_log::line(format_args!("S\t{:x}\t{seq}\t{}\t{at}", status.array as usize, status.enqueued));
+                }
                 status.written().store(at, Ordering::Relaxed);
             }
             status
@@ -1131,6 +1216,9 @@ fn close_lane(id: u64) {
     };
     lane.closed = true;
     lane.unsubmitted.clear();
+    if lag::on() {
+        lag::dropped(lane.reads.len() as u64);
+    }
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
@@ -1217,7 +1305,7 @@ struct Note {
 impl Note {
     fn enqueued(request: &Request) -> Note {
         match trace() {
-            0 if stream_log::on() => Note { enqueued: Some(std::time::Instant::now()), ..Note::default() },
+            0 if stream_log::on() || lag::on() => Note { enqueued: Some(std::time::Instant::now()), ..Note::default() },
             0 => Note::default(),
             _ => Note {
                 enqueued: Some(std::time::Instant::now()),
@@ -1229,7 +1317,7 @@ impl Note {
 
     fn submitted(&mut self, request: &Request, early: bool) {
         self.early = early;
-        if trace() > 0 || stream_log::on() {
+        if trace() > 0 || stream_log::on() || lag::on() {
             self.submitted = Some(std::time::Instant::now());
         }
         if trace() > 0 {
@@ -3129,5 +3217,11 @@ mod census_bench;
 
 #[path = "dstorage_store.rs"]
 mod store;
+
+#[path = "dstorage_lag.rs"]
+pub(crate) mod lag;
+
+#[path = "dstorage_ahead.rs"]
+mod ahead;
 
 pub use store::condition;
