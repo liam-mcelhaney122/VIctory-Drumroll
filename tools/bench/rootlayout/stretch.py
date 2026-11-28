@@ -18,7 +18,7 @@ FRAME = re.compile(r": ([\d.]+) fps, ([\d.]+) ms/frame \(([\d.]+) preparing.*?([
 START = "the first frame of 500 draws or more"
 
 
-def read(run, bits):
+def read(run, bits, with_phases=False):
     phases, rows, start = [], [], None
     last = {}
     fps = None
@@ -67,7 +67,41 @@ def read(run, bits):
                 return b == bits
         return False
 
-    return [(at - start, dur, f, got) for at, dur, f, got in rows if dur > 0 and inside(at)]
+    kept = [(at - start, dur, f, got) for at, dur, f, got in rows if dur > 0 and inside(at)]
+    if not with_phases:
+        return kept
+    # Each phase as world seconds (begin, end) and its bits; the first one's begin is not known.
+    spans = [((phases[i - 1][0] if i else end - 8.0) - start, end - start, b) for i, (end, b) in enumerate(phases)]
+    return kept, spans
+
+
+def column(rows, lo, hi):
+    """The figures of `rows` over world seconds [lo, hi): a frame, weighted by the frames."""
+    sums, weights, keys = {}, {}, []
+    secs = frames = 0.0
+    for at, dur, fps, got in rows:
+        if not lo <= at < hi:
+            continue
+        w = dur * fps
+        if "fps" in got:
+            secs += dur
+            frames += w
+        for k, v in got.items():
+            sums[k] = sums.get(k, 0.0) + v * w
+            weights[k] = weights.get(k, 0.0) + w
+            if k not in keys:
+                keys.append(k)
+    col = {k: sums[k] / weights[k] for k in sums if weights[k]}
+    col["frame_ms"] = 1000.0 * secs / frames if frames else float("nan")
+    col["seconds"] = secs
+    if "calls" in col and col["calls"]:
+        for k in ("tab_made", "p1_fills", "h_views", "h_tabviews", "tab_cbv", "h_const", "submit_ms", "s_fills"):
+            if k in col:
+                col[k + "/kcall"] = col[k] * 1000.0 / col["calls"]
+        col["lists_us/call"] = col.get("lists_ms", 0.0) * 1000.0 / col["calls"]
+        col["frame_ms/kcall"] = col["frame_ms"] * 1000.0 / col["calls"]
+    col["_keys"] = keys
+    return col
 
 
 def main():
@@ -83,37 +117,15 @@ def main():
     data = [read(path, bits) for path, bits in runs]
     for lo, hi in windows:
         print(f"world seconds {lo:.0f} to {hi:.0f}:")
-        table = []
-        keys = []
-        for rows in data:
-            sums, weights = {}, {}
-            secs = frames = 0.0
-            for at, dur, fps, got in rows:
-                if not lo <= at < hi:
-                    continue
-                w = dur * fps
-                if "fps" in got:
-                    secs += dur
-                    frames += w
-                for k, v in got.items():
-                    sums[k] = sums.get(k, 0.0) + v * w
-                    weights[k] = weights.get(k, 0.0) + w
-                    if k not in keys:
-                        keys.append(k)
-            col = {k: sums[k] / weights[k] for k in sums if weights[k]}
-            col["frame_ms"] = 1000.0 * secs / frames if frames else float("nan")
-            col["seconds"] = secs
-            if "calls" in col and col["calls"]:
-                for k in ("tab_made", "p1_fills", "h_views", "h_tabviews", "tab_cbv"):
-                    if k in col:
-                        col[k + "/kcall"] = col[k] * 1000.0 / col["calls"]
-                col["lists_us/call"] = col.get("lists_ms", 0.0) * 1000.0 / col["calls"]
-            table.append(col)
+        table = [column(rows, lo, hi) for rows in data]
+        keys = [k for col in table for k in col.get("_keys", [])]
+        keys = list(dict.fromkeys(keys))
         order = ["seconds", "frame_ms"] + [k for k in keys if k != "fps"] + ["tab_made/kcall", "tab_cbv/kcall", "p1_fills/kcall", "h_views/kcall", "h_tabviews/kcall", "lists_us/call"]
         for k in order:
-            if any(k in col for col in table):
+            if k != "_keys" and any(k in col for col in table):
                 print(f"  {k:16s} " + " ".join(f"{col[k]:11.2f}" if k in col else "          -" for col in table))
     print("columns: " + "; ".join(f"{Path(p).name}{'' if b is None else ' bits ' + str(b)}" for p, b in runs))
 
 
-main()
+if __name__ == "__main__":
+    main()

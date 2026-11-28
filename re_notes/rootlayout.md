@@ -1159,3 +1159,92 @@ driver threads line says otherwise), `--sample 120`, no stack sampling this time
 comparison against the fixed layout without P4 a run from a `cache-b` warmed again
 (`VICTORY_TITLE_ROOTS=1` alone, the same sample). Read: list calls us a call in place against
 copies and against the run without P4 (now 8.68, 7.68, 5.93), frame time by the same stretches.
+
+### 14.12 `p4-ab2` (`20261128-053841-p4-ab2`, binary `553d89101`): in place with one look-up a host list, no stack sampling
+
+The run 14.11 asked for: `VICTORY_TITLE_ROOTS=1 VICTORY_TITLE_ROOTS_CBV=1
+VICTORY_AB=8,VICTORY_TITLE_ROOTS_CBV_PLACE`, `VICTORY_ROOT_CONSTANTS=0`, `VICTORY_PORT_CBV` unset,
+`cache-p4`, `--sample 120`, no `--stacks`. (Its first place in the machine queue was lost: the
+queue process waited behind another branch's warm step from 05:03 and ended at 05:36:33 without
+starting the title, after the task that held it was stopped at its time limit; started again at
+05:36, it ran from 05:38:41.)
+
+**The self-check** (**measured**): `(ok)`, whole, no removal. Driver background threads **0.0 ms
+a frame** (mean, median and greatest of 24 samples). Frame lines in the world (500 draws or
+more) with pipelines being made: **0 of 41** (the two lines that have any, 324 and 87, are of
+the first ten seconds, at 1 draw a frame). `made=0 loaded=3215`, 1 slow load of 104 ms. So it
+counts as a time result, and no warm step was made again.
+
+**Picture** (**looked at**): the two sheets (12 frames a set, `rootlayout-exe\sheets-p4b`) show
+right frames in both sets; green share at most 0.015 % and 0.001 %, no flat saturated cells. Not
+a dense count of one-frame faults.
+
+**Against the fixed layout without P4, over the same seconds of the film** (**measured**;
+`tools/bench/rootlayout/film_pairs.py`: every phase of `p4-ab2` against `rl2-on1` over the same
+world seconds, 8 phases a set between world seconds 17 and 144; a frame):
+
+| | without P4 | P4, copies | without P4 | P4, in place |
+|---|---|---|---|---|
+| (the seconds of) | the copies phases | | the in-place phases | |
+| draws | 3,052 | 3,074 | 3,175 | 3,138 |
+| list calls | 28,090 | 28,595 | 29,076 | 29,368 |
+| tables made per 1,000 list calls | 246.7 | 102.8 | 252.0 | 108.5 |
+| tables holding a constant buffer | 6,747 | 121 | 7,042 | 129 |
+| fills that remain, port 1's | 1,723 | 3,657 | 1,960 | 146 |
+| fills that remain, the allocator's | 8,022 | 272 | 8,010 | 294 |
+| host root-view calls | 2,484 | 8,275 | 2,554 | 8,499 |
+| root-constant calls | 14,554 | 12,075 | 15,360 | 12,435 |
+| list threads, us a list call | 6.33 | 6.71 | 6.13 | 6.22 |
+| submitting thread, ms | 35.11 | 36.63 | 35.87 | 35.57 |
+| of it copies and fills, ms | 3.40 | 3.05 | 3.56 | 2.03 |
+| frame, ms | 54.89 | 57.47 | 55.67 | 54.85 |
+| frame per 1,000 list calls, ms | 2.01 | 2.09 | 1.92 | 1.87 |
+
+By phase: list threads +0.38 us a call with copies (median +0.33, 0 of 8 phases lower) and
++0.08 in place (median +0.13, 2 of 8 lower); the frame +2.58 ms with copies (1 of 8 lower) and
+-0.83 ms in place (median -0.72, 4 of 8 lower); the submitting thread +1.52 ms with copies (1 of
+8 lower) and -0.31 ms in place (5 of 8 lower). From world second 46 on (6 phases a set) the same:
+list threads +0.33 and +0.05, the frame +2.79 and -2.06 ms. The draws a frame of the two runs
+agree within 15 % in every phase (median ratio 1.008 and 0.961), which is how far the same
+seconds show the same shots.
+
+**In place against copies inside the run** (**measured**; `phases_rl.py --from 46`, each in-place
+phase against the mean of the two copies phases around it, 10 pairs):
+
+| a frame | copies around | in place | difference | median | lower in |
+|---|---|---|---|---|---|
+| list calls | 26,877 | 25,747 | -1,130 | -935 | 6 of 10 |
+| raw root views sent | 5,408 | 4,917 | -491 | -478 | 8 of 10 |
+| of them in place | 2 | 3,896 | | | |
+| port 1's fills | 3,458 | 121 | -3,337 | -3,680 | 10 of 10 |
+| their KB | 1,021 | 49 | -972 | -1,021 | 10 of 10 |
+| list threads, us a list call | 7.23 | 6.73 | -0.50 | -0.19 | 7 of 10 |
+| submitting thread, ms | 35.81 | 35.71 | -0.10 | -0.57 | 6 of 10 |
+| per 1,000 list calls | 1.42 | 1.45 | +0.03 | -0.05 | 7 of 10 |
+| of it copies and fills, ms | 2.93 | 2.16 | -0.77 | -0.80 | 9 of 10 |
+| frame, ms | 54.41 | 51.71 | -2.70 | -1.20 | 6 of 10 |
+| per 1,000 list calls | 2.20 | 2.08 | -0.12 | -0.01 | 6 of 10 |
+
+**What it says**:
+- The cut does what it was made for: in place, the list threads are at the level without P4
+  (6.22 against 6.13 us a call over the same film seconds), and below the copies in the run (7
+  of 10 pairs). In `p4-ab1` in place stood 1.16 us above copies by the same method (+2.58 and
+  +1.42 against `rl2-on1`); now it stands 0.30 below (+0.08 and +0.38). The copies' own fall from
+  +1.42 to +0.38 is the stack sampling `p4-ab1` ran with (the cut does not touch that path), about
+  1.0 us a call; the rest of in place's fall, about 1.5 us, is the cut (**derived**, taking the
+  sampling to have cost both sets alike).
+- P4 with copies is a loss against the fixed layout without P4: +2.6 ms a frame, +0.38 us a
+  list call, +1.5 ms on the submitting thread, in 7 or 8 of 8 phases. It trades 8,000 fills of the
+  allocator's for 1,900 more of port 1's and 5,800 more host root-view calls.
+- P4 in place is level with it in time (-0.8 ms a frame, 4 of 8 phases lower: not told from 0 by
+  8 phases) while the fills fall from about 9,900 a frame to 440 and the tables made to 0.43 of
+  what they were. What P4 was to take off the processor is taken off; the frame does not show
+  it in these phases. Why not is not measured here (the card was 68 and 69 % busy in the two
+  sets).
+- Two runs made 98 minutes apart with binaries of different commits stand behind the first
+  table (`rl2-on1` is `d80bb0210`); run-to-run scatter of this comparison is not measured.
+
+**Of the 4,917 raw views sent a frame with the switch on, 3,896 are in place**; the other 1,021
+are copies (bytes no host buffer has in place; not broken down in this run). The joint of 14.13
+gives a place to those of them that lie in the title's graphics buffer; how many do is not known
+until a run.
