@@ -882,6 +882,26 @@ pub(crate) fn removal_context() -> String {
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
+    // (`VICTORY_TITLE_ROOTS`: its heap samplers and whether the layouts are in use now; and
+    // the memory left at this moment: a removal with no fault of the card's may be an
+    // allocation the driver could not make.)
+    let roots = crate::rootlayout::removal_note();
+    if !roots.is_empty() {
+        let _ = write!(text, "; {roots}");
+        if let Some((free, commit)) = available_system_memory() {
+            let _ = write!(text, "; the PC has {} MB of memory free and {} MB left to commit", free >> 20, commit >> 20);
+        }
+        if let Some([budget, used, shared_budget, shared_used]) = HOST.get().and_then(|h| h.as_ref()).and_then(|h| h.video_memory()) {
+            let _ = write!(
+                text,
+                "; the card's memory: {} of {} MB of its own used, {} of {} MB of the PC's shared with it",
+                used >> 20,
+                budget >> 20,
+                shared_used >> 20,
+                shared_budget >> 20
+            );
+        }
+    }
     let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
     for (at, thread, what) in trail.iter() {
@@ -6928,9 +6948,29 @@ impl Host {
         };
         let mut text = String::new();
         let mut fault_va = None;
+        // What the runtime says the device died of (hung, fault, page fault),
+        // apart from the removal reason: a removal with neither a state nor a
+        // fault address did not come from a command the card ran.
+        if let Ok(dred2) = self.device.cast::<ID3D12DeviceRemovedExtendedData2>() {
+            // SAFETY: a plain query.
+            let state = unsafe { dred2.GetDeviceState() };
+            let name = match state {
+                D3D12_DRED_DEVICE_STATE_UNKNOWN => "unknown",
+                D3D12_DRED_DEVICE_STATE_HUNG => "hung",
+                D3D12_DRED_DEVICE_STATE_FAULT => "fault",
+                D3D12_DRED_DEVICE_STATE_PAGEFAULT => "page fault",
+                _ => "another",
+            };
+            text.push_str(&format!("; device state by the removed-device data: {name} ({})", state.0));
+        }
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
         unsafe {
+            match dred.GetPageFaultAllocationOutput1() {
+                Ok(fault) if fault.PageFaultVA == 0 => text.push_str("; no page fault address"),
+                Ok(_) => {}
+                Err(e) => text.push_str(&format!("; no page fault data ({e})")),
+            }
             if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
                 && fault.PageFaultVA != 0
             {
