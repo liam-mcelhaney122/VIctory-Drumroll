@@ -738,3 +738,88 @@ the reservation, by what lies there:**
 - what the title copies and where, for K2.
 
 The picture is judged from captured frames by phase.
+
+### 11.5 Item 5, written down (not built: waits for run 24's table of watch and refresh by region)
+
+The buffer creation `+0x6dc20(object rcx, initialiser rdx)` (read, disassembly):
+- usage word `ebp = [obj+0xe]`; bytes `eax = ([obj+0xc] & 0xfff) * [obj+8]`, rounded up to 16
+  (`r14d`) when `usage & 4` (a constant buffer) or `usage & 3`;
+- **memory brought**: if the initialiser's `[rdx+0x10]` is set, it is the memory (`rdi`), no
+  allocation (`+0x6dcc2..+0x6dcc9`);
+- **the allocation** at **`+0x6dce2`: `call +0x2474690`** with `cl = ([obj+0x10] >> 3) & 3` (memory
+  flags bits 3-4), `dl = [obj+0x10] & 3` (bits 0-1: which allocator, `writers-windows.md` 1.1),
+  `r8d = eax` (bytes), `r9d = 0x10` (alignment); then `[obj+0x10] |= 4` (owns its memory) and the
+  initialiser's bytes copied in (`+0x6dd0b`, `memcpy`);
+- the resource decision **after** the allocation (`+0x55ac2b0`: a resource object or none).
+
+So at `+0x6dce2` the usage word (`ebp`), the memory flags and the size are known. Write-only
+against read-back, as far as read:
+- **unordered access `usage & 0x80`**: shaders may write it. It is read back only when the title
+  locks it (the read-back lock `+0x524dab0` > `+0x5121690`; the 56 read-back buffers of
+  `readers.md`). Card-written and never locked: card-only already.
+- **no `0x80`, made with bytes (R4)**: written once by the processor, then read by the card only,
+  unless locked (`writes.md`: 0.1-3 a frame).
+- **no `0x80`, made empty**: filled later by the processor, under the lock (R6/R7, rotating sets)
+  or through a published pointer (`writers-resources.md` 7).
+
+Which of these the processor reads (not only writes) is not decided by the usage word alone: the
+lock census by caller (`port_locks`) and the read faults of `readsites` tell. The form: patch
+`+0x6dce2` to an allocator of ours that gives card-mapped memory (as the reservation) for usage
+without `0x80` that the census never saw read, and the title's allocator otherwise; free through
+the destructor's `+0x1086b0` path (`+0x4fafe10`, read). A processor read of such memory costs
+0.8-3.4 us a load on this PC (memory note), so a class read back by the processor must stay out.
+
+### 11.6 Items 2 and 3, built (commits `090fdefa0`, and the next one)
+
+- **`VICTORY_CARD_COPIES=1`** (with `VICTORY_CARD_STEPS=2`, `VICTORY_RELAY=2`, both installed):
+  `Host::card_steps` goes on with no flights in the air when a submission has a title copy, and
+  every `Step::Copy` is taken through the existing plan. On the card it runs between the host
+  copies of source and destination; the destination is declared a shader write; the relay
+  compares and lands changed bytes before the title is told the flight is done. The processor's
+  copy and the watch's refresh of the destination go.
+  - A submission the plan refuses goes the old way, counted by why (diagnostics `refused`).
+  - **Not taken yet:** copies whose source or destination lies in the redirected reservation.
+    `holder` refuses memory in place, and the owned buffer is shaped as in place. The next
+    widening would accept `ownbuf::is_owned` copies as holders: the card writes the owned buffer
+    directly, nothing to land. Not built: it needs the owned buffer's rules for shader writes into
+    it.
+  - Proof: `VICTORY_CARD_COPIES_CHECK=1`. A digest of the source's title bytes at the submission,
+    against the destination's title bytes after the landing (`Taken::landed`), counted
+    alike/differing/unreadable by the destination's region.
+  - Lines: `title copies on the card that no flight blocked` and `... checked`.
+- **`VICTORY_LAND_AT_LOCK=1`** (with `VICTORY_CARD_ONLY=auto`): a host copy in card memory that
+  shaders write and the processor does not becomes card-only after one frame (not 30): not landed,
+  compared or fetched.
+  - Kept off: copies holding a buffer the title ever locked, or classed read back or dynamic
+    (`port_classes::locked_over`).
+  - What the title does between the copy and its lock (read): the read-back lock `+0x524dab0`
+    compares the frame counter (`[+0xabce29c]` or `[+0xabce2a8]`, by a thread flag) with the
+    buffer's generation and reads the records stamped two frames before (`readers.md`:
+    `[+0xa9437ac] - 2`). It waits on frames, not on a fence. So the landing must have been started
+    when the card wrote: the relay's landing of these buffers stays as it is, ahead of the lock.
+  - The tripwire (`PAGE_NOACCESS`, a fetch on any touch) stays the net. Its demotions by class are
+    the proof.
+  - Windows and memory shared by several copies stay excluded (`card_only_fits`), as before; what
+    of the 1.44 MB landed a frame lies there is counter 5.
+
+### 11.7 The run asked for (when the turn is given)
+
+The redirect's run-24 set fixed, frames saved, own warmed cache (`VICTORY_CACHE_DIR` under
+`bench\ownres-exe\`), binary staged in `bench\ownres-exe` (settled folder),
+`VICTORY_AB=8,VICTORY_CARD_COPIES,VICTORY_LAND_AT_LOCK`, with `VICTORY_CARD_COPIES_CHECK=1` in
+the whole run (its cost is a read of the copies' bytes, small at 14.5 MB a frame) and the
+tripwire's demotions counted:
+
+| phase bits | card copies | land at lock | answers |
+|---|---|---|---|
+| 0 | off | off | the reference |
+| 1 | on | off | copies MB and ms, refresh and watch MB, frame time against 0; check counts by region |
+| 2 | off | on | landing ms and MB, copy-back ms, tripwire demotions and their stalls against 0 |
+| 3 | on | on | both: the picture (frames by phase) |
+
+`VICTORY_LAND_AT_LOCK` is read once, so it cannot alternate. It needs its own pair of runs, or
+must be made switchable first: reading `land_at_lock` through `crate::ab` as `ownres` does is a
+small change. Until then the run is
+`VICTORY_AB=8,VICTORY_CARD_COPIES` with `VICTORY_LAND_AT_LOCK=1` fixed (one card-only state for
+the whole run: demotions cannot be undone at a phase change, so alternating it would compare a
+mix anyway).

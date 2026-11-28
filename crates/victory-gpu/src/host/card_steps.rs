@@ -85,7 +85,19 @@ use crate::shadow::Shadow;
 /// way, counted by why.
 pub(super) fn card_copies() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| stage() >= 2 && std::env::var("VICTORY_CARD_COPIES").is_ok_and(|v| v.trim() == "1"))
+    if stage() < 2 {
+        return false;
+    }
+    // It can change while the title runs (`VICTORY_AB`): a phase without it
+    // leaves the copies to the CPU, as before.
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: OnceLock<Option<u32>> = OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_CARD_COPIES")) {
+            return crate::ab::on(bit);
+        }
+    }
+    *ON.get_or_init(|| std::env::var("VICTORY_CARD_COPIES").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The proof of [`card_copies`] (`VICTORY_CARD_COPIES_CHECK=1`, builds with
@@ -96,7 +108,7 @@ pub(super) fn card_copies() -> bool {
 #[cfg(feature = "diagnostics")]
 fn card_copies_check() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| card_copies() && std::env::var("VICTORY_CARD_COPIES_CHECK").is_ok_and(|v| v.trim() == "1"))
+    card_copies() && *ON.get_or_init(|| std::env::var("VICTORY_CARD_COPIES_CHECK").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Since the last line: copies taken only by [`card_copies`]; of those
