@@ -650,6 +650,15 @@ fn make_as(device: &ID3D12Device, extent: Extent, bytes: u64, mapped: bool) -> O
     Some(Owned { extent, buffer, shadow, mapped: data as usize })
 }
 
+/// For card tests of what binds into `B` (`crate::rootlayout`'s raw root views): a buffer made
+/// as `B` is made for `extent`, in the card's own memory or in card memory the processor maps,
+/// and the copy that stands for it. It is nobody's `B`: nothing here knows of it.
+#[cfg(test)]
+pub(crate) fn made_for_test(device: &ID3D12Device, extent: Extent, mapped: bool) -> Option<(ID3D12Resource, Arc<Shadow>)> {
+    let made = make_as(device, extent, extent.len().next_multiple_of(64 << 10), mapped)?;
+    Some((made.buffer, made.shadow))
+}
+
 /// Lookups answered by `B`, in parts by thread (thousands a frame from the
 /// list threads: no shared line).
 static LOOKUPS: [crate::ownbuf::Padded; 16] = [const { Padded(AtomicU64::new(0)) }; 16];

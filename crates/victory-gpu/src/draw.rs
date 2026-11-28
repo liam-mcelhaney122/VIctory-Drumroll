@@ -1183,6 +1183,10 @@ thread_local! {
     /// Whether the last [`State::table_constant`] of this thread gave the title's bytes in
     /// place (`crate::rootlayout::table_views_in_place`), for the count of such binds.
     static PLACED_VIEW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The title memory (address, bytes) the last [`State::table_constant`] of this thread
+    /// bound in the owned buffer itself (`crate::rootlayout::table_views_owned`); no bytes: it
+    /// did not. The caller tells the owned buffer of the read if it sends the view.
+    static OWNED_READ: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 macro_rules! once {
@@ -2401,6 +2405,7 @@ impl State {
                         once!("a draw whose constant buffer found no memory for its copy is dropped");
                         return false;
                     };
+                    let in_owned = OWNED_READ.replace((0, 0));
                     let skip = filter && self.given.same_address(*param, u8::from(raw), gpu);
                     crate::samestate::count(crate::samestate::What::OwnViews, skip);
                     if skip || (stage.titled && !self.send_view(compute, *param, gpu)) {
@@ -2411,6 +2416,14 @@ impl State {
                         if PLACED_VIEW.replace(false) {
                             crate::rootlayout::count(crate::rootlayout::Count::TableViewsInPlace, 1);
                         }
+                    }
+                    // Bound in the owned buffer itself: the host list reads these bytes of it
+                    // from here on, and the owned buffer puts up what it is told the list reads
+                    // ahead of the list's submission. Once for a view the host list is given
+                    // (a view it has already was told when it was sent).
+                    if in_owned.1 != 0 {
+                        crate::ownbuf::read_by(list, in_owned.0, in_owned.1);
+                        crate::rootlayout::count(crate::rootlayout::Count::TableViewsOwned, 1);
                     }
                     // SAFETY: an open list; the address is in memory the list holds.
                     unsafe {
@@ -2602,10 +2615,29 @@ impl State {
     /// else a copy of them in the list's memory, filled when it is submitted.
     fn table_constant(&self, list: &HostList, compute: bool, c: &victory_shader::emit::TableCbv, raw: bool) -> Option<u64> {
         let (address, size) = self.table_constant_at(compute, c);
+        // Not where the program reads past the title's view (the copy is as long as the
+        // program reads): neither of the two places below.
+        let whole = raw && size > 0 && c.bytes <= size;
+        // The title's graphics buffer as a buffer of ours (`crate::ownbuf`, `B`): where it has
+        // the bytes, if it is there and they lie in it.
+        let owned = if whole { crate::rootlayout::in_owned(address, u64::from(size)) } else { None };
+        OWNED_READ.set((0, 0));
+        // `VICTORY_TITLE_ROOTS_CBV_OWN`: bound in `B` itself, on any 4 bytes: no copy for the
+        // list, no fill at its submission, nothing to keep (`B` stands for good). What the list
+        // reads there is told to the owned buffer by the caller when it sends the view.
+        if let Some(at) = owned
+            && at.is_multiple_of(4)
+            && crate::rootlayout::table_views_owned()
+        {
+            crate::rootcb::count(crate::rootcb::Count::Placed);
+            PLACED_VIEW.set(false);
+            OWNED_READ.set((address, u64::from(size)));
+            return Some(at);
+        }
         // `VICTORY_TITLE_ROOTS_CBV_PLACE`: the title's bytes where a host buffer has them in
-        // place (renderer port 1's memory), on any 4 bytes: no copy. Not where the program reads
-        // past the title's view (the copy is as long as the program reads).
-        if raw && size > 0 && c.bytes <= size && crate::rootlayout::table_views_in_place() {
+        // place (renderer port 1's memory), on any 4 bytes: no copy. (Not in `B`, which shows
+        // itself as a buffer in place: that is the switch above.)
+        if whole && owned.is_none() && crate::rootlayout::table_views_in_place() {
             // In the buffer the list's last such view lay in (the title's constants are one
             // region in place): the address is worked out; the list keeps the buffer already.
             let [start, len, gpu] = self.placed_in.each_ref().map(|a| a.load(Ordering::Relaxed));

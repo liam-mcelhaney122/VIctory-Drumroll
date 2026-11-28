@@ -62,6 +62,7 @@ LINES = [
         ("h_views", r", (\d+) views and one-view tables"),
         ("h_tabviews", r"tables \((\d+) of them tables' constant buffers"),
         ("h_inplace", r", (\d+) of those at the title's bytes in place"),
+        ("h_owned", r", (\d+) in the owned buffer\)"),
         ("h_sigs", r", (\d+) root signatures;"),
         ("unchanged", r"; (\d+) left out as unchanged"),
         ("binds_fixed", r"binds (\d+) with fixed layouts"),

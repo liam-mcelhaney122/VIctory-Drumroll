@@ -1248,3 +1248,91 @@ phase against the mean of the two copies phases around it, 10 pairs):
 are copies (bytes no host buffer has in place; not broken down in this run). The joint of 14.13
 gives a place to those of them that lie in the title's graphics buffer; how many do is not known
 until a run.
+
+### 14.13 `fast/next` merged in, and the joint with the owned buffer (`VICTORY_TITLE_ROOTS_CBV_OWN`)
+
+**The merge** (`34e50b4f6`): `fast/next` at `35811cb22` (the owned buffer, owned resources, binding
+by holder stage 1, the 64-lane programs refused before the driver) into `fast/rootlayout`. One
+conflict, `draw.rs`, the fields of `State`: both groups kept. Nothing of `fast/next` asks for a
+host pipeline by the old look-up in a `State` method, so `State::host` (the layout a title list
+keeps) still covers every bind (**read**: the three look-ups left are `mesh_kept`, `State::host`
+itself and `host.rs`'s removal context).
+
+**What the merge changes for P4 in place without anything new** (**read**, `shadow.rs`,
+`ownbuf.rs`): the owned buffer shows itself to the layer as a buffer in place (`Shadow::owned` is
+`Shadow::placed`), so `shadow::find` answers every ask inside the title's graphics buffer with
+`B`, and `Shadow::refresh` of it does nothing but note the read (`ownbuf::read_by`).
+`VICTORY_TITLE_ROOTS_CBV_PLACE` would therefore have bound into `B` as soon as both were on, and
+with the cut of 14.11 (one look-up a host list, later views worked out) it would have told the
+owned buffer of the first view of a host list only: every later view would have read bytes
+nobody put up. So the two are taken apart: `VICTORY_TITLE_ROOTS_CBV_PLACE` does not reach into `B`
+(`State::table_constant` asks `rootlayout::in_owned` first), and binding into `B` is a switch of
+its own.
+
+**The joint** (`VICTORY_TITLE_ROOTS_CBV_OWN=1`, off by default, with `VICTORY_AB` on and off in a
+run; needs `VICTORY_TITLE_ROOTS=1 VICTORY_TITLE_ROOTS_CBV=1 VICTORY_OWN_BUFFER=1`):
+- `rootlayout::in_owned(address, size)`: `B`'s span and card address are asked for once
+  (`ownbuf::lookup`, when the first view falls into it) and kept (`B` is made once and stands for
+  good: **read**, `OWNED` is a `OnceLock` in a heap of ours). From then on a view's place is
+  `B`'s address plus the title address's offset (`rootlayout::within`), with no look-up, no
+  reference counted and no refresh.
+- `State::table_constant` returns that address for a raw view whose bytes lie wholly in `B` on
+  4 bytes and which the program does not read past. No copy in the list's memory, no fill at the
+  submission (neither the processor's nor the card's from `B`), nothing kept by the list.
+- The read is told where the host call is made (`State::bind`): `ownbuf::read_by(list, address,
+  size)` once for each view the host list is given. A view the host list has already (the
+  fixed layout's filter, `Sent`) was told when it was sent; a new host list of the same title
+  list has nothing and is told again (`State::replay`). The owned buffer compares what a
+  submitted list read with its mirror and sends up what differs ahead of the list
+  (`take_batch`, `reads_of`, `tell_all`).
+- Counted on the root arguments line: "N in the owned buffer" (views sent that way a frame).
+
+**What it needs from the owned buffer's side**:
+1. Nothing new to work: `ownbuf::on`, `ownbuf::lookup` and `ownbuf::read_by` as they are. One
+   function was added there for the card test only (`made_for_test`, a wrapper of `make_as`).
+2. Its reads told (`VICTORY_OWN_BUFFER_READS`, on by default) or the check. With the reads off
+   `read_by` returns at once and a view reads what `B` has, a frame behind for a block another
+   context still holds (the owned buffer's own finding, 1.2 to 3.5 KB a frame).
+3. For the cost, which only its runs can show: (a) `read_by` takes the lock of `READS` and looks
+   the list up in a map for every view sent, 5,900 a frame from the list threads at P4's rate
+   (**measured**, `p4-ab1`: 5,858 and 5,973 raw root views sent a frame). A store of the list's
+   own would take the lock away. (b) At the submission those reads are joined and compared with
+   the mirror, where today the pool's constants are filled by the processor from the title's
+   memory and need no telling at all (or are told as the sources of the card's fills with
+   `VICTORY_OWN_BUFFER_FILLS_CARD`). What goes away for it: every fill of a table's constant
+   buffer bound as a raw view, the 3,100 to 3,700 a frame it measured at 3.0 to 3.8 ms on the
+   submitting thread; its counts `POOL_ROOT` and `FILLS` say how many are left (the views the
+   program computes an offset for, and those read past the title's size, stay copies).
+4. With tellings written straight into a mapped `B` (`VICTORY_OWN_BUFFER_DIRECT`) the bytes are
+   in `B` at once, not behind the lists already sent: a view bound in `B` then leans on the
+   title's rule that a block is not taken again before its fence, as the views the layer binds
+   through descriptors already do. With tellings as copies (the default) a list sent earlier
+   reads what was there at its submission, by the queue's order.
+
+**Built and tested** (**measured**, 2026-11-28 05:36 to 05:46, through the machine queue): the
+merged tree with the joint builds in the `diag` profile with `--features diagnostics` (2 warnings
+of `victory-gpu`, both in files of `fast/next`: `texsites.rs` a field never read, `viewstore.rs`
+two methods never used). The merge commit alone was not built apart from the joint. Of
+`victory-gpu`'s tests those of `rootlayout` ran: 15 passed, 1 ignored (the timing), among them
+- `a_view_in_a_buffer_that_stands_for_title_memory_is_its_offset_there` (the arithmetic, and
+  that nothing lies in the owned buffer without it), and
+- the card test `a_raw_root_view_in_the_owned_buffer_reads_what_was_sent_up_ahead_of_its_list`:
+  in a buffer made by the owned buffer's own `make_as` (a heap of ours, shaders allowed to write
+  it), in the card's own memory and in card memory the processor maps, a raw root view bound at
+  the address worked out for a title address in the pool and in the fifth placeholder (on 16
+  bytes, not on 256) reads what a copy put up in a submission ahead of the list's own; other
+  bytes every round; and it reads them too in a list whose program stores into the same buffer
+  (its fourth placeholder). "8 tellings read back right through raw root views, in 2 of the 2
+  kinds of memory" on the RTX 3080 Ti.
+The whole of `victory-gpu`'s tests was asked for after it and waited in the queue behind another
+branch's run when this was written.
+
+**What the card test does not show**: the owned buffer's own telling (its mirror, its batch,
+`read_by` to `take_batch`); the test puts the bytes up itself. That path is the owned buffer's
+and has no test without the title.
+
+**Not known until a run**: the picture and the time. No run of the joint has been made (the turn
+went on after `p4-ab2`). It changes no pipeline and no translation, so a library warmed for
+`VICTORY_TITLE_ROOTS=1 VICTORY_TITLE_ROOTS_CBV=1` holds for it as far as the owned buffer's
+switches change none either; the run is `VICTORY_OWN_BUFFER=1` with
+`VICTORY_AB=8,VICTORY_TITLE_ROOTS_CBV_OWN` and the binary of this commit.

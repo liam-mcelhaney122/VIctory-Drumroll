@@ -77,12 +77,47 @@ pub(crate) fn latched() -> bool {
 /// one a raw view takes (on 4 bytes). `crate::draw::State::table_constant` asks this before it
 /// looks a buffer up.
 pub(crate) fn placed_at(held: (u64, u64, u64), address: u64, size: u64) -> Option<u64> {
+    within(held, address, size).filter(|at| at.is_multiple_of(4))
+}
+
+/// Where the card has `size` bytes of title memory at `address` in a host buffer that stands
+/// for the title memory `held` names (start, length, the card's address of the start; a length
+/// of 0: none), if they lie wholly in it; on whatever bytes the address falls.
+pub(crate) fn within(held: (u64, u64, u64), address: u64, size: u64) -> Option<u64> {
     let (start, len, gpu) = held;
     let end = address.checked_add(size)?;
     if len == 0 || size == 0 || address < start || end > start.checked_add(len)? {
         return None;
     }
-    Some(gpu + (address - start)).filter(|at| at.is_multiple_of(4))
+    Some(gpu + (address - start))
+}
+
+/// Where the title's graphics buffer as a buffer of ours (`crate::ownbuf`, `B`) has `size`
+/// bytes of title memory at `address`: `None` without the owned buffer (`VICTORY_OWN_BUFFER`),
+/// before `B` is made, and for bytes not wholly in it. `B` stands for good once made, so its
+/// span and address are asked for once (`crate::ownbuf::lookup`) and the answer is worked out
+/// from then on: no look-up and no count of a reference for a view.
+pub(crate) fn in_owned(address: u64, size: u64) -> Option<u64> {
+    static HELD: OnceLock<(u64, u64, u64)> = OnceLock::new();
+    if !crate::ownbuf::on() {
+        return None;
+    }
+    let held = match HELD.get() {
+        Some(held) => *held,
+        None => {
+            let b = crate::ownbuf::lookup(address, size)?;
+            let (start, len) = b.span();
+            *HELD.get_or_init(|| {
+                tracing::info!(
+                    start = format_args!("{start:#x}"),
+                    bytes = len,
+                    "raw root views of tables' constant buffers: the owned buffer is there (with VICTORY_TITLE_ROOTS_CBV_OWN a view of its bytes is bound in it and the read told to it; without, such a view is a copy)"
+                );
+                (start, len, b.gpu(start))
+            })
+        }
+    };
+    within(held, address, size)
 }
 
 /// `VICTORY_TITLE_ROOTS_RESEND=1` (diagnostics): the fixed layouts, but every root argument sent
@@ -108,6 +143,20 @@ pub(crate) fn table_views() -> bool {
 /// `VICTORY_ROOT_CONSTANTS=2` binds it.
 pub(crate) fn table_views_in_place() -> bool {
     crate::opted!("VICTORY_TITLE_ROOTS_CBV_PLACE")
+}
+
+/// `VICTORY_TITLE_ROOTS_CBV_OWN=1` (with [`table_views`] and the owned buffer,
+/// `VICTORY_OWN_BUFFER=1`; off by default; with `VICTORY_AB` on and off while the title runs):
+/// such a root view of bytes in the title's graphics buffer is bound in the owned buffer `B`
+/// itself ([`in_owned`]), on any 4 bytes, and the list's read is told to the owned buffer when
+/// the view is sent (`crate::ownbuf::read_by`), which puts the bytes up ahead of the list's
+/// submission. Off: the copy made for the list, filled at its submission (by the processor
+/// from the title's memory, or on the card from `B`: `crate::ownbuf::card_fill`).
+///
+/// [`table_views_in_place`] does not reach into `B` (it would bind there without this
+/// switch): the two are apart.
+pub(crate) fn table_views_owned() -> bool {
+    crate::opted!("VICTORY_TITLE_ROOTS_CBV_OWN")
 }
 
 /// A root signature's dwords (D3D12).
@@ -953,8 +1002,11 @@ pub(crate) enum Count {
     /// those of them bound at the title's bytes in place ([`table_views_in_place`]).
     TableViews,
     TableViewsInPlace,
+    /// Of the views sent: those bound in the owned buffer ([`table_views_owned`]), each with
+    /// its read told to it.
+    TableViewsOwned,
 }
-const COUNTS: usize = 10;
+const COUNTS: usize = 11;
 static COUNTED: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 thread_local! {
@@ -1052,7 +1104,7 @@ pub(crate) fn line(frames: f64) {
     }
     let fallbacks = FALLBACKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     tracing::info!(
-        "root arguments per frame (VICTORY_TITLE_ROOTS {}): {:.0} set by the title; host calls in binds {:.0} constants ({:.0} of them our host words), {:.0} views and one-view tables ({:.0} of them tables' constant buffers as raw root views, {:.0} of those at the title's bytes in place), {:.0} root signatures; {:.0} left out as unchanged; binds {:.0} with fixed layouts, {:.0} with per-pipeline ones; since the start {} pipelines and {} title signatures with fixed layouts, pipelines kept per-pipeline by reason {:?}",
+        "root arguments per frame (VICTORY_TITLE_ROOTS {}): {:.0} set by the title; host calls in binds {:.0} constants ({:.0} of them our host words), {:.0} views and one-view tables ({:.0} of them tables' constant buffers as raw root views, {:.0} of those at the title's bytes in place, {:.0} in the owned buffer), {:.0} root signatures; {:.0} left out as unchanged; binds {:.0} with fixed layouts, {:.0} with per-pipeline ones; since the start {} pipelines and {} title signatures with fixed layouts, pipelines kept per-pipeline by reason {:?}",
         if active() { "on" } else if on() { "off (made)" } else { "off" },
         n[Count::TitleSets as usize],
         n[Count::HostConstants as usize] + n[Count::HostWords as usize],
@@ -1060,6 +1112,7 @@ pub(crate) fn line(frames: f64) {
         n[Count::HostViews as usize],
         n[Count::TableViews as usize],
         n[Count::TableViewsInPlace as usize],
+        n[Count::TableViewsOwned as usize],
         n[Count::HostSignatures as usize],
         n[Count::Unchanged as usize],
         n[Count::FixedBinds as usize],
@@ -1368,6 +1421,24 @@ mod tests {
         assert_eq!(placed_at(held, 0x1000, 0), None);
         // No overflow at the top of the address space.
         assert_eq!(placed_at((u64::MAX - 0x100, 0x100, 0), u64::MAX - 8, 16), None);
+    }
+
+    #[test]
+    fn a_view_in_a_buffer_that_stands_for_title_memory_is_its_offset_there() {
+        let held = (0x4000_0000, 0x30_0000, 0x7_0000_0000);
+        assert_eq!(within(held, 0x4000_0000, 16), Some(0x7_0000_0000));
+        assert_eq!(within(held, 0x4000_1232, 64), Some(0x7_0000_1232), "on whatever bytes it falls");
+        assert_eq!(placed_at(held, 0x4000_1232, 64), None, "a raw view takes an address on 4 bytes");
+        assert_eq!(placed_at(held, 0x4000_1234, 64), Some(0x7_0000_1234));
+        assert_eq!(within(held, 0x402f_ffc0, 64), Some(0x7_002f_ffc0), "its last bytes");
+        assert_eq!(within(held, 0x402f_ffc0, 65), None, "across its end");
+        assert_eq!(within(held, 0x3fff_fff0, 32), None, "across its start");
+        assert_eq!(within(held, u64::MAX - 8, 16), None);
+        assert_eq!(within(held, 0x4000_0000, 0), None, "no bytes");
+        assert_eq!(within((0, 0, 0), 0x1000, 16), None, "no buffer");
+        // Without the owned buffer (or before it is made: no hooks, no globals here) nothing
+        // lies in it, and a view goes the way it went.
+        assert_eq!(in_owned(0x4000_0000, 16), None);
     }
 
     #[test]
@@ -1797,13 +1868,22 @@ mod device_tests {
         /// the bytes on 16 (`raw`), or through the constant buffer view at the copy on 256; the
         /// constants read from the card's own memory (`on_card`) or from the PC's shared with it.
         fn run(&self, host: &crate::host::Host, raw: bool, on_card: bool, groups: u32, dispatches: u32) {
+            // SAFETY: live buffers.
+            let (base, out) = unsafe {
+                (if on_card { &self.card_source } else { &self.shared_source }.GetGPUVirtualAddress(), self.card_out.GetGPUVirtualAddress())
+            };
+            self.run_at(host, raw, base, out, groups, dispatches);
+        }
+
+        /// [`Rig::run`] with the constants in the buffer that begins at the card's address
+        /// `base` (the raw view at [`RAW_AT`] in it, the constant buffer view at [`COPY_AT`])
+        /// and the sums stored at the card's address `out`.
+        fn run_at(&self, host: &crate::host::Host, raw: bool, base: u64, out: u64, groups: u32, dispatches: u32) {
             assert!(groups <= GROUPS_MOST);
             let list = host.new_list().unwrap();
             // SAFETY: an open list, live objects, addresses inside live buffers.
             unsafe {
                 let l = &list.list;
-                let base = if on_card { &self.card_source } else { &self.shared_source }.GetGPUVirtualAddress();
-                let out = self.card_out.GetGPUVirtualAddress();
                 if raw {
                     // (The fixed signatures index the heaps directly: heaps first, as `bind` does.)
                     let heaps = [host.fallback_view_heap().cloned(), own_sampler_heap().cloned()];
@@ -1830,9 +1910,14 @@ mod device_tests {
 
         /// What the first 64 threads of the last run stored (fetched by a list of its own).
         fn out(&self, host: &crate::host::Host) -> Vec<u32> {
+            self.out_of(host, &self.card_out, 0)
+        }
+
+        /// [`Rig::out`] of sums stored at `at` in `buffer`.
+        fn out_of(&self, host: &crate::host::Host, buffer: &ID3D12Resource, at: u64) -> Vec<u32> {
             let list = host.new_list().unwrap();
             // SAFETY: an open list and live buffers; 1,024 bytes lie in both.
-            unsafe { list.list.CopyBufferRegion(&self.read_back.0, 0, &self.card_out, 0, 64 * 16) };
+            unsafe { list.list.CopyBufferRegion(&self.read_back.0, 0, buffer, at, 64 * 16) };
             list.close();
             host.execute(&[&list]);
             // SAFETY: 4 KiB mapped; the list that wrote it has run (`execute` waits).
@@ -1873,6 +1958,87 @@ mod device_tests {
                 }
             }
         }
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// The joint of P4 with the owned buffer on the card (`VICTORY_TITLE_ROOTS_CBV_OWN`,
+    /// `crate::draw::State::table_constant`). In a buffer made as the owned buffer makes `B`
+    /// (in the card's own memory, and in card memory the processor maps where this PC has it),
+    /// a raw root view bound at the address [`placed_at`] works out for a title address reads
+    /// the bytes a copy put into the buffer in a submission ahead of the list's own, as the
+    /// owned buffer's tellings go up. Each round tells other bytes, so a round that read what
+    /// an earlier one put up fails. Views in the pool and in the fifth placeholder, on 16
+    /// bytes and not on 256; the sums stored in a buffer of their own, and in `B` itself past
+    /// the pool (the title's lists read the pool and write the placeholders in one list).
+    #[test]
+    fn a_raw_root_view_in_the_owned_buffer_reads_what_was_sent_up_ahead_of_its_list() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host GPU here; skipped");
+            return;
+        };
+        let Some(dxc) = dxc() else {
+            eprintln!("no PC dxc.exe; skipped");
+            return;
+        };
+        let rig = rig(host, &dxc, 1);
+        // (Any span the owned buffer believes will do: the processor never touches it here.)
+        let e = crate::ownbuf::plausible(0x4000_0000, 0x10_0000, 0x4010_0000, 0x10_0000, 0x4020_0000, 0x10_0000).unwrap();
+        let (upload, upload_data) = host.shared_buffer(4096).expect("a buffer the processor maps");
+        let mut told = 0u32;
+        let mut halves = 0;
+        for mapped in [false, true] {
+            if mapped && !host.mapped_card_memory() {
+                eprintln!("no card memory the processor maps here; that half skipped");
+                continue;
+            }
+            halves += 1;
+            let (b, copy) = crate::ownbuf::made_for_test(&host.device, e, mapped).expect("a buffer made as the owned buffer makes its own");
+            let (start, len) = copy.span();
+            let held = (start, len, copy.gpu(start));
+            // SAFETY: a live buffer.
+            let b_at = unsafe { b.GetGPUVirtualAddress() };
+            assert_eq!(held, (e.start, e.len(), b_at), "the copy that stands for the buffer says where the card has it");
+            // Where the sums go when the list stores into the buffer: its fourth placeholder.
+            let stored = e.p4 + 0x3_0000 - e.start;
+            for view in [e.start + RAW_AT, e.p5 + 0x8_0000 + RAW_AT] {
+                let at = placed_at(held, view, 64).expect("in the buffer, on 4 bytes");
+                assert_eq!(at, b_at + (view - e.start));
+                assert!(at % 16 == 0 && at % 256 != 0);
+                for into_b in [false, true] {
+                    told += 1;
+                    let k: [f32; 16] = constants().map(|v| v + told as f32 * 2.5);
+                    let bytes: Vec<u8> = k.iter().flat_map(|f| f.to_le_bytes()).collect();
+                    let telling = host.new_list().unwrap();
+                    // SAFETY: 4 KiB mapped; an open list and live buffers, 64 bytes inside both.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), upload_data, bytes.len());
+                        telling.list.CopyBufferRegion(&b, view - e.start, &upload, 0, bytes.len() as u64);
+                    }
+                    telling.close();
+                    host.execute(&[&telling]);
+                    let sums = if into_b {
+                        rig.run_at(host, true, at - RAW_AT, b_at + stored, 1, 1);
+                        rig.out_of(host, &b, stored)
+                    } else {
+                        // SAFETY: a live buffer.
+                        rig.run_at(host, true, at - RAW_AT, unsafe { rig.card_out.GetGPUVirtualAddress() }, 1, 1);
+                        rig.out(host)
+                    };
+                    for thread in 0..64usize {
+                        for lane in 0..4 {
+                            let expected: f32 = (0..4).map(|i| k[4 * i + lane] * (thread + i) as f32).sum();
+                            let got = f32::from_bits(sums[4 * thread + lane]);
+                            assert!(
+                                (got - expected).abs() <= expected.abs() * 1e-5,
+                                "telling {told} (mapped {mapped}, view {view:#x}, stored in the buffer {into_b}), thread {thread} lane {lane}: {got} for {expected}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        println!("{told} tellings read back right through raw root views, in {halves} of the 2 kinds of memory");
         // SAFETY: a plain query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
