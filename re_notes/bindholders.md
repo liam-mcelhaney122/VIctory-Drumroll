@@ -1620,3 +1620,232 @@ redirect on for the whole film, binding by holder alternated in-run.
   samples); the two new counts and the takes' time; by phase, the redirect's counted reads of the
   mapping and its sentinel's kinds with binding by holder on and off. With the check on its frame
   times are no time result: the time under the redirect is a second run, without the check.
+
+### 10.24 Check run `bh-m1` (2026-11-28): the merged build under the redirect; the fill on the present's chain
+
+Run `20261128-135048-bh-m1` (launched 18:50:48Z), binary of `7c70cfeb2` (sha256 begins
+`3662914bbcf39073bf270346`), staged 13:42:41 local at `bench\bindholders-exe\victory.exe` (the
+check run's binary kept as `victory-24d77a611.exe`), warm step `--again` 13:42-13:46:19 (3,267 in
+the library in 22 s, 0 not saved), run 13:50:48-13:57:41, exit code 0, the film whole. Granted by the
+orchestrating agent: the redirect for the whole film with run 24's settings
+(`VICTORY_OWN_BUFFER_REDIRECT=1`, `VICTORY_OWN_BUFFER_REDIRECT_RECORDS=1` on its candidate set),
+`VICTORY_OWN_RESOURCES=1` for the whole film, `VICTORY_AB=8,VICTORY_BIND_HOLDERS` with from
+holders, no compare, unmark, outside, at record and answers, `VICTORY_BIND_HOLDERS_CHECK=1`,
+`VICTORY_TABLE_READS=1`, timelines at 200, 208, 216 and 224 s (8 frames each), run 24's dense
+capture set, `--sample 240`. Script: `bench\bindholders-exe\m1chain.sh`.
+
+**Gates (measured): clean.** Driver background threads 0.0 ms a frame in all 45 frame lines; last
+`slow_loads` 3 (475 ms); "dropped while being made: 0" in all 74 lines; no device removal; library
+loaded 293,665,836 bytes, nothing made. The cache bands: no tone-banding result. A check run: its
+frame times are no time (the phases' medians: 65.5 ms with binding by holder on, 53.9 off; the on
+phases carry the check's compares).
+
+**Whether the present's chain passes through the fill (measured; the report's "the chain back
+through all frames, per frame, by cause", grouped by `scratchpad\tlchain.py`).** The windows lie
+in phases 24 to 27 by the log's time stamps: 200 s and 216 s binding by holder off, 208 s and
+224 s on.
+
+| window | set | ms a frame | the fill's span on the chain | the title's own threads outside our spans | recording in our list calls + long list calls | the card running | everything else |
+|---|---|---|---|---|---|---|---|
+| 200 s | off | 54.7 | 0 | 15.8 | 3.9 | 5.4 | 26.9 |
+| 208 s | on | 64.7 | **6.3** | 23.9 | 15.3 | 4.6 | 13.2 |
+| 216 s | off | 47.6 | 0 | 33.4 | 7.6 | 0.0 | 6.5 |
+| 224 s | on | 55.7 | **1.7** | 9.9 | 3.9 | 0.1 | 39.3 (28.4 of it one streaming request) |
+
+- **Yes: with binding by holder on, the present waits on the fill**, 6.3 ms a frame in one window
+  and 1.7 in the other (10 % and 3 % of the frame). With it off the hook returns at once and
+  no frame's chain holds the span.
+- **By thread in the on windows** (the report's "by thread": ms a frame the thread ran, of it in
+  the fill): at 208 s five title threads ran 19.6 to 24.0 ms a frame, **6.7 to 10.1 ms of it in the
+  fill** (28 to 45 % of what they ran), a sixth ran 32.0 with 1.4 in the fill; at 224 s the six ran
+  5.8 to 13.9 ms, 0.6 to 5.7 of it in the fill.
+- The chain's wait on the title's own threads outside our spans is 23.9 and 9.9 ms in the on
+  windows, 15.8 and 33.4 in the off ones: it differs more between windows of one set than between
+  the sets, so two windows a set do not say what the fill does to it. (Our descriptor writes are
+  inside that row in this binary: they got their span after it, 10.25.)
+- With the check on, the fill's time is about the fill's own (59.9 against 59.5 ms summed, `bh-s6`
+  against `bh-s5t`); the binds' time is not (the list threads' calls 57.5-59.0 ms a frame on against
+  48.0-50.0 off here, where `bh-s5t` had them 3.5-4.4 ms lower with it on).
+- Fills begun with 0 / 1 / 2 / 3 / 4 or more other threads in a fill: 23.9 / 34.9 / 27.0 / 11.3 /
+  1.8 % (`bh-s6`, no redirect: 17.8 / 25.1 / 29.1 / 22.5 / 6.9 %).
+
+**The check under the redirect (measured): nothing differs.**
+- 0 byte-difference samples in the film; the "differ" figures 0 in all 293 lines (7.98 million
+  compared, sum of the lines' per-frame figures); 4 "stale records" of the check's later read.
+- Under the tables' lock: 518,187 noted slots compared at the fills' hooks, **0 not the note**;
+  68.5 million slots compared at binds; 0 binds found the table written since, 3,173 runs made up
+  again from the notes (sums of per-frame figures).
+- **Side store against note: 0 tables without a run for a noted slot that is not its side-store
+  record**, in every line of both sets. The compare is a real one here: the tables of the second
+  filler lie in the marked heap (a sample's table `0x182a0810000`; the heap is
+  `0x1829fe10000` + 1,245,184 slots), and the side store got 4,973 records a frame from our calls.
+- **No read through the bus by binding by holder:** records read on the heap's part on the mapping
+  132,892 a frame from the side store, **0 out of the mapping**, in both sets; by reading site the
+  check's reads are the side store's (`bindholders.rs:334` 60,026, `:2167` and `:2181` 49,943 each a
+  frame in one line), 0 differing since the start. The layer's counted reads of the mapping: 11
+  reads, 37.7 KB, 1.43 ms a frame with binding by holder on, 1.45 off (run 24: 11, 38 KB, 1.5 ms).
+- `VICTORY_BIND_ANSWERS`: the count moved 21 times (all the same range as another object, the
+  same two call chains as 10.22); 158 binds sent the old way in 2 lines.
+
+**The takes' time (measured): 0.** 74 to 82 tables of the second filler are known, and none lies in
+a pool block the title takes again (the takes return at the span's two loads): 0 tables lost their
+notes, 0.0000 ms in the takes' look. The bounded search of `64a0e9eae` was not needed for this
+film. The forgetting itself (the owned buffer's): 74 blocks and 0.95-1.04 ms a frame.
+
+**The sentinel's kinds by set (measured; sums of the lines' counts):**
+
+| set | sentinel frames | records compared | agreed | kind 1 | kind 2 | kind 3 | kind 4 |
+|---|---|---|---|---|---|---|---|
+| binding by holder on | 35 | 16,202 | 15,491 | 0 | 569 | 0 | 142 |
+| off | 37 | 18,254 | 15,851 | 0 | 1,944 | 0 | 456 |
+
+All of kinds 2 and 4 at the heap pass's reading places (`draw.rs:756` 2,117 and 606 since the start,
+`host.rs:3869`, `function.rs:250`, `host.rs:2301`, `draw.rs:3314`, `host.rs:2468`), none at a place
+of binding by holder. With it on the pass reads fewer slots (the tables kept as runs are out of
+port 2's marks), so fewer of its slots differ.
+
+**Found in the lines of this run and of the owned buffer's runs 24 and 25 (measured): under the
+redirect every view of placed memory in the moved reservation is a table entry.** The memory
+line at the end: 10,957,018 entries that are views of placed memory, 872,206 placed views named
+whole, "distinct views kept: 10,965,096 (0 free) 4,326 MB" (run 24: 12,244,605 and 4,574 MB; run
+25: 10,552,436 and 4,245 MB; without the redirect, `bh-s5t`: 0 such entries, 261 MB). Read: a
+record names a placed view whole only below 1 TiB (`PLACED_ADDRESS_BITS = 40`), and the moved
+reservation lies at `0x182_...`. Each such view took the views' lock alone on the title's thread
+and put a 121-byte key into a tree of millions: that is the lock run 25 found the title's threads
+waiting for, and 4.3 GB of the 53.1 GB committed at this run's peak (limit 54.1). The cure: 10.25.
+
+### 10.25 The views table off the title's threads (2026-11-28): no shared lock on a view's write, placed views in the moved reservation named whole; built and unit-tested, not run in the title
+
+Asked by the orchestrating agent from the owned buffer's run 25 (`20261128-131656-ownbuf-25-chain-sample`,
+`re_notes/ownbuffer.md` section 35 on `fast/ownbuffer` `37211d6b5`): the title's threads spent
+35.6 ms a frame of thread time in our descriptor writes (`descriptor::record` under
+`create_placed_srv`, called from `title+0x4d9f200` and `title+0x4d9dce0`), 19.5 ms of it waiting for
+`VIEWS: RwLock<Views>`, 8.4 ms in our code, 7.7 ms in the system calls that hand the lock over;
+none of it a span, so the timeline counted it as the title's own time.
+
+**How the table was used (read, `descriptor.rs` at `de59ae12a`).**
+
+- One `static VIEWS: RwLock<Views>`: the entries (`list`, a `BTreeMap<View, u32>` index, a
+  `BTreeMap` by resource, a free list) and the shapes of placed views (`shapes`, a
+  `BTreeMap<Shape, u32>`).
+- **Writers** (the lock taken alone): `words_for` for a view with no entry yet and for a placed
+  view whose shape is not known yet; `forget` (a resource released).
+- **Readers** (shared): `words_for` at every view written (the shape's number or the view's entry
+  looked up), `view_at` at every record resolved to its view (every slot a draw reads through a
+  table, on our list threads; the fill's `view_of` on the title's threads), `records_live`,
+  the memory line.
+- **What an entry guarantees a reader:** the words `[i, generation]` name one view for as long as
+  the entry holds it; a released resource's entries get another generation, so a record written
+  before answers to no view. A placed view's words `[address | shape number << 40]` name it whole;
+  a shape's number is for good (shapes are never removed).
+- **Why a new one needed the whole table:** nothing but the one lock: the index and the list are
+  one structure, so a new key in the tree shuts out every reader of every other key.
+
+**How many are new (measured in the logs' memory line, `views kept`).**
+
+| run | redirect | entries that are views of placed memory | placed views named whole in the film | shapes | the table's bytes |
+|---|---|---|---|---|---|
+| `bh-s6` | no | 0 (9,536 entries in all) | 30,887,006 | 695,735 | 235 MB |
+| `bh-s5t` | no | 0 | 36,096,376 | 850,982 | 261 MB |
+| owned buffer's run 24 | yes | 12,244,605 | 688,995 | 45,151 | 4,574 MB |
+| owned buffer's run 25 | yes | 10,552,436 | 652,521 | 43,886 | 4,245 MB |
+| `bh-m1` | yes | 10,957,018 (10,965,096 in all) | 872,206 | 55,635 | 4,326 MB |
+
+(Constant buffer views named whole: 12.7 to 18.2 million a film in all five.)
+
+- Without the redirect one placed view in 42 to 44 is of a shape not seen before (695,735 and
+  850,982 shapes a film): some 110 writes a frame with the lock taken alone. (What makes them
+  differ is not known: `VICTORY_VIEWS_SHAPES=1` counts the distinct values per word of the new
+  shapes. The shapes' numbers have 22 bits, 4.19 million: at this rate full after five to six
+  films' time in one session, after which a new shape's views are table entries. Under the
+  redirect the shapes stayed at 44 to 56 thousand only because the views that make them were
+  entries there; with those views named whole again they will grow as without it.)
+- **Under the redirect every view of placed memory in the moved reservation was a table entry.**
+  Read: `words_for` named a placed view whole only if `address >> 40 == 0`, and the redirect moves
+  the title's graphics reservation to where the system gives room, `0x182_...` in these runs. So
+  each view of placed memory there, some 3,000 a frame (derived: `bh-m1`'s 10.96 million entries in
+  a film of 412.8 s at 103 ms a frame; the views the title's makers describe for the context's own
+  holders, each at a new address in the frame allocator), took the lock shared, found no entry in a
+  tree of millions of 124-byte keys, took the lock alone and put one in. Nothing ever freed them:
+  4.2 to 4.6 GB a film. This, not the shapes, is the lock run 25 found the title's threads
+  waiting for (derived: run 25 ran under the redirect; the counts are its own line's).
+
+**What is built (`descriptor/views.rs`, new; `descriptor.rs`).** Of the three forms offered:
+(a) words computed from the view alone is not possible for all of it (a shape is 116 bytes, a
+record has 62 bits: a hash that wide cannot be turned back into the view by a reader; a view of
+a resource object needs the generation), but it is what the moved reservation needed; (b) is
+built; (c) was not needed.
+
+1. **Placed views in the moved reservation are named whole again** (`placed_field`,
+   `placed_address`): the top 64 GiB of the 40 address bits (`PLACED_MOVED = 2^40 - 2^36`) stand
+   for an offset into the reservation the redirect moved (`ownbuf::redirect_moved`: its low
+   placeholder's start and the mapping's end, `redirect::PLACE`). An address below `PLACED_MOVED`
+   is itself, as before; one at or above it that is not in the reservation is a table entry.
+   **Assumed:** no title memory lies in `[0xF0_0000_0000, 0x100_0000_0000)` (it would still be
+   correct there, as entries; the views line counts new entries a frame).
+2. **The table in 64 shards with a thread's front before them** (module text of `views.rs`): a
+   view or shape the thread has seen takes no lock; an entry's generation is one atomic cell that
+   never moves (0: no view), read without a lock; a view or shape not seen by this thread takes
+   one shard's mutex (the entry's or shape's number carries its shard in its low six bits); a
+   release takes the shards of the resource's entries, one after another.
+3. **A span on the write path**: `a view written into a descriptor slot` (`record`),
+   `descriptors copied by the device, one range` (`copy_simple`), `descriptors copied by the
+   device, ranges` (`copy`), so a chain report shows what is left on the title's threads.
+4. **A line** (diagnostics, with the frame line): placed views named by a shape, answered by the
+   front, new shapes; views written as entries, by the front, new entries; records resolved.
+5. **The switch `VICTORY_VIEWS_FRONT`** (on unless `0`; alternates under `VICTORY_AB`): off is
+   the form of before as far as it can be kept over the new table: one reader-writer lock taken
+   shared for every look and alone for every new view, new shape and release, no fronts, and a
+   placed view in the moved reservation written as a table entry (each one new). What the off
+   phase leaves out of the old cost is the tree of 10 to 12 million keys (now 64 hash maps), so
+   its waits are a lower bound of the old form's. Records written in either form are read in
+   both.
+
+**What a title thread executes per placed view now (read):** `shape_of` (the description without
+the address, 29 words), one hash of those words, the thread's front slot compared (116 bytes),
+the words written. No lock, no shared cache line written (the counts are the thread's own, added
+up every 512). One view in 44 (a shape not seen by this thread): one shard's mutex and a look in
+its hash map; if no thread has seen it, a push.
+
+**The bench (measured on this PC, 2026-11-28 14:38, `bench_placed_views_by_five_threads`, run alone
+through the machine queue; `words_for` of a placed view, 400,000 views a writer, one in 44 of a
+shape nobody has seen, 256 shapes otherwise; four more threads resolving records all the while).**
+
+| | ns a view, by writer (5 at once) | records the 4 readers resolved a second | one thread alone |
+|---|---|---|---|
+| fronts and shards | 80, 77, 75, 85, 75 and 76, 76, 98, 78, 85 | 123.0 and 108.8 million | 52 ns a view |
+| the lock of before (its traffic over the same shards) | 872, 852, 854, 914, 914 and 778, 801, 795, 889, 904 | 5.4 and 5.6 million | 68 ns a view |
+
+So a title thread executes 75 to 98 ns a placed view with four others writing and four reading,
+against 778 to 914 ns under the one lock (and that with a table of a few thousand shapes, not the
+tree of millions of the redirect's runs). The bench's part for the moved reservation (each view a
+new entry under the lock alone in the form of before) is in 10.26's build.
+
+**What the title's threads now spend in our descriptor writes a frame (an estimate, not measured in
+the title).** Views written a frame: 3,000 to 4,800 of placed memory and 1,800 to 2,400 constant
+buffer views (derived from two films' totals and their headline frame times: 11.8 and 13.7
+million in `bh-m1` at 103 ms a frame, 36.1 and 18.2 million in `bh-s5t` at 54.59 ms, 412.8 s each;
+the new line counts them). The naming is then at most 4,800 x 75 to 98 ns = 0.36 to 0.47 ms a
+frame added up over the title's threads, with no wait (in the form of before, by the same bench
+and without the tree of millions: 3.7 to 4.4 ms, of which the waits are part); the constant
+buffer views are a pure function of address and size
+(no table, before and now). What the whole write costs beside the naming (the description read,
+the record's store, the side store, the note for the fills) is not in the bench: run 25 had 8.4 ms
+a frame "in our code", the tree's lookups and inserts among it. The span says it in the run.
+
+**Tests (measured, 2026-11-28, diag profile, `--features diagnostics`).** 750 unit
+tests pass, 0 fail (47 ignored: measurements and replays), at the first try; among them the
+existing descriptor tests, `views_at_new_addresses_add_no_entries` extended (a placed view at the
+moved reservation's start, inside it and at its last bytes is named whole and resolves to itself;
+one byte behind its end, and title memory in the offsets' part of the address bits outside a
+reservation, are entries), and three new in `descriptor::views`:
+`several_threads_recording_the_same_and_different_views` (eight threads, both forms, with
+releases), `a_threads_front_follows_a_release_made_elsewhere`,
+`shape_numbers_resolve_on_every_thread`. The device test
+`a_table_bound_by_its_run_is_the_table_made_from_its_records` ran whole. The check without
+diagnostics passes (no warning in the files touched). Built: `target\diag\victory.exe` of
+`fb496cb6e`, sha256 begins `983fe189c4d3368318cac899`, kept as `target\diag\victory-fb496cb6e.exe`.
+
+**Not covered:** no title run yet (the one asked for: `VICTORY_AB=8,VICTORY_VIEWS_FRONT` under the
+redirect with `VICTORY_OWN_RESOURCES=1`, the timeline on). The shapes still grow by 700 to 850
+thousand a film; what varies in them is to be read from `VICTORY_VIEWS_SHAPES=1` in that run.
