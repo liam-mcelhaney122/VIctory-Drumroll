@@ -981,3 +981,55 @@ only once steps 2 and 3 keep the two parts apart.
   - the `[refresh]` and `[guard]` account by region (exist);
   - ownres answers by reason of refusal (new, small);
   - the faults' instructions in the account (the owned buffer agent adds them).
+
+### 13. Run `20261128-122152-ownres-copies` (commit `a66ebd4b8`; 11.8): not clean, counts only
+
+**Gates.** Driver background threads 174.9 ms a frame (median 168, 112-331): **above 100, so no
+time from this run is a result.** Drops: 0 `being made` in the 30 world lines; `slow_loads=502`
+(142.9 s); library loaded 3,242 of 3,255. No device loss; exit 0. Why the driver was busy is not
+known: the binary path is the settled folder of 7 earlier runs, but the cache folder and its
+library are new (made today from empty), and the driver's cache is per program path (derived:
+new library contents, the driver compiles them anew). Per the rule: reported, not re-run.
+
+**Counts by set** (`ownres-scripts\by_set.py`; set 1 = `VICTORY_CARD_COPIES`; the per-second
+lines over 19 phases of each set; the frame lines fall in only 12 and 6 phases and differ by scene,
+so their gaps are not the switch's: preparing 46.1 against 17.1 ms and write watch 3,350 against
+842 MB cannot come from 1.7 copies a frame):
+
+- Title copies moved to the card that no flight blocked: set 1: **1.67 a frame**, all into the
+  general heaps (`0x9...`); none below 4 GiB, in the tiled heap or above.
+- Refused: `steps done on the card ... refused and waited` 0.00 (set 0) against **3.00 a frame**
+  (set 1). These are the widened submissions the plan refused; they went the old way and waited for
+  nothing (no flights). **By reason: not counted**, because the refusal's reason is noted only when
+  a wait follows (`host::refused` > `blamed`). The redirected reservation cannot be named apart
+  either. Counter missing: refusals of widened submissions by reason, with the reservation's
+  (`holder`: "no host copy holds all of it" for memory in place) apart.
+- **Check: 4,040 copies done on the card checked over the run: 4,040 alike, 0 differing, 0
+  unreadable.**
+- Card-step fills: 206.4 / 187.7 a frame; card-step buffer copies 0 / 1.67.
+- Relay landing 8.10 / 7.87 ms; fetches 2.00 / 1.90 ms; landed new bytes 1.33 / 1.16 MB a frame.
+- Card copies: MB sent up 3.00 / 1.35; pieces compared 1,078 / 451; fetched 151.5 / 39.5 (2.75 /
+  0.80 MB): frame-line based, scene-aligned as above.
+
+**`VICTORY_LAND_AT_LOCK` (whole run, counters only):**
+- card-only by observation at the end: 23 copies (46.4 MB) against 3 (3.7 MB) in run 23;
+- declared shader writes left on the card 199.9 MB against 180.3;
+- tripwire hits: none (no stall);
+- landing not reduced: 8.1 ms and 1.33 MB new bytes a frame (run 23: 7.1 ms, 1.44 MB).
+- What keeps the landed copies ordinary: 1,525 refusals "other_views: KiB pages of other addresses
+  showing its pages" (run 23: 191), and 52 "a window in use holds some of its memory". **The
+  landed bytes are in copies whose pages the title shows at a second address**, which card-only
+  cannot close. That, not the 30-frame wait, is what keeps them landing.
+
+**What must change for copies touching the redirected reservation (the seam, for the owned buffer
+agent):**
+1. `card_steps::holder` accepts a copy that `ownbuf::is_owned(shadow.id)` names, as source and as
+   destination. Today it refuses "no host copy holds all of it" for memory in place, which the
+   owned buffer is shaped as (`Shadow::owned` > `Shadow::placed`).
+2. The card copy writes the owned buffer directly; the destination is the title's memory itself
+   (card-mapped), so there is nothing to land. Needed from that agent: that a declared shader write
+   into the owned buffer is not landed or compared (as the reservation's own shader writes are
+   today), and that the title's processor reads of the destination wait for the copy's flight as
+   for a shader's write: its fence or its own lock, which the redirect already relies on.
+3. Its source on the owned buffer: the title's processor writes there are on the card already
+   (card-mapped), so the card reads current bytes.
