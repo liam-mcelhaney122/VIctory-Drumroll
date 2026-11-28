@@ -181,6 +181,7 @@ mod ab;
 mod burn;
 #[cfg(windows)]
 mod tdr;
+pub mod fencewait;
 #[cfg(windows)]
 mod texture;
 pub mod timeline;

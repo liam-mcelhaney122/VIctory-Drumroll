@@ -234,6 +234,18 @@ pub fn run(
         println!("table fill: {patched} of {} calls of the title's table filler patched", SITES.len());
         victory_hle::tablefill::hooked(image.base(), patched, SITES.len());
     }
+    // The title's fence wait (VICTORY_FENCE_WAIT): its Sleep(0) poll calls
+    // the layer, which waits until the fence moves when switched on.
+    #[cfg(windows)]
+    if execute && victory_hle::fencewait::wanted() {
+        use victory_loader::fence_wait::{Hooked, PREDICATE, SLEEP_IAT, apply};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // hook is the layer's.
+        let done = unsafe { apply(image.base(), size, victory_hle::fencewait::hook()) } == Hooked::Done;
+        println!("fence wait: the title's Sleep(0) poll {}", if done { "patched" } else { "not patched" });
+        victory_hle::fencewait::hooked(done, image.base() + PREDICATE, image.base() + SLEEP_IAT);
+    }
     // The draw census (VICTORY_DRAW_CENSUS=1, diagnostics): counts only.
     #[cfg(windows)]
     if execute && victory_hle::drawcensus::wanted() {

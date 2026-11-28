@@ -41,6 +41,7 @@ pub mod port_locks;
 #[cfg(windows)]
 pub mod table_fill;
 #[cfg(windows)] pub mod draw_census;
+#[cfg(windows)] pub mod fence_wait;
 pub mod alloc_sites;
 #[cfg(windows)]
 pub mod own_buffer;

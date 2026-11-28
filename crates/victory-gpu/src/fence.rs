@@ -37,6 +37,21 @@ struct Fence {
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
     waiters: Mutex<Vec<(u64, usize)>>,
+    /// When the value was last set (`crate::fencewait::now_ns`).
+    set_at: AtomicU64,
+}
+
+/// The fences alive (their addresses), for [`set_at_of_word`].
+static LIVE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// When the fence whose value lives at `word` was last set
+/// (`crate::fencewait`), if it is one of ours.
+pub(crate) fn set_at_of_word(word: usize) -> Option<u64> {
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    live.iter()
+        .find(|&&f| f + std::mem::offset_of!(Fence, value) == word)
+        // SAFETY: a live fence of ours (taken off the list at its release).
+        .map(|&f| unsafe { &*(f as *const Fence) }.set_at.load(Ordering::Acquire))
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -57,8 +72,14 @@ pub(crate) extern "system" fn create(
         value: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
+        set_at: AtomicU64::new(0),
     });
-    object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
+    let at = std::ptr::from_ref::<Fence>(&fence) as usize;
+    let made = object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out);
+    if made == S_OK {
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(at);
+    }
+    made
 }
 
 fn set_event(event: usize) {
@@ -80,7 +101,13 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Fence>(this)
+    // (Off the list first: nothing reads it once it is gone.)
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let left = object::release_boxed::<Fence>(this);
+    if left == 0 {
+        live.retain(|&f| f != this as usize);
+    }
+    left
 }
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
@@ -132,6 +159,7 @@ pub(crate) fn set(this: This, value: u64) {
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    fence.set_at.store(crate::fencewait::now_ns(), Ordering::Release);
     fence.value.store(value, Ordering::Release);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
@@ -140,6 +168,9 @@ pub(crate) fn set(this: This, value: u64) {
         }
         !reached
     });
+    drop(waiters);
+    // The title's wait for this word looks again (`crate::fencewait`).
+    crate::fencewait::moved();
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
