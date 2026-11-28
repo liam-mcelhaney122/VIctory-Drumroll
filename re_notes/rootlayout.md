@@ -2646,3 +2646,66 @@ still answers the film's content, the views table, the fence wait and the pipeli
 **The driver's threads**: this folder's binary is new again, and a new binary or a newly warmed
 library runs with busy driver threads in its first runs. The frame will
 probably be a figure again and not a time; a time needs a second run of the same binary.
+
+### 17.15 The owned resources' tip merged with the seam decided, and the run's set changed (2026-11-28, from 16:27)
+
+Decided by the orchestrating session on 17.12's open point: the small form. The chain sampler
+asks a ten-region function of its own, the trunk's test helper goes, the account's rows stay as
+the owned-resources agent built them.
+
+| commit | what |
+|---|---|
+| `3a56f025a` | merge of `fast/ownres` `65c2c822d` (on top of `4f23a29b6`): the piece split's count of the tiled heap's failure-flag stores, the revised `VICTORY_CARD_UA` with its census (both unset in the combined run), the account's rows by the title's declared regions; the line `own resources on the title's threads, a second` and `VICTORY_DSTORAGE_LINE`. No conflict of text. The merge alone does not build its tests (two `region_name` under `cfg(test)`). |
+| `8f95ddb34` | the seam: `chainsample::region` and `region_outside` (the ten regions in the old numbering, which a fault cell's key and a sample's word hold in four bits and `PLACES` names), through `ownbuf::redirect_part` (a small accessor of the reservation's parts, diagnostics builds). `account::region_name` under `cfg(test)` (the trunk's helper) is gone; the sampler's test holds its places against its own regions. |
+| `bf42c91fc` | the sampler's region count is used outside the tests too (a warning of the build before; no change of behaviour). |
+| `b5a90a352` | `VICTORY_FAULT_BOOK_WORLD=1` (off unless set): the fault book's moments count in seconds of the film. See below. |
+
+**Why the sampler keeps the ten** (**read**): beside the four bits, the declared regions' table
+is behind a read-write lock (`declared::row`), and the sampler's rule is to ask no lock (its
+fault count runs in the guard-fault handler). With `VICTORY_CHAIN_SAMPLE` unset nothing of it
+runs. The other seams of 17.12 stand: `cardua::wanted()` (the switch or a census) is what the
+launcher's creation-hook block and my `afe294a12` both ask, and `4f23a29b6` changed only the
+allocation patch to `patch_wanted()`; the gate of `5cc4b2781` (`port_classes::way_at` only with
+diagnostics) merged with the agent's rewrite of `cardua.rs` and still stands at its line.
+
+**The fault book's clock** (**read** and **measured**). `VICTORY_FAULT_BOOK_AT` counts from the
+first call of `faultbook::frame()`, the first frame's end, about 1.2 s after the log's first
+line. The world (the first frame of 500 draws) began 60 to 119 s after the log's first line in
+today's 37 runs with a world (`clock_offset.py`; this folder's runs: 82.4, 94.9, 86.5), and in
+the owned resources' two runs the books asked at 120, 128, 136, 144 were written at 38.1, 46.4,
+53.8, 62.2 s and at 30.0, 38.6, 46.8, 54.1 s of the film. So `152,156,160,164` as given would
+have lain at about 66 to 80 s of the film, not at the cut to the bar. With the new switch the
+moments count from the capture's world start (`capture::world_began`, which needs
+`VICTORY_CAPTURE_WORLD`; the run sets it), and no book begins before it. **The timeline's
+moments are on the first clock too** (`combined1`: 200 s was 114.6 s of the film); they are
+left as granted, and the report names the film seconds they fell on.
+
+**The run's set, as now granted** (`run_combined.sh`): 17.14's, with `VICTORY_DSTORAGE_LINE=1`
+in place of the `VICTORY_LOG` filter, and `VICTORY_FAULT_BOOK=<bench\rootlayout-exe\books-<label>\book>`,
+`VICTORY_FAULT_BOOK_AT=152,156,160,164`, `VICTORY_FAULT_BOOK_WORLD=1`.
+
+**Built and tested** (**measured**, through the machine queue, 16:31 to 17:01):
+
+| what | result |
+|---|---|
+| build, `diag` with diagnostics, `8f95ddb34` | exit 0 |
+| `victory-gpu`, `b5a90a352` | 822 passed, 0 failed, 49 ignored; the card tests ran (the same 10 expected panics of tests of panics as before) |
+| `victory-loader`, `b5a90a352` | 105 + 2 + 1 passed |
+| `victory-hle`, `b5a90a352` | 174 + 1 + 1 passed, 7 ignored |
+| build, `diag` without diagnostics, `b5a90a352` | exit 0 |
+| build, `diag` with diagnostics, `b5a90a352` (the staged one) | exit 0 |
+
+**Staged** (17:01): `bench\rootlayout-exe\victory.exe` is the diagnostics build of `b5a90a352`
+(sha1 `b5f97d23...`); beside it `victory-a639e26c4.exe` (sha1 `1d86cc15...`) and the older ones.
+**The plan** with it (17:01): 83,619 known, 3,273 made before, 0 bad, 0 to make, 0 to put in the
+pipeline library, translation `d665f6ac...` (the same as before: nothing of the translator or the
+pipelines changed).
+
+**Full-size frames.** Asked by the orchestrating session after the user saw coarse meshes on the
+screen: the picture is also to be judged shot by shot at full size from 100 s of the film on.
+The run's `VICTORY_CAPTURE_FULL` therefore names every second from 100 to 246 (and the seven
+earlier ones). **Read** (`capture.rs`, `full`): a full-size picture is taken only of a frame that
+is saved anyway (every 16th), as one copy of its rows and a file made by a thread of its own, so
+the title's side pays one copy of the picture about once a second; the file's making is a
+thread's work for a fraction of a second each. Run 24's capture has full-size frames at 98, 121,
+126, 131, 136, 151, 196 and 206 s only; elsewhere its half-size frames are the reference.
