@@ -1,7 +1,9 @@
 """The lines of `VICTORY_CONSTANTS_IN_PLACE` / `VICTORY_CONSTANTS_READ_LENGTH` of a run, by set of
 the run's VICTORY_AB switches (or for the whole world part without phases): views bound in the
 buffer, and what stays a copy by where its bytes lie and by kind of bind, a frame (the mean of
-the lines of the world in each set); then the largest places as the run wrote them out.
+the lines of the world in each set); the line of `VICTORY_CONSTANTS_TABLE` (the title's constants
+tables over card memory of ours: views bound in it, the title's copies into it on the card and
+left to the processor) where the run has it; then the largest places as the run wrote them out.
 
     python constplace_lines.py <run folder> [--draws 500] [--places 3]
 
@@ -23,6 +25,16 @@ HEAD = re.compile(
     r"([\d.]+) KB copied, ([\d.]+) KB of them read by the programs at most; by where the bytes lie \(binds/copies made/KB copied/KB read at most\): \[(.*?)\]; why not in place: \[(.*?)\]"
 )
 ROOT = re.compile(r"constants as root views per frame.*?: (\d+) bound by draws, (\d+) of them a copy the list had already \((\d+) copies made, ([\d.]+) KB")
+# `VICTORY_CONSTANTS_TABLE` (crate::consttable::line_text).
+TABLE = re.compile(
+    r"constants table per frame \(VICTORY_CONSTANTS_TABLE, (\d+) of (\d+) tables over card memory of ours\): ([\d.]+) views bound in it \(([\d.]+) root views, ([\d.]+) slots of the table of views; "
+    r"([\d.]+) KB named, none copied, no fill\); ([\d.]+) views refused and copied out of card memory by the processor \[(.*?)\]; the title's copies into it: ([\d.]+) on the card at their place "
+    r"\(([\d.]+) out of the title's buffer on the card, ([\d.]+) through upload memory; ([\d.]+) KB\), ([\d.]+) left to the processor at submission \(([\d.]+) KB\)"
+)
+TABLE_NAMES = [
+    "views bound in it", "root views", "slots of the table of views", "KB named", "views refused", "copies on the card", "out of the title's buffer", "through upload memory", "KB copied on the card",
+    "copies left to the processor", "KB left to the processor",
+]
 CELL = re.compile(r"(root|table|computed) (\d+)/(\d+)/([\d.]+)/([\d.]+)")
 PLACES = "constants left as copies, the largest places since the last such line: "
 TOTALS = ["bound in the buffer", "in the pool", "in the fourth", "in the fifth", "KB named", "copy binds", "copies made", "KB copied", "KB read at most"]
@@ -61,7 +73,7 @@ def main():
     ap.add_argument("--draws", type=int, default=500)
     ap.add_argument("--places", type=int, default=3, help="how many of the written-out blocks of largest places to show, from the last")
     a = ap.parse_args()
-    phases, heads, frames, roots, places = [], [], [], [], []
+    phases, heads, frames, roots, places, tables = [], [], [], [], [], []
     draws = 0
     with open(Path(a.run) / "run.log", encoding="utf-8", errors="replace") as fh:
         for raw in fh:
@@ -85,6 +97,11 @@ def main():
             m = ROOT.search(text)
             if m:
                 roots.append((at, draws, [float(m.group(i)) for i in range(1, 5)]))
+                continue
+            m = TABLE.search(text)
+            if m:
+                figures = [float(m.group(i)) for i in (3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14)]
+                tables.append((at, draws, figures, (int(m.group(1)), int(m.group(2))), m.group(8)))
                 continue
             if PLACES in text:
                 places.append((at, draws, text[text.index(PLACES) + len(PLACES):].strip()))
@@ -121,6 +138,16 @@ def main():
     for (bits, names), rows in sorted(by_set(roots).items()):
         m = [statistics.fmean(r[2][i] for r in rows) for i in range(4)]
         print(f"  bits {bits} [{names}] {len(rows)} lines: {m[0]:.0f} bound, {m[1]:.0f} again, {m[2]:.0f} copies made, {m[3]:.1f} KB")
+    if tables:
+        print()
+        print("per set, the title's constants tables over card memory of ours (VICTORY_CONSTANTS_TABLE), a frame:")
+        for (bits, names), rows in sorted(by_set(tables).items()):
+            brought = sorted({r[3] for r in rows})
+            print(f"  bits {bits} [{names}] {len(rows)} lines; tables brought (of how many), as the lines say: {brought}")
+            for i, name in enumerate(TABLE_NAMES):
+                print(f"    {name:30s} {statistics.fmean(r[2][i] for r in rows):10.2f}")
+            why = sorted({r[4] for r in rows if r[4]})
+            print(f"    refused, by why (the lines' own words): {why if why else 'none'}")
     for (bits, names), rows in sorted(by_set(heads).items()):
         print()
         print(f"bits {bits} [{names}]: {len(rows)} lines, a frame:")
