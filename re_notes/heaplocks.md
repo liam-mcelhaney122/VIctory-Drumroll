@@ -65,7 +65,8 @@ What this says about the brief:
 
 ### 1.3 What the queue is for, and what the title's writes say (measured, `bh-v1` run log, whole film)
 
-8,887,302 slot writes of texture views (3,318,532 placed, 5,568,770 of texture objects);
+8,887,302 slot writes of texture views counted by `note_buffer` (3,318,532 placed, 5,568,770 of
+texture objects; the title's writes and our own makings of host slots from them alike);
 3,970,592 of them writes of slots read through tables lately (queued with a grace of 8 frames);
 4,784,832 entries taken out because a draw read the slot through a table; 255,602 uploads by the
 pass (11,647 MB); 15,209 queued at the end, 11,093 of them waiting for their memory. So the pass
@@ -128,6 +129,88 @@ count, only takes that found the lock held: `try_lock` first); notes new, merged
 were nothing, applied; writes under the queue's lock. The waits keep their timeline stacks (the
 timed take is a macro in the caller).
 
-## 3. Tests
+### 1.4 The same in `combined2` (measured; `rootlayout-exe\tl-combined2`, 4 windows, 32 frames, 58.5 ms a frame; driver busy, so sizes, not clean times)
 
-(Filled in below with what was run.)
+| window | copies on title threads | title at stripe | title at `queue_texture` | list threads at both locks | heap pass: textures |
+|---|---|---|---|---|---|
+| 200 s | 25.05 | 6.43 | 11.47 | 7.06 | 11.19 |
+| 208 s | 6.56 | 1.02 | 2.38 | 2.82 | 3.01 |
+| 216 s | 6.50 | 2.50 | 1.75 | 10.42 | 2.81 |
+| 224 s | 7.58 | 2.26 | 2.77 | 2.39 | 1.71 |
+
+Mean: copies 11.42 ms a frame (as the rank file says), the title's threads at the two locks 7.6,
+the list threads at them 5.7 (of which the textures lock 4.0, stripes 1.7).
+Per title thread (mean over the windows): 1.79, 1.75, 1.58, 1.48, 0.84, 0.19 ms a frame; the five
+workers run 8 to 13 ms a frame each (`combined2-timeline-rank.txt`), and the render thread waits
+for them 22 ms a frame. The list threads run 36 to 43 ms a frame each, 94.8 ms of list calls
+summed. On the present's chain (rank file): "descriptors copied by the device" 0.84 ms a frame,
+"the heap pass: textures" 0.53.
+
+**What that means for this work (derived).** The two locks are real and are most of what the
+device's copies wait for, but they are a small share of the workers' running: about one to two
+ms of a worker's frame, and about 6 % of the list threads' list-call time. Removing them can
+shorten each worker's jobs by up to that, which matters only where a worker's job is what the
+render thread is waiting for at that moment; the chain passes through these spans for under
+1.5 ms a frame. Expect the waits to drop and the frame to move little; the run decides.
+
+## 3. Tests (run 2026-11-28 on `fast/heaplocks` after the merge of `fast/combined` `d0484f74c`)
+
+- `cargo_slot.py test --locked -p victory-gpu --profile quick --features diagnostics --lib --
+  descriptor::host`: 57 passed, 0 failed, 1 ignored (exit 0). The build before the last change ran
+  56: 55 passed, 1 failed (`slots_read_through_tables_leave_the_texture_queue` in the alternated
+  form: write numbers followed the drain's order, not the writes', which changes which slot the
+  pass serves first after a switch). Fixed by draining in write order and by applying waiting notes
+  first under the lock; that is the 57-pass build.
+- New tests: in `notes.rs`, `a_merged_note_is_what_its_operations_leave` (every sequence of up to
+  three of the six operations, from a queued slot and from one not: the merged note leaves the
+  queue as the operations one by one), `a_drain_applies_its_notes_in_the_order_of_their_writes`,
+  `a_removal_of_a_slot_not_queued_is_nothing`, `notes_wait_for_the_drain_and_merge`,
+  `writers_and_one_drain_lose_nothing` (six writers, 300 slots each, 400 rounds, a drain thread
+  all the while; each writer checks every 50 rounds that a drain begun after its posts leaves its
+  slots as its last operation says; at the end every slot is as its last operation left it and
+  every queued slot has its bit), `table_reads_from_other_threads_order_with_the_writes`. In
+  `host.rs` (need the card): `slots_read_through_tables_leave_the_texture_queue` now runs the old
+  form, the notes, and the two alternated at every step; `notes_and_the_lock_leave_one_queue`
+  (switches between the forms with notes waiting).
+- The full suite (`--profile diag`) and the check without diagnostics: section 3.1.
+- No round-trip or difference check covers this queue: the views' round trip and the bind check
+  compare descriptor records and slots, which the notes do not change (the host slots are made as
+  before; only when the pass learns which to look at changes).
+
+### 3.1 The full suite (run on the merged tip `97fc546c6` + the notes' commit)
+
+- `cargo_slot.py test --locked -p victory-gpu --profile diag --features diagnostics --lib`: 830
+  passed, 0 failed, 49 ignored (exit 0).
+- `cargo_slot.py check --locked -p victory-gpu` (no diagnostics): exit 0; 17 warnings, none in
+  `descriptor.rs`, `descriptor/host.rs` or `descriptor/host/notes.rs`.
+- Not built: the application binary (`--bins`); not staged.
+
+## 4. The run asked for (not made)
+
+One title run of the diag build of this branch's tip, staged in a folder of its own when granted,
+with `bh-v1`'s settings (run 24's redirect settings, `VICTORY_OWN_RESOURCES=1`,
+`VICTORY_VIEWS_SHAPES=1`, binding by holder not set, no check, world captures; the views' front
+and the padding clearing at their defaults, on), and:
+
+- `VICTORY_AB=8,VICTORY_HEAP_NOTES` (notes on in odd phases);
+- `VICTORY_TIMELINE=200+208+216+224,8` (in `bh-v1` these windows fell off, on, off, on).
+
+Read: the frame line `host heap locks per frame` by phase (waits at slot writes, table reads, the
+pass, stripes; notes new/merged/applied; writes under the lock); in the timeline windows the
+title's threads' waits at `HostHeap::queue_texture` and `HostHeap::mirror < descriptor::mirror <
+copy_simple`, the copies' span, the render thread's waits at `title+0x43c3d5d` (its workers' jobs)
+and the list threads' waits at the heap's locks; the frame over paired phases as in 10.27 of
+`bindholders.md` (each on phase's median against the mean of the two off phases around it).
+
+What each outcome means:
+- Waits at slot writes and table reads near 0 in on phases, title stripe waits down: the form does
+  what it was built for; the copies' span should fall by about those waits (1 to 11 ms a frame in
+  the measured windows).
+- Stripe waits still high with notes on: the stripe holder's other work (the heap's one `placed`
+  mutex, the view making) is next; not built.
+- Frame ratios near 1.0 with the waits gone: the locks were off the present's chain, as the chain
+  (under 1.5 ms a frame through these spans) suggested; the switch can still go on for the
+  title's threads' sake.
+- Frame lower in most pairs: keep it on by default after a picture check.
+- Textures late or missing in on phases (captures; the `textures shown` line): the drain misses
+  something; turn it off and report.
