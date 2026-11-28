@@ -133,7 +133,9 @@ func main() {
 	}
 
 	// The asker: open loop at -rate.
+	askerDone := make(chan struct{})
 	go func() {
+		defer close(askerDone)
 		t := time.Now()
 		every := time.Duration(float64(time.Second) / *rate)
 		for !stop.Load() {
@@ -235,6 +237,7 @@ func main() {
 		}
 	}
 	stop.Store(true)
+	<-askerDone
 	close(queue)
 	wg.Wait()
 	time.Sleep(200 * time.Millisecond)
