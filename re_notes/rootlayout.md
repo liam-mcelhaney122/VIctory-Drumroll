@@ -1583,3 +1583,101 @@ apart in one film; it is not asked for.
 frame of copies stay, and the line says where they lie.
 **Not counted against the switch**: the seven refused compute pipelines, the dropped ray-tracing
 builder draws, the tone banding in the car close-up (121 to 151 s).
+
+### 15.9 The run as granted: `place1` (written before it; replaces 15.8's request)
+
+**Told** (parent session, 2026-11-28 about 11:20): the run is granted, one run, whole film, with
+changes. Its result is its counts and its picture and the in-run comparison below; a whole-run
+time against a run from another folder is not a time result on this machine. Not run 24's set:
+run 23's settings as that run used them.
+
+**What was built for it** (after 15.5; tests in 15.10):
+
+1. **`VICTORY_CONSTANTS_READ_LENGTH=1`** (off by default; `constplace::copy_length`, pure): a
+   copy of a table's constant buffer takes no more of the title's bytes than the program reads
+   at most at offsets its code names (`TableCbv::bytes`), and never more than the title's view.
+   A buffer also read at an offset the program computes (`TableCbv::dynamic`) keeps the view's
+   length and is counted apart (kind `computed`); a bound of nothing is taken as no bound.
+   **Read**: the copy's room is `max(taken, read)` bytes rounded up to 256 and zeroed past what
+   is taken (`HostList::root_constants_held`), so a shorter take changes only how many bytes
+   are filled; `host.rs` is not touched for it.
+   **Safe to change while the title runs** (read): a copy of either length holds every byte its
+   program reads; the list's key of a root view's copy is `(source, bytes taken, bytes read)`,
+   so a copy of another length is another copy; a table of views made before the change keeps
+   its copies (`rest_tables`), which hold what is read too. Nothing kept across the change is
+   wrong.
+2. **The line by region**, `constants in place per frame`: per region and kind of bind
+   (`root`, `table`: a slot of the table of views read at named offsets, `computed`) binds,
+   copies made, KB copied, KB of them the programs read at most. Regions (names as the owned
+   buffer's account has them): `res-pool`, `res-p4`, `res-p5` (the buffer on the mapping),
+   `res-low` (the reservation's first two parts, ordinary memory), `tiled-cpu`, `tiled-card`
+   (loaded chunks lie on the tiled heap's card side: **told**, `re_notes/ownbuffer.md` 32),
+   `image` (the title's image), `stack` (a thread's stack between its limit and its base as the
+   thread's `NT_TIB` says, looked at every 8th line), `heaps-9` (`0x9........`, the general
+   heaps: **told**), `pool-a` (`0xa........`, the transient pool: **told**), `below-4g`,
+   `elsewhere`.
+3. **The largest places**, every 32nd line (`constants left as copies, the largest places`):
+   for the four regions with the most bytes copied since the last such line, the eight places
+   (title address and view length) whose copies took the most bytes, with the kind, the most a
+   program read, the copies and KB, and what holds the address: the title buffer object with
+   how the title made it (`port_classes::way_at`: the image offsets the creation returns to,
+   usage, flags, class), else the offset in the title's image, else the allocation as the
+   system says it. **Not in it**: the return address of the title's bind call. The layer
+   keeps no caller with the title's list calls (**read**: `callers::outside` is asked at buffer
+   and texture creation only), and the copy is made when the draw is translated; the object
+   and its making are given instead.
+4. **The cache's book is its own now**: the two hard links of 15.7 are replaced by copies inside
+   the cache folder (same bytes; `cache-own`'s files are single again). No `host-pipelines.bin`
+   was copied or linked at any time: this cache's library was made from empty by its warm step.
+
+**Purpose**: (a) whether the picture holds with tables' constant buffers read as raw bytes
+through form 2's own registers and bound in the title's buffer; (b) what is bound in place and
+what stays a copy, by region and kind, with what the programs read of it; (c) in the same run,
+what a copy as long as the program reads does to the frame, the preparing thread and the copies
+to the card, by 8 s phases.
+
+**The change**: run 23's settings (`tools/bench/ownbuf/go.py` "23" of `fast/ownbuffer`: `BASE`,
+`CANDIDATE`, `VICTORY_OWN_BUFFER_REDIRECT=1`; `bench.py run --console series-s --sample 150`),
+with one forced difference: run 23 alternated `VICTORY_OWN_BUFFER_REDIRECT_RECORDS` and this
+run's alternation is taken, so the side store's set is fixed (`=1`, the set run 23 found level
+with the reference and section 32 there fixes). Plus `VICTORY_ROOT_CONSTANTS=2`,
+`VICTORY_CONSTANTS_IN_PLACE=1`, `VICTORY_AB=8,VICTORY_CONSTANTS_READ_LENGTH`,
+`VICTORY_CACHE_DIR` = `bench\rootlayout-exe\cache-place`; capture dense with the world
+(`frames-place1`), timeline at 200, 208, 216, 224 s (`tl-place1`), sampler off, no stacks.
+Binary: `bench\rootlayout-exe\victory.exe` at this section's commit.
+
+**Gates, read first**: `made=0` and no line of the world with pipelines being made; driver
+background threads CPU a frame; device kept, exit code 0, the film whole; the switches as the
+lines say them.
+**Then**: the picture from the captured frames (the close-up at 121 to 151 s for bands: this
+library was warmed from empty); `tools/bench/rootlayout/constplace_lines.py` (the counts by set,
+region and kind, the largest places); `phases_rl.py` (by pairs of phases: frame, preparing,
+copies to the card ms and MB, the submitting thread, list threads).
+**Not counted against the switches**: the seven refused compute pipelines, the dropped
+ray-tracing builder draws, the tone banding in the car close-up (it is looked at and said, not
+counted).
+
+### 15.10 Built and tested for the run (**measured**, 2026-11-28 11:32 to 11:39, through the machine queue)
+
+Commit `8fc0be92a`. The tree builds in the `diag` profile with `--features diagnostics` (the same
+2 warnings as in 15.6). `rootlayout` and `constplace` tests: 24 passed, 0 failed, 1 ignored (the
+timing). New among them:
+- `a_copy_is_as_long_as_the_program_reads_and_never_longer_than_the_view` (the length decision:
+  a long view read a little, a view read whole or past its end, a computed offset, a bound of
+  nothing, no buffer, and the switch absent);
+- `what_is_left_is_told_by_where_its_bytes_lie` (the twelve regions and their order);
+- `an_address_is_in_a_stack_between_its_limit_and_its_base` and
+  `this_threads_stack_is_among_the_stacks` (the stacks as the system has them hold a local of
+  the test's own thread, and that thread's base);
+- `the_largest_places_of_the_largest_regions_are_written_out` (places add up, the largest
+  regions and places come first, the half that took the fewest bytes goes when too many are
+  held);
+- `without_the_switches_nothing_changes`.
+The whole of `victory-gpu`'s tests on the same tree: 761 passed, 0 failed, 47 ignored; the
+replay test 1 passed; the large replay test ignored.
+
+**What no test shows**: the bind and the copies with a title's list (as in 15.6); that the stacks
+of the title's threads are found as this test's own is (they are threads of the process like any
+other: assumed); that `port_classes::way_at` knows the objects the samples fall in (it does while
+the title's buffer creation tells the layer, `VICTORY_PORT_CLASSES=1` in the set: the run's
+lines say).
