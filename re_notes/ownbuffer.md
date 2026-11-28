@@ -611,7 +611,7 @@ rows 4 and 5, not the fills, are what forbids a mapped pool first.
 - Without any switch, runs 12 and 13 now print the bytes of the fills out of the pool, the root
   constants' share of them and their alignment.
 - **Staged for runs 12 and 13**: `%LOCALAPPDATA%\DexNom Runtime\bench\ownbuffer-exe\victory.exe`
-  is built from `2a066d58c` (diag, diagnostics). `victory-gpu` 686 passed, `victory-loader` 77
+  is built from `0ade337a1` (diag, diagnostics). `victory-gpu` 687 passed, `victory-loader` 77
   passed, the check without diagnostics has no error. Nothing of this stage has run in the title.
 
 ### 4. The end state as I now see it
