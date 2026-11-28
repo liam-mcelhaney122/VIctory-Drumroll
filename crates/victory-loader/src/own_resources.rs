@@ -191,12 +191,13 @@ pub const MATRIX_STORE: Entry = Entry {
 pub const TOLD: [Entry; 3] = [R5_HIDE, R5_TINT, MATRIX_STORE];
 
 /// Patches `entries` with `hooks` in the image of `size` bytes at `base`, if
-/// it is the build of [`STAMP`] and every place holds its bytes; else
+/// it is the build `identity` names ((TimeDateStamp, SizeOfImage): [`STAMP`],
+/// [`SIZE_OF_IMAGE`] for 1.0.2.1) and every place holds its bytes; else
 /// nothing. One that cannot be made takes back those made before it.
 ///
 /// # Safety
 /// As [`apply`]'s; the hooks are of the form [`Hooks`] says.
-pub unsafe fn apply_entries(base: usize, size: usize, entries: &[Entry], hooks: &[usize]) -> Result<usize, String> {
+pub unsafe fn apply_entries(base: usize, size: usize, identity: (u32, u32), entries: &[Entry], hooks: &[usize]) -> Result<usize, String> {
     let read = |offset: usize, len: usize| -> Option<Vec<u8>> {
         // SAFETY: inside the mapped image (checked against its size).
         (offset.checked_add(len)? <= size).then(|| unsafe { std::slice::from_raw_parts((base + offset) as *const u8, len) }.to_vec())
@@ -204,7 +205,7 @@ pub unsafe fn apply_entries(base: usize, size: usize, entries: &[Entry], hooks: 
     let outcome = (|| {
         let header = read(0, 0x400).ok_or("the image's header cannot be read")?;
         match identity_of(&header) {
-            Some((stamp, image)) if stamp == STAMP && image == SIZE_OF_IMAGE && image as usize == size => {}
+            Some((stamp, image)) if (stamp, image) == identity && image as usize == size => {}
             _ => return Err("another image".to_owned()),
         }
         if entries.len() != hooks.len() || hooks.contains(&0) {
@@ -550,10 +551,10 @@ mod tests {
         let row = Entry { at: table.entries[1].at, ..TEXTURE_GIVEN };
         // SAFETY: an image of our own.
         unsafe {
-            assert_eq!(apply_entries(img.base, img.size, &[row], &[nothing as *const () as usize]), Ok(1));
+            assert_eq!(apply_entries(img.base, img.size, (STAMP, SIZE as u32), &[row], &[nothing as *const () as usize]), Ok(1));
             assert_eq!(*((img.base + row.at) as *const u8), 0xe9);
             let other = image(&table, STAMP ^ 2);
-            assert!(apply_entries(other.base, other.size, &[row], &[nothing as *const () as usize]).is_err());
+            assert!(apply_entries(other.base, other.size, (STAMP, SIZE as u32), &[row], &[nothing as *const () as usize]).is_err());
             assert_eq!(*((other.base + row.at) as *const u8), row.bytes[0], "left alone");
         }
     }
