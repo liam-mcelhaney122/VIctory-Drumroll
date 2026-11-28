@@ -908,6 +908,12 @@ pub(crate) fn made_for_test(device: &ID3D12Device, extent: Extent, mapped: bool)
     Some((made.buffer, made.shadow))
 }
 
+/// `B`'s parts, once it is made: for those that bind into it and count what
+/// lies in it by part (`crate::constplace`).
+pub(crate) fn extent() -> Option<Extent> {
+    OWNED.get().map(|o| o.extent)
+}
+
 /// Lookups answered by `B`, in parts by thread (thousands a frame from the
 /// list threads: no shared line).
 static LOOKUPS: [crate::ownbuf::Padded; 16] = [const { Padded(AtomicU64::new(0)) }; 16];

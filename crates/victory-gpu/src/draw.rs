@@ -2615,6 +2615,21 @@ impl State {
     /// else a copy of them in the list's memory, filled when it is submitted.
     fn table_constant(&self, list: &HostList, compute: bool, c: &victory_shader::emit::TableCbv, raw: bool) -> Option<u64> {
         let (address, size) = self.table_constant_at(compute, c);
+        // `VICTORY_CONSTANTS_IN_PLACE` with the redirect: the title's graphics buffer is the
+        // mapping of a buffer of ours in card memory, so bytes of the title's in it are bound
+        // at the card address of their first byte (a raw view, on any 4 bytes): no copy for
+        // the list, no fill at its submission, nothing told and nothing kept (`B` stands for
+        // good and the title writes it itself).
+        if crate::constplace::on()
+            && let crate::constplace::Place::Card(at) =
+                crate::constplace::decide(crate::constplace::buffer(address, u64::from(size)), address, size, c.bytes, raw)
+        {
+            crate::rootcb::count(crate::rootcb::Count::Placed);
+            crate::constplace::bound(address, size);
+            PLACED_VIEW.set(false);
+            OWNED_READ.set((0, 0));
+            return Some(at);
+        }
         // Not where the program reads past the title's view (the copy is as long as the
         // program reads): neither of the two places below.
         let whole = raw && size > 0 && c.bytes <= size;
@@ -2670,7 +2685,13 @@ impl State {
             crate::rootcb::count(crate::rootcb::Count::Placed);
             return Some(gpu);
         }
-        list.root_constants(address as *const u8, size, c.bytes)
+        if !crate::constplace::asked() {
+            return list.root_constants(address as *const u8, size, c.bytes);
+        }
+        // (What stays a copy, by where its bytes lie: `VICTORY_CONSTANTS_IN_PLACE`'s line.)
+        let (gpu, fresh) = list.root_constants_fresh(address as *const u8, size, c.bytes)?;
+        crate::constplace::copied(address, size, c.bytes, raw, false, fresh);
+        Some(gpu)
     }
 
     /// Binds the constant buffers `rest` (those read at offsets the program
@@ -2718,9 +2739,17 @@ impl State {
                 let raw = victory_shader::emit::table_constants_raw();
                 for (k, (c, &(address, size))) in rest.iter().zip(&shown).enumerate() {
                     let index = first + k as u32;
+                    // `VICTORY_CONSTANTS_IN_PLACE`: the slot views the title's bytes in the
+                    // title's buffer on the card's mapping itself; nothing is copied.
+                    if let Some((buffer, offset)) = crate::constplace::slot_source(address, size, c.bytes, raw) {
+                        host.raw_at(index, &buffer, offset, u64::from(size.next_multiple_of(4)));
+                        crate::constplace::bound(address, size);
+                        continue;
+                    }
                     let Some((buffer, gpu)) = list.root_constants_held(address as *const u8, size, c.bytes) else {
                         return false;
                     };
+                    crate::constplace::copied(address, size, c.bytes, raw, true, true);
                     let bytes = size.max(c.bytes).max(1);
                     if raw {
                         // SAFETY: a live buffer.

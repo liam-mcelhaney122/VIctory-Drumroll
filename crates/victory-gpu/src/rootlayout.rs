@@ -1098,6 +1098,7 @@ pub(crate) fn summary() -> String {
 
 /// The per-frame line (with the other table lines).
 pub(crate) fn line(frames: f64) {
+    crate::constplace::line(frames);
     let n = COUNTED.each_ref().map(|t| t.swap(0, Relaxed) as f64 / frames);
     if n.iter().all(|&n| n == 0.0) {
         return;
@@ -2039,6 +2040,83 @@ mod device_tests {
             }
         }
         println!("{told} tellings read back right through raw root views, in {halves} of the 2 kinds of memory");
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// The redirect's bind on the card (`VICTORY_CONSTANTS_IN_PLACE`, `crate::constplace`). In
+    /// a buffer made as the owned buffer makes `B` in card memory the processor maps, the
+    /// processor stores constants through the mapping, as the title does into its own buffer
+    /// under the redirect, and nothing else happens to them: no copy, no fill, no list ahead.
+    /// A raw root view bound at the address [`crate::constplace::decide`] gives for the title
+    /// address then reads those bytes. Each round stores other bytes, so a round that read an
+    /// earlier round's fails. Views in the pool and in both placeholders, on 16 bytes and not
+    /// on 256; the sums stored in a buffer of their own, and in `B` itself.
+    #[test]
+    fn a_raw_root_view_reads_what_the_processor_stored_through_the_buffers_mapping() {
+        use crate::constplace::{Buffer, Place, decide};
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host GPU here; skipped");
+            return;
+        };
+        let Some(dxc) = dxc() else {
+            eprintln!("no PC dxc.exe; skipped");
+            return;
+        };
+        if !host.mapped_card_memory() {
+            eprintln!("no card memory the processor maps here; skipped");
+            return;
+        }
+        let rig = rig(host, &dxc, 1);
+        let e = crate::ownbuf::plausible(0x4000_0000, 0x10_0000, 0x4010_0000, 0x10_0000, 0x4020_0000, 0x10_0000).unwrap();
+        let (b, copy) = crate::ownbuf::made_for_test(&host.device, e, true).expect("a buffer made as the owned buffer makes its own, mapped");
+        // SAFETY: a live buffer.
+        let b_at = unsafe { b.GetGPUVirtualAddress() };
+        let place = Buffer { start: e.start, p4: e.p4, p5: e.p5, end: e.end, gpu: copy.gpu(e.start) };
+        assert_eq!(place.gpu, b_at);
+        let mut mapping = std::ptr::null_mut();
+        // SAFETY: a buffer in card memory the processor maps; the mapping lasts until `Unmap`.
+        unsafe { b.Map(0, None, Some(&mut mapping)).expect("the buffer maps") };
+        let mapping = mapping.cast::<u8>();
+        assert!(!mapping.is_null());
+        let stored = e.p4 + 0x3_0000 - e.start;
+        let mut rounds = 0u32;
+        for view in [e.start + RAW_AT, e.p4 + 0x1_0000 + RAW_AT, e.p5 + 0x8_0000 + RAW_AT] {
+            let Place::Card(at) = decide(Some(&place), view, 64, 64, true) else {
+                panic!("a view in the buffer on 16 bytes is bound in it");
+            };
+            assert_eq!(at, b_at + (view - e.start));
+            assert!(at % 16 == 0 && at % 256 != 0);
+            for into_b in [false, true] {
+                rounds += 1;
+                let k: [f32; 16] = constants().map(|v| v + rounds as f32 * 3.5);
+                let bytes: Vec<u8> = k.iter().flat_map(|f| f.to_le_bytes()).collect();
+                // The title's store: the processor writes the mapping. Nothing is copied or told.
+                // SAFETY: the mapping covers the buffer; 64 bytes inside it.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.add((view - e.start) as usize), bytes.len()) };
+                let sums = if into_b {
+                    rig.run_at(host, true, at - RAW_AT, b_at + stored, 1, 1);
+                    rig.out_of(host, &b, stored)
+                } else {
+                    // SAFETY: a live buffer.
+                    rig.run_at(host, true, at - RAW_AT, unsafe { rig.card_out.GetGPUVirtualAddress() }, 1, 1);
+                    rig.out(host)
+                };
+                for thread in 0..64usize {
+                    for lane in 0..4 {
+                        let expected: f32 = (0..4).map(|i| k[4 * i + lane] * (thread + i) as f32).sum();
+                        let got = f32::from_bits(sums[4 * thread + lane]);
+                        assert!(
+                            (got - expected).abs() <= expected.abs() * 1e-5,
+                            "round {rounds} (view {view:#x}, stored in the buffer {into_b}), thread {thread} lane {lane}: {got} for {expected}"
+                        );
+                    }
+                }
+            }
+        }
+        // SAFETY: the mapping made above; nothing reads it after this.
+        unsafe { b.Unmap(0, None) };
+        println!("{rounds} stores through the mapping read right through raw root views bound in the buffer, nothing copied");
         // SAFETY: a plain query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }

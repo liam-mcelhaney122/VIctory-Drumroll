@@ -86,6 +86,8 @@ mod rootcb;
 #[cfg(windows)]
 mod rootlayout;
 #[cfg(windows)]
+mod constplace;
+#[cfg(windows)]
 pub mod port_descriptors;
 #[cfg(windows)]
 pub mod tablefill;

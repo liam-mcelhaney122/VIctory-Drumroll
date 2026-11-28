@@ -8210,14 +8210,21 @@ impl HostList {
     /// lies in a buffer both the processor and the card can write
     /// ([`HostList::constants_room`]), and the card fills it where it is.
     pub(crate) fn root_constants(&self, src: *const u8, size: u32, need: u32) -> Option<u64> {
+        self.root_constants_fresh(src, size, need).map(|(gpu, _)| gpu)
+    }
+
+    /// [`HostList::root_constants`], and whether the copy was made for this
+    /// ask (false: one the list had), for those that count the copies by
+    /// where their bytes lie (`crate::constplace`).
+    pub(crate) fn root_constants_fresh(&self, src: *const u8, size: u32, need: u32) -> Option<(u64, bool)> {
         let key = (src as usize, size, need);
         if let Some(&gpu) = self.deferred().root_filled.get(&key) {
             crate::rootcb::count(crate::rootcb::Count::Again);
-            return Some(gpu);
+            return Some((gpu, false));
         }
         let (_, gpu) = self.root_constants_held(src, size, need)?;
         self.deferred().root_filled.insert(key, gpu);
-        Some(gpu)
+        Some((gpu, true))
     }
 
     /// [`HostList::root_constants`] with the buffer the copy lies in, for a
