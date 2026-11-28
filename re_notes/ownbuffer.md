@@ -1842,6 +1842,119 @@ shader picks by index ever lies in the frame allocator's memory: not read yet).
 Scripts: `tools/bench/ownbuf/records.py <run.log>` adds the records' line up by reading place;
 `byset.py` has the redirect's lines by set; `windows.py`, `oneframe.py`, `thumbs.py` as before.
 
+### 32. Run 24, before it is made: the last reads, the heap pass, and the account
+
+**What it is for** (the orchestrator's brief after run 23; three parts, one run): (1) the title
+copies still read out of `B` on the processor (run 23: 30 a frame, 6 ms) and the heap pass's
+differences; (2) a time result for the whole film with the side store read throughout, the compare
+replaced by a cheap sentinel; (3) **the account of what unified-memory machinery still runs under
+the redirect**, which orders what follows. `fast/next` `35811cb22` is merged (through
+`fast/ownbuffer-next` `3242b83f1`, no conflicts), so `VICTORY_OWN_RESOURCES` is in the binary and
+is the one switch alternated (`VICTORY_AB=8,VICTORY_OWN_RESOURCES`): the account comes out once
+with the owned resources off and once on.
+
+**The change it carries** (on `34eed9fdd`; nothing changes without `VICTORY_OWN_BUFFER_REDIRECT=1`,
+except the account's counters with `VICTORY_OWN_BUFFER_ACCOUNT=1`):
+
+1. **The heap pass: decided by reading, the side store forgets a block when the title takes it.**
+   **Read** (decompiled C and `tools/title/dis.py`, build 1.0.2.1):
+   - The pool's memory is given out in blocks. `+0x5c280` picks a block record off the list at
+     `[+0x75df1e0]` (one whose state is `-1`, or for which `+0x4dad000` answers yes); **its only
+     callers are `+0x4e9b480` and `+0x50b8970`** (the text search of the decompiled C finds two
+     calls).
+   - Both takes load the block's base and the block size and store the base for the caller:
+     `mov rax, [rdi+0x10]` / `mov r15d, [+0x75df1cc]` / `mov [r14], rax` / `test rbx, rbx` /
+     `je +0x22` (file bytes at `+0x4e9b4c7` and `+0x50b89b4`: `48 8b 47 10 44 8b 3d <disp32>
+     49 89 06 48 85 db 74 22`).
+   - The frame allocator `+0x4d9f450` asks its current block first (`+0x49a0`) and takes a new
+     one (`+0x49b0`, which calls the take) only when that gives nothing; it then sets
+     `[ctx+0x88]`, `[ctx+0x90]` (base + size) and `[ctx+0x98]`. **Derived** (`+0x49a0` itself was
+     not read): inside a block it only moves forward, so the take is the one moment a block's
+     memory is given out again.
+   - **Not shown by reading:** that no index-picked view ever lies in the pool. So the other
+     reading ("keep the heap pass out of the pool") is not taken.
+   The hook (`victory_loader::own_buffer::BLOCK_TAKEN`, `apply_block_taken`): at `+0x4e9b4d2` and
+   `+0x50b89bf` the six bytes `mov [r14], rax` / `test rbx, rbx` go to a stub (they name no
+   address; the `je` behind sees the flags of the `test` the stub runs last; the stack is even
+   there; no jump of either routine lands in the six bytes; both called `+0x5c280` before, so no
+   register a call may change is live). Every byte of both places and of the two loads ahead of
+   them is compared first; both are patched or neither (the first gets its bytes back if the second
+   fails). The hook finds the base in `rax` and the block size in `r15` and zeroes the side
+   store's bytes for the block (`port_descriptors::forget`); a take whose range is not all in the
+   side store is left alone and counted. `VICTORY_OWN_BUFFER_REDIRECT_FORGET=0` turns it off.
+   **Tested** (loader): the patched bytes run in a test's own code on both ways of the jump and
+   tell base and size; one byte off ahead of the second place leaves both alone.
+   **Assumed, to be shown by the sentinel:** a zeroed slot reads as "no record" where the heap
+   holds the frame allocator's other data (the layer's readers ask for the view tag in the first
+   word), and nothing reads a block's old records after the title took the block again.
+2. **Title copies at their place out of the mapping: left to the landing.** A placed copy whose
+   source lies on the mapping is already copied on the card (out of `B` into the destination's
+   host copy); the processor read the source once more only so that title memory at the
+   destination held the bytes at once (`Placed::prepare`: run 23's 24 reads, 142 KB, 4.65 ms).
+   Now the destination's title memory is left to the landing, as for a copy with flights in the
+   air (the bytes are declared a shader's write and land before the title is told of the
+   submission), **unless a step of the same submission reads the destination on the processor**
+   (`place::cpu_reads`: the kinds `read_by` knows); then it is read as before, and counted.
+   `VICTORY_OWN_BUFFER_REDIRECT_PLACED=0` turns it off. **Left as it is:** the 6 title copies a
+   frame done on the processor at the submission (37 KB, 1.35 ms): their destination has no host
+   copy, so nothing on the card can take them; the title's copy commands on the card are the
+   owned-resources agent's.
+3. **Part 2: fixed set.** `VICTORY_OWN_BUFFER_REDIRECT_RECORDS=1` for the whole film (not in
+   `VICTORY_AB`), timeline on, sampler off. **The sentinel** (`ownbuf::records`): in every 64th
+   frame every 256th record a thread reads from the side store is also read out of the mapping
+   and compared (derived from run 23's 165,800 reads a frame: about 650 loads, 0.9 ms, once in
+   64 frames), counted only, by
+   kind: (1) both hold a device record, not the same (two writes of one slot noted in another
+   order than stored, or a copy that is not fed); (2) the mapping holds a device record, the side
+   store none (a writer that is not fed); (3) the mapping holds other data, the side store an old
+   device record (what run 23's heap pass saw: the forgetting missed it); (4) neither holds a
+   device record (the heap's other data against the side store's zeros: no view either way). By
+   reading place too. A record that differs is looked at once more after the thread gives up its
+   turn, as in run 23.
+4. **Part 3: the account** (`ownbuf::account`, diagnostics only, counters only; lines
+   `own buffer account [section] per frame`, added up by set with `tools/bench/ownbuf/account.py`).
+   Regions: the reservation's first two parts (ordinary memory), its pool, fourth and fifth
+   placeholder (on the mapping), below 4 GiB, the tiled heap's processor side and card side
+   (`ownres::side_of`; loaded chunks lie on the card side), the general heaps `0x9........`, the
+   transient pool `0xa........`, other. Sections:
+   - `step`: count, KB and ms by kind of step: title copy commands on the processor, those done
+     on the card within `B`, fills by themselves, fills as a batch (the batch's time), fills on
+     the card from `B`, copies at their place, those left to the landing, refreshes
+     (`Shadow::update`), sends to copies in the card's memory (no time of their own).
+   - `copy`: the title's copy commands done on the processor by (source region, destination
+     region); `copydst`: by the destination's title buffer class (`port_classes::class_at`),
+     whether it lies in the shader-visible heap, whether a host copy holds it. **Not counted:**
+     whether the title's processor reads the destination later; the class and the host copy are
+     what is known at the copy.
+   - `root`: root-constant copies by the source's region, inside a title buffer object or not
+     (`port_classes::object_end`), taken at the recording or at the submission; `fill`: all fills
+     at the submission by source region.
+   - `refresh`: by region, kind of copy (window, title buffer, card copy) and the kind of read
+     that asked **last** for the copy (`bufmap::Read`; the heap pass's count as heap views):
+     count, MB asked, KB copied, ms. A copy two kinds of read ask for in one submission is
+     counted under the later one.
+   - `watch`: askings of the write watch by the same three (askings, MB asked about, kernel
+     askings, MB the kernel walked); an asking outside a copy's refresh has the copy kind `none`.
+   - `land`: landings by region and class; `guard`: blocks made read-only, MB, guard faults by
+     region; `send`: ranges and KB sent to copies in the card's memory by region.
+   **Not in it:** the owned resources' own kind of a landing's destination, and the relay's and
+   the copy-back's time by region (the log's own sums stay).
+
+**Shared files touched:** `own_buffer.rs` (loader: the two places, `apply_block_taken`, tests),
+`port_descriptors.rs` (the forgetting), `run.rs` (the takes patched), `host.rs` (`run_deferred`
+gets the submission's processor reads; the account's calls in the steps, the batch's update and
+fill, the root constants' maker, the heap pass's refreshes, the card sends), `host/place.rs`,
+`shadow.rs` (the read that asked last: one cell, three small functions, one line in `refresh`),
+`watch.rs` (six counting calls), `bindholders.rs` (its one direct read of a record's words goes
+through `record_words`).
+
+**What will be read off it, in this order:** driver background figure and `slow_loads`; the
+reservation moved, the stores and both takes patched; by set of `VICTORY_OWN_RESOURCES` and for
+the film as a whole: frame time over the same film windows against runs 17 and 20
+(`windows.py`); the timeline's verdict on what binds the frame; the redirect's lines (counted
+reads of the mapping: the placed copies' share gone or not); the sentinel's counts by kind and
+place; the forgetting's blocks, MB and ms; the account's sections; strays.
+
 ### What the fault looks like (measured: saved frames against a run without the switch)
 
 Reference without the switch: `C:\Users\Liam\AppData\Local\Temp\claude\0a4fa67e713e57f0\

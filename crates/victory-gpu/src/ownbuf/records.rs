@@ -23,13 +23,23 @@
 //!   and then the side store, a few instructions apart, and a reader may come
 //!   between. What agrees at the second look is counted apart.
 //!
+//! - **The sentinel**, with the side store read: in every
+//!   [`SENTINEL_FRAMES`]th frame every [`SENTINEL_STRIDE`]th record a thread
+//!   reads is also read out of the mapping and compared (some 650 loads in
+//!   such a frame), counted only: by what each side holds (a record our
+//!   device or a patched store wrote has the view tag in its first word) and
+//!   by the reading place. A writer of records that does not feed the side
+//!   store shows as "the mapping holds a record, the side store none" or as
+//!   two different records; what the frame allocator's other data makes of a
+//!   slot shows as "the mapping holds other data".
+//!
 //! Only reads of the heap's part **on the mapping** go this way; its first
 //! two parts are ordinary memory and are read where they lie.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::panic::Location;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 const SWITCH: &str = "VICTORY_OWN_BUFFER_REDIRECT_RECORDS";
@@ -111,16 +121,103 @@ fn flush(local: &mut Local) {
     super::redirect::records_read(reads, ns);
 }
 
-/// Whether this read of the thread's is one of those timed.
+/// The number of this read among the thread's (every sixteenth is timed,
+/// every [`SENTINEL_STRIDE`]th is the sentinel's in its frames).
 #[inline]
-fn timed() -> bool {
+fn nth() -> u32 {
     LOCAL
         .try_with(|l| {
             let mut l = l.borrow_mut();
             l.nth = l.nth.wrapping_add(1);
-            l.nth.is_multiple_of(16)
+            l.nth
         })
-        .unwrap_or(false)
+        .unwrap_or(1)
+}
+
+/// The sentinel looks in every so many frames, at every so many records a
+/// thread reads.
+const SENTINEL_FRAMES: u64 = 64;
+const SENTINEL_STRIDE: u32 = 256;
+/// The place among a stride's reads (not one of the timed ones).
+const SENTINEL_AT: u32 = 7;
+
+/// Whether this frame is one of the sentinel's.
+static SENTINEL_NOW: AtomicBool = AtomicBool::new(false);
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Since the last line: records the sentinel compared; that agreed; that
+/// agreed at a second look; that differed, by [`KINDS`]; its frames.
+static SENTINEL: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// What the two sides hold where they differ.
+const KINDS: [&str; 4] = [
+    "both hold a device record, not the same",
+    "the mapping holds a device record, the side store none",
+    "the mapping holds other data, the side store an old device record",
+    "neither holds a device record",
+];
+
+/// Which of [`KINDS`]: the mapping's words, the side store's.
+pub(crate) fn kind_of(heap: [u32; 3], side: [u32; 3]) -> usize {
+    let tag = crate::descriptor::VIEW_TAG;
+    match (heap[0] == tag, side[0] == tag) {
+        (true, true) => 0,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => 3,
+    }
+}
+
+/// Since the start: the sentinel's differences by (reading site, kind); how
+/// many were written out.
+static SENTINEL_BY: Mutex<Option<(HashMap<(usize, usize), u64>, u32)>> = Mutex::new(None);
+
+/// A present ended: whether the next frame is the sentinel's.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(super) fn frame() {
+    let n = FRAMES.fetch_add(1, Relaxed) + 1;
+    let now = n.is_multiple_of(SENTINEL_FRAMES) && from_side() && crate::port_descriptors::side_wanted();
+    if now {
+        SENTINEL[7].fetch_add(1, Relaxed);
+    }
+    SENTINEL_NOW.store(now, Relaxed);
+}
+
+/// The sentinel's look at one record just read from the side store (`kept`).
+#[cold]
+fn sentinel(handle: u64, side: *const u8, site: &'static Location<'static>, kept: [u32; 3]) {
+    // SAFETY: as in `words`: the slot in the heap, read out of the mapping.
+    let heap = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    SENTINEL[0].fetch_add(1, Relaxed);
+    if heap == kept {
+        SENTINEL[1].fetch_add(1, Relaxed);
+        return;
+    }
+    std::thread::yield_now();
+    // SAFETY: as above, and inside the side store.
+    let (again, now) = unsafe { ((side as *const [u32; 3]).read_unaligned(), (handle as *const [u32; 3]).read_unaligned()) };
+    if again == now || again == heap {
+        SENTINEL[2].fetch_add(1, Relaxed);
+        return;
+    }
+    let kind = kind_of(now, again);
+    SENTINEL[3 + kind].fetch_add(1, Relaxed);
+    let mut by = SENTINEL_BY.lock().unwrap_or_else(|e| e.into_inner());
+    let (by, said) = by.get_or_insert_with(|| (HashMap::new(), 0));
+    *by.entry((std::ptr::from_ref(site) as usize, kind)).or_default() += 1;
+    if *said < SAID {
+        *said += 1;
+        let hex = |w: [u32; 3]| w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" ");
+        tracing::warn!(
+            slot = crate::port_descriptors::marked_heap().map_or(0, |(start, _)| handle.saturating_sub(start) / 32),
+            reader = %format_args!("{}:{}", file_of(site), site.line()),
+            heap = %hex(now),
+            side = %hex(again),
+            kind = KINDS[kind],
+            "own buffer redirect records, the sentinel: the mapping holds another record than the side store"
+        );
+    }
 }
 
 #[inline]
@@ -162,11 +259,15 @@ pub(crate) fn words(handle: u64) -> [u32; 3] {
 
 fn words_beside(handle: u64, side: *const u8, site: &'static Location<'static>) -> [u32; 3] {
     let key = std::ptr::from_ref(site) as usize;
-    let began = timed().then(std::time::Instant::now);
+    let nth = nth();
+    let began = nth.is_multiple_of(16).then(std::time::Instant::now);
     if from_side() {
         // SAFETY: inside the side store (`side_of`).
         let words = unsafe { (side as *const [u32; 3]).read_unaligned() };
         count(key, 0, began);
+        if nth % SENTINEL_STRIDE == SENTINEL_AT && SENTINEL_NOW.load(Relaxed) {
+            sentinel(handle, side, site, words);
+        }
         return words;
     }
     // SAFETY: as in `words`.
@@ -368,6 +469,35 @@ pub(super) fn log(frames: f64) {
         total,
         ranges.join("; "),
     );
+    let s: Vec<u64> = SENTINEL.iter().map(|c| c.swap(0, Relaxed)).collect();
+    let (forgot, forgetting) = crate::port_descriptors::forgot();
+    let by: Vec<String> = {
+        let by = SENTINEL_BY.lock().unwrap_or_else(|e| e.into_inner());
+        let mut by: Vec<((usize, usize), u64)> = by.as_ref().map(|(by, _)| by.iter().map(|(k, n)| (*k, *n)).collect()).unwrap_or_default();
+        by.sort_by_key(|e| std::cmp::Reverse(e.1));
+        by.iter().take(16).map(|((site, kind), n)| format!("{} kind {}: {n}", name(*site), kind + 1)).collect()
+    };
+    tracing::info!(
+        "own buffer redirect records, the sentinel (every {SENTINEL_FRAMES}th frame, every {SENTINEL_STRIDE}th record a thread reads, compared with the mapping; counts of this line):          {} sentinel frames, {} records compared, {} agreed, {} more agreed at a second look; differing by kind: (1) {}: {}; (2) {}: {}; (3) {}: {}; (4) {}: {};          since the start by reading site and kind: [{}].          The side store forgets taken pool blocks ({}) per frame: {:.1} blocks, {:.2} MB, {:.3} ms; {:.1} takes left alone",
+        s[7],
+        s[0],
+        s[1],
+        s[2],
+        KINDS[0],
+        s[3],
+        KINDS[1],
+        s[4],
+        KINDS[2],
+        s[5],
+        KINDS[3],
+        s[6],
+        by.join(", "),
+        if forgetting { "both takes tell" } else { "NOT in place" },
+        forgot[0] as f64 / f,
+        forgot[1] as f64 / (1 << 20) as f64 / f,
+        forgot[2] as f64 / 1e6 / f,
+        forgot[3] as f64 / f,
+    );
 }
 
 #[cfg(test)]
@@ -382,6 +512,18 @@ mod tests {
         assert_eq!(words(record.as_ptr() as u64), [crate::descriptor::VIEW_TAG, 7, 9]);
         assert!(matches!(run(record.as_ptr() as usize, 32), Run::Heap));
         assert!(!from_side());
+    }
+
+    /// What the sentinel calls a difference, by what each side holds.
+    #[test]
+    fn a_difference_has_a_kind() {
+        let tag = crate::descriptor::VIEW_TAG;
+        assert_eq!(kind_of([tag, 1, 2], [tag, 1, 3]), 0);
+        assert_eq!(kind_of([tag, 1, 2], [0, 0, 0]), 1);
+        assert_eq!(kind_of([0, 0, 0xbf80_0000], [tag, 1, 2]), 2);
+        assert_eq!(kind_of([0, 0, 0xbf80_0000], [0, 0, 0]), 3);
+        assert_eq!(KINDS.len(), 4);
+        assert_ne!(SENTINEL_AT % 16, 0, "not one of the timed reads");
     }
 
     /// A run compared with a side store that holds the same bytes says

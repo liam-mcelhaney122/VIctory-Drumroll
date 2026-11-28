@@ -187,6 +187,33 @@ pub const ALLOC_READERS: [Entry; 5] = [
     Entry { at: 0x1377e0, bytes: &[0x48, 0x83, 0x79, 0x20, 0x00, 0x75, 0x01, 0xcc], taken: 5, what: "a fixed-size pool's take", even: false },
 ];
 
+/// Where a taken pool block's base is known, in the two takes of a pool block
+/// (title+0x4e9b480 and title+0x50b8970; read in the image of build 1.0.2.1,
+/// file bytes compared; the routine that picks the block, title+0x5c280, has
+/// these two callers and no other): behind `mov rax, [rdi + 0x10]` (the
+/// block's base) / `mov r15d, [the block size, title+0x75df1cc]`
+/// ([`BLOCK_TAKEN_AHEAD`]) the place `mov [r14], rax` / `test rbx, rbx`
+/// (taken: six bytes that name no address), with `je +0x22` behind it, which
+/// sees the flags of the `test` the stub runs last. The stack is even there
+/// (the return address, five pushes, `sub rsp, 0x20`); no jump of either
+/// routine lands in the six bytes; both called title+0x5c280 before, so no
+/// caller keeps anything in a register a call may change. The hook finds the
+/// base in `rax` and the block size in `r15` among the kept registers.
+pub const BLOCK_TAKEN: [Entry; 2] = [
+    Entry { at: 0x4e9b4d2, bytes: &[0x49, 0x89, 0x06, 0x48, 0x85, 0xdb, 0x74, 0x22], taken: 6, what: "a pool block taken: its base", even: true },
+    Entry { at: 0x50b89bf, bytes: &[0x49, 0x89, 0x06, 0x48, 0x85, 0xdb, 0x74, 0x22], taken: 6, what: "a pool block taken the other way: its base", even: true },
+];
+
+/// The two instructions ahead of each place of [`BLOCK_TAKEN`], which load
+/// what the hook reads: compared before either place is patched.
+pub const BLOCK_TAKEN_AHEAD: [Site; 2] = [
+    Site { at: 0x4e9b4c7, bytes: &[0x48, 0x8b, 0x47, 0x10, 0x44, 0x8b, 0x3d, 0xfa, 0x3c, 0x74, 0x02], what: "a pool block's take: its base and the block size loaded" },
+    Site { at: 0x50b89b4, bytes: &[0x48, 0x8b, 0x47, 0x10, 0x44, 0x8b, 0x3d, 0x0d, 0x68, 0x52, 0x02], what: "the other take of a pool block: its base and the block size loaded" },
+];
+
+/// The global both name: the pool's block size (32 bits).
+pub const BLOCK_SIZE: usize = 0x75df1cc;
+
 /// The routine that queues nothing but is queued once a frame: the bulk
 /// write-back (its return addresses tell a bulk telling from another).
 pub const BULK: std::ops::Range<usize> = 0x2678250..0x26782a9;
@@ -445,6 +472,54 @@ pub unsafe fn apply(base: usize, size: usize, hook: usize, entry: &Entry) -> Hoo
     done
 }
 
+/// Makes both places of [`BLOCK_TAKEN`] tell `hook` (as [`apply`]), or
+/// neither: every byte of both places and of what stands ahead of them is
+/// compared first; if the second cannot be patched after the first was, the
+/// first gets its bytes back.
+///
+/// # Safety
+/// As [`apply`].
+pub unsafe fn apply_block_taken(base: usize, size: usize, hook: usize) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let holds = |at: usize, bytes: &[u8]| {
+        at.checked_add(bytes.len()).is_some_and(|end| end <= size)
+            // SAFETY: inside the mapped image (checked just before).
+            && unsafe { std::slice::from_raw_parts((base + at) as *const u8, bytes.len()) } == bytes
+    };
+    for (entry, ahead) in BLOCK_TAKEN.iter().zip(&BLOCK_TAKEN_AHEAD) {
+        if !holds(ahead.at, ahead.bytes) || !holds(entry.at, entry.bytes) {
+            let site = format_args!("{:#x}", entry.at);
+            tracing::warn!(site = %site, what = entry.what, "own buffer: the pool blocks' takes are not patched, the title's bytes there are not the ones expected (another build?)");
+            return false;
+        }
+    }
+    // SAFETY: the caller's.
+    if unsafe { apply(base, size, hook, &BLOCK_TAKEN[0]) } != Hooked::Done {
+        return false;
+    }
+    // SAFETY: the caller's.
+    if unsafe { apply(base, size, hook, &BLOCK_TAKEN[1]) } == Hooked::Done {
+        return true;
+    }
+    let first = &BLOCK_TAKEN[0];
+    let (at, mut old) = (base + first.at, 0);
+    // SAFETY: the first place's bytes, which nothing runs yet, put back as
+    // they were compared above.
+    unsafe {
+        if VirtualProtect(at as *const _, first.taken, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
+            std::ptr::copy_nonoverlapping(first.bytes.as_ptr(), at as *mut u8, first.taken);
+            VirtualProtect(at as *const _, first.taken, old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), at as *const _, first.taken);
+            tracing::warn!("own buffer: the first take of a pool block has its bytes back, the other could not be patched");
+        } else {
+            tracing::error!("own buffer: the first take of a pool block stays patched alone (Windows would not make it writable again); the other is not");
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -656,6 +731,89 @@ mod tests {
             assert_eq!(give_back(3, 0x10, 0x200, 0x4000) & 0xffff_ffff, 0x4213);
             assert_eq!(SEEN[0].load(Relaxed), 2);
             assert_eq!([SEEN[1].load(Relaxed) & 0xffff_ffff, SEEN[2].load(Relaxed), SEEN[3].load(Relaxed), SEEN[4].load(Relaxed)], [3, 0x10, 0x200, 0x4000]);
+        }
+    }
+    static TAKEN: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+    extern "system" fn taken(kept: *const [usize; 15], _stack: usize) {
+        // SAFETY: the stub's kept registers.
+        let kept = unsafe { *kept };
+        TAKEN[0].fetch_add(1, Relaxed);
+        TAKEN[1].store(kept[14], Relaxed); // rax
+        TAKEN[2].store(kept[0], Relaxed); // r15
+    }
+
+    /// The takes' places: the six bytes taken are `mov [r14], rax` / `test
+    /// rbx, rbx`, a short `je` follows, and the load ahead names the block
+    /// size's global in both.
+    #[test]
+    fn the_block_takes_places_are_what_was_read() {
+        assert_eq!(crate::buffer_hook::KEPT[14], "rax");
+        assert_eq!(crate::buffer_hook::KEPT[0], "r15");
+        for (entry, ahead) in BLOCK_TAKEN.iter().zip(&BLOCK_TAKEN_AHEAD) {
+            assert_eq!(&entry.bytes[..entry.taken], &[0x49, 0x89, 0x06, 0x48, 0x85, 0xdb]);
+            assert_eq!(&entry.bytes[entry.taken..], &[0x74, 0x22]);
+            assert!(entry.even);
+            assert_eq!(ahead.at + ahead.bytes.len(), entry.at, "what stands ahead ends where the place begins");
+            assert_eq!(&ahead.bytes[..4], &[0x48, 0x8b, 0x47, 0x10], "mov rax, [rdi + 0x10]");
+            assert_eq!(&ahead.bytes[4..7], &[0x44, 0x8b, 0x3d], "mov r15d, [rip + ..]");
+            assert_eq!(named(ahead, 4, 7, 0), BLOCK_SIZE);
+        }
+    }
+
+    /// Both takes as the title has them from the load on, with a frame around
+    /// them: patched, each tells the layer the base and the block size and
+    /// then does what it did, on both ways of its jump. An image with one
+    /// byte off in what stands ahead of the second leaves both alone.
+    #[test]
+    fn a_taken_block_tells_its_base_and_size() {
+        // The routine: (base in rcx, block size in edx, where to put the base
+        // in r8, what goes to rbx in r9) -> 1 if rbx is not 0, else 2. Its
+        // frame and register moves, a jump over the title's two loads (which
+        // are compared, not run), the place, and both ways out.
+        let blob = |entry: &Entry, ahead: &Site| {
+            let mut code: Vec<u8> = vec![0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x20]; // push r15 / push r14 / push rbx / sub rsp, 0x20
+            code.extend([0x4d, 0x89, 0xc6, 0x48, 0x89, 0xc8, 0x41, 0x89, 0xd7, 0x4c, 0x89, 0xcb]); // mov r14, r8 / mov rax, rcx / mov r15d, edx / mov rbx, r9
+            code.extend([0xeb, ahead.bytes.len() as u8]);
+            let start = ahead.at - code.len();
+            code.extend(ahead.bytes);
+            code.extend(entry.bytes);
+            code.extend([0xb8, 0x01, 0x00, 0x00, 0x00, 0xeb, 0x20]); // mov eax, 1 / jmp to the way out
+            code.extend([0x90; 0x1b]);
+            code.extend([0xb8, 0x02, 0x00, 0x00, 0x00]); // (the je's target) mov eax, 2
+            code.extend([0x48, 0x83, 0xc4, 0x20, 0x5b, 0x41, 0x5e, 0x41, 0x5f, 0xc3]);
+            (start, code)
+        };
+        // SAFETY: (all of the test) code of its own in memory of its own.
+        unsafe {
+            let size = 0x50b9000;
+            let image = VirtualAlloc(std::ptr::null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(image, 0);
+            let blobs: Vec<(usize, Vec<u8>)> = BLOCK_TAKEN.iter().zip(&BLOCK_TAKEN_AHEAD).map(|(e, a)| blob(e, a)).collect();
+            for (start, code) in &blobs {
+                std::ptr::copy_nonoverlapping(code.as_ptr(), (image + start) as *mut u8, code.len());
+            }
+            let hook = taken as *const () as usize;
+            // One byte off ahead of the second place: neither is patched.
+            let off = (image + BLOCK_TAKEN_AHEAD[1].at + 8) as *mut u8;
+            *off ^= 1;
+            assert!(!apply_block_taken(image, size, hook));
+            *off ^= 1;
+            for (start, code) in &blobs {
+                assert_eq!(std::slice::from_raw_parts((image + start) as *const u8, code.len()), &code[..], "left as it was");
+            }
+            assert!(!apply_block_taken(image, 0x1000, hook), "past the image's end");
+            assert!(apply_block_taken(image, size, hook));
+            for ((start, _), entry) in blobs.iter().zip(&BLOCK_TAKEN) {
+                let routine: extern "system" fn(usize, u32, *mut usize, usize) -> u32 = std::mem::transmute(image + start);
+                let before = TAKEN[0].load(Relaxed);
+                let mut out = 0usize;
+                assert_eq!(routine(0x1234_5000, 0x20000, &mut out, 7), 1, "{}", entry.what);
+                assert_eq!(out, 0x1234_5000);
+                assert_eq!([TAKEN[0].load(Relaxed) - before, TAKEN[1].load(Relaxed), TAKEN[2].load(Relaxed)], [1, 0x1234_5000, 0x20000]);
+                assert_eq!(routine(0x7777_0000, 0x10000, &mut out, 0), 2, "{}", entry.what);
+                assert_eq!(out, 0x7777_0000);
+                assert_eq!([TAKEN[0].load(Relaxed) - before, TAKEN[1].load(Relaxed), TAKEN[2].load(Relaxed)], [2, 0x7777_0000, 0x10000]);
+            }
         }
     }
 }

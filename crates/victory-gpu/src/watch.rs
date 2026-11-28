@@ -748,6 +748,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             slow(started.elapsed().as_micros() as u64);
             tally(0, 1);
             tally(1, ((last - first) * (PAGE >> 10)) as u64);
+            crate::ownbuf::account::kernel_asked(first * PAGE, (last - first) * PAGE);
             let (n, kib) = ASKED_HERE.get();
             ASKED_HERE.set((n + 1, kib + ((last - first) * (PAGE >> 10)) as u64));
         }
@@ -1349,6 +1350,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
     crate::ownbuf::watch_asked(start, end);
+    crate::ownbuf::account::asked(start, end);
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
@@ -2840,6 +2842,7 @@ impl std::hash::Hasher for PageHash {
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
     crate::ownbuf::beside(crate::ownbuf::Beside::Landing, at as u64, 0, len as u64);
+    crate::ownbuf::account::landed(at, len);
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
@@ -3332,6 +3335,7 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     #[cfg(feature = "diagnostics")]
     {
         tally(5, 1);
+        crate::ownbuf::account::guarded(block * BLOCK, BLOCK);
         tally(8, started.elapsed().as_nanos() as u64);
     }
     if done && matches!(plain(old, block * BLOCK, BLOCK), PAGE_READWRITE | PAGE_READONLY) {
@@ -3429,6 +3433,7 @@ fn protect_views(g: &Guards, from: usize, to: usize) {
         #[cfg(feature = "diagnostics")]
         {
             tally(5, (to - from) as u64);
+            crate::ownbuf::account::guarded(from * BLOCK, (to - from) * BLOCK);
             tally(8, started.elapsed().as_nanos() as u64);
         }
         done
@@ -4284,6 +4289,7 @@ pub(crate) fn install() {
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+                    crate::ownbuf::account::guard_fault(at);
                     let ns = waited.as_nanos().min(u128::from(u32::MAX)) as usize;
                     let held = began.elapsed().saturating_sub(waited).as_nanos() as u64;
                     crate::faultbook::note(crate::faultbook::What::Fault, block, opened << 32 | ns, held);

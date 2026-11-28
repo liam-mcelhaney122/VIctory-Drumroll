@@ -462,6 +462,16 @@ pub fn run(
         let done = unsafe { apply(image.base(), size, victory_hle::ownbuf::making_hook(), &MAKE) } == Hooked::Done;
         println!("own buffer: the making of the graphics buffer {} (VICTORY_OWN_BUFFER_REDIRECT)", if done { "tells its sizes" } else { "is not patched: nothing is moved" });
         victory_hle::ownbuf::redirect_hooked(done);
+        // The side store of the view heap's records forgets a pool block's
+        // slots when the title takes the block
+        // (VICTORY_OWN_BUFFER_REDIRECT_FORGET, on with the side store): both
+        // takes or neither, every byte compared first.
+        if done && victory_hle::port_descriptors::forget_wanted() {
+            // SAFETY: as above.
+            let placed = unsafe { victory_loader::own_buffer::apply_block_taken(image.base(), size, victory_hle::port_descriptors::block_taken_hook()) };
+            println!("own buffer: the takes of a pool block {} (VICTORY_OWN_BUFFER_REDIRECT_FORGET)", if placed { "tell the side store" } else { "are not patched" });
+            victory_hle::port_descriptors::forget_hooked(placed);
+        }
         // The title's allocator routines that read bookkeeping in the buffer
         // count their calls (VICTORY_OWN_BUFFER_ALLOC_COUNT=1): each one on
         // its own, one that is not patched is not counted.

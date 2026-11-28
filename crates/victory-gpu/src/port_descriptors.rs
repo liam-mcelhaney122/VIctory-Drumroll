@@ -121,6 +121,79 @@ pub(crate) fn side_put(handle: u64, bytes: &[u8]) {
     }
 }
 
+/// Whether the side store forgets the slots of a pool block when the title
+/// takes the block (`VICTORY_OWN_BUFFER_REDIRECT_FORGET`, on with the side
+/// store; `0`: off).
+///
+/// Why (measured, run 23, `re_notes/ownbuffer.md` section 31): the pool part
+/// of the view heap is the title's frame allocator's memory. A block that
+/// held tables is taken again and filled with other data by stores nothing
+/// here sees; the side store then kept the old records, and the pass over
+/// the heap's slots made views of them (about 3,000 slots a frame) where the
+/// heap itself held no record. The block's take is the one moment its memory
+/// is given out again (read: the allocator only moves forward inside a block,
+/// and title+0x5c280, which picks the block, is called by the two takes
+/// alone), so the side store's part for the block is zeroed there: no record,
+/// as the heap's other data reads.
+pub fn forget_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| side_wanted() && std::env::var("VICTORY_OWN_BUFFER_REDIRECT_FORGET").ok().is_none_or(|v| v.trim() != "0"))
+}
+
+/// The hook of both places of `victory_loader::own_buffer::BLOCK_TAKEN`.
+pub fn block_taken_hook() -> usize {
+    block_taken as *const () as usize
+}
+
+/// Told by the launcher: whether both takes tell.
+pub fn forget_hooked(done: bool) {
+    FORGET_HOOKED.store(done, Relaxed);
+    if done {
+        tracing::info!("own buffer redirect: the side store forgets a pool block's slots when the title takes the block (both takes tell; VICTORY_OWN_BUFFER_REDIRECT_FORGET)");
+    } else {
+        tracing::warn!("own buffer redirect: the pool blocks' takes do NOT tell: the side store keeps the records of blocks taken again, as in run 23");
+    }
+}
+
+static FORGET_HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Since the last line: blocks forgotten, their bytes, the nanoseconds;
+/// takes left alone (no size, or not all in the side store).
+static FORGOT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`FORGOT`], taken, and whether the takes tell.
+pub(crate) fn forgot() -> ([u64; 4], bool) {
+    ([0, 1, 2, 3].map(|i| FORGOT[i].swap(0, Relaxed)), FORGET_HOOKED.load(Relaxed))
+}
+
+/// The stub's kept registers at the place: `rax` the taken block's base,
+/// `r15` the pool's block size (`mov r15d, [title+0x75df1cc]` just before).
+extern "system" fn block_taken(kept: *const [usize; 15], _stack: usize) {
+    // SAFETY: the stub's kept registers.
+    let (base, size) = unsafe { ((*kept)[14] as u64, (*kept)[0] as u64) };
+    forget(base, size);
+}
+
+/// The side store holds no record in `[base, base + size)` from here on.
+/// `false` (and nothing done) if that is not all inside it.
+pub(crate) fn forget(base: u64, size: u64) -> bool {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let side = if size == 0 { None } else { side_at(base, size) };
+    let Some(side) = side else {
+        FORGOT[3].fetch_add(1, Relaxed);
+        return false;
+    };
+    let began = std::time::Instant::now();
+    // SAFETY: inside the side store (`side_at`), which holds bytes only.
+    unsafe { std::ptr::write_bytes(side, 0, size as usize) };
+    FORGOT[0].fetch_add(1, Relaxed);
+    FORGOT[1].fetch_add(size, Relaxed);
+    FORGOT[2].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    if !SAID.swap(true, Relaxed) {
+        tracing::info!(base = format_args!("{base:#x}"), size = format_args!("{size:#x}"), "own buffer redirect: the first pool block taken, its slots forgotten in the side store (the block size is the title's, read at the take)");
+    }
+    true
+}
+
 /// `n` bytes were copied from `src` to `dst` (after the copy): what of the
 /// destination lies in the marked heap is put into the side store too. The
 /// bytes are taken from `src`, or, where `src` itself lies in the heap's part

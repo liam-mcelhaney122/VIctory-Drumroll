@@ -204,7 +204,9 @@ impl Run {
             // SAFETY: a slot of the table the title filled (the run's), in its
             // frame memory, which the title takes again only after the lists
             // recorded from it have run.
-            unsafe { ((self.table + k as u64 * 32) as *const [u32; 3]).read_unaligned() }
+            // (Through the side store where the table lies on the owned
+            // buffer's mapping, `crate::ownbuf::records`.)
+            crate::ownbuf::record_words(self.table + k as u64 * 32)
         };
         if check() {
             let changed = (0..n).filter(|&k| read(k) != self.slots[k].words).count() as u32;

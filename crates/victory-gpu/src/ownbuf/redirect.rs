@@ -215,6 +215,26 @@ pub(crate) fn in_mapping(at: usize) -> bool {
     end != 0 && at < end && at >= PLACE[1].load(Relaxed)
 }
 
+/// Which part of the moved reservation `at` lies in: 0 its first two parts
+/// (ordinary memory below the mapping), 1 the pool, 2 the fourth and 3 the
+/// fifth placeholder (on the mapping).
+#[inline]
+pub(crate) fn part(at: usize) -> Option<usize> {
+    let end = PLACE[2].load(Relaxed);
+    if end == 0 || at >= end || at < PLACE[0].load(Relaxed) {
+        return None;
+    }
+    Some(if at < PLACE[1].load(Relaxed) {
+        0
+    } else if at < PARTS[0].load(Relaxed) {
+        1
+    } else if at < PARTS[1].load(Relaxed) {
+        2
+    } else {
+        3
+    })
+}
+
 /// Where the mapping starts (the first two parts end there); 0: nothing is
 /// moved onto a mapping.
 pub(crate) fn low_end() -> usize {
