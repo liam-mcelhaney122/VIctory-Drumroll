@@ -566,3 +566,46 @@ No title run yet (the turn is another agent's). Words as in the head of this not
 - **Not built**: it is a third change of the translation form on top of two not yet proven on the
   title, and the cause of the removal is not in hand. Size by reading: about 250 lines in
   `rootlayout.rs`/`host.rs`/`draw.rs` and 100 in the translator, plus a book run and warm step.
+
+## 12. The runs of the second agent's turn: what each is for (written before any of them)
+
+Binary: `d80bb0210` (diag, `--features diagnostics`), staged at `bench\rootlayout-exe\victory.exe`
+(the first agent's `a2056ba82` binary kept beside it as `victory-a2056ba82.exe`). Cache `cache-b`.
+Every run with `--console series-s`, through `cargo_slot.py --all --`, `VICTORY_ROOT_CONSTANTS=0`
+(both layouts need it), frames saved with `VICTORY_CAPTURE` and `VICTORY_CAPTURE_WORLD=1`.
+
+**Not available on this PC: the debug layer.** `d3d12SDKLayers.dll` is not in `System32` (the Windows
+optional feature "Graphics Tools" is not installed; **measured**: no such file there or under the
+Windows Kits), so `VICTORY_D3D12_DEBUG=1` and `VICTORY_D3D12_GBV=1` give "no D3D12 debug layer" and
+nothing else. Installing it is a change of the system and the user's to decide. The runs below
+tell the suspects apart without it.
+
+Before the runs (no title run):
+1. The installed cache's early keys merged into `cache-b\pipelines\early-pipelines.txt` (the
+   installed file only read), then the warm step with `VICTORY_AB=8,VICTORY_TITLE_ROOTS`: it makes
+   both layouts' forms of every pipeline any earlier run drew with (11.4) and adds their keys to
+   the early list. The translations and the library's names are unchanged by this binary (heap
+   samplers stay the default form), so only the new pipelines are compiled. **Measured** with the
+   merge done and `warm --used --plan` (no pipeline made): `cache-b`'s list 4,154 keys, the
+   installed one 3,255, 2,210 shared, 5,199 together; 1,263 keys of other forms added; the warm
+   fingerprint is the first agent's (`b207e8ab3e9e2a8b`, 4,116 made before); **2,299 to make**,
+   about 20 minutes at the last warm step's rate. The list before the merge is kept as
+   `rootlayout-exe\early-pipelines.before-merge.txt`.
+
+The runs, in order; each later one only if the earlier ones leave its question open:
+1. **`rl2-on1`**: `VICTORY_TITLE_ROOTS=1` alone, samplers early (the default). For: whether the
+   removal comes without the alternation and with no sampler written into a live heap. A removal
+   here now says the device state, the memory left and the sampler writes; none here is the
+   second switch-on run of two without one (`rl-dred1`), with frames of normal length this time.
+2. **`rl2-ab2`**: `VICTORY_AB=8,VICTORY_TITLE_ROOTS`, as `rl-ab1` but with this binary, `--stacks`
+   for the time in `State::bind`. For: (a) whether the removal belongs to the alternation (both
+   layouts' pipelines alive: the memory line at the removal tells); (b) if it runs clean, it is
+   the measured run: frame time, list threads, submitting thread and host root calls by phase
+   (`abphases.py`), pictures by `picdiff.py`.
+3. If a removal comes with the device state "unknown", memory to spare and no late sampler:
+   **`rl2-static`** (`VICTORY_TITLE_ROOTS=1 VICTORY_TITLE_ROOTS_SAMPLERS=static`, after its own book
+   run and warm step): the fixed layout without one heap sampler. A removal there clears the
+   heap samplers; none in two runs points at them.
+4. If a removal comes with little memory left: the same run with the per-pipeline layout's
+   pipelines not made (`VICTORY_TITLE_ROOTS=1` alone is that already) against the alternation, to
+   show the removal follows the memory and not the layout.
