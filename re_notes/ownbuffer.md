@@ -230,6 +230,152 @@ equal there, and run 9's census names their writers.
   fields). Not `draw.rs`, `tablefill.rs`.
 - Tests at the last commit (`diag`, `--features diagnostics`, through `cargo_slot.py`): `victory-gpu` 679 passed, 0 failed, 44 ignored; `victory-loader` 77 passed, 0 failed (the new ones: `ownbuf::tests::the_heap_is_compared_where_units_are_taken`, and the heap's sites in `own_buffer::tests::the_globals_are_the_ones_the_instructions_name`).
 
+## STAGE 2 (second agent, 2026-11-27 night): the cost and the stray geometry, prepared without a run
+
+No title run was made for this stage (the turn is elsewhere). Everything below is **read** or taken
+from the counts of runs 8-11; what the code does is **not measured** until run 12. Commit
+`af7d9011f` and the notes commit behind it; every new path is **off unless its switch is set**.
+
+### A. The cost: what was weighed
+
+Where the 55-80 ms a frame go (measured, run 9's frame line): 3,300 tellings a frame each take
+one lock, compare and copy **on the title's threads** (give-backs 75 ms on its submitting threads,
+write-backs 171 ms summed over its job threads; the times are taken from before the lock, so most
+of it is the threads waiting for one another), and the batch records **100,000 copies** a frame on
+the submitting thread (100 ms). The bytes are small: 3-4 MB a frame. Of the copies 89,000 are the
+pool's, 17 bytes each: the pool goes up by dwords since run 6, a test that changed nothing.
+
+1. **The title writing straight into our memory** (not built). What reading says:
+   - **Card memory the processor maps is not there on this PC**: `GPU upload heap ...
+     supported=false` in the logs of run 10 and of the reference run (`Host::mapped_card_memory`,
+     `D3D12_HEAP_TYPE_GPU_UPLOAD`; the layer has the path already, `VICTORY_WC_BAR`). So memory the
+     title writes directly is the PC's memory, and the card reads it over the bus each time: the
+     installed path's 33-41 ms of card time against 23-29 ms. (With a resizable BAR switched on in
+     the firmware this would be another question: the user's to decide.)
+   - **The buffer cannot be split between two resources as it is used**: seven pipelines bind all
+     of it for unordered access about twelve times a frame (measured earlier, `pool_cpu.rs` header,
+     run `pools-map-2`), and arena 3's matrices are read by index through one view over its three
+     slices. A view names one resource. The build counts asks that lie across the pool's end or the
+     fifth placeholder's start (`asks with a length across ...`), to say how many there are.
+   - **The processor reads parts of it** (measured, run 5's read sites): the slabs' free links, the
+     identity matrices, the allocator's nodes in the pool; and the heap's writers copy a block's old
+     bytes when they move it (read, `+0x4f669b0`, `+0x4f96890`). Mapped card memory is slow to read.
+   - A lead, not followed: the title keeps the card's base (`[image+0x75df138]`) apart from the
+     processor's (`[image+0x75df1b8]`) in at least one path (`+0x4da8e70`, `writers-buffer.md` H3).
+     Whether every path does is not read.
+2. **Tell less often, copy once** (built: `VICTORY_OWN_BUFFER_MARKS=1`,
+   `VICTORY_OWN_BUFFER_POOL_LINES=1`). A telling is a note in a list of the thread's own part: no
+   compare, no copy, no shared lock on the title's threads. At a submission the notes are taken,
+   joined with what is compared there anyway (arenas, slabs, heap), and told as **one** telling on
+   the submitting thread, which reads each byte once. The pool goes up by 64-byte lines, changed
+   runs nearer than 256 bytes joined (`VICTORY_OWN_BUFFER_POOL_GAP`): no shader writes the pool
+   (measured, `pools-map-2`), so a line or a gap of unchanged bytes is the processor's on both sides.
+   **Share of the copies this removes, measured in the runs I have**: run 4 had the pool by lines
+   (no joining), run 9 by dwords, both check runs, world lines averaged: the batch recorded **3,978
+   copies a frame in 22 ms against 70,466 in 74 ms**, the give-backs made 310 pieces in 10.6 ms
+   against 66,070 in 54.6 ms, and sent 2.07 MB against 1.16 MB. So lines alone take away 94 % of the
+   copies; of the 4,000 left 3,100 are the write-backs' (one a telling) and about 1,000 the arenas',
+   which joining at the submission merges where they touch. Copying only what a submission's lists read was **not** chosen as the only telling: the
+   reads the layer resolves are 6,100 stretches, 6.8 MB a frame, but a read longer than 64 KiB is
+   seen over its first 64 KiB only, and the card's fills are no reads; it stays what it was, a
+   telling beside the others (`VICTORY_OWN_BUFFER_READS`).
+3. **The material heap by its writers** (built: `VICTORY_OWN_BUFFER_HEAP_HOOKS=1`). Four entry hooks,
+   byte-checked (`victory_loader::own_buffer::HEAP_WRITERS`: `+0x4f966a0`, `+0x4f96890`,
+   `+0x4f669b0`, `+0x249a790`; each begins with pushes, the material in `rcx`), note the material;
+   at a submission the blocks of the materials noted since the submission before the last are
+   compared. The layout is now **read in the disassembly** (`+0x4f669b0`, `+0x4f966a0`): kind
+   `[material]`, shader `[kind]`, `byte [shader]` constant buffers with sizes `word [[shader+0x18] +
+   2*i]`, `byte [kind+0xcfd]` slots of 4 bytes, the blocks 16 bytes each at `[material+0x30]`.
+   **That those four are every store into a block is not shown by reading** (any holder of a block's
+   pointer can store): so a net stays, a sixteenth of the heap's taken units compared at each
+   submission (all of it every 16 submissions, under a frame), told apart (`the net under the heap's
+   writers`): what it sends is a store the four did not make, plus the stores that fall between a
+   writer's entry and the submission. A net that sends nothing over a run is the proof.
+
+**Choice: 2 and 3 together**, because they take the work off the title's threads and the lock out of
+the write-back path without moving a byte the card reads out of the card's memory, and because 1
+cannot keep the card's reads in the card's memory on this PC. What 2 leaves on the submitting
+thread, by the counts: about 23 MB a frame of pool blocks compared (the same blocks are named again
+at each give-back while held), 30 MB of arenas, a few MB a frame of the heap with 3; expected under
+15 ms a frame, **not measured**. If the pool's 23 MB matter, the next cut is the holder's top
+(`writers-buffer.md` H4: compare `[top, end)` of a held block only).
+
+| what | run 9, dwords (measured, world mean) | run 4, lines (measured) | with 2 and 3 (expected, not measured) |
+|---|---|---|---|
+| title's threads, give-backs | 54.6 ms a frame, 66,070 pieces | 10.6 ms, 310 pieces | notes only |
+| title's threads, write-backs | 130 ms summed, one lock | 78 ms summed, one lock | notes only, a lock per thread's part |
+| submitting thread, batch | 74 ms, 70,466 copies | 22 ms, 3,978 copies | one joined telling; under 4,000 copies |
+| heap | 13 ms (80 MB compared) | (not told then) | the noted blocks and a sixteenth of the taken units |
+
+(The 75, 171 and 100 ms of my first report were single late lines of run 9; these are means over
+its world lines.)
+
+### B. The stray geometry: what reading closed, and the switches
+
+- **Tables bound without their views gone through again: closed, not a hole.** `VICTORY_READS_ONCE`
+  and `VICTORY_OWN_TABLES_ONCE` skip a view only when **the same list** went through it before with
+  nothing changed since (read, `listcost.rs` header, `draw.rs` 4748, 5967); that first pass noted
+  the read, and the reads are told at the list's submission. Constant buffers in tables are fills
+  (out of the pool on the processor at the submission, past it on the card from `B`: 0.000 KB of
+  their sources untold in run 10).
+- **Views past 64 KiB: open, and the likeliest.** The tripwire's arena 3 bytes all lie at
+  `+0x7580000..`, the first 64 KiB of arena 3's first slice: that is where a read of the view over
+  all three slices is cut, so the same staleness further in is neither seen nor told (derived).
+  Arena 3 is the matrices. Why they are stale: the title's processor moves to the next slice while
+  lists that read the one it left are still to be submitted, and what it handed out of that slice
+  after our last look goes up only with the bulk write-back, a job nothing waits for (derived).
+  Switches: `VICTORY_OWN_BUFFER_ARENAS_LEFT=1` (the slice an arena has just left is compared whole
+  at the first submission behind the change, told apart: what it sends is what was missing),
+  `VICTORY_OWN_BUFFER_ARENAS_WHOLE=1` (run 10), `VICTORY_OWN_BUFFER_READS_FULL=1` (a read with a
+  length is told over its first 1 MiB).
+- **Pool bytes late**: `VICTORY_OWN_BUFFER_POOL_WHOLE=1` (the whole pool compared at each
+  submission behind every other telling, told apart: what it sends is what was missing; 27 MB a
+  submission, a test).
+- **The mirror compare skipping a store: it can happen, but only where shaders write.** A telling
+  sends what differs from the mirror (the processor's side as last told). If a shader wrote `B` at
+  an address since and the processor now stores the bytes the mirror already holds there, the
+  title's memory does not change, nothing goes up, `B` keeps the shader's bytes; on the console the
+  store lands. Not in the pool or the heap (no shader writes them); in the arenas' top ends it can
+  (arena 1's are written by both, `writers-buffer.md` 4), a slice coming round every second or
+  third frame with much the same bytes (derived). Switch: `VICTORY_OWN_BUFFER_FORCE=1`: the ranges
+  the title writes back one by one right after writing them go up whatever the mirror holds (they
+  are 128-byte aligned allocations the processor just wrote: read, `writers-buffer.md` 2.1), and so
+  does what an arena handed out since the last submission. Its line counts the bytes it sent in
+  lines the mirror held already (run 9: write-backs looked at 0.79 MB a frame and sent 0.69, so
+  about 0.1 MB a frame was left by the compare).
+- **A check that does not wait for six events a run**: `VICTORY_OWN_BUFFER_VERIFY=1`. Behind each
+  batch's uploads the card copies the stretches the submitted lists read (4 MiB a submission at
+  most) out of `B` into a buffer of ours; when the card has run the batch they are compared with
+  what the mirror held. In the pool and the heap any difference is a fault of ours (an upload that
+  did not arrive, or out of order) and is named; elsewhere it is counted by part (a shader's bytes
+  are expected there). `VICTORY_OWN_BUFFER_CHECK=reads` is the tripwire without the census (no
+  write watch on the buffer, so the frame is not slowed by it).
+
+### Run 12, as I want it (one run; written before it is made)
+
+```
+VICTORY_OWN_BUFFER=1  VICTORY_OWN_BUFFER_CHECK=reads  VICTORY_OWN_BUFFER_VERIFY=1
+VICTORY_CAPTURE=<cap12>  VICTORY_CAPTURE_WORLD=1  VICTORY_CAPTURE_DENSE=all
+VICTORY_AB=6,VICTORY_OWN_BUFFER_MARKS+VICTORY_OWN_BUFFER_POOL_LINES+VICTORY_OWN_BUFFER_HEAP_HOOKS,VICTORY_OWN_BUFFER_POOL_WHOLE,VICTORY_OWN_BUFFER_READS_FULL+VICTORY_OWN_BUFFER_ARENAS_WHOLE+VICTORY_OWN_BUFFER_ARENAS_LEFT,VICTORY_OWN_BUFFER_FORCE
+```
+
+Four switches, 16 sets of 6 s, 96 s a round, about 2.4 rounds in the world.
+
+| bit | switches | what its phases answer |
+|---|---|---|
+| 0 | `MARKS+POOL_LINES+HEAP_HOOKS` | **A**: frame ms and the per-kind ms of the frame line with it against without it, in the phases where bits 1-3 are off (2-3 phases of 6 s a side); copies a batch; whether `verify` stays at 0 in the pool and the heap with it (the new path's uploads arrive); what the heap's net sends (0 is the proof for the four writers) |
+| 1 | `POOL_WHOLE` | what the whole-pool compare sends a frame (pool bytes every other telling missed); stray frames with it against without |
+| 2 | `READS_FULL+ARENAS_WHOLE+ARENAS_LEFT` | what the left slices send a frame; whether the tripwire's arena 3 goes to 0; stray frames |
+| 3 | `FORCE` | bytes sent in lines the mirror held; stray frames |
+
+Over the whole run: `verify` by part (the pool and the heap must be 0), what the lists read by part
+(what the card reads of which part: decides what could ever be mapped), asks across the parts.
+Stray frames are counted as in run 10 (`oneframe.py`, `thumbs.py`), by phase. **Limits known
+beforehand**: with about 6 stray frames a run, a switch that removes them all shows 0 against
+about 3: weak by itself; the counts of what each switch sent are the stronger evidence. The
+`POOL_WHOLE` phases are slow (27 MB a submission). The staged binary is new: its first runs' times
+are disturbed (`drivercomp.md`); the comparison is inside the run.
+
 ## HAND-OVER of the first agent (2026-11-27, 18:20)
 
 **State in one paragraph.** Branch `fast/ownbuffer` (worktree `.worktrees\ownbuffer`, off `fast/next`
