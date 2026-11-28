@@ -39,6 +39,8 @@ mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(all(windows, feature = "diagnostics"))]
+mod chainsample;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod bufsites;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod texsites;

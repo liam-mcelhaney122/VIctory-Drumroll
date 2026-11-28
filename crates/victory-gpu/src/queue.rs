@@ -1085,6 +1085,7 @@ fn frame_ends() {
     crate::writers::frame();
     crate::port_alloc::frame();
     crate::ownbuf::frame();
+    crate::chainsample::frame();
     crate::copychanges::frame();
     crate::port_locks::frame();
     crate::ownres::frame();

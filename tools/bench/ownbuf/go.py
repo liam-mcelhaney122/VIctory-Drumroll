@@ -210,6 +210,24 @@ RUNS = {
             "VICTORY_TIMELINE": "200+208+216+224,8," + str(HERE / "tl24" / "timeline.json"),
         },
     ),
+    "25": (
+        "ownbuf-25-chain-sample",
+        "run 25, a profile and not a time result: what the title's threads in the present's chain do in the 20-48 ms the present waits on them (run 24's timeline). Run 24's settings with VICTORY_OWN_RESOURCES=1 for the whole film (no alternation), all of the title's threads sampled 1,000 times a second (VICTORY_CHAIN_SAMPLE: unwound stacks, cycles, what the instruction touches; the table every 10 s in tl25/chain.tsv), ten timelines of 24 frames whose summary says what the samples in the chain's parts outside our spans were, guard faults by instruction and region; capture off",
+        {
+            **CANDIDATE,
+            "VICTORY_OWN_BUFFER_REDIRECT": "1",
+            "VICTORY_OWN_BUFFER_REDIRECT_RECORDS": "1",
+            "VICTORY_OWN_RESOURCES": "1",
+            "VICTORY_CHAIN_SAMPLE": "1000",
+            "VICTORY_CHAIN_SAMPLE_FILE": str(HERE / "tl25" / "chain.tsv"),
+            "VICTORY_TIMELINE": "100+120+140+160+180+200+212+224+250+280,24," + str(HERE / "tl25" / "timeline.json"),
+            # No frames saved (the orchestrator: capture off unless free).
+            "VICTORY_CAPTURE": "",
+            "VICTORY_CAPTURE_WORLD": "",
+            "VICTORY_CAPTURE_DENSE": "",
+            "VICTORY_CAPTURE_FULL": "",
+        },
+    ),
     "22h": (
         "ownbuf-22h-high",
         "run 22h: the address-width question alone: the graphics reservation above 4 GiB as ordinary memory (REDIRECT=high), everything else run 20's set",
@@ -224,7 +242,7 @@ def main():
     show = "--print" in args
     args = [a for a in args if a != "--print"]
     label, note, env = RUNS[run]
-    env = {**BASE, **env, "VICTORY_CAPTURE": str(HERE / f"cap{run}"), "VICTORY_CACHE_DIR": str(CACHE)}
+    env = {**BASE, "VICTORY_CAPTURE": str(HERE / f"cap{run}"), **env, "VICTORY_CACHE_DIR": str(CACHE)}
     env = {k: v for k, v in env.items() if v != ""}
     for a in args:
         if a.startswith("--label="):
@@ -239,7 +257,11 @@ def main():
         else:
             env[k] = v
     for folder in (HERE / f"cap{run}", HERE / f"tl{run}"):
-        folder.mkdir(parents=True, exist_ok=True)
+        if folder.name.startswith("tl") or "VICTORY_CAPTURE" in env:
+            folder.mkdir(parents=True, exist_ok=True)
+    # The sampler's table is added to: an older run's would be read with this one's.
+    if not show and env.get("VICTORY_CHAIN_SAMPLE_FILE"):
+        Path(env["VICTORY_CHAIN_SAMPLE_FILE"]).unlink(missing_ok=True)
     cmd = [sys.executable, "tools/bench/cargo_slot.py", "--all", "--", sys.executable, "tools/bench/bench.py", "run", "--label", label, "--console", "series-s", "--sample", "150", "--exe", str(EXE), "--note", note]
     for k, v in env.items():
         cmd += ["--env", f"{k}={v}"]

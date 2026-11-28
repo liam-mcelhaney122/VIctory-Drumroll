@@ -32,7 +32,10 @@ pub(super) enum Kind {
     /// again from the beginning to the end.
     Poll,
     /// Where a thread of the title's was: `a` the instruction, the stack
-    /// what on its stack may be return addresses.
+    /// what on its stack may be return addresses. From the sampler of all
+    /// the title's threads (`crate::chainsample`): from the thread's sample
+    /// before to this one, `b` what it says of itself (not 0), the stack the
+    /// functions it is told apart by.
     Sample,
 }
 
@@ -60,7 +63,7 @@ struct Slot {
 
 /// Events kept, and stacks.
 const EVENTS: usize = 1 << 20;
-const STACKS: usize = 1 << 16;
+const STACKS: usize = 1 << 18;
 /// Return addresses of a stack.
 pub(super) const DEPTH: usize = 14;
 
@@ -424,6 +427,22 @@ fn sample() {
     }
 }
 
+/// A sample of `thread` by the sampler of all the title's threads
+/// (`crate::chainsample`): what it was found at holds for `t`; `at` the
+/// instruction, `what` the sample's word, `frames` the functions it is told
+/// apart by, the innermost first.
+pub(crate) fn sampled(thread: u32, t: (u64, u64), at: u64, what: u64, frames: &[usize]) {
+    if !on() {
+        return;
+    }
+    let mut kept = [0usize; DEPTH];
+    for (slot, frame) in kept.iter_mut().zip(frames) {
+        *slot = *frame;
+    }
+    // (The word is never 0 here: a sample of the old kind has none.)
+    put_of(thread, Kind::Sample, "a sample", t, at, what | 1 << 63, keep(kept));
+}
+
 /// `frames` among the stacks: its place, plus one.
 fn keep(frames: [usize; DEPTH]) -> u32 {
     let stacks = STACK.load(Ordering::Acquire);
@@ -534,7 +553,9 @@ pub(crate) fn presented() {
         stage.before = Some(super::report::Threads::now());
         tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (VICTORY_TIMELINE)");
         begin();
-        if std::thread::Builder::new().name("victory-sample".into()).spawn(sample).is_err() {
+        // (The sampler of all the title's threads, if it runs, samples
+        // these too.)
+        if !crate::chainsample::on() && std::thread::Builder::new().name("victory-sample".into()).spawn(sample).is_err() {
             tracing::warn!("the timeline is without samples of the title's threads");
         }
         frame();

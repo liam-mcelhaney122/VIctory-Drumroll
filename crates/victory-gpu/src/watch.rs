@@ -4188,6 +4188,8 @@ pub(crate) fn install() {
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         let _fault = crate::timeline::span("a fault looked at");
+        #[cfg(feature = "diagnostics")]
+        let entered = crate::timeline::ticks();
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
         // The read diagnostic's guard pages, first (`crate::readsites`).
@@ -4299,6 +4301,7 @@ pub(crate) fn install() {
                     crate::ownbuf::faulted(at, r.ExceptionAddress as usize);
                     crate::bufmap::faulted(r.ExceptionAddress as usize, at);
                     crate::port_classes::census_fault(at);
+                    crate::chainsample::fault(at, r.ExceptionAddress as usize, entered);
                 }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }

@@ -133,6 +133,10 @@ impl Symbols {
         // `SYMBOL_INFO`: 88 bytes with the name's first character at 84.
         const NAME: usize = 84;
         const ROOM: usize = 512;
+        // The library serves one caller at a time, and two threads ask
+        // (the timeline's writer, and what names addresses while it writes).
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let mut info = [0u64; (NAME + ROOM) / 8 + 1];
         let at = info.as_mut_ptr().cast::<u8>();
         let mut off = 0u64;
@@ -271,6 +275,9 @@ pub(super) struct Trace {
     /// The submissions, by the fence's value.
     pub(super) runs: Vec<Run>,
     pub(super) frames: Vec<(u64, u32)>,
+    /// The samples of a thread by the sampler of all the title's threads
+    /// (places among the events), in order.
+    samples: HashMap<u32, Vec<usize>>,
 }
 
 impl Trace {
@@ -284,6 +291,7 @@ impl Trace {
             wakes: HashMap::new(),
             runs: Vec::new(),
             frames: Vec::new(),
+            samples: HashMap::new(),
         };
         for (i, e) in events.iter().enumerate() {
             match e.kind {
@@ -308,6 +316,7 @@ impl Trace {
                     trace.spans.entry(e.thread).or_default().push(i);
                 }
                 Kind::Frame => trace.frames.push((e.t1, e.thread)),
+                Kind::Sample if e.b != 0 => trace.samples.entry(e.thread).or_default().push(i),
                 Kind::Told | Kind::Poll | Kind::Sample => {}
             }
         }
@@ -317,6 +326,19 @@ impl Trace {
         trace.runs.sort_by_key(|r| r.fence);
         trace.events = events;
         trace
+    }
+
+    /// The samples of `thread` that hold for a part of `[from, to)`: each
+    /// with the ticks of it that lie there.
+    fn sampled(&self, thread: u32, from: u64, to: u64) -> Vec<(&Event, u64)> {
+        let samples = self.samples.get(&thread).map_or(&[][..], |s| s);
+        let first = samples.partition_point(|&i| self.events[i].t1 <= from);
+        samples[first..]
+            .iter()
+            .map(|&i| &self.events[i])
+            .take_while(|e| e.t0 < to)
+            .map(|e| (e, e.t1.min(to).saturating_sub(e.t0.max(from))))
+            .collect()
     }
 
     /// Who ended the wait `w` of `thread`, and when.
@@ -544,6 +566,9 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
     for (thread, sum) in by_thread {
         let _ = writeln!(text, "  {:7.2} ms  {}", ms(sum) / frames, label(thread));
     }
+    if !trace.samples.is_empty() {
+        text.push_str(&sampled_parts(trace, stacks, &whole, (start, stop), frames, &label));
+    }
     let _ = writeln!(text, "\nthat chain, oldest first (parts under 0.15 ms left out; ms since the first present)");
     for p in whole.iter().rev().filter(|p| ms(p.to - p.from) >= 0.15) {
         let _ = writeln!(text, "  {:8.2} +{:6.2}  {:32} {}", ms(p.from - start), ms(p.to - p.from), label(p.thread), p.cause);
@@ -673,6 +698,117 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
     text
 }
 
+/// Sums by what something is: ticks, and of them those on a processor.
+type Sums = BTreeMap<String, (u64, f64)>;
+
+/// `sums`, the largest first: the `most` largest as lines, per frame.
+fn largest(text: &mut String, title: &str, sums: &Sums, most: usize, frames: f64) {
+    if sums.is_empty() {
+        return;
+    }
+    let mut sums: Vec<(&String, &(u64, f64))> = sums.iter().collect();
+    sums.sort_by_key(|s| std::cmp::Reverse(s.1.0));
+    let _ = writeln!(text, "\n{title}");
+    for (what, (ticks, ran)) in sums.into_iter().take(most) {
+        let _ = writeln!(text, "  {:7.2} {:7.2}  {what}", ms(*ticks) / frames, ms(*ran as u64) / frames);
+    }
+}
+
+/// What the sampler of all the title's threads (`crate::chainsample`) found
+/// in the parts of `chain` that lie outside our spans on a sampled thread,
+/// and in all of `window` on every sampled thread; per frame.
+fn sampled_parts(trace: &Trace, stacks: &[[usize; DEPTH]], chain: &[Part], window: (u64, u64), frames: f64, label: &dyn Fn(u32) -> String) -> String {
+    use crate::chainsample::{KINDS, Label, share};
+    let mut text = String::new();
+    let mut said: HashMap<(u64, [usize; 4]), Label> = HashMap::new();
+    let mut say = |e: &Event| -> (usize, [usize; 4]) {
+        let stack = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s)).map_or([0; 4], |s| [s[0], s[1], s[2], s[3]]);
+        let word = e.b & 0xffff_ffff;
+        (said.entry((word, stack)).or_insert_with(|| crate::chainsample::label(word, &stack)).kind, stack)
+    };
+    // All of the window, by kind.
+    let mut everywhere = [(0u64, 0f64); KINDS.len()];
+    for (&thread, _) in &trace.samples {
+        for (e, ticks) in trace.sampled(thread, window.0, window.1) {
+            let sum = &mut everywhere[say(e).0];
+            *sum = (sum.0 + ticks, sum.1 + ticks as f64 * share(e.b));
+        }
+    }
+    // The chain's parts.
+    let (mut outside, mut covered) = (0u64, 0u64);
+    let mut picked: Vec<(u64, [usize; 4], u64, f64)> = Vec::new();
+    let mut threads: BTreeMap<u32, [(u64, f64); KINDS.len()]> = BTreeMap::new();
+    for p in chain.iter().filter(|p| p.cause == OUTSIDE && trace.samples.contains_key(&p.thread)) {
+        outside += p.to - p.from;
+        for (e, ticks) in trace.sampled(p.thread, p.from, p.to) {
+            covered += ticks;
+            let (kind, stack) = say(e);
+            let ran = ticks as f64 * share(e.b);
+            picked.push((e.b & 0xffff_ffff, stack, ticks, ran));
+            let sum = &mut threads.entry(p.thread).or_insert([(0, 0.0); KINDS.len()])[kind];
+            *sum = (sum.0 + ticks, sum.1 + ran);
+        }
+    }
+    let mut kinds = [(0u64, 0f64); KINDS.len()];
+    let mut by: Vec<Sums> = vec![Sums::new(); KINDS.len()];
+    let (mut touching, mut pointing, mut callers) = (Sums::new(), Sums::new(), Sums::new());
+    for (word, stack, ticks, ran) in picked {
+        let l = &said[&(word, stack)];
+        let add = |sums: &mut Sums, what: String| {
+            let sum = sums.entry(what).or_default();
+            *sum = (sum.0 + ticks, sum.1 + ran);
+        };
+        kinds[l.kind] = (kinds[l.kind].0 + ticks, kinds[l.kind].1 + ran);
+        match l.kind {
+            0 => {
+                add(&mut by[0], l.leaf.clone());
+                add(&mut callers, format!("{} < {}", l.leaf, l.site));
+                if l.mapped {
+                    add(&mut touching, format!("{} {}", l.leaf, l.touched));
+                } else if l.points {
+                    add(&mut pointing, format!("{} {}", l.leaf, l.touched));
+                }
+            }
+            2 | 3 => add(&mut by[l.kind], format!("{} at {}", l.leaf, l.site)),
+            kind => add(&mut by[kind], format!("{} < {}", l.leaf, l.site)),
+        }
+    }
+    let _ = writeln!(
+        text,
+        "\nwhat the title's threads were found at in that chain's parts outside our spans, per frame (samples cover {:.2} of {:.2} ms): ms, of it on a \
+         processor; beside it all sampled threads in all of these frames",
+        ms(covered) / frames,
+        ms(outside) / frames
+    );
+    for (i, kind) in KINDS.iter().enumerate() {
+        let _ = writeln!(
+            text,
+            "  {:7.2} {:7.2}  {kind:44} {:8.2} {:8.2}",
+            ms(kinds[i].0) / frames,
+            ms(kinds[i].1 as u64) / frames,
+            ms(everywhere[i].0) / frames,
+            ms(everywhere[i].1 as u64) / frames
+        );
+    }
+    let _ = writeln!(text, "\nthe same by thread (the kinds in that order: ms, on a processor)");
+    let mut threads: Vec<_> = threads.into_iter().collect();
+    threads.sort_by_key(|t| std::cmp::Reverse(t.1.iter().map(|k| k.0).sum::<u64>()));
+    for (thread, sums) in threads.into_iter().take(40) {
+        let all: Vec<String> = sums.iter().map(|s| format!("{:5.2} {:5.2}", ms(s.0) / frames, ms(s.1 as u64) / frames)).collect();
+        let _ = writeln!(text, "  {}  {}", all.join(" | "), label(thread));
+    }
+    largest(&mut text, "title code in those parts, by function: ms, on a processor", &by[0], 40, frames);
+    largest(&mut text, "title code in those parts, by function and the frames above", &callers, 40, frames);
+    largest(&mut text, "title code in those parts whose instruction touched the mapping", &touching, 30, frames);
+    largest(&mut text, "title code in those parts with a register pointing into the mapping (the instruction touched something else)", &pointing, 30, frames);
+    largest(&mut text, "our code in those parts, by function and the frames above", &by[1], 30, frames);
+    largest(&mut text, "the system in a wait in those parts, by call and the first frames of ours or the title's above", &by[2], 30, frames);
+    largest(&mut text, "the system in another call in those parts", &by[3], 30, frames);
+    largest(&mut text, "code of no module in those parts", &by[4], 10, frames);
+    largest(&mut text, "exceptions being dispatched in those parts", &by[5], 20, frames);
+    text
+}
+
 fn self_waker(trace: &Trace, thread: u32, w: &Wait) -> Option<(u32, u64)> {
     trace.waker(thread, w)
 }
@@ -719,6 +855,20 @@ pub(super) fn chrome(
                 e.a,
                 e.b
             )?,
+            Kind::Sample if e.b != 0 => {
+                let stack = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s)).map_or([0; 4], |s| [s[0], s[1], s[2], s[3]]);
+                let said = crate::chainsample::label(e.b & 0xffff_ffff, &stack);
+                write!(
+                    out,
+                    ",\n{{\"ph\":\"X\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"cat\":\"sample\",\"name\":\"{}\",\"args\":{{\"kind\":\"{}\",\
+                     \"above\":\"{}\",\"touched\":\"{}\",\"on a processor\":{:.2}}}}}",
+                    escaped(&said.leaf),
+                    crate::chainsample::KINDS[said.kind],
+                    escaped(&said.site),
+                    said.touched,
+                    crate::chainsample::share(e.b)
+                )?;
+            }
             Kind::Sample => {
                 let stack = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s)).map_or(&[][..], |s| &s[..]);
                 let stack: Vec<String> = stack.iter().take_while(|a| **a != 0).map(|a| format!("{a:#x}")).collect();

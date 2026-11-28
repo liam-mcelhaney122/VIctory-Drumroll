@@ -2137,6 +2137,119 @@ ahead of the refreshes).
 Scripts: `account.py <bench folder>` (the account by set), `byset.py` (the sentinel's and the
 forgetting's lines, sums beside medians).
 
+### 34. Run 25, before it is made: what the title's threads in the present's chain do
+
+The orchestrator's question, and the only one of this run: **what do the title's threads in the
+present's chain do in the 20-48 ms a frame the present waits on them** (section 33: 47.7 / 25.3 /
+20.4 / 38.3 ms a frame "outside our spans" on the title's own threads in run 24's four windows, the
+card idle 21-43 ms a frame). A profile, not a time result. Not for this run: the heap pass's 4,187
+sentinel differences, the six title copies at the submission.
+
+**Offline first, from run 24's files (`tl24`).**
+
+- *Which threads (measured).* 27 threads of the title's: 26 whose start the system reports as
+  `title+0x2215ea1`, and `title-main`. The present comes back on one of them (4736 in run 24). The
+  title gives them no names the system knows (no thread description; `SetThreadDescription` is not
+  in the decompiled text). **Read:** `title+0x2215ea0` is one entry for all of them (`push rsi; sub
+  rsp, 0x20; mov rdx, gs:[0x58]; mov rsi, rcx; mov rax, [rcx+0x10]; ...; mov rcx, [rsi+8]; call
+  [rsi]`): the thread's own function is the first word of its parameter, that function's argument
+  the second. Why the system says `+0x2215ea1` and not `+0x2215ea0` is not explained. Run 25's
+  sampler names each thread's function from its unwound stack (the function called from that
+  entry), without a patch.
+- *What the chain's "outside our spans" holds (read in `timeline/report.rs`, `record.rs`).* A
+  chain goes back from the present through who ended whose wait; a part on a thread between two of
+  its waits is "outside our spans" where no span of ours lies. Waits are those through the
+  functions the timeline wraps. So that time is: title code running, **our code running on the
+  title's thread without a span**, the thread standing without a processor, the kernel working for
+  it (a fault, a call), or a wait through something not wrapped.
+- *Which of our code on the title's threads is a span, and which is not (read).* Spans on title
+  threads: "a fault looked at" (the whole of the write-fault handler), "the title's
+  CopyPageMappings", "the title's XMemMapPhysicalPages", "the title's DirectStorage Submit", "the
+  title's Present", "the title's frame wait", "the title's ExecuteCommandLists", "the title's queue
+  Signal"; runs of list calls are events of their own ("recording: inside our list calls"). **Not
+  spans, so counted as the title's own time:** descriptor writes through our device (`record`,
+  `record_at`, copies), the stubs of the six patched record stores and of the two block takes (the
+  forgetting: 1.19 ms a frame measured in run 24, section 33), the memcpy/memmove hook, every other
+  HLE call of the title's (memory, synchronisation, files), the kernel's part of a guard fault
+  before and behind the handler, and the write-watch askings where they run on a title thread.
+  Rather than give each a span by hand, run 25's sampler says for every sample on a title thread
+  whether the instruction was the title's, ours (by function) or the system's; that is the
+  measurement of how much of "outside our spans" is ours.
+- *The processors (measured, the four windows of run 24).* The threads listed ran 910 / 514 / 523 /
+  632 ms a frame in frames of 79.3 / 49.3 / 49.5 / 57.7 ms: **11.5 / 10.4 / 10.6 / 11.0 processors
+  busy of 12 logical ones (6 cores).** Of it: the title's threads 274 / 182 / 195 / 215 ms a frame
+  (3.4-3.9 processors); `victory-list-0..3` (our translation of the title's list calls, read in
+  `list/thin.rs`: they wait on a condition when there is nothing) 238 / 151 / 147 / 178 ms (3.0-3.1
+  processors); `victory-submit` 53 / 38 / 37 / 43 ms; our other threads 132 / 86 / 89 / 105 ms;
+  the streaming threads 139 / 12 / 1 / 32 ms; and the timeline's own sampler and writer 74 / 46 /
+  54 / 52 ms (in the windows alone: the old sampler spins on a processor). **Derived, not
+  measured:** with ten to eleven threads busy on six cores, two threads share a core most of the
+  time, so the title's code runs slower than its cycles say and may stand without a processor; how
+  much of the chain that is, run 25 measures as time found in title code without cycles.
+
+**The change the run carries** (`fast/ownbuffer`, on `d6c042d90`):
+
+- `crates/victory-gpu/src/chainsample.rs` (new, diagnostics): `VICTORY_CHAIN_SAMPLE=<Hz>`. A thread
+  of ours looks at every title thread that often: the thread is stopped (`SuspendThread`), its
+  registers (`GetThreadContext`), its cycles (`QueryThreadCycleTime`) and up to 64 KiB of its stack
+  (`NtReadVirtualMemory` on our own process, so a stack pointer that points nowhere fails the read
+  and no more) are taken, and it goes on; nothing in between allocates or locks. The stack is then
+  unwound **on the copy** with `RtlLookupFunctionEntry` / `RtlVirtualUnwind` (the title's image is
+  loaded as a module, so its own unwind tables are used; what points into the copied range is
+  moved into the copy before each step; a frame register that points elsewhere ends the walk). A
+  thread found in a system call with the instruction and stack pointer of its last sample is where
+  it was: nothing is copied or unwound. The time since the thread's sample before goes to what it
+  is found at, with the cycles it used in that time:
+  title code by function (`RUNTIME_FUNCTION` beginning) and the next frames; our code by function
+  and the next frames that are not the standard library's; the system by the exported function
+  nearest below (a wait, or another call) and the first frames of ours or the title's above; an
+  exception being dispatched (`KiUserExceptionDispatch*` among the frames).
+- For title code, the instruction's memory operand is decoded (`chainsample/operand.rs`: prefixes,
+  REX/VEX, ModRM/SIB/displacement, string instructions; a table of which operand is the
+  destination; what it does not know is "not decoded") and placed by `ownbuf::account::region`
+  (`res-pool`, `res-p4`, `res-p5` are `B`'s mapping; `heaps-9` the general heaps; the stack; the
+  image). Beside it one bit: a general register points into the mapping. **A limit, stated
+  ahead:** the instruction a stopped thread stands at is the next one to run; a slow load is
+  usually seen at the load itself or at the instruction behind it. The register bit is there for
+  the second case.
+- Guard faults: `watch.rs`'s handler tells the sampler each fault it counts (`chainsample::fault`:
+  the faulting instruction, the region, the ticks from the handler's entry to there; a table
+  without locks). What the handler cannot time, the kernel's way in and out, is measured once at
+  the start: 2,000 writes to a read-only page of our own with a handler in front that goes on
+  behind the store.
+- The table goes to `VICTORY_CHAIN_SAMPLE_FILE` every 10 s, all of it since the start
+  (`tools/bench/ownbuf/chain.py` takes two tables apart: per frame, ms and ms on a processor).
+  The process's processor time is in each table's head.
+- The timeline: each sample is an event from the thread's sample before to this one
+  (`record::sampled`); the summary has a new section, "what the title's threads were found at in
+  that chain's parts outside our spans", by kind, by thread, by title function, by our function,
+  by wait. With the sampler on, the old `victory-sample` thread (4 kHz, the submitting threads
+  alone, a processor of its own in every window) is not started. `STACKS` 65,536 -> 262,144.
+- `tools/bench/ownbuf/go.py`: run `25`; a run may now blank `VICTORY_CAPTURE`.
+
+Nothing changes without `VICTORY_CHAIN_SAMPLE` (one load of a cell at the frame's end, in the log's
+line and in a counted guard fault). No patch of the title, no new hook.
+
+**Shared files touched:** `lib.rs` (the module), `queue.rs` (one call at the frame's end),
+`host.rs` (one call in the log), `watch.rs` (the handler's entry time and one call),
+`timeline.rs`, `timeline/record.rs` (`sampled`, the old sampler's start, `STACKS`),
+`timeline/report.rs` (the samples by thread, the summary's section, the trace's sample events),
+`ownbuf/account.rs` (`region_name`, tests only).
+
+**The run.** `python tools/bench/ownbuf/go.py 25`: run 24's settings with
+`VICTORY_OWN_RESOURCES=1` for the whole film and no `VICTORY_AB`; `VICTORY_CHAIN_SAMPLE=1000`;
+timelines of 24 frames at 100, 120, 140, 160, 180, 200, 212, 224, 250 and 280 s; capture off (the
+orchestrator: off unless free; so no picture judgement from this run, and its frame time is not
+comparable to run 24's by the capture alone). Cache `cache-own`, warmed again before it.
+
+**What will be read, in this order.** The self-check (`being made`, `made`, `slow_loads`, the
+driver's background threads). Then the timelines' new section: of the chain's ms outside our
+spans, how much is title code on a processor, title code without one, our code by function, a
+wait by its place, an exception. Then `chain.py` over the world: the 30 largest title functions,
+the 20 largest wait places, the title functions touching the mapping, the guard faults by
+instruction and region. The sampler's cost: its own thread's ms a frame, and the frame time
+against run 24's.
+
 ### What the fault looks like (measured: saved frames against a run without the switch)
 
 Reference without the switch: `C:\Users\Liam\AppData\Local\Temp\claude\0a4fa67e713e57f0\

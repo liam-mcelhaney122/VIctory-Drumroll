@@ -4391,6 +4391,8 @@ fn late_line(frames: f64) {
     crate::port_alloc::log(frames);
     crate::port_alloc::log_heap(frames);
     crate::ownbuf::log(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::chainsample::log(frames);
     crate::pool_cpu::log(frames);
     ask_cut_log(frames);
     crate::port_cbv::log(frames);

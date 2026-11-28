@@ -58,6 +58,12 @@ pub(crate) fn on() -> bool {
 pub(crate) const REGIONS: usize = 10;
 const REGION: [&str; REGIONS] = ["res-low", "res-pool", "res-p4", "res-p5", "below-4g", "tiled-cpu", "tiled-card", "heaps-9", "pool-a", "other"];
 
+/// The name of the region numbered `region`.
+#[cfg(test)]
+pub(crate) fn region_name(region: usize) -> &'static str {
+    REGION[region.min(REGIONS - 1)]
+}
+
 /// The region of `at`: a part of the moved graphics reservation (its first
 /// two parts, ordinary memory; the pool, the fourth and the fifth
 /// placeholder, on the mapping), the tiled heap's processor or card side
