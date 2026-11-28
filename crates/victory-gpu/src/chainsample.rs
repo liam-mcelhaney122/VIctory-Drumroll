@@ -224,7 +224,7 @@ fn region_outside(at: usize, tiled: u8) -> usize {
         _ => match (at as u64) >> 32 {
             9 => 7,
             0xa => 8,
-            _ => 9,
+            _ => REGIONS - 1,
         },
     }
 }
