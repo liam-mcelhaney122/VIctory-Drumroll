@@ -189,6 +189,68 @@ pub unsafe fn apply(base: usize, size: usize, kind: usize, walk: usize, new_page
     outcome
 }
 
+/// The title's flag that a tiled-heap allocation failed (title+0x98d26d0, one byte), and the three
+/// stores that set it (read, `riprefs.py`): the chunk allocator's own check against the page limit
+/// (title+0x14c6db in title+0x14c640), and two more in title+0x221c0c0 (+0x221c101) and
+/// title+0x4f9a3d0 (+0x4f9a5dc). Each is `mov byte [rip+disp32], 1`, 7 bytes, one instruction
+/// nothing jumps into; title+0x220ffbd and +0x2279a60 clear it. The bytes are each store and the
+/// two after it.
+pub const FAILED_FLAG: usize = 0x98d26d0;
+pub const FAILED_AT: [(usize, &[u8]); 3] = [
+    (0x14c6db, &[0xc6, 0x05, 0xee, 0x5f, 0x78, 0x09, 0x01, 0x31, 0xf6]),
+    (0x221c101, &[0xc6, 0x05, 0xc8, 0x65, 0x6b, 0x07, 0x01, 0x48, 0x39]),
+    (0x4f9a5dc, &[0xc6, 0x05, 0xed, 0x80, 0x93, 0x04, 0x01, 0x31, 0xc0]),
+];
+const FAILED_LEN: usize = 7;
+
+/// A stub that does the store at `flag` and counts it in the `u64` at `counter`, flags and `rax`
+/// kept, then jumps to `back`: `pushfq` / `push rax` / `mov rax, flag` / `mov byte [rax], 1` /
+/// `mov rax, counter` / `lock inc qword [rax]` / `pop rax` / `popfq` / `jmp back`.
+pub fn failed_stub(to: usize, flag: usize, counter: usize, back: usize) -> Option<Vec<u8>> {
+    let mut code = vec![0x9c, 0x50, 0x48, 0xb8];
+    code.extend((flag as u64).to_le_bytes());
+    code.extend([0xc6, 0x00, 0x01]);
+    code.extend([0x48, 0xb8]);
+    code.extend((counter as u64).to_le_bytes());
+    code.extend([0xf0, 0x48, 0xff, 0x00, 0x58, 0x9d]);
+    let at = to + code.len();
+    code.extend(crate::console_insn::jump(at, back)?);
+    Some(code)
+}
+
+/// Points the three stores of the failure flag at stubs that count them into `counts` (three
+/// `u64`), each only if its bytes are the ones expected (a store whose bytes differ is left and
+/// said). How many were patched.
+///
+/// # Safety
+/// `base` is the mapped image, nothing of which runs yet; `counts` stays for the process's life.
+pub unsafe fn apply_failures(base: usize, size: usize, counts: usize) -> usize {
+    let mut done = 0;
+    for (i, &(at, bytes)) in FAILED_AT.iter().enumerate() {
+        // SAFETY: inside the mapped image (checked against its size).
+        let there = (at + bytes.len() <= size).then(|| unsafe { std::slice::from_raw_parts((base + at) as *const u8, bytes.len()) });
+        if there != Some(bytes) {
+            tracing::warn!(site = format_args!("{at:#x}"), "piece split: a store of the failure flag is not as expected; not counted");
+            continue;
+        }
+        let Some(to) = crate::console_insn::near(base + at) else {
+            continue;
+        };
+        let (Some(stub), Some(jump)) = (failed_stub(to, base + FAILED_FLAG, counts + 8 * i, base + at + FAILED_LEN), crate::console_insn::jump(base + at, to)) else {
+            continue;
+        };
+        // SAFETY: our own fresh code memory; then the store, checked above; nothing runs yet.
+        unsafe { std::ptr::copy_nonoverlapping(stub.as_ptr(), to as *mut u8, stub.len()) };
+        let mut patch = [0x90u8; FAILED_LEN];
+        patch[..5].copy_from_slice(&jump);
+        // SAFETY: as above.
+        if unsafe { write_code(base + at, &patch) } {
+            done += 1;
+        }
+    }
+    done
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +295,64 @@ mod tests {
         // mov rcx, rsi (3) / xor edx, edx (2).
         assert_eq!(&NEW_PAGE.bytes[..5], &[0x48, 0x89, 0xf1, 0x31, 0xd2]);
         assert!(KIND.even && NEW_PAGE.even);
+    }
+
+    /// The failure stub sets the flag, counts once, and leaves the flags and `rax` as they were.
+    #[test]
+    fn the_failure_stub_stores_counts_and_keeps_flags() {
+        // SAFETY: fresh executable memory of ours, run on this thread only.
+        unsafe {
+            let code = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(code, 0);
+            let flag: &'static mut u8 = Box::leak(Box::new(0u8));
+            let count: &'static mut u64 = Box::leak(Box::new(0u64));
+            // The routine: mov rax, 0x1234 / stc / jmp stub; back: setc dl / movzx edx, dl /
+            // shl rax, 8 / or rax, rdx / ret.
+            let routine = code + 0x1000;
+            let back = code + 0x2000;
+            let mut r = vec![0x48, 0xc7, 0xc0, 0x34, 0x12, 0, 0, 0xf9];
+            let jump_at = routine + r.len();
+            let stub_at = code + 0x3000;
+            r.extend(crate::console_insn::jump(jump_at, stub_at).unwrap());
+            std::ptr::copy_nonoverlapping(r.as_ptr(), routine as *mut u8, r.len());
+            let b = [0x0f, 0x92, 0xc2, 0x0f, 0xb6, 0xd2, 0x48, 0xc1, 0xe0, 0x08, 0x48, 0x09, 0xd0, 0xc3];
+            std::ptr::copy_nonoverlapping(b.as_ptr(), back as *mut u8, b.len());
+            let stub = failed_stub(stub_at, flag as *mut u8 as usize, count as *mut u64 as usize, back).unwrap();
+            std::ptr::copy_nonoverlapping(stub.as_ptr(), stub_at as *mut u8, stub.len());
+            let call: extern "system" fn() -> u64 = std::mem::transmute(routine);
+            assert_eq!(call(), 0x1234 << 8 | 1, "rax and the carry as they were");
+            assert_eq!((std::ptr::read_volatile(flag), std::ptr::read_volatile(count)), (1, 1));
+            call();
+            assert_eq!(std::ptr::read_volatile(count), 2);
+            VirtualFree(code as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn the_failure_stores_hold_for_the_build_s_file() {
+        let path = std::env::var("VICTORY_TITLE_EXE").unwrap_or_else(|_| "C:/Users/Liam/Downloads/GTA6.Xbox.v1.0.2.1/game_scarlett_master.exe".into());
+        let Ok(file) = std::fs::read(&path) else {
+            eprintln!("skipped: {path} is not here");
+            return;
+        };
+        let word = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        let pe = word(0x3c);
+        let sections = u16::from_le_bytes([file[pe + 6], file[pe + 7]]) as usize;
+        let table_at = pe + 0x18 + u16::from_le_bytes([file[pe + 0x14], file[pe + 0x15]]) as usize;
+        for &(at, bytes) in &FAILED_AT {
+            let raw = (0..sections)
+                .map(|i| {
+                    let s = table_at + 40 * i;
+                    (word(s + 12), word(s + 8).max(word(s + 16)), word(s + 20))
+                })
+                .find(|&(va, n, _)| at >= va && at + bytes.len() <= va + n)
+                .map(|(va, _, raw)| raw + at - va)
+                .unwrap();
+            assert_eq!(&file[raw..raw + bytes.len()], bytes, "title+{at:#x}");
+            // The store's own target is the flag.
+            let disp = i32::from_le_bytes(bytes[2..6].try_into().unwrap());
+            assert_eq!((at + FAILED_LEN).wrapping_add_signed(disp as isize), FAILED_FLAG);
+        }
     }
 
     static ANSWER: AtomicUsize = AtomicUsize::new(0);

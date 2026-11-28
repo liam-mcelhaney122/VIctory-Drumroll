@@ -54,9 +54,16 @@ pub(crate) fn on() -> bool {
         })
 }
 
-/// Where title memory lies.
-pub(crate) const REGIONS: usize = 10;
-const REGION: [&str; REGIONS] = ["res-low", "res-pool", "res-p4", "res-p5", "below-4g", "tiled-cpu", "tiled-card", "heaps-9", "pool-a", "other"];
+/// Where title memory lies: the fixed rows, then the title's declared
+/// regions (`crate::declared`).
+const FIXED: usize = 8;
+pub(crate) const REGIONS: usize = FIXED + crate::declared::ROWS;
+const REGION: [&str; FIXED] = ["res-low", "res-pool", "res-p4", "res-p5", "below-4g", "tiled-cpu", "tiled-card", "other"];
+
+/// A row's name.
+fn region_name(r: usize) -> String {
+    if r < FIXED { REGION[r].to_owned() } else { crate::declared::name(r - FIXED) }
+}
 
 /// The name of the region numbered `region`.
 #[cfg(test)]
@@ -67,8 +74,9 @@ pub(crate) fn region_name(region: usize) -> &'static str {
 /// The region of `at`: a part of the moved graphics reservation (its first
 /// two parts, ordinary memory; the pool, the fourth and the fifth
 /// placeholder, on the mapping), the tiled heap's processor or card side
-/// (`crate::ownres`; loaded chunks lie on its card side), below 4 GiB, the
-/// general heaps (`0x9........`), the transient pool (`0xa........`), other.
+/// (`crate::ownres`; loaded chunks lie on its card side), a region the title
+/// declared with `XMemVirtualAlloc` (by its flags and protection,
+/// `crate::declared`), below 4 GiB, other.
 #[inline]
 pub(crate) fn region(at: usize) -> usize {
     match super::redirect::part(at) {
@@ -83,11 +91,10 @@ pub(crate) fn region_outside(at: usize, tiled: u8) -> usize {
     match tiled {
         1 => 5,
         2 => 6,
-        _ if (at as u64) < 1 << 32 => 4,
-        _ => match (at as u64) >> 32 {
-            9 => 7,
-            0xa => 8,
-            _ => 9,
+        _ => match crate::declared::row(at) {
+            Some(row) => FIXED + row,
+            None if (at as u64) < 1 << 32 => 4,
+            None => 7,
         },
     }
 }
@@ -371,7 +378,7 @@ pub(crate) fn log(frames: f64) {
     lines.push(("step", "count/KB/ms by kind of step", std::mem::take(&mut out)));
     for (s, row) in COPY_CELLS.iter().enumerate() {
         for (d, cells) in row.iter().enumerate() {
-            out.extend(pair(&format!("{}>{}", REGION[s], REGION[d]), &take(cells), &[Count, Kb, Ms], f));
+            out.extend(pair(&format!("{}>{}", region_name(s), region_name(d)), &take(cells), &[Count, Kb, Ms], f));
         }
     }
     lines.push(("copy", "title copy commands on the processor, count/KB/ms by source>destination", std::mem::take(&mut out)));
@@ -387,14 +394,14 @@ pub(crate) fn log(frames: f64) {
     for (r, by_object) in ROOT_CELLS.iter().enumerate() {
         for (o, by_early) in by_object.iter().enumerate() {
             for (e, cells) in by_early.iter().enumerate() {
-                let key = format!("{}.{}.{}", REGION[r], ["no-object", "object"][o], ["at-submission", "at-recording"][e]);
+                let key = format!("{}.{}.{}", region_name(r), ["no-object", "object"][o], ["at-submission", "at-recording"][e]);
                 out.extend(pair(&key, &take(cells), &[Count, Kb], f));
             }
         }
     }
     lines.push(("root", "root-constant copies, count/KB by the source's region, title buffer object and moment", std::mem::take(&mut out)));
     for (r, cells) in FILL_CELLS.iter().enumerate() {
-        out.extend(pair(REGION[r], &take(cells), &[Count, Kb, Ms], f));
+        out.extend(pair(&region_name(r), &take(cells), &[Count, Kb, Ms], f));
     }
     lines.push(("fill", "fills at the submission, count/KB/ms (ms of those done by themselves) by the source's region", std::mem::take(&mut out)));
     for (which, table, what, units) in [
@@ -404,7 +411,7 @@ pub(crate) fn log(frames: f64) {
         for (r, by_copy) in table.iter().enumerate() {
             for (c, by_read) in by_copy.iter().enumerate() {
                 for (k, cells) in by_read.iter().enumerate() {
-                    out.extend(pair(&format!("{}.{}.{}", REGION[r], COPY[c], READ[k]), &take(cells), &units, f));
+                    out.extend(pair(&format!("{}.{}.{}", region_name(r), COPY[c], READ[k]), &take(cells), &units, f));
                 }
             }
         }
@@ -412,16 +419,16 @@ pub(crate) fn log(frames: f64) {
     }
     for (r, by_class) in LAND_CELLS.iter().enumerate() {
         for (c, cells) in by_class.iter().enumerate() {
-            out.extend(pair(&format!("{}.{}", REGION[r], CLASS[c]), &take(cells), &[Count, Kb], f));
+            out.extend(pair(&format!("{}.{}", region_name(r), CLASS[c]), &take(cells), &[Count, Kb], f));
         }
     }
     lines.push(("land", "landings into title memory, count/KB by region and the title buffer's class there", std::mem::take(&mut out)));
     for (r, cells) in GUARD_CELLS.iter().enumerate() {
-        out.extend(pair(REGION[r], &take(cells), &[Count, Mb, Count], f));
+        out.extend(pair(&region_name(r), &take(cells), &[Count, Mb, Count], f));
     }
     lines.push(("guard", "guards, blocks made read-only/MB/guard faults by region", std::mem::take(&mut out)));
     for (r, cells) in SEND_CELLS.iter().enumerate() {
-        out.extend(pair(REGION[r], &take(cells), &[Count, Kb], f));
+        out.extend(pair(&region_name(r), &take(cells), &[Count, Kb], f));
     }
     lines.push(("send", "sends to copies in the card's memory, ranges/KB by region", std::mem::take(&mut out)));
     for (section, what, pairs) in lines {
@@ -437,12 +444,14 @@ mod tests {
     /// tiled heap's sides first.
     #[test]
     fn a_region_outside_the_reservation_is_told_by_its_address() {
-        assert_eq!(REGION[region_outside(0x2000_0000, 0)], "below-4g");
-        assert_eq!(REGION[region_outside(0x9_1234_0000, 0)], "heaps-9");
-        assert_eq!(REGION[region_outside(0xa_0000_0000, 0)], "pool-a");
-        assert_eq!(REGION[region_outside(0x169_ce54_0000, 0)], "other");
-        assert_eq!(REGION[region_outside(0x9_1234_0000, 1)], "tiled-cpu");
-        assert_eq!(REGION[region_outside(0x2000_0000, 2)], "tiled-card");
+        assert_eq!(region_name(region_outside(0x2000_0000, 0)), "below-4g");
+        assert_eq!(region_name(region_outside(0x169_ce54_0000, 0)), "other");
+        assert_eq!(region_name(region_outside(0x9_1234_0000, 1)), "tiled-cpu");
+        assert_eq!(region_name(region_outside(0x2000_0000, 2)), "tiled-card");
+        // A region the title declared: its own row, named by base and kind.
+        crate::declared::title_memory_declared(0x7_0000_0000, 64 << 20, 0x183, 0x22004);
+        assert!(region_name(region_outside(0x7_0000_1000, 0)).ends_with("-gfx-coherent"));
+        assert_eq!(region_name(region_outside(0x7_0400_0000, 0)), "other", "past its end");
     }
 
     /// A pair is written per frame in its units, and not at all when nothing

@@ -939,11 +939,27 @@ impl Lanes {
             self.bcpack.0 += u64::from(job.request.destination_size);
             self.bcpack.1 += started.elapsed();
         }
+        LONGEST_REQUEST_NS.fetch_max(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
-        if elapsed.as_secs() >= 5 {
+        let line = per_second_line();
+        if elapsed.as_secs() >= if line { 1 } else { 5 } {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
+            let longest_ms = LONGEST_REQUEST_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            if line {
+                tracing::info!(
+                    requests = *requests,
+                    mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
+                    busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
+                    reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
+                    staging_waits = self.refused,
+                    longest_request_ms = format_args!("{longest_ms:.1}"),
+                    waiting,
+                    "dstorage a second (VICTORY_DSTORAGE_LINE): last {:.1} s",
+                    elapsed.as_secs_f64()
+                );
+            }
             tracing::debug!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
@@ -1901,6 +1917,16 @@ const SCRATCH_KEPT: usize = 1 << 20;
 
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
+/// The longest request served since the last line (ns, from its start to its end).
+static LONGEST_REQUEST_NS: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_DSTORAGE_LINE=1`: the requests' line once a second at info level (with the longest
+/// request and the waiting count), not every 5 s at debug level: whether the title's streaming
+/// waits on its reads at a given moment of the film.
+fn per_second_line() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DSTORAGE_LINE").is_ok_and(|v| v.trim() == "1"))
+}
 
 /// How often a read the host refuses is tried again (about 0.25 s in all).
 const READ_RETRIES: u32 = 8;

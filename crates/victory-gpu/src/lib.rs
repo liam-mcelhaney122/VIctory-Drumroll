@@ -81,6 +81,8 @@ pub mod port_classes;
 pub mod ownres;
 #[cfg(windows)]
 pub mod cardua;
+/// The title's memory regions by its own declaration (`XMemVirtualAlloc`), for the account.
+pub mod declared;
 #[cfg(windows)]
 pub mod piecesplit;
 #[cfg(windows)]
@@ -238,6 +240,7 @@ pub use cardonly::title_memory_protecting;
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use shadow::title_memory_write_combined;
+pub use declared::title_memory_declared;
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,

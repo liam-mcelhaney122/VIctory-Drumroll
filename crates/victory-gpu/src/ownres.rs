@@ -277,6 +277,7 @@ impl Heap {
         if at >= self.cpu && at - self.cpu < self.size { at - self.cpu + self.card } else { at }
     }
 
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     fn to_cpu(self, at: u64) -> u64 {
         if at >= self.card && at - self.card < self.size { at - self.card + self.cpu } else { at }
     }
@@ -1050,7 +1051,13 @@ impl std::ops::DerefMut for LifeMut {
 
 fn life_mut() -> LifeMut {
     let h = heap();
+    let waited = cfg!(feature = "diagnostics").then(std::time::Instant::now);
     let mut guard = LIFE.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(began) = waited {
+        let ns = began.elapsed().as_nanos() as u64;
+        TABLE_WAIT[0].fetch_add(ns, Relaxed);
+        TABLE_WAIT[1].fetch_max(ns, Relaxed);
+    }
     // R5 is left out unless the switch names what to leave out itself
     // (run ownres-check3: its memory changed after creation, 13 of 7,712 looks).
     let life = guard.get_or_insert_with(|| Life {
@@ -1071,6 +1078,7 @@ fn life_mut() -> LifeMut {
 /// Registers and lets go the units' own copies the table asked for, with
 /// its lock let go (`crate::shadow`'s map has its own).
 fn flush() {
+    let _timed = timed(FLUSH);
     let todo = {
         let mut guard = LIFE.write().unwrap_or_else(|e| e.into_inner());
         match guard.as_mut() {
@@ -1087,6 +1095,77 @@ fn flush() {
             count(N_COPIES_GONE, 1);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics: what this module costs the title's own threads (the film's
+// missing content, `re_notes/ownres.md` 21): time in each hook and tap, the
+// table's write lock waited for, `flush` (the title buffer map's write lock).
+
+/// The hooks and taps timed, then `flush`.
+#[cfg(feature = "diagnostics")]
+const TIMED: [&str; 17] = [
+    "chunks", "chunks-free", "done", "pages", "video", "r5-hide", "r5-tint", "matrix-store", "texture-making", "texture-made", "texture-given",
+    "texture-gone", "buffer-made", "buffer-gone", "locked", "unlocked", "flush",
+];
+const FLUSH: usize = 16;
+/// Since the last line, by [`TIMED`]: calls, nanoseconds, the longest call.
+static TIMED_N: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+static TIMED_NS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+static TIMED_MAX: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+/// Since the last line: the table's write lock waited for (ns), the longest wait.
+static TABLE_WAIT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Times what runs until it is dropped, as `TIMED[i]`.
+pub(crate) struct Timed(usize, std::time::Instant);
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        let ns = self.1.elapsed().as_nanos() as u64;
+        TIMED_N[self.0].fetch_add(1, Relaxed);
+        TIMED_NS[self.0].fetch_add(ns, Relaxed);
+        TIMED_MAX[self.0].fetch_max(ns, Relaxed);
+    }
+}
+
+#[inline]
+fn timed(i: usize) -> Option<Timed> {
+    cfg!(feature = "diagnostics").then(|| Timed(i, std::time::Instant::now()))
+}
+
+/// The line of [`TIMED`], [`TABLE_WAIT`], the longest frame, and the tiled
+/// heap's use and failure stores, once a second (diagnostics).
+#[cfg(feature = "diagnostics")]
+fn say_costs(frames: u64, longest_frame_ms: u64) {
+    let mut parts = Vec::new();
+    for i in 0..TIMED.len() {
+        let n = TIMED_N[i].swap(0, Relaxed);
+        let ns = TIMED_NS[i].swap(0, Relaxed);
+        let most = TIMED_MAX[i].swap(0, Relaxed);
+        if n != 0 {
+            parts.push(format!("{} {}/{:.2}/{:.2}", TIMED[i], n, ns as f64 / 1e6, most as f64 / 1e6));
+        }
+    }
+    let wait = TABLE_WAIT[0].swap(0, Relaxed);
+    let wait_max = TABLE_WAIT[1].swap(0, Relaxed);
+    let (used, limit) = crate::callers::title().map_or((0, 0), |(base, size)| {
+        if size < 0x9c3e068 {
+            return (0, 0);
+        }
+        // SAFETY: the title's globals (read: `victory_loader::piece_split`), in its mapped image.
+        unsafe { (((base + 0x98d26d8) as *const u64).read() >> 20, ((base + 0x9c3e060) as *const u64).read() >> 20) }
+    });
+    let failed = crate::piecesplit::failures_since_start();
+    tracing::info!(
+        "own resources on the title's threads, a second of {frames} frames (calls/ms/longest ms): {}; the table's lock waited {:.2} ms, longest {:.2} ms; \
+         longest frame {longest_frame_ms} ms; the tiled heap {used} of {limit} MB, its failure-flag stores since the start {} {} {} (page limit, +0x221c101, +0x4f9a5dc)",
+        parts.join(", "),
+        wait as f64 / 1e6,
+        wait_max as f64 / 1e6,
+        failed[0],
+        failed[1],
+        failed[2]
+    );
 }
 
 fn with<T>(f: impl FnOnce(&Life) -> T) -> Option<T> {
@@ -1235,6 +1314,7 @@ fn plausible(at: u64, len: u64) -> bool {
 
 /// title+0x14c7fc: the chunks of the map in `rsi` have their addresses.
 extern "system" fn chunks(kept: *const [usize; 15], _stack: usize) {
+    let _timed = timed(0);
     if !WORKING.load(Relaxed) || kept.is_null() {
         return;
     }
@@ -1270,6 +1350,7 @@ extern "system" fn chunks(kept: *const [usize; 15], _stack: usize) {
 
 /// title+0x4f8ed40: the chunks of the map in `rdx` are given back.
 extern "system" fn chunks_free(kept: *const [usize; 15], _stack: usize) {
+    let _timed = timed(1);
     if !WORKING.load(Relaxed) || kept.is_null() {
         return;
     }
@@ -1293,6 +1374,7 @@ extern "system" fn chunks_free(kept: *const [usize; 15], _stack: usize) {
 /// The calls of title+0x50f75c0: the map in `rcx` is placed; its physical
 /// chunks are final. The return address names the place routine.
 extern "system" fn done(kept: *const [usize; 15], stack: usize) {
+    let _timed = timed(2);
     if !WORKING.load(Relaxed) || kept.is_null() {
         return;
     }
@@ -1329,6 +1411,7 @@ extern "system" fn done(kept: *const [usize; 15], stack: usize) {
 /// title+0x4f65910: pages `[ecx & 0x1fffff, + ecx >> 21)` are being written
 /// (`dl` 1) or written (0).
 extern "system" fn pages(kept: *const [usize; 15], _stack: usize) {
+    let _timed = timed(3);
     if !WORKING.load(Relaxed) || kept.is_null() {
         return;
     }
@@ -1354,6 +1437,7 @@ extern "system" fn pages(kept: *const [usize; 15], _stack: usize) {
 
 /// title+0x532f140: a video frame is final (counted; R14 stays watched).
 extern "system" fn video(kept: *const [usize; 15], _stack: usize) {
+    let _timed = timed(4);
     if !WORKING.load(Relaxed) || kept.is_null() {
         return;
     }
@@ -1393,6 +1477,7 @@ fn told_write(at: u64, len: u64) {
 /// title+0xa12529: `rax` the parent definition, `rcx` the instance's index;
 /// the item is `[[rax+0x110]+0x90] + rcx*0x40`.
 extern "system" fn r5_hide(kept: *const [usize; 15], _stack: usize) {
+    let _timed = timed(5);
     if kept.is_null() {
         return;
     }
@@ -1408,6 +1493,7 @@ extern "system" fn r5_hide(kept: *const [usize; 15], _stack: usize) {
 
 /// title+0x55c772e: `rdx` the item array, `rax` the index.
 extern "system" fn r5_tint(kept: *const [usize; 15], _stack: usize) {
+    let _timed = timed(6);
     if kept.is_null() {
         return;
     }
@@ -1418,6 +1504,7 @@ extern "system" fn r5_tint(kept: *const [usize; 15], _stack: usize) {
 
 /// title+0x4f14830: a 3x4 matrix stored at `rcx` (48 bytes).
 extern "system" fn matrix_store(kept: *const [usize; 15], _stack: usize) {
+    let _timed = timed(7);
     if kept.is_null() {
         return;
     }
@@ -1442,6 +1529,7 @@ thread_local! {
 
 /// title+0x193de10: `rcx` the texture, `rdx` the initialiser or null.
 extern "system" fn texture_making(kept: *const [usize; 15], stack: usize) {
+    let _timed = timed(8);
     if !WORKING.load(Relaxed) || kept.is_null() {
         return;
     }
@@ -1483,6 +1571,7 @@ fn object_words(object: u64) -> Option<(u64, u64, u64)> {
 
 /// title+0x193e2ea: the texture creation ends, `al` whether it made it.
 extern "system" fn texture_made(kept: *const [usize; 15], _stack: usize) {
+    let _timed = timed(9);
     if !WORKING.load(Relaxed) || kept.is_null() {
         return;
     }
@@ -1517,6 +1606,7 @@ extern "system" fn texture_made(kept: *const [usize; 15], _stack: usize) {
 
 /// title+0x56f7fc0: a texture is given a resource over its memory (R13).
 extern "system" fn texture_given(kept: *const [usize; 15], _stack: usize) {
+    let _timed = timed(10);
     if !WORKING.load(Relaxed) || kept.is_null() {
         return;
     }
@@ -1530,6 +1620,7 @@ extern "system" fn texture_given(kept: *const [usize; 15], _stack: usize) {
 
 /// title+0x4fb0460: the texture in `rcx` is released.
 extern "system" fn texture_gone(kept: *const [usize; 15], _stack: usize) {
+    let _timed = timed(11);
     if !WORKING.load(Relaxed) || kept.is_null() {
         return;
     }
@@ -1549,6 +1640,7 @@ extern "system" fn texture_gone(kept: *const [usize; 15], _stack: usize) {
 /// `crate::port_classes`: the title made the buffer `object` over
 /// `[start, start + len)` (the card's address) as `made`.
 pub(crate) fn buffer_made(object: u64, start: u64, len: u64, made: &crate::port_classes::Made) {
+    let _timed = timed(12);
     use crate::port_classes::{INIT_DATA, INIT_UNKNOWN, UNORDERED};
     if !WORKING.load(Relaxed) {
         return;
@@ -1592,6 +1684,7 @@ pub(crate) fn buffer_made(object: u64, start: u64, len: u64, made: &crate::port_
 /// `crate::port_classes`: the title's destructor of the buffer `object`
 /// whose memory the card reads at `start`.
 pub(crate) fn buffer_gone(object: u64, start: u64) {
+    let _timed = timed(13);
     if !WORKING.load(Relaxed) {
         return;
     }
@@ -1606,6 +1699,7 @@ pub(crate) fn buffer_gone(object: u64, start: u64) {
 /// `crate::port_locks`: the title locked its object `object` (a buffer or
 /// texture): an owned one is not answered until its unlock.
 pub(crate) fn locked(object: usize) {
+    let _timed = timed(14);
     if !WORKING.load(Relaxed) || object == 0 {
         return;
     }
@@ -1626,6 +1720,7 @@ pub(crate) fn locked(object: usize) {
 
 /// `crate::port_locks`: the title unlocks its object: final again.
 pub(crate) fn unlocked(object: usize) {
+    let _timed = timed(15);
     if WORKING.load(Relaxed) && object != 0 && life_mut().unlock(object as u64, crate::frame::current()) {
         count(N_UNLOCKS, 1);
     }
@@ -2102,14 +2197,21 @@ mod proof {
         }
         static LAST: AtomicU64 = AtomicU64::new(0);
         static FRAMES: AtomicU64 = AtomicU64::new(0);
+        static PRESENT: AtomicU64 = AtomicU64::new(0);
+        static LONGEST: AtomicU64 = AtomicU64::new(0);
         let frames = FRAMES.fetch_add(1, Relaxed) + 1;
         let now = crate::host::now_ms();
+        let before = PRESENT.swap(now, Relaxed);
+        if before != 0 {
+            LONGEST.fetch_max(now.saturating_sub(before), Relaxed);
+        }
         let last = LAST.load(Relaxed);
         if now < last + 1000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
             return;
         }
         FRAMES.store(0, Relaxed);
         say(frames.max(1));
+        super::say_costs(frames.max(1), LONGEST.swap(0, Relaxed));
     }
 
     fn say(frames: u64) {

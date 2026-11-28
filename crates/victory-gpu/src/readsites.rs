@@ -496,6 +496,10 @@ pub(crate) fn fault(code: i32, parameters: u32, information: &[usize], instructi
     // SAFETY: a plain call.
     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     tell(instruction, at, kind, thread, context);
+    // A read of a title buffer by the title's processor (`crate::cardua`'s census).
+    if kind == 0 {
+        crate::port_classes::processor_read(at);
+    }
     let bank = sites.bank.load(Acquire) & 1;
     let i = sites.next[bank].fetch_add(1, Relaxed);
     if i >= MOST {

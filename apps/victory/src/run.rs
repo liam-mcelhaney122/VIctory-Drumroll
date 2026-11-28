@@ -63,6 +63,11 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // The card UA buffers' maker table (VICTORY_CARD_UA, its census).
+    #[cfg(windows)]
+    if victory_hle::cardua::wanted() {
+        victory_hle::cardua::use_folder(cfg.cache_subdir("card-ua")?);
+    }
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
@@ -389,7 +394,7 @@ pub fn run(
     // ours (VICTORY_CARD_UA): its buffer memory's allocation and free go
     // through the layer; both or neither.
     #[cfg(windows)]
-    if execute && victory_hle::cardua::wanted() {
+    if execute && victory_hle::cardua::patch_wanted() {
         let size = image.info().size_of_image as usize;
         let [allocating, freeing, cell] = victory_hle::cardua::hook_addresses();
         // SAFETY: the image stays mapped, nothing of it has run yet, and the
@@ -416,6 +421,15 @@ pub fn run(
             Err(why) => println!("piece split: nothing patched: {why}"),
         }
         victory_hle::piecesplit::hooked(applied.is_ok());
+    }
+    // The tiled heap's failure flag: its three stores counted (the piece split's line and the
+    // owned resources' line), with either switch.
+    #[cfg(windows)]
+    if execute && (victory_hle::piecesplit::wanted() || victory_hle::ownres::wanted()) {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, nothing of it has run yet; the counts are the layer's static.
+        let counted = unsafe { victory_loader::piece_split::apply_failures(image.base(), size, victory_hle::piecesplit::failure_counts_address()) };
+        println!("tiled heap: {counted} of 3 stores of its failure flag counted");
     }
     // The title's allocator bookkeeping in the graphics buffer
     // (VICTORY_GFX_ALLOC=count, check or 1): its slab links, pool-block

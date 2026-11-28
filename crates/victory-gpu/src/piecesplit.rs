@@ -37,6 +37,9 @@
 //! does today when the heap is full (title+0x14c81f takes back what it
 //! placed). Both are in the line.
 
+// The line runs from diagnostics paths only.
+#![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::OnceLock;
@@ -158,6 +161,25 @@ static HOOKED: AtomicBool = AtomicBool::new(false);
 static PICKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static MISSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static NEW_PAGES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Since the start: the title's stores of its tiled-heap failure flag (title+0x98d26d0), by
+/// store (the chunk allocator's page-limit check, title+0x221c101, title+0x4f9a5dc), counted by
+/// the loader's stubs.
+#[repr(C, align(8))]
+struct Failures([AtomicU64; 3]);
+static FAILURES: Failures = Failures([const { AtomicU64::new(0) }; 3]);
+static FAILURES_SAID: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The failure-flag stores since the start, by store (`crate::ownres`'s line).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn failures_since_start() -> [u64; 3] {
+    [0, 1, 2].map(|i| FAILURES.0[i].load(Relaxed))
+}
+
+/// Where the loader's failure stubs count (three `u64`).
+pub fn failure_counts_address() -> usize {
+    FAILURES.0.as_ptr() as usize
+}
+
 /// Since the start: pages noted the processor's.
 static PROCESSOR_PAGES: AtomicU64 = AtomicU64::new(0);
 
@@ -256,7 +278,16 @@ pub(crate) fn frame() {
         // SAFETY: the title's globals.
         unsafe { (((base + victory_offsets::USED) as *const u64).read(), ((base + victory_offsets::LIMIT) as *const u64).read()) }
     });
+    let failed: Vec<u64> = (0..3)
+        .map(|i| {
+            let now = FAILURES.0[i].load(Relaxed);
+            now - FAILURES_SAID[i].swap(now, Relaxed)
+        })
+        .collect();
+    let failed_total: u64 = FAILURES.0.iter().map(|n| n.load(Relaxed)).sum();
     tracing::info!(
+        allocation_failures = format_args!("{} {} {}", failed[0], failed[1], failed[2]),
+        allocation_failures_since_start = failed_total,
         processor_placed = format_args!("{:.1}", per(&PICKED[0])),
         card_placed = format_args!("{:.1}", per(&PICKED[1])),
         processor_new_page = format_args!("{:.2}", per(&NEW_PAGES[0])),
@@ -266,7 +297,7 @@ pub(crate) fn frame() {
         processor_pages_since_start = PROCESSOR_PAGES.load(Relaxed),
         heap_used_mb = used >> 20,
         heap_limit_mb = limit >> 20,
-        "piece split a frame (VICTORY_PIECE_SPLIT): pieces placed on a page of their kind, new pages by kind, none found; the tiled heap's pages in use against the title's limit"
+        "piece split a frame (VICTORY_PIECE_SPLIT): allocation failures since the last line by store (the chunk allocator's page-limit check title+0x14c6db, title+0x221c101, title+0x4f9a5dc) and since the start; pieces placed on a page of their kind, new pages by kind, none found; the tiled heap's pages in use against the title's limit"
     );
 }
 
