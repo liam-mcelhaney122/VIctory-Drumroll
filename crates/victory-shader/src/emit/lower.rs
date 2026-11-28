@@ -7552,6 +7552,12 @@ impl<'a> Lower<'a> {
         if !super::shader::table_constants_root() || super::shader::constants_raw() {
             return None;
         }
+        // In the title-roots form a register is a root view fixed by the title's root signature,
+        // which has no end: a read at an offset the program computes stays in the heap, whose
+        // view has one.
+        if super::shader::title_roots() && end.is_none() {
+            return None;
+        }
         let Source::Loaded { load, first } = src else {
             return None;
         };

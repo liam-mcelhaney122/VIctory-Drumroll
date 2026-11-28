@@ -183,6 +183,42 @@ pub fn heap_samplers() -> bool {
     title_roots() && !title_roots_static()
 }
 
+/// [`title_roots`] with [`title_roots_cbv`]: where the constant buffers of the title's descriptor
+/// tables are read as raw bytes, `t<`[`title_cbv_register`]`>` in this space: a register per
+/// (root parameter, descriptor of its table), so the number is the title root signature's and
+/// not the program's, and a host root signature made from the title's has a root view for each
+/// constant buffer range (`victory-gpu` `rootlayout`, `re_notes/rootlayout.md` 13).
+pub const TITLE_CBV_SPACE: u32 = 6;
+
+/// The register in [`TITLE_CBV_SPACE`] of the constant buffer at `descriptor` of the table of
+/// root parameter `slot` (descriptors below 65,536: a table further on is read through the heap).
+pub const fn title_cbv_register(slot: u8, descriptor: u32) -> u32 {
+    (slot as u32) << 16 | descriptor & 0xffff
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`title_roots_cbv`].
+    pub(crate) static TITLE_ROOTS_CBV_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_TITLE_ROOTS_CBV=1` (with `VICTORY_TITLE_ROOTS`; off by default; precondition P4 of
+/// `re_notes/direct.md`): in the title-roots form a constant buffer a program reads out of a
+/// descriptor table at a fixed place, at offsets the code names, is read as raw bytes through a
+/// root view of its own ([`TITLE_CBV_SPACE`]), as [`table_constants_form`] 2 reads it, but at a
+/// register the title's root signature fixes. A raw root view may begin on any 4 bytes, so the
+/// host can bind the title's bytes where the card has them (the console allocates constants on
+/// 16 bytes; a constant buffer view needs 256, so it was a copy). A form of the translation of
+/// its own: the shader cache keys on it.
+pub fn title_roots_cbv() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TITLE_ROOTS_CBV_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TITLE_ROOTS_CBV").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// The placeholder size of the title constant buffer of `slot` until `finish` knows it.
 const TITLE_SIZE_PLACEHOLDER: u32 = 0xfffe_0000;
 /// The same for the host words' block.
@@ -329,6 +365,11 @@ pub fn table_constants_form() -> u8 {
     #[cfg(test)]
     if let Some(form) = TABLE_CONSTANTS_ROOT_HERE.get() {
         return form;
+    }
+    // In the title-roots form: as raw bytes at registers the title's root signature fixes
+    // ([`title_roots_cbv`]).
+    if title_roots() && title_roots_cbv() {
+        return 2;
     }
     // Their registers are numbered per program: no root signature fixed by the title's holds
     // them (`re_notes/rootlayout.md` 2).
@@ -611,11 +652,16 @@ impl Shader {
         if self.table_cbvs.len() >= super::TABLE_CBV_MOST {
             return None;
         }
+        // (The title-roots form's registers hold 16 bits of the descriptor's number.)
+        if title_roots() && descriptor > 0xffff {
+            return None;
+        }
         let register = self.table_cbvs.len() as u8;
         let raw = table_constants_raw();
-        let r = self.m.i32(u32::from(register));
+        let (space, at) = Self::table_cbv_binding(register, slot, descriptor);
+        let r = self.m.i32(at);
         // (Resource class: 2 a constant buffer, 0 a view of a buffer.)
-        let bind = [r, r, self.m.i32(TABLE_CBV_SPACE), self.m.i8(if raw { 0 } else { 2 })];
+        let bind = [r, r, self.m.i32(space), self.m.i8(if raw { 0 } else { 2 })];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
         let block = self.entry;
@@ -635,6 +681,17 @@ impl Shader {
         };
         self.table_cbvs.push((super::TableCbv { register, slot, descriptor, bytes, dynamic }, h));
         Some(h)
+    }
+
+    /// The space and register a table's constant buffer is bound at: its position in the
+    /// program's list in [`TABLE_CBV_SPACE`], or in the title-roots form the register of its
+    /// root parameter and descriptor in [`TITLE_CBV_SPACE`] ([`title_cbv_register`]).
+    fn table_cbv_binding(register: u8, slot: u8, descriptor: u32) -> (u32, u32) {
+        if title_roots() {
+            (TITLE_CBV_SPACE, title_cbv_register(slot, descriptor))
+        } else {
+            (TABLE_CBV_SPACE, u32::from(register))
+        }
     }
 
     /// The handle of the root SRV (a raw buffer) of root parameter `slot`.
@@ -968,8 +1025,11 @@ impl Shader {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            let table_srvs: Vec<u8> =
-                if raw_tables { self.table_cbvs.iter().map(|c| c.0.register).collect() } else { Vec::new() };
+            let table_srvs: Vec<(u32, u32)> = if raw_tables {
+                self.table_cbvs.iter().map(|c| Self::table_cbv_binding(c.0.register, c.0.slot, c.0.descriptor)).collect()
+            } else {
+                Vec::new()
+            };
             if !self.root_srvs.is_empty() || !table_srvs.is_empty() {
                 let ty = self
                     .m
@@ -997,13 +1057,13 @@ impl Shader {
                         dxil_kind: 11,
                     });
                 }
-                for register in table_srvs {
+                for (space, register) in table_srvs {
                     let ops = vec![
                         Some(i32c(&mut self, list.len() as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, TABLE_CBV_SPACE)),
-                        Some(i32c(&mut self, u32::from(register))),
+                        Some(i32c(&mut self, space)),
+                        Some(i32c(&mut self, register)),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
                         Some(i32c(&mut self, 0)),
@@ -1012,8 +1072,8 @@ impl Shader {
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
-                        space: TABLE_CBV_SPACE,
-                        register: u32::from(register),
+                        space,
+                        register,
                         dxil_kind: 11,
                     });
                 }
