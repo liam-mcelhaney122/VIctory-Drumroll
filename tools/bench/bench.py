@@ -658,6 +658,16 @@ def run(args) -> int:
             env.pop(key, None)
         else:
             env[key] = value
+    # A run saves its pipeline library where it loaded it from. A binary that is not the
+    # installed one must not do that to the installed cache (2026-11-28: a staged binary's run
+    # replaced the installed library), so it has to name a warmed cache of its own.
+    run_cache = env.get("VICTORY_CACHE_DIR")
+    if exe != (install / "victory.exe").resolve() and (not run_cache or Path(run_cache).resolve() == cache.resolve()):
+        out.rmdir()
+        raise SystemExit(
+            "this run of a staged binary would load and save the installed cache: "
+            "give it a warmed cache of its own with --env VICTORY_CACHE_DIR=<folder>"
+        )
 
     lock = hold_launcher_lock(state / "launcher.lock")
     title_dirs = [d for d in state.iterdir() if d.is_dir()]

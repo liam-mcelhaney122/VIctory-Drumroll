@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, R
 /// Whether the patch is asked for (at start): for itself, or for the draw
 /// census (`crate::drawcensus`), which it tells too.
 pub fn wanted() -> bool {
-    own_wanted() || crate::drawcensus::wanted()
+    own_wanted() || crate::drawcensus::wanted() || crate::bindholders::wanted()
 }
 
 /// Whether the table fill itself is asked for (at start).
@@ -73,6 +73,7 @@ pub fn hooked(base: usize, patched: usize, of: usize) {
     IMAGE.store(base, Relaxed);
     let all = patched == of && patched > 0;
     WORKING.store(all, Relaxed);
+    crate::bindholders::hooked(all);
     if own_wanted() {
         if all {
             tracing::info!(patched, "table fill: the title's table filler tells the layer what it filled (VICTORY_TABLE_FILL)");
@@ -213,7 +214,7 @@ pub(crate) fn count(what: Count, n: u64) {
 
 /// The title's descriptor size, read from its image when the first table is
 /// filled (`[image+0x75e7000]`, set by the title itself): the notes assume 32.
-fn descriptor_size_ok() -> bool {
+pub(crate) fn descriptor_size_ok() -> bool {
     static OK: AtomicU32 = AtomicU32::new(0);
     match OK.load(Relaxed) {
         1 => true,
@@ -245,6 +246,7 @@ extern "system" fn filled(table: u64, layout: u64, context: u64, kind: u32) {
         note_now(table, layout, kind);
     }
     crate::drawcensus::filled(table, layout, context, kind);
+    crate::bindholders::filled(table, layout, context, kind);
     if let Some(began) = began {
         count(Count::Cycles, cycles().wrapping_sub(began));
     }

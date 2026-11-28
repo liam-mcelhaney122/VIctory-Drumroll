@@ -4344,7 +4344,7 @@ impl Shadow {
     /// list refreshes their range whole and the copy holds it from then on).
     /// With the proof on (diagnostics), one answer in sixteen is compared with
     /// title memory first.
-    fn held_by_units(self: &Arc<Self>, list: &HostList, address: usize, len: usize) -> bool {
+    fn owned_resource(self: &Arc<Self>, list: &HostList, address: usize, len: usize) -> bool {
         use crate::ownres::Own;
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.clamp(start, end), address.saturating_add(len).clamp(start, end));
@@ -4706,7 +4706,7 @@ impl Shadow {
         crate::pool_cpu::read((self.start, self.len), address as usize, len as usize);
         // Resources the title said final (`crate::ownres`,
         // VICTORY_OWN_RESOURCES=1): taken once a generation, then held.
-        if crate::ownres::acting() && self.place.is_none() && self.held_by_units(list, address as usize, len as usize) {
+        if crate::ownres::acting() && self.place.is_none() && self.owned_resource(list, address as usize, len as usize) {
             return;
         }
         // Title buffers classed written once (`crate::port_classes`): what
