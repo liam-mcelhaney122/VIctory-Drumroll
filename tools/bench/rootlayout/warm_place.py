@@ -3,9 +3,9 @@ the binary staged at bench\\rootlayout-exe\\victory.exe and a cache of its own, 
 
 The cache's book (the title's pipelines and shaders as the title creates them) is the redirect
 runs' own, bench\\ownbuffer-exe\\cache-own, by hard links (no copy; a run adds to the book only
-what the title newly creates): 58 of its pipelines are in no book of rootlayout's, 8 of them
-drawn with by the redirect's runs. The early list (keys the runs drew with) is that cache's
-too, as a copy of its text.
+what the title newly creates): 58 of its pipelines are in no book of rootlayout's, 47 of them
+drawn with (book_keys.py). The early list (keys the runs drew with) is that cache's too, as a
+copy of its text.
 
 Usage: python warm_place.py <limit|all> [--plan] [--again] KEY=VALUE...   (KEY= removes one)
 The environment is launch-settings.txt, then the redirect's set, then form 2 and the switch,
