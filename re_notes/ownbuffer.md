@@ -1202,6 +1202,60 @@ without counting frames.** Shared files touched: `shadow.rs` (two lines in `gpu_
 - **Question 2** (bit 1, `WRITES_FORGET`): does the case occur (the count), and do strays go?
 - Fixed on: the candidate of run 18. 6 s phases. No tripwire, no verifier. Timelines as before.
 
+### 21. Run 19: what it says (`20261128-024618-ownbuf-19-force-writes-forget`, `091bbb4de`)
+
+Ran to its end; no `being made` in the world; no device loss; the driver's background threads at
+1.2 ms a frame. Tests of its build: `victory-gpu` 689 passed, `victory-loader` 77 passed.
+
+**Stray frames** (96 candidates, each looked at; cards left out):
+
+| set | frames | clear | in a phase's first second | uncertain |
+|---|---|---|---|---|
+| 0, the candidate | 951 | 4 (2266, 2272, 3901, 4281) | 3 (2245, 2262, 3864) | |
+| 1, `FORCE` | 870 | 0 | | |
+| 2, `WRITES_FORGET` | 887 | 11 (2509, 2546, 2561, 2565, 2582, 2589, 4520, 4524, 4533, 4537, 4543) | | |
+| 3, both | 921 | 0 | | 1 (3801: a dark shape over the window behind the driver for one frame; looked at beside its neighbours, `near3801.png`) |
+
+- **Forced tellings remove the stray frames** (**measured**, runs 18 and 19 together): with
+  `FORCE` on **0 clear and 1 uncertain in 3,489 frames**; with it off **19-21 clear in 3,571**
+  (and 3 more in a phase's first second behind a phase without it). This is the one-frame fault
+  of run 10, placed.
+- **What it is** (**derived** from what the switch does and from `writers-buffer.md` 4; the
+  addresses were not looked at): a telling sends what differs from the mirror, the processor's
+  side as last told. An arena's slice comes round every second or third frame. Where a shader
+  wrote `B` in between and the processor then stores the very bytes the mirror still holds from
+  the round before (the same matrix, the same constants at the same place), the title's memory
+  equals the mirror, nothing goes up, and `B` keeps the shader's bytes where the console holds
+  the processor's. It needs a place that is the processor's in one round and a shader's in
+  another, which is why it comes with a changing scene and in some shots only, and why no wider
+  compare ever found it: the compare is what leaves it out. With `FORCE` what an arena handed
+  out since the last submission, and the ranges the title writes back one by one, go up whatever
+  the mirror holds. That is safe for a range a shader is yet to write: it was handed out after
+  the last submission, so no list that writes it has run.
+- **What `FORCE` costs** (**measured**): 7.5 MB a frame written into the mapping in place of 3.2;
+  1.09 and 1.12 of run 17's time over the same windows in runs 18 and 19, against 1.13 and 1.10
+  without it: nothing that shows.
+- **`WRITES_FORGET` does not remove them** (11 with it alone). **The case it is for does occur**
+  (**measured**, its line): 100-157 shader writes are declared on `B` a frame, and at 1.4-11.3 of
+  them the list had taken copies of the buffer's memory before. No frame shows a gain from
+  forgetting them, so those writes do not reach the bytes the copies hold, or nothing reads the
+  copies behind them (**not looked at**). The switch stays off and is a test only.
+- Frame time by set against run 17 over the same windows (10 phases each): 1.10, 1.12, 1.06, 1.12.
+- **About run 18's low count without `FORCE`** (4-6 in 1,733 frames against this run's 15 in
+  1,838): the same settings, the same quiet driver. So neither `WIDE` nor the driver explains it;
+  the rate without `FORCE` moves that much from run to run, and section 19's guess is withdrawn.
+
+### 22. Run 20 (as it starts): the candidate with forced tellings, whole
+
+- **Question 1**: the candidate's frame time over the whole film against run 17 (every set so far
+  had 7-10 phases of it): world frames in the same 247 s, and the timelines' spans.
+- **Question 2**: its stray count over a whole run (about 4,400 frames in one piece, where runs 18
+  and 19 gave 3,489 in phases): is the one uncertain frame a kind that comes again?
+- It carries no change of code: the staged binary is run 19's. No `VICTORY_AB`. Set for the whole
+  run: `VICTORY_OWN_BUFFER=1` with `MAPPED`, `MARKS`, `POOL_LINES`, `DIRECT`, `FILLS_CARD`,
+  `COPIES_CARD`, `HEAP_READS`, `WIDE`, `FORCE`. No tripwire, no verifier. Timelines at 200-224 s,
+  dense capture, full-size frames.
+
 ## HAND-OVER of the first agent (2026-11-27, 18:20)
 
 **State in one paragraph.** Branch `fast/ownbuffer` (worktree `.worktrees\ownbuffer`, off `fast/next`
