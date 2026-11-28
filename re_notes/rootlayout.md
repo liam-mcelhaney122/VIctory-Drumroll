@@ -1324,8 +1324,8 @@ two methods never used). The merge commit alone was not built apart from the joi
   bytes every round; and it reads them too in a list whose program stores into the same buffer
   (its fourth placeholder). "8 tellings read back right through raw root views, in 2 of the 2
   kinds of memory" on the RTX 3080 Ti.
-The whole of `victory-gpu`'s tests was asked for after it and waited in the queue behind another
-branch's run when this was written.
+The whole of `victory-gpu`'s tests after it (05:57, the same tree): 746 passed, 0 failed, 46
+ignored; `testseplay.rs` 1 passed; `testseplay_big.rs` ignored (it takes gigabytes).
 
 **What the card test does not show**: the owned buffer's own telling (its mirror, its batch,
 `read_by` to `take_batch`); the test puts the bytes up itself. That path is the owned buffer's
