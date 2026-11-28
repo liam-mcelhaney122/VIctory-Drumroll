@@ -1868,3 +1868,309 @@ parts, for the region `res-low`).
 and its making stand for it.
 **Still owed**: on against off for the fixed layout as two plain runs; the removal's three
 deciders (14.9); what makes the film stand after the beach shot.
+
+## 16. The title's constants table: its users, the cure built, the standing film, the switches and the keys (2026-11-28, from 13:00; built and tested, not run on the title)
+
+Offline work after run `place1` (15.11): about 95 % of the constants still copied a frame are one
+table of the title's. No title run in this section.
+
+### 16.1 The table's users (build 1.0.2.1; each line **read** in the decompiled C and the disassembly, or **derived**)
+
+Two buffer objects that are globals of the image, made together:
+
+| object | elements | bytes | the title's own copy (an array of the image) |
+|---|---|---|---|
+| `title+0x849ac40` | 0x7e3 of 16 bytes | 0x7e30 (32,304) | `title+0x8492e10` |
+| `title+0x8492dd0` (the sister) | 0xd6 of 16 bytes | 0xd60 (3,424) | `title+0x8492070` |
+
+- **Made** (**read**): `title+0x15e3f90`, called with 2 (one caller, `title+0x57780e0`), makes both
+  through `title+0xb69420(object, elements, 16, 1, initialiser, usage 0x104, 0)` (calls at
+  `title+0x15e4051` and `title+0x15e40a1`). That routine calls the creation at `title+0xb694ca`
+  (a call of the jump at `title+0x4ec54f0`, which goes to `title+0x6dc20`).
+- **The creation** `title+0x6dc20(object, initialiser)` (**read**): the initialiser is three
+  words, bytes to copy in, how many, and memory to use instead of allocating. With no memory
+  named it takes memory of the title's general heaps (`title+0x2474690`), sets bit 4 of the
+  object's byte at +0x10 (the object owns the memory) and copies the bytes in. With memory
+  named it copies nothing and does not own the memory. Then it places a resource at that
+  address (device method 0x428) and keeps the memory at object+0x18, the resource at
+  object+0x20, and, for usage bit 4, a constant buffer view record of the address at
+  object+0x38.
+- **The bytes copied in at the creation** (**read**, disassembly of `title+0x15e3ffb` to
+  `title+0x15e40a1`): a block of `title+0x15e3f90`'s own stack, taken with the stack probe
+  right before each call and written by nothing. So the tables start with whatever that stack
+  held; the title relies on no starting value.
+- **Written** (**read**): `title+0x545bfa0` (16,351 bytes; one caller, `title+0xd3ac70`, which
+  has no caller in the index: reached through a pointer). It fills the two arrays of the image
+  (with `title+0x545ff80`) and sends each array **whole** to its object: a state change through
+  `title+0x4dbce00` (code 0x119, guarded by the object's word at +0x12), an update record
+  {kind 1, the array, its size, the object, offset 0}, `title+0x52dd400`, which goes to
+  `title+0x4f4210`, then the state back (0x107).
+- **How the update reaches the buffer** (**read**, `title+0x4f4210`, kind 1 into a buffer): for a
+  size below the word at `title+0x75df1cc`, a block of the transient pool
+  (`title+0x4d9f3e0(context, size, 0x10)`), a processor copy array to block, the list's method
+  0x78 (`CopyBufferRegion`: destination the object's resource, source the pool's resource at the
+  block's offset), then the block is given back (`title+0x4da9f50`). Otherwise a temporary
+  buffer object (`title+0xad0ad0`), locked, written, unlocked, and the same list call. The value
+  of the word at `title+0x75df1cc` is **not read** (it is data set at run time).
+- **How often** (**derived**, not read): at most once for each call of `title+0x545bfa0`; how
+  often its caller runs in a frame is not read. The count of the new line (16.3) will say it.
+- **Bound** (**read**): `title+0x50cfe60` (15 callers) binds the larger object as a constant
+  buffer slot (the context's slot cache at +0x5540, the list's method +0x98, the slot's key at
+  `title+0x849b42c`). **Measured** in `place1` (15.11): about 430 binds a frame through the table
+  of views, read at offsets the programs compute, 13.4 MB a frame copied for them.
+- **Other references** (**read**): `title+0x3273ad0` hands both objects to a visitor as
+  `(object, key, 7, 0 or 1)` (a declaration, not a lock); `title+0x3271f00(1)` releases both at
+  shutdown.
+- **Processor reads of the tables' memory** (**derived**): none found. No code that names the
+  objects reads their memory (+0x18) or their resource (+0x20) on the processor; only the state
+  word at +0x12 is read. The title's own copy is the two arrays. A generic lock by other code is
+  not excluded by a search by name; **measured** in `place1`, the larger table had the class
+  "written once" with the lock hooks placed, so no lock of it was seen in that run.
+- **Threads** (**derived**, not read): the update is recorded on the thread that runs
+  `title+0x545bfa0` (its context at TLS+0x12a8); the binds come from the threads that record
+  lists.
+
+### 16.2 The form chosen
+
+The processor does not read the table back, so the first form of the brief holds: **the table's
+memory is card memory the processor maps, and the views are bound in it.**
+
+1. The creation is answered with memory of ours: at its first instruction the initialiser's third
+   word is set to a place in a buffer of ours. The title's routine then places its resource
+   there by its own code, copies nothing in (the bytes were unwritten stack, 16.1) and owns no
+   memory. No instruction of the title's is changed beyond the creation's existing hook.
+2. The title's copy into a table (`CopyBufferRegion` on our list) is recorded **on the card, at its
+   place in the list**: out of the title's graphics buffer on the card where the pool's block
+   lies there (the redirect), else out of the list's upload memory filled at submission. A view
+   ahead of the copy reads the old bytes, a view behind it the new ones, as on the console.
+3. A view of a table is bound in the buffer of ours at the card's address of its first byte, for
+   a translation that reads tables' constants as raw bytes (form 2, or the fixed layout with
+   `VICTORY_TITLE_ROOTS_CBV=1`). Nothing is copied and no fill is queued.
+
+The second form of the brief (one copy per list and table generation) is not built: it is not
+needed while the first holds.
+
+What it leans on, and what shows if it does not hold:
+
+- Nothing reads the tables' memory on the processor (16.1). A reader would read card memory
+  through the bus (0.8 to 3.4 microseconds a load) and get the bytes the card has. A view the
+  module refuses is such a reader: counted in the line, and to be 0.
+- The switch is read once; where a table lies is decided when the title makes it. It cannot be
+  alternated in a run.
+- The copy on the card uses the layer's pattern for card copies at their place
+  (`host::place::wait_for_all` before and behind it). The debug layer is not installed, so the
+  state rules are checked only by the card test's results (16.4), as for the owned buffer.
+
+### 16.3 What was built (branch `fast/rootlayout`; switch `VICTORY_CONSTANTS_TABLE=1`, off by default)
+
+- `crates/victory-gpu/src/consttable.rs` (new): the two tables as read; the byte check of the
+  build (`build_checked`: both `lea rcx, [object]`, both calls of `title+0xb69420`, that
+  routine's call of the jump, and the jump to the creation, each at its offset and pointing
+  where read); the decision for a creation (`creation`: the object, its elements, its usage, the
+  initialiser's words and the return address `title+0xb694cf` must all be as read, else the
+  table is left alone and the log says why); the buffer of ours (64 KiB, the larger table at 0,
+  the sister at 0x8000); the binds, the copy and the line.
+- `crates/victory-gpu/src/host/tablecopy.rs` (new): `HostList::table_copy`, the card copy at its
+  place.
+- Small edits in shared files: `port_classes.rs` (`making` calls `consttable::making` first),
+  `list.rs` (`copy_buffer_region` asks `consttable::copy` first), `draw.rs` (`table_constant` and
+  `table_constants_rest` ask `consttable::bind` and `consttable::slot` first), `constplace.rs`
+  (a region `own-table`, the 13th, for copies out of the buffer; the frame line calls the
+  table's line), `host.rs` and `lib.rs` (the modules; `constants_table_wanted`),
+  `victory-hle/src/lib.rs` (its re-export), `apps/victory/src/run.rs` (a block that places the
+  creation's hook `buffer_hook::MAKING` for this switch where neither `VICTORY_PORT_CLASSES` nor
+  `VICTORY_OWN_RESOURCES` placed it; the classes stay off in that case).
+- **The seam in the owned buffer's file** (`ownbuf.rs`, my copy; for the owned-buffer agent to
+  take over): `ownbuf::mapped_beside(bytes: u64) -> Option<(ID3D12Resource, usize, u64)>`: a
+  second buffer made as `B` is (`make_buffer(device, bytes rounded up to 64 KiB, true)`), zeroed,
+  returned as (buffer, the mapping's address, the card's address), heap and buffer kept for the
+  run. A second small buffer and not room in `B`: `B`'s layout is the title's graphics buffer
+  under the redirect, and the table must also work without the redirect. (`make_buffer`'s own
+  log line still says `B`.)
+- With the switch off nothing changes: `consttable::making`, `bind`, `slot` and `copy` return at
+  their first test (the switch, or a start address of 0), and the launcher's block is not
+  entered.
+- The line, once a frame line: `constants table per frame (VICTORY_CONSTANTS_TABLE, n of 2 tables
+  over card memory of ours): … views bound in it (… root views, … slots of the table of views; …
+  KB named, none copied, no fill); … views refused and copied out of card memory by the
+  processor [why]; the title's copies into it: … on the card at their place (… out of the title's
+  buffer on the card, … through upload memory; … KB), … left to the processor at submission
+  (… KB)`. The bytes still copied stay in `constants in place per frame` by region; a copy out
+  of the buffer of ours is the region `own-table`.
+- `tools/bench/rootlayout/constplace_lines.py` reads the new line by set (checked against a line
+  in the runtime's format and a made-up log).
+- What depends on other switches: the translation must read tables' constants raw (form 2 or
+  the fixed layout's raw form), else the creation is left alone and the log says so; card
+  memory the processor maps must exist (Resizable BAR), else the same.
+- Beside the classes and the owned resources (**read**): the creation's initialiser then names
+  bytes and memory instead of bytes alone. `port_classes::class_of` and `ownres::buffer_made`
+  both decide by the bytes bit alone, so the table keeps its class in both ("written once,
+  filled"; "R4 with bytes"). Under `VICTORY_OWN_RESOURCES` that module therefore still takes the
+  table's range as its own (`plausible` accepts any address), now at an address in the buffer of
+  ours. This module asks first in the bind and in the copy, so the table's views and copies are
+  its; the two switches together are **not tested**. The seam for the owned-resources agent:
+  leave out ranges for which `consttable::holds(address)` is true. (The same table is taken as
+  "with bytes" by that module today although the title rewrites it through the list: that is
+  there without this switch.)
+
+### 16.4 Built and tested (**measured**, 2026-11-28 13:10 to 13:30, through the machine queue; `diag` profile, `--features diagnostics`)
+
+- The app builds (`cargo build --profile diag -p victory --features diagnostics --bins`, exit 0;
+  no warning in the files of this section).
+- The tests of `consttable`, `constplace` and `rootlayout`: 33 passed, 0 failed, 1 ignored (the
+  timing test, ignored by design). Eight of them are the new module's pure tests: the
+  instructions read point where read; the build check takes the image as read and refuses
+  another displacement, another instruction or nothing readable at each of the six places; the
+  tables lie apart on 256 bytes; only the two creations made as read are brought (another
+  object is not this module's; other elements, another usage, no initialiser, memory already
+  named, other bytes, another or no return address are each left alone);
+  a copy is taken only wholly inside the buffer; a table's view is bound at the card's address
+  of its first byte; the line's text; with the switch off nothing is brought or bound.
+- The new card test (RTX 3080 Ti),
+  `a_copy_on_the_card_into_the_tables_buffer_is_read_behind_it_and_not_ahead_of_it`: three
+  rounds, each one list with a dispatch reading the table through a raw root view,
+  `HostList::table_copy` of new bytes into the table, and the same dispatch again. In every
+  round the first dispatch added up the old bytes, the second the new ones, and the mapping
+  showed the new bytes afterwards; the new bytes came out of a second buffer of the card's in
+  two rounds and through the list's upload memory in one. No device removal.
+- The whole of `victory-gpu`'s tests: 770 passed, 0 failed, 47 ignored; the replay test 1
+  passed.
+- The five commits between `c3cecb1b5` and `420235af2` were built and tested as their sum, not
+  one by one.
+
+**Not measured:** anything on the title. Whether the title's creation takes the memory, how
+often the table is written a frame, and the picture are for the run (16.7).
+
+### 16.5 The standing film of run `place1` (frames 5152 to 5559, 16.8 s; from the run's log and frames only, **measured** there)
+
+- Frames were presented all through: 408 captured frames in the 16.8 s, the picture changing by
+  0.29 of 255 a frame on average (one dark standing picture).
+- The title drew less: the two A/B phases that lie in the stretch (32 and 33) have 860 and 911
+  draws a frame (38.4 and 40.5 ms a frame), against 3,104 to 3,386 in the car scene before and
+  2,619 after.
+- No load and no wait is named in the log for the stretch: the periodic lines only, and one
+  warning of a view without a mirror.
+- The ocean's read-backs (`texback`, every 128th logged) run from 17:31:42 to 17:31:45.2 and
+  stop 0.6 s before the stretch. Run 23 has them too (up to the 512th).
+- Pipelines first bound: 11 at frame 5149, 2 at 5151, 2 at 5153, 1 at 5154, then none until
+  frame 5554; 33 at 5564 and 22 at 5569. So the film's next scene begins to draw at the
+  stretch's end, not before.
+- The alternation: `VICTORY_CONSTANTS_READ_LENGTH` goes from on to off at frame 5144 (164.49 s of
+  the capture's clock) and the stretch begins at frame 5152 (165.21 s), 0.72 s later. It goes
+  from on to off again at frame 5538 (180.51 s), and the film goes on at frame 5559 (182.0 s),
+  1.5 s later. The one long gap between frames inside the stretch (1.06 s, frames 5536 to 5537,
+  from 179.38 s) ends at 180.44 s, just before that change. The stretch thus spans one whole
+  phase with the switch off and one whole phase with it on: it does not follow the switch's
+  state. The other 29 phase changes of the run show no gap above 0.26 s and no standing
+  picture (other long gaps: 1.07 s at 105.20 s, 0.51 s at 91.83 s).
+
+So both ends lie within 1.5 s after a change of the switch from on to off, and that is the only
+thing in the files that coincides with them. Nothing in the files explains the stretch. It stays
+on watch; a run without `VICTORY_AB` that shows it again clears the alternation, and one that
+does not show it leaves the alternation as the lead.
+
+### 16.6 The switches of run `place1` and the two keys (**read** in the code; for the tone steps with a library warmed from empty)
+
+The two keys, as the code forms them:
+
+- **The translation key** (`shader_cache::build`; the run printed `d665f6ac…`): the translator's
+  version number (`TRANSLATOR_VERSION`, 1; its sources only with `VICTORY_SHADER_KEY=source`), the
+  entry format, the loop limit, the group-sync mode, the values of thirteen named switches
+  (`VICTORY_WAVE_WIDE`, `_WAVE_DEEP_SKIPS`, `_WAVE_OWN_BITS`, `_WAVE_LOCAL`, `_LDS_FLAGS`,
+  `_F16_NEAREST`, `_HELPER_OWN`, `_FIRSTLANE_OWN`, `_FIRST_HALF`, `_STRICT_JOINS`,
+  `_MESH_OUTPUT_STRICT`, `_BVH_FENCES`, `_BVH_BOUNDS`), the clean-up passes (`VICTORY_SHADER_OPT`),
+  `VICTORY_PORT_CBV` and its in-the-slots form, `VICTORY_TABLE_SLOT_WORDS`, the form of
+  `VICTORY_ROOT_CONSTANTS`, `VICTORY_TITLE_ROOTS` with its two variants, and five host facts
+  (`host_settings`: the widest wave, the view heap's null slot, raw twins, the RDNA bits, the
+  split of dispatches `VICTORY_DISPATCH_SPLIT`). A shader with a loop limit of its own
+  (`VICTORY_SHADER_LOOP_LIMITS`) and the fixed layout's form have keys of their own on top.
+- **The pipeline library's key**: the library file has no key of ours (the driver takes or
+  refuses the blob). Each pipeline in it is named by `library::name`: a hash of the kind, the
+  host root signature's bytes, the bytes of every host shader of the pipeline, and the graphics
+  state as text. The warm step's set name (`94e57b128fdccbc5`, `known::fingerprint`) is the
+  translation key hashed with the driver's version.
+
+So generated code that differs gives another name in the library: **no switch can change a
+shader or a root signature and still load the old pipeline.** What a switch could do is change
+the code without changing the translation key, so that the store serves a translation made under
+the other setting.
+
+| switch (as set in `place1`) | changes | in the translation key | in the library's names |
+|---|---|---|---|
+| `VICTORY_ROOT_CONSTANTS=2` (the run; the launch settings say 1) | generated code and the host root signature (raw root views for tables' constants) | yes | yes (code and root signature) |
+| `VICTORY_TABLE_SLOT_WORDS=1` (launch settings) | generated code | yes | yes (code) |
+| the host's facts (waves of 32 lanes, null slot 999,999, no raw twins, not RDNA) | generated code | yes | yes (code) |
+| the redirect's set, 12 names (`VICTORY_OWN_BUFFER`, `_MAPPED`, `_MARKS`, `_POOL_LINES`, `_DIRECT`, `_FILLS_CARD`, `_COPIES_CARD`, `_HEAP_READS`, `_WIDE`, `_FORCE`, `_REDIRECT`, `_REDIRECT_RECORDS`) | neither: named in no file of the translator, the shader store or the pipeline code | no, and none needed (**measured**: the plan printed the same key with and without the set, at the end of this section) | no, none needed |
+| `VICTORY_CONSTANTS_IN_PLACE=1`, `VICTORY_CONSTANTS_READ_LENGTH` (alternated) | neither: what is bound and how much is copied at a bind | no, none needed (**measured** for the first, as above) | no, none needed |
+| `VICTORY_AB`, `VICTORY_TIMELINE`, `VICTORY_CAPTURE*` | neither (an alternation naming `VICTORY_TITLE_ROOTS` is in the key; this run's named the read length only) | no | no |
+| `VICTORY_UPSCALER=6` (launch settings) | which of the title's programs run (a title patch); no translation | no, none needed | no, none needed |
+| `VICTORY_AMBIENT=0.8` (launch settings) | the picture's light, by passes of ours behind the title's resolve; no translation and no title pipeline. Whether its own pipelines go through the library is **not read** | no | not read |
+| the title patches and ports of the launch settings (`VICTORY_PORT_CONSTANTS`, `_PORT_DESCRIPTORS`, `_PORT_BUFFERS`, `_PORT_CLASSES`, `_PORT_JOURNAL`, `VICTORY_TABLE_BATCH`, `VICTORY_SHOW_AFTER` and the rest of the file) | neither: none is named in the translator, the shader store or the pipeline code (`VICTORY_TABLE_BATCH` and `VICTORY_SHOW_AFTER` are named in the view heap's code, at the bind) | no | no |
+| `VICTORY_PIPELINE_BOOK=1`, `VICTORY_PIPELINE_WORKERS=4` | which pipelines are known and when they are made, not what they hold | no | no |
+| `VICTORY_ROOT_SRV_DIRECT` (unset) | the host root signature only | no (no code changes) | yes (root signature) |
+| `VICTORY_LIBRARY_STATIC_SAMPLERS` (unset: kept in the library) | whether pipelines with static samplers are loaded from the library or compiled in every run | no | no (see below) |
+
+Code that can change without the translation key changing (not switches of this run, but the
+paths that exist):
+
+1. **The translator's own sources.** The key holds the version number, which is 1; an entry made
+   by an earlier build of the translator is served as it is in a run (counted as stale) unless
+   `VICTORY_SHADER_FRESH=1`; the warm step always translates such entries again. Not the case in
+   `place1` (**read**): the translator's sources are the same in the binary that warmed
+   (`3f2f116a6`) and the one that ran (`8fc0be92a`), `git diff` over `crates/victory-shader` is
+   empty.
+2. **Diagnostics switches the translator reads that are not in the key**: `VICTORY_WAVE_WHY`,
+   `VICTORY_DESC_WHY`, `VICTORY_WAVE_DUMP`, `VICTORY_SHADER_CENSUS`, `VICTORY_DXIL` (the validator's
+   path). None was set in `place1`. They are read as flags for log lines; that none changes the
+   code was **not read to the end**.
+
+**What the code itself names as a cause of steps in the light with a loaded library**
+(`pipeline/library.rs`, `with_static_samplers`; found on an RTX 4070 SUPER, 2026-11-26, in the
+fork this comes from): the driver keeps static samplers in a table of its own and puts their
+places in that table into the compiled pipeline. A pipeline loaded from the library keeps the
+places of the process that stored it; where the loading process made other static samplers
+first, it reads through other samplers. The comment gives `PS_CompositeNMB` reading its
+colour-grading tables unfiltered: "posterized light in steps of 0.44 stops with green and magenta
+fringes". The cure there is to compile such pipelines in every run
+(`VICTORY_LIBRARY_STATIC_SAMPLERS=0`); here the default was turned to keep them in the library,
+so that a timed run has every pipeline before it starts, with the comment "Whether this PC's
+driver shows the posterized light at all is not known". In `place1` every pipeline was loaded
+(`made=0`, **measured**), from a library four warm processes stored. This is independent of both
+keys and of how the library was made, so it fits a library that bands wherever it is loaded.
+Not tested here; the one test is a picture run with `VICTORY_LIBRARY_STATIC_SAMPLERS=0` on the
+same library (such a run compiles pipelines, so it is no time).
+
+**Measured** for the table above (the warm step's plans of 2026-11-28 10:16, file
+`warm-place-a.txt` beside the staged binary): the translation key `d665f6ac…` with the redirect's
+set and `VICTORY_CONSTANTS_IN_PLACE=1`, the same key with all of them removed, and `3d4699ac…`
+with form 1. **Searched** (a script over the sources): of the 57 names of the launch settings
+and the 23 of the run's own set, the translator's sources name `VICTORY_AB` (for the root
+layout's alternation), `VICTORY_ROOT_CONSTANTS` and `VICTORY_TABLE_SLOT_WORDS`; the shader store
+names the last two; the pipeline code names `VICTORY_AB`, `VICTORY_PIPELINE_BOOK` and
+`VICTORY_PIPELINE_WORKERS`. What reaches the translator through the layer instead of the
+environment is the five host facts, all in the key.
+
+### 16.7 The one run the table's cure needs
+
+The combined run's own set with `VICTORY_CONSTANTS_TABLE=1` added, with form 2
+(`VICTORY_ROOT_CONSTANTS=2`) and card memory the processor maps; the redirect is not needed for
+the cure but decides which source the card copies from. No translation and no pipeline changes
+with the switch (it is in neither key and needs none), so the library of the combined run
+serves. It must not be alternated (`VICTORY_AB` must not name it). To read in the log:
+
+1. at the start, "buffer classes: the title's buffer creation patched at its beginning" (the
+   launch settings have `VICTORY_PORT_CLASSES=1`), or the launcher's "constants table: … patched";
+2. one line "a buffer of ours in card memory the processor maps stands for the title's two
+   constants tables" and two lines "the title makes this table over card memory of ours", for
+   `title+0x8492dd0` and `title+0x849ac40`; a line "this table is not made as read" instead means
+   the cure did nothing, and says why;
+3. `constants table per frame`: 2 of 2 tables; about 430 views bound in it a frame (the figure
+   of `place1`); 0 views refused; the title's copies on the card (their number a frame is the
+   answer to "how often", 16.1), 0 left to the processor;
+4. `constants in place per frame`: `heaps-9 computed` down by about 13.4 MB a frame, and no
+   region `own-table`;
+5. no device removal, and the picture from the capture: the tables feed about 430 binds a
+   frame, so a wrong table would show widely.
+
+A run alone is not needed unless the combined run loses the device with the switch on; then the
+switch-off run of the same set is the comparison.
