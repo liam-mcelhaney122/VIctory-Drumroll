@@ -4198,6 +4198,12 @@ pub(crate) fn install() {
         if crate::readsites::fault(r.ExceptionCode, r.NumberParameters, &r.ExceptionInformation, r.ExceptionAddress as usize, unsafe { (*info).ContextRecord }) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        // The check of the pool of unordered-access buffers (`crate::cardua`,
+        // VICTORY_CARD_UA=check): counted, its block opened for the frame.
+        #[cfg(feature = "diagnostics")]
+        if crate::cardua::fault(r.ExceptionCode, r.NumberParameters, &r.ExceptionInformation, r.ExceptionAddress as usize) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // The tripwire of card-only copies (`crate::cardonly`): the card's
         // bytes are put back, and the instruction runs again.
         if crate::cardonly::fault(r.ExceptionCode, r.NumberParameters, &r.ExceptionInformation, r.ExceptionAddress as usize) {

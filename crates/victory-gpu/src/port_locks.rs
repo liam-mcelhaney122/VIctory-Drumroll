@@ -89,6 +89,12 @@ pub extern "system" fn locked(record: *const Record, ok: u8) {
         // SAFETY: as below.
         crate::ownres::locked(unsafe { record.read_unaligned() }.description);
     }
+    // A lock of the pool of unordered-access buffers is a touch (`crate::cardua`).
+    if ok != 0 && !record.is_null() && crate::cardua::wanted() {
+        // SAFETY: as below.
+        let r = unsafe { record.read_unaligned() };
+        crate::cardua::locked(r.at, r.size as usize);
+    }
     // A buffer the title locks is one it writes (`crate::port_classes`).
     if ok != 0 && !record.is_null() && crate::port_classes::any() {
         // SAFETY: the title's lock returns with its record, which lies on

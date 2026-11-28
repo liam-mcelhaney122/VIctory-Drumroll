@@ -503,6 +503,9 @@ const REFUSAL_NAMES: [&str; REFUSALS] = ["no unit", "leaves its unit", "unit not
 /// other copies; refusals by reason.
 static ANSWERED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static REFUSED: [AtomicU64; REFUSALS] = [const { AtomicU64::new(0) }; REFUSALS];
+/// Since the last line: refusals for no unit by where the range begins
+/// ([`side_of`]: elsewhere, the tiled heap's processor side, its card side).
+static NO_UNIT_BY_SIDE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// What the bytes found differing at an address lie in (the census).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1696,7 +1699,12 @@ pub(crate) fn answer(id: u64, window: (usize, usize), address: usize, len: usize
     match (&own, why) {
         (Own::Held, _) => ANSWERED[if unit_copy { 0 } else { 2 }].fetch_add(1, Relaxed),
         (Own::Take(_), _) => ANSWERED[if unit_copy { 1 } else { 3 }].fetch_add(1, Relaxed),
-        (Own::No, Some(why)) => REFUSED[why as usize].fetch_add(1, Relaxed),
+        (Own::No, Some(why)) => {
+            if why == Refusal::NoUnit {
+                NO_UNIT_BY_SIDE[usize::from(side_of(address))].fetch_add(1, Relaxed);
+            }
+            REFUSED[why as usize].fetch_add(1, Relaxed)
+        }
         (Own::No, None) => 0,
     };
     match &own {
@@ -2209,12 +2217,16 @@ mod proof {
             let r: Vec<u64> = REFUSED.iter().map(|n| n.swap(0, Relaxed)).collect();
             if a.iter().chain(&r).any(|&n| n != 0) {
                 let refusals = REFUSAL_NAMES.iter().zip(&r).map(|(n, &c)| format!("{n} {:.1}", per(c))).collect::<Vec<_>>().join(", ");
+                let sides: Vec<u64> = NO_UNIT_BY_SIDE.iter().map(|n| n.swap(0, Relaxed)).collect();
                 tracing::info!(
-                    "own resources answers a frame: from units' own copies held {:.1}, taken {:.1}; from other copies held {:.1}, taken {:.1}; refused: {refusals}",
+                    "own resources answers a frame: from units' own copies held {:.1}, taken {:.1}; from other copies held {:.1}, taken {:.1}; refused: {refusals}; no unit by where: tiled heap's processor side {:.1}, its card side {:.1}, elsewhere {:.1}",
                     per(a[0]),
                     per(a[1]),
                     per(a[2]),
-                    per(a[3])
+                    per(a[3]),
+                    per(sides[1]),
+                    per(sides[2]),
+                    per(sides[0])
                 );
             }
         }
