@@ -757,7 +757,7 @@ The title exited 61 s after the start, before the world (code 0xC0000005). Two t
   driver's background work is below about 100 ms a frame**, and otherwise the cost comparison is
   made again in the run after it, on the configuration this run's verifier and picture allow.
 
-### 9. Runs 12c and 13: what they say (2026-11-28, 02:00)
+### 9. Runs 12c and 13: what they say (2026-11-28, before 01:45)
 
 Both ran to their end; neither logged `being made` in the world. **The driver's background threads
 were busy in both** (12c: 600 s of processor in 234 s; 13
@@ -832,7 +832,7 @@ constants**; 104-176 of them start on 256 bytes, none off 16.
 - Four sets of 8 s; four timelines, one in each; dense capture and full-size frames as before.
   Times count only if the driver's background work is below about 100 ms a frame.
 
-### 11. Run 14: what it says (`20261128-014551-ownbuf-14-cost-hooks-fills`, `5db906e6b`, 2026-11-28, 02:20)
+### 11. Run 14: what it says (`20261128-014551-ownbuf-14-cost-hooks-fills`, `5db906e6b`, 2026-11-28, read at 02:00)
 
 Ran to its end; no `being made` in the world; no device loss. **The driver's background threads
 were nearly quiet** (per frame: mean 31 ms, median 1, 90th percentile 191: a few busy stretches),
@@ -919,6 +919,92 @@ third kind exists, the set with reads alone strays more than the bitmap's set.
 - Fixed on: `B` mapped, notes, pool lines, direct tellings, fills and copies on the card. No
   tripwire, no verifier. Four sets of 8 s, four timelines (168, 176, 184, 192 s), dense capture and
   full-size frames as before.
+
+### 13. Run 15: what it says (`20261128-020303-ownbuf-15-heap-reads`, `cd9d0e19e`, read at 02:15)
+
+Ran to its end; no `being made` in the world; no device loss; the driver's background threads
+quiet (per frame: mean 13.6 ms, median 0). The warm before it: `83619 pipelines known, 3263 made
+before (29052ceff9eaa572), 0 bad; 0 to make`.
+
+**Frame time by set** (**measured**; 30 phases of 8 s in the world; mean of the phases' medians,
+and each phase against the mean of its two neighbours):
+
+| set | phases | frames | ms a frame | per 1,000 draws | against neighbours |
+|---|---|---|---|---|---|
+| bitmap compare | 7 | 612 | 88.7 | 31.6 | 1.224 |
+| heap hooks | 8 | 880 | 62.8 | 22.4 | 0.940 |
+| **heap by reads** | 8 | 992 | **54.5** | 19.6 | 0.964 |
+| hooks and reads | 7 | 884 | 52.1 | 20.5 | 0.840 |
+
+The heap told by reads costs what the hooks cost (the difference of the two medians is the film:
+the hooks' set holds the heavy phase at 74-82 s). Its line: 2,300-2,500 fills' sources past the
+pool told a frame, 650-730 KB named.
+
+**`take_batch` by its new spans** (**measured**, four timelines of 8 frames; per frame):
+
+| set | frame | `submissions joined` | `take_batch` | tellings at the submission | the batch's list | what the lists read | the fills' sources |
+|---|---|---|---|---|---|---|---|
+| bitmap | 104.6 | 92.2 | 49.0 | 40.2 | 4.9 | 2.9 | 0.3 |
+| hooks | 63.3 | 55.8 | 24.5 | 18.7 | 2.8 | 2.3 | 0.2 |
+| reads | 61.4 | 53.5 | 23.1 | 16.4 | 3.2 | 2.4 | 0.5 |
+| both | 68.2 | 47.0 | 23.2 | 16.8 | 3.0 | 2.3 | 0.5 |
+
+So telling 2,400 fills' sources costs half a millisecond, and **what is left of `take_batch` is
+the compare at the submission: 16.4 ms, of which the joined telling is 13.0 ms for 49.8 MB looked
+at and 4.1 MB sent** (arenas 28 MB named, give-backs 16, the bulk write-back 17). The card runs
+27-37 ms a frame; the submitting thread binds the frame in every set.
+
+**Stray frames** (87 candidates on the sheet, each looked at, its set looked up):
+
+| set | frames that count | clear | uncertain | per 1,000 |
+|---|---|---|---|---|
+| bitmap compare | 726 | 3 (4184 a whole green frame, 4193, 4196) | 1 (3198) | 4-5.5 |
+| heap hooks | 874 | 7 (2292, 2301, 2352, 2377, 2383, 2396, 3332) | 0 | 8 |
+| heap by reads | 985 | 4 (2422, 2446, 3852, 4409) | 1 (3907); 2403 in a phase's first second, behind a hooks phase | 4-5 |
+| hooks and reads | 903 | 3 (2103, 2107, 4062) | 2 (3970, 3986) | 3-5.5 |
+
+- **The hooks alone stray at 8 in 1,000 in a third run** (runs 13, 14, 15 together: 30-32 in 3,867
+  frames with the hooks and without the reads; 8-9 in 3,214 with the bitmap compare: 2.6 in 1,000).
+- **The heap told by reads does not stray more than the bitmap compare, as far as four events can
+  say** (4-5 against 4-5.5 in 1,000), and with the reads beside the hooks the hooks' surplus is not
+  seen (3-5.5). So the assumption of section 12 is **not contradicted**; it is not shown either.
+  I take `HEAP_READS` as the heap's telling from here on and leave the hooks off.
+- **The base rate is not the heap's**: with every compare on the run strays at 4-5.5 in 1,000 (run
+  14: 2 in 1,000; run 10, the first design: 3 in 1,000; switch off: 0 in 4,653). This is the
+  one-frame fault of run 10, still not placed. One of this run's is a whole green frame (4184).
+
+**The verifier's "pool" differences are placed** (**read** in the lines of runs 12c and 13, all
+eleven): each has its first differing byte at offset `0x1b00000` to `0x1b04200`, the first bytes
+of the fourth placeholder; the card holds counted dwords there (`20 00 00 00 21 00 00 00 ...`) and
+the processor's side zeros. A read that begins in the pool's last lines and runs past its end is
+named after where it begins; what differs is what a shader wrote behind the pool's end, which is
+expected there. **No upload into the pool or the heap was ever found missing or out of order.**
+(The verifier's naming of a stretch across the boundary is wrong and should be by byte; not
+changed, it is a diagnostic.)
+
+### 14. Run 16 (as it starts): the compare spread over threads, and the base rate of the strays
+
+**Changes it carries**: `VICTORY_OWN_BUFFER_WIDE` (off unless set): a telling that looks at 1 MiB
+or more reads and compares on the threads kept for wide work (`shadow::wide_each`, three on this
+processor) as well as on the calling one, in parts of 512 KiB that share no byte; the runs found
+are sent as before. Nothing else is new: the other two switches are stage 2's, which run 12 was to
+count and was too short for.
+
+- **Question 1** (bit 0, `WIDE`): how much of the 16 ms at the submission goes; frame time by
+  pairs of sets that differ in this bit alone.
+- **Question 2** (bit 1, `ARENAS_LEFT`): are the strays the slice an arena has just left (told
+  whole at the first submission behind the change)? Stage 2 named this the likeliest: the matrices
+  are read by index through one view over all of arena 3, of which a read's telling sees 64 KiB.
+- **Question 3** (bit 2, `READS_FULL+ARENAS_WHOLE`): or anything a wider telling of what is read
+  reaches (a read's first 1 MiB; arenas 1-3 whole at each submission)?
+- **How it is judged**: strays by bit over about 1,750 frames on and 1,750 off each (at 4 in 1,000
+  about 7 expected a side); with both fixes right they are left in the two sets with bits 1 and 2
+  off only. Eight sets of 8 s, so a set has 3-4 phases: times by set are thin, the pairs of bit 0
+  are four.
+- Fixed on: `B` mapped, notes, pool lines, direct tellings, fills and copies on the card, **the
+  heap by reads**; hooks off. No tripwire, no verifier. Timelines at 200, 208, 216 and 224 s (32 s
+  behind those of runs 14 and 15, which fell in phases 20-23: so phases 24-27, the sets 0 to 3:
+  `WIDE` off and on without and with `ARENAS_LEFT`). Dense capture and full-size frames as before.
 
 ## HAND-OVER of the first agent (2026-11-27, 18:20)
 

@@ -1770,6 +1770,68 @@ pub(crate) fn tell(at: u64, len: u64, kind: Kind) -> (u64, u64) {
 /// the mirror held already (a compare would have left them).
 static FORCED_SAME: AtomicU64 = AtomicU64::new(0);
 
+/// Whether a telling that looks at [`WIDE_LEAST`] bytes or more reads and
+/// compares them on the threads kept for wide work (`crate::shadow::wide_each`)
+/// as well as on the calling one (`VICTORY_OWN_BUFFER_WIDE=1`; off: the
+/// calling thread alone). With `VICTORY_AB` on and off while the title runs.
+///
+/// Why: with the heap's compare gone, the joined telling at a submission
+/// still looked at 50 MB a frame to send 3.8 MB, 13 ms of the submitting
+/// thread (run `ownbuf-14-cost-hooks-fills`, the set with hooks and fills),
+/// while the threads kept for wide work stand idle at that point.
+fn wide_tell() -> bool {
+    crate::opted!("VICTORY_OWN_BUFFER_WIDE")
+}
+
+/// The least a telling looks at before it is spread ([`wide_tell`]), and the
+/// bytes one part of it takes.
+const WIDE_LEAST: usize = 1 << 20;
+const WIDE_PART: usize = 512 << 10;
+
+/// Since the last line: tellings spread over threads ([`wide_tell`]), the
+/// bytes they looked at, their parts.
+static WIDE_TOLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The steps of a telling spread over threads: `ranges` (offsets from the
+/// buffer's start, from and to, each a whole number of lines or ending at
+/// `len`) sorted, joined where they meet or lie over one another, and cut
+/// where a multiple of [`STEP`] lies, as (offset, bytes); and the parts, as
+/// ranges of steps, each of [`WIDE_PART`] bytes or more but the last. No two
+/// steps share a byte, so the parts may write the mirror side by side.
+pub(crate) fn wide_steps(mut ranges: Vec<(usize, usize)>, len: usize) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    ranges.retain(|r| r.0 < r.1 && r.1 <= len);
+    ranges.sort_unstable();
+    let mut joined: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (from, to) in ranges {
+        match joined.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => joined.push((from, to)),
+        }
+    }
+    let mut steps = Vec::new();
+    for (from, to) in joined {
+        let mut off = from;
+        while off < to {
+            let n = (STEP - off % STEP).min(to - off);
+            steps.push((off, n));
+            off += n;
+        }
+    }
+    let mut parts = Vec::new();
+    let (mut first, mut bytes) = (0, 0);
+    for (i, step) in steps.iter().enumerate() {
+        bytes += step.1;
+        if bytes >= WIDE_PART {
+            parts.push((first, i + 1));
+            (first, bytes) = (i + 1, 0);
+        }
+    }
+    if first < steps.len() {
+        parts.push((first, steps.len()));
+    }
+    (steps, parts)
+}
+
 /// [`tell`] of several ranges (from, to) as one telling: one taking of the
 /// lock for all of them. `force`: they go up whatever the mirror holds.
 pub(crate) fn tell_all(ranges: &[(u64, u64)], kind: Kind, force: bool) -> (u64, u64) {
@@ -1790,13 +1852,59 @@ pub(crate) fn tell_all(ranges: &[(u64, u64)], kind: Kind, force: bool) -> (u64, 
     };
     let mut runs = Vec::new();
     let mut looked = 0;
-    for &(at, end) in ranges {
+    // From the line a range begins in to the line it ends in.
+    let lines = |at: u64, end: u64| {
         let (from, to) = (at.max(e.start), end.min(e.end));
-        if from >= to {
-            continue;
+        (from < to).then(|| (((from - e.start) as usize) & !(LINE - 1), ((to - e.start) as usize).next_multiple_of(LINE).min(e.len() as usize)))
+    };
+    let wide = wide_tell() && ranges.iter().filter_map(|&(at, end)| lines(at, end)).map(|(first, last)| last - first).sum::<usize>() >= WIDE_LEAST;
+    if wide {
+        let (steps, parts) = wide_steps(ranges.iter().filter_map(|&(at, end)| lines(at, end)).collect(), st.mirror.len());
+        looked = steps.iter().map(|s| s.1).sum();
+        let count = parts.len();
+        WIDE_TOLD[0].fetch_add(1, Relaxed);
+        WIDE_TOLD[1].fetch_add(looked as u64, Relaxed);
+        WIDE_TOLD[2].fetch_add(count as u64, Relaxed);
+        let found: std::sync::Arc<Vec<Mutex<Vec<(usize, usize)>>>> = std::sync::Arc::new((0..count).map(|_| Mutex::new(Vec::new())).collect());
+        let (mirror, start, into) = (st.mirror.as_mut_ptr() as usize, e.start as usize, found.clone());
+        crate::shadow::wide_each(count, move |i| {
+            thread_local! {
+                static SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; STEP]);
+            }
+            SCRATCH.with_borrow_mut(|scratch| {
+                let mut runs = Vec::new();
+                for &(off, n) in &steps[parts[i].0..parts[i].1] {
+                    // SAFETY: title memory of the buffer into a scratch vector
+                    // of this thread's that holds `n`; a page that is not
+                    // there fails the copy.
+                    let read = crate::safecopy::on() && unsafe { crate::safecopy::copy(scratch.as_mut_ptr(), (start + off) as *const u8, n) };
+                    if read {
+                        let (unit, gap) = unit_at(off as u64, &e);
+                        // SAFETY: inside the mirror (`wide_steps` leaves out
+                        // what is not); no other step has a byte of it, and
+                        // the caller holds the state's lock until every part
+                        // is done.
+                        let held = unsafe { std::slice::from_raw_parts_mut((mirror + off) as *mut u8, n) };
+                        let same = changed_runs(&scratch[..n], held, off, unit, gap, force, &mut runs);
+                        if same != 0 {
+                            FORCED_SAME.fetch_add(same as u64, Relaxed);
+                        }
+                    } else {
+                        UNREAD.fetch_add(n as u64, Relaxed);
+                    }
+                }
+                *into[i].lock().unwrap_or_else(|e| e.into_inner()) = runs;
+            });
+        });
+        for part in found.iter() {
+            runs.append(&mut part.lock().unwrap_or_else(|e| e.into_inner()));
         }
-        // From the line the range begins in to the line it ends in.
-        let (first, last) = (((from - e.start) as usize) & !(LINE - 1), ((to - e.start) as usize).next_multiple_of(LINE).min(e.len() as usize));
+    }
+    for &(at, end) in ranges {
+        if wide {
+            break;
+        }
+        let Some((first, last)) = lines(at, end) else { continue };
         looked += last - first;
         let mut off = first;
         while off < last {
@@ -3224,6 +3332,15 @@ pub(crate) fn log(frames: f64) {
             sources[1] as f64 / 1024.0 / f,
         );
     }
+    let wide: Vec<u64> = WIDE_TOLD.iter().map(|c| c.swap(0, Relaxed)).collect();
+    if wide[0] != 0 {
+        tracing::info!(
+            "own buffer: tellings compared on several threads (VICTORY_OWN_BUFFER_WIDE) per frame: {:.1} tellings, {:.2} MB looked at in {:.1} parts",
+            wide[0] as f64 / f,
+            wide[1] as f64 / (1 << 20) as f64 / f,
+            wide[2] as f64 / f,
+        );
+    }
     let probe: Vec<u64> = PROBE.iter().map(|c| c.swap(0, Relaxed)).collect();
     if probe[0] != 0 {
         tracing::warn!(
@@ -3422,6 +3539,29 @@ mod tests {
     /// Ranges of one telling out of the order of their addresses (the
     /// arenas' fresh parts in a forced telling): each run stands by itself,
     /// none is joined to one behind it, forced or compared.
+    #[test]
+    fn the_steps_of_a_wide_telling_share_no_byte_and_leave_none_out() {
+        // Two ranges over one another, one that meets them, one far off and
+        // one past the end (left out).
+        let ranges = vec![(3 * STEP - 128, 3 * STEP + 640), (64, 4 * STEP + 64), (4 * STEP + 64, 5 * STEP), (40 * STEP, 40 * STEP + 64), (99 * STEP, 101 * STEP)];
+        let (steps, parts) = wide_steps(ranges, 100 * STEP);
+        assert_eq!(steps.first(), Some(&(64, STEP - 64)));
+        assert_eq!(steps.last(), Some(&(40 * STEP, 64)));
+        assert_eq!(steps.iter().map(|s| s.1).sum::<usize>(), 5 * STEP - 64 + 64);
+        // In the order of their addresses, none over the next, none over a
+        // multiple of the step.
+        assert!(steps.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0));
+        assert!(steps.iter().all(|s| s.1 != 0 && s.0 / STEP == (s.0 + s.1 - 1) / STEP));
+        // The parts are all the steps, in order, each of the least size but
+        // the last.
+        assert_eq!(parts.first().map(|p| p.0), Some(0));
+        assert_eq!(parts.last().map(|p| p.1), Some(steps.len()));
+        assert!(parts.windows(2).all(|w| w[0].1 == w[1].0));
+        let bytes = |p: &(usize, usize)| steps[p.0..p.1].iter().map(|s| s.1).sum::<usize>();
+        assert!(parts[..parts.len() - 1].iter().all(|p| bytes(p) >= WIDE_PART));
+        assert_eq!(wide_steps(Vec::new(), STEP), (Vec::new(), Vec::new()));
+    }
+
     #[test]
     fn runs_out_of_address_order_are_not_joined_backwards() {
         let now = vec![1u8; 2 * LINE];
