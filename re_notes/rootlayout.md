@@ -266,3 +266,22 @@ otherwise.
   of a shorter copy, into other tables' slots. Fixed in `e7070b637`: a pixel program reads its
   tables from `b<i> space 5`, a host parameter of its own (store key "title-roots form 2").
   Unit and device tests pass; **not yet run on the title**.
+
+## 7. Second turn of runs (2026-11-27 evening): what each run is for
+
+Binary `a2056ba82` (diag, `--features diagnostics`), staged at `bench\rootlayout-exe\victory.exe`
+(built 20:06), cache `bench\rootlayout-exe\cache-b` (the A book merged into it: the pipelines of
+both layouts are in its book and early list). It carries, over the first turn's binary:
+`e7070b637` (a pixel program's table offsets in a parameter of their own: the fix for the hang
+and the black faces) and `a2056ba82` (`VICTORY_AB` can alternate `VICTORY_TITLE_ROOTS` in one run;
+host word calls counted apart).
+
+1. **Warm step** (`victory.exe warm --jobs 4 --used`, environment as the runs, with
+   `VICTORY_AB=8,VICTORY_TITLE_ROOTS`): builds both layouts' pipelines into the library and fills
+   the staged binary's driver cache, so the run after it has no "being made" drop and no driver
+   recompiling.
+2. **`rl-ab1`**: the opening cutscene, `VICTORY_AB=8,VICTORY_TITLE_ROOTS` (8 s phases, the switch on
+   in the odd phases), `VICTORY_ROOT_CONSTANTS=0` (as both layouts need), frames saved every 8th
+   world frame. For: (1) no hang and the right picture with the fixed layout, frames of the on
+   phases against the off phases; (2) host root calls a frame, on against off, with host words
+   apart; (3) frame time, list threads and submitting thread by phase.
