@@ -246,9 +246,10 @@ part of `args.at` before ` < `:
 Spans (`cat` `Span`): `descriptors copied by the device, one range` on title threads, and
 `the heap pass: textures` on all threads. The render thread's waits for its workers: waits at
 `title+0x43c3d5d < title+0x23cf4f2` (the window's `.txt` lists them under the render thread's waits).
-A sixth of a 2-3 ms difference is within one window's noise here; compare on against off windows
-in pairs, not one window alone. (The lock-taking macro keeps the callers' names as the wait's
-first frame, so these leaves are the same in both forms.)
+Compare on against off windows in pairs, not one window alone (the windows of one set differ by
+2 to 4 times in 1.2 and 1.4). Assumed, not checked in a run: the lock-taking macro (`lock_at!`)
+expands in the caller, so the wait's first frame should still be the caller's name in both forms;
+if the stacks name `lock_at` or `try_lock` instead, sum by the second frame.
 
 **(3) Signs that the drain misses something, in counters.**
 - Over a whole on phase, `applied` should equal `new` within one frame's worth (each new note is
