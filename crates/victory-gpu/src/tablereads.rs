@@ -81,6 +81,44 @@ pub(crate) fn read(site: Site, address: u64, bytes: u64) {
     });
 }
 
+/// [`read`], also counted by the line of the code that asked
+/// (`record_at`'s and `view`'s callers: `#[track_caller]`).
+#[inline]
+pub(crate) fn read_by(site: Site, address: u64, bytes: u64, caller: &'static std::panic::Location<'static>) {
+    if !on() {
+        return;
+    }
+    let Some((start, len)) = crate::port_descriptors::marked_heap() else {
+        return;
+    };
+    if address.wrapping_sub(start) >= len {
+        return;
+    }
+    read(site, address, bytes);
+    BY_CALLER.with(|by| {
+        let Ok(mut by) = by.try_borrow_mut() else { return };
+        let key = (site as usize, caller.file(), caller.line());
+        *by.0.entry(key).or_insert(0) += 1;
+        by.1 += 1;
+        if by.1 >= 4096 {
+            let mut all = CALLERS.lock().unwrap_or_else(|e| e.into_inner());
+            let all = all.get_or_insert_with(Callers::new);
+            for (k, n) in by.0.drain() {
+                *all.entry(k).or_insert(0) += n;
+            }
+            by.1 = 0;
+        }
+    });
+}
+
+type Callers = std::collections::HashMap<(usize, &'static str, u32), u64>;
+
+thread_local! {
+    static BY_CALLER: std::cell::RefCell<(Callers, u32)> = std::cell::RefCell::new((Callers::new(), 0));
+}
+
+static CALLERS: std::sync::Mutex<Option<Callers>> = std::sync::Mutex::new(None);
+
 fn flush(sums: &mut [[u64; 2]; SITES]) {
     for (sum, n) in SUMS.iter().zip(sums.iter_mut()) {
         for (s, v) in sum.iter().zip(n.iter_mut()) {
@@ -108,4 +146,18 @@ pub(crate) fn line(frames: f64) {
         .map(|(s, name)| format!("{name} {:.0} ({:.1} KiB)", s[0].swap(0, Relaxed) as f64 / frames, s[1].swap(0, Relaxed) as f64 / frames / 1024.0))
         .collect();
     tracing::info!("reads of table memory by the layer per frame, records (KiB), VICTORY_TABLE_READS: {}", parts.join(", "));
+    BY_CALLER.with(|by| {
+        if let Ok(mut by) = by.try_borrow_mut() {
+            let mut all = CALLERS.lock().unwrap_or_else(|e| e.into_inner());
+            let all = all.get_or_insert_with(Callers::new);
+            for (k, n) in by.0.drain() {
+                *all.entry(k).or_insert(0) += n;
+            }
+            by.1 = 0;
+        }
+    });
+    let mut all: Vec<((usize, &'static str, u32), u64)> = CALLERS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_iter().collect();
+    all.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    let parts: Vec<String> = all.iter().take(12).map(|((site, file, line), n)| format!("{} {}:{} {:.0}", NAMES[*site], file.rsplit(['/', '\\']).next().unwrap_or(file), line, *n as f64 / frames)).collect();
+    tracing::info!("reads of table memory per frame by caller (record_at, view), the twelve largest, VICTORY_TABLE_READS: {}", parts.join(", "));
 }

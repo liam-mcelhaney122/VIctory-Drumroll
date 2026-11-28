@@ -7231,6 +7231,13 @@ mod in_place_tests {
             let _tidy = Tidy(start);
             // The title's table at its slot 8, written as its filler would.
             let table = heap.start + 8 * 32;
+            let buffer_at = |at: u64, first: u32| {
+                let resource: [u32; 14] = [1, 0, 0, 0, len as u32, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+                let mut desc = [0u32; 16];
+                desc[..10].copy_from_slice(&[39, 1, 5768, 0, first, 0, 64, 0, 1, 0]);
+                (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
+                crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, at);
+            };
             let buffer = |k: u64, first: u32| {
                 let resource: [u32; 14] = [1, 0, 0, 0, len as u32, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
                 let mut desc = [0u32; 16];
@@ -7363,6 +7370,33 @@ mod in_place_tests {
             assert_eq!(places(&by_record), places(&run));
             assert_eq!(by_record.slots[3].side.is_none(), true, "a slot without a holder or default: nothing");
             crate::bindholders::TEST_AT_RECORD.set(false);
+            // The second filler's table (an object's: layout at +8, table at
+            // +0x10; run 0's count at +0xa/+0xb, the record's slot in bits
+            // 16-25 of the entry): the same records, then slot 6 rewritten by
+            // our device's copy from a scratch record, as `+0x4e31bb0` does
+            // after the fill. The run follows the copy, and shows what the old
+            // way makes of the table.
+            let other = heap.start + 32 * 32;
+            let mut layout2 = [0u8; 0x18 + 4 * SLOTS as usize];
+            layout2[0xb] = SLOTS as u8;
+            for k in 0..SLOTS {
+                let entry = k | k << 16;
+                layout2[0x18 + 4 * k as usize..][..4].copy_from_slice(&entry.to_le_bytes());
+            }
+            let object = [0u64, layout2.as_ptr() as u64, other];
+            for k in 0..SLOTS as u64 {
+                crate::descriptor::copy_simple(std::ptr::null(), 1, other + k * 32, table + k * 32, 0);
+            }
+            crate::bindholders::filled_outside_for_test(object.as_ptr() as u64, context.as_ptr() as u64);
+            let outside = crate::bindholders::run(other).expect("a run of the object's table");
+            assert_eq!(places(&outside), places(&run));
+            let scratch = heap.start + 48 * 32;
+            buffer_at(scratch, 24);
+            crate::descriptor::copy_simple(std::ptr::null(), 1, other + 6 * 32, scratch, 0);
+            let patched = crate::bindholders::run(other).expect("the run, brought up to date");
+            assert_eq!(patched.slots[6].side.as_ref().map(|s| s.view.clone()), crate::descriptor::view(other + 6 * 32));
+            assert_ne!(places(&patched)[6], places(&run)[6], "slot 6 shows the copied view");
+            assert_eq!(places(&patched)[..6], places(&run)[..6]);
             crate::bindholders::TEST_FROM_HOLDERS.set(false);
             // A record rewritten after the fill: not bound by the run.
             buffer(6, 20);

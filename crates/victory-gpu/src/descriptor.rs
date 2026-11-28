@@ -1634,24 +1634,26 @@ pub(crate) fn record_is_buffer(words: [u32; 3]) -> Option<bool> {
 }
 
 /// The words of the record at `handle`, if they are a view's.
+#[track_caller]
 pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {
         return None;
     }
     #[cfg(windows)]
-    crate::tablereads::read(crate::tablereads::Site::RecordAt, handle, 12);
+    crate::tablereads::read_by(crate::tablereads::Site::RecordAt, handle, 12, std::panic::Location::caller());
     // SAFETY: the handle is a descriptor slot the title passes back.
     let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
     (words[0] == VIEW_TAG).then_some(words)
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
+#[track_caller]
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
     }
     #[cfg(windows)]
-    crate::tablereads::read(crate::tablereads::Site::View, handle, 12);
+    crate::tablereads::read_by(crate::tablereads::Site::View, handle, 12, std::panic::Location::caller());
     // SAFETY: the handle is a descriptor slot the title passes back.
     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
     if tag != VIEW_TAG {
@@ -1757,6 +1759,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             #[cfg(feature = "diagnostics")]
             crate::bindholders::device_wrote(dst + i * step, crate::bindholders::Writer::Copied);
             crate::bindholders::copied_record(dst + i * step);
+            crate::bindholders::copied_into(dst + i * step, src + i * step);
             mirror(dst + i * step);
         }
     }

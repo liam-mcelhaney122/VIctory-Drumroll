@@ -413,6 +413,13 @@ thread_local! {
 
 const FRONT_SLOTS: usize = 4096;
 
+/// A thread's answer stands this many frames (its place's stamp and the
+/// epochs still checked at every use), then is asked of the stripe again, so
+/// that the entry is seen well within [`AGE`]. Within one frame only, every
+/// thread asked every stripe again each frame: about 12,000 lookups under a
+/// lock a frame (`bh-s2t`).
+const FRONT_FRAMES: u64 = 64;
+
 fn front_slot(key: &Key) -> usize {
     let mut h = key.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     for w in key.1 {
@@ -440,7 +447,7 @@ fn slot_of(store: &Store, holder: u64, own: bool, record: [u64; 4], handle: u64,
     let front = FRONT.with(|f| {
         let f = f.borrow();
         match f.get(slot) {
-            Some(Some((k, place, stamp, side, frame, fg, gn))) if *k == key && *frame == now && *fg == forgets && *gn == gone && store.stamps[*place as usize].load(Acquire) == *stamp => {
+            Some(Some((k, place, stamp, side, frame, fg, gn))) if *k == key && *frame + FRONT_FRAMES > now && *fg == forgets && *gn == gone && store.stamps[*place as usize].load(Acquire) == *stamp => {
                 Some((*place, *stamp, SlotView::of(side)))
             }
             _ => None,
@@ -650,6 +657,12 @@ pub fn outside_hooked(all: bool) {
 #[cfg(test)]
 pub(crate) fn filled_for_test(table: u64, layout: u64, context: u64) {
     fill_now(Fill::Table { table, layout }, context, 0);
+}
+
+/// A fill of an object's table by the second filler, in a test's memory.
+#[cfg(test)]
+pub(crate) fn filled_outside_for_test(object: u64, context: u64) {
+    fill_now(Fill::Object { object }, context, 2);
 }
 
 /// What was filled: a draw's or dispatch's table by its layout, or an
@@ -865,6 +878,7 @@ fn fill_now(fill: Fill, context: u64, kind: u32) {
         count(Count::Slots, slots as u64);
         if outside {
             count(Count::OutsideRuns, 1);
+            OUTSIDE_TABLES.lock().unwrap_or_else(|e| e.into_inner()).insert(table, table + slots as u64 * 32);
         }
         let kept = cycles();
         keep_run(run);
@@ -1085,6 +1099,77 @@ pub(crate) fn record_written(handle: u64, view: &View, words: [u32; 3]) {
     if by_record_make(store, table, cell, handle, view.clone(), words, gone, forgets, crate::frame::current()).is_some() {
         count(Count::MadeAtRecord, 1);
     }
+}
+
+/// The tables of the second filler that have runs: first byte -> end.
+static OUTSIDE_TABLES: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Our device copied the record at `src` into `dst` (`CopyDescriptors
+/// (Simple)`): if `dst` is a slot of a table of the second filler that has a
+/// run, and the record is not the one the run has there, the run's slot is
+/// made anew from it (`VICTORY_BIND_OUTSIDE`).
+///
+/// Read (decompiled C): after the second filler, `+0x4e310f0` (callers
+/// `+0x102830`, `+0x123950`, `+0x25f07c0`, `+0x4d5880`, `+0x4e308e0`) through
+/// `+0x4e31b30` and `+0x4e31bb0` makes a view of a buffer in a scratch record
+/// of its thread (`[image+0x75e75a0 + 8*i]`, our device's `0x230`) and copies
+/// it into an object's table, at the slot of the run-0 entry with bit 15 set
+/// whose holder slot it is asked for; the copy is our device's
+/// `CopyDescriptorsSimple` (the device object's byte at `+0x18` is set: ours
+/// is). The source is read (the scratch record, beside the table), never the
+/// table.
+pub(crate) fn copied_into(dst: u64, src: u64) {
+    #[cfg(test)]
+    let on = TEST_FROM_HOLDERS.get() || WORKING.load(Relaxed) && outside_on() && used();
+    #[cfg(not(test))]
+    let on = WORKING.load(Relaxed) && outside_on() && used();
+    if !on {
+        return;
+    }
+    let Some(store) = STORE.get().and_then(Option::as_ref) else { return };
+    let table = {
+        let tables = OUTSIDE_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        match tables.range(..=dst).next_back() {
+            Some((&start, &end)) if dst < end => start,
+            _ => return,
+        }
+    };
+    let Some(run) = run(table) else { return };
+    let k = ((dst - table) / 32) as usize;
+    if (dst - table) % 32 != 0 || k >= run.slots.len() {
+        return;
+    }
+    // SAFETY: the record our device has just copied from.
+    let record = unsafe { (src as *const [u64; 4]).read_unaligned() };
+    let words = [record[0] as u32, (record[0] >> 32) as u32, record[1] as u32];
+    if run.slots[k].words == words {
+        return;
+    }
+    let now = crate::frame::current();
+    let mut slots = run.slots.clone();
+    let mut constants = run.constants;
+    slots[k] = if words[0] != crate::descriptor::VIEW_TAG {
+        RunSlot { place: NULL_PLACE, stamp: 0, holder: Holder::Nothing, words, side: None }
+    } else if crate::descriptor::constant_record(words).is_some() {
+        constants = true;
+        RunSlot { place: NULL_PLACE, stamp: 0, holder: Holder::Nothing, words, side: None }
+    } else {
+        match slot_of(store, 0, false, record, src, now) {
+            Ok((place, stamp, side)) => RunSlot { place, stamp, holder: Holder::Default, words, side: Some(side) },
+            Err(Count::ConstantSlot) => {
+                constants = true;
+                RunSlot { place: NULL_PLACE, stamp: 0, holder: Holder::Nothing, words, side: None }
+            }
+            Err(Count::DeadView) => RunSlot { place: NULL_PLACE, stamp: 0, holder: Holder::Nothing, words, side: None },
+            Err(_) => {
+                drop_run(table);
+                count(Count::OutsideDropped, 1);
+                return;
+            }
+        }
+    };
+    keep_run(Run { table, frame: run.frame, cards: run.cards, constants, slots });
+    count(Count::OutsidePatched, 1);
 }
 
 /// Our device copied a record to `handle` (`CopyDescriptors(Simple)`): as
@@ -1336,6 +1421,8 @@ pub(crate) enum Count {
     MakeCycles,
     Outside,
     OutsideRuns,
+    OutsidePatched,
+    OutsideDropped,
     Unmarked,
     RecordMade,
     RecordHits,
@@ -1466,7 +1553,7 @@ pub(crate) fn line(frames: f64) {
     }
     tracing::info!(
         "bind holders per frame (VICTORY_BIND_HOLDERS now {}; from holders {}, no compare {}, outside {}, at record {}, unmark {}): \
-         stage 2: {:.0} tables of the second filler ({:.0} runs kept), by record address {:.0} answered {:.0} made {:.0} made where written, {:.0} slots taken out of port 2's marks, check: {:.0} holder records not the table's, {:.0} slots no entry names holding a view; \
+         stage 2: {:.0} tables of the second filler ({:.0} runs kept, {:.0} slots made anew where our device copied a record into one, {:.0} runs dropped so), by record address {:.0} answered {:.0} made {:.0} made where written, {:.0} slots taken out of port 2's marks, check: {:.0} holder records not the table's, {:.0} slots no entry names holding a view; \
          fill: {:.0} tables ({:.0} for dispatches), {:.0} runs kept with {:.0} slots, {:.0} not kept ({:.0} too long); \
          slots: {:.0} outside holders, {:.0} own, {:.0} default records, {:.0} no view, {:.0} constant buffers, {:.0} of views let go; \
          made: {:.0} for outside holders, {:.0} own, {:.0} defaults, again {:.0} (copies gone) {:.0} (views released); store full {:.0}, evicted {:.0}, places in use {}; host copies let go {:.2}, releases of viewed resources {:.2}, copies gone to the card {:.2}; \
@@ -1484,6 +1571,8 @@ pub(crate) fn line(frames: f64) {
         if unmark_on() { "on" } else { "off" },
         c(Count::Outside),
         c(Count::OutsideRuns),
+        c(Count::OutsidePatched),
+        c(Count::OutsideDropped),
         c(Count::RecordHits),
         c(Count::RecordMade),
         c(Count::MadeAtRecord),
