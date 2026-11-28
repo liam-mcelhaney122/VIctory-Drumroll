@@ -522,6 +522,133 @@ the rounds that count): pages a frame per site, the pool with them. **Decided by
 captured frames only.** If the mapped `B` shows a wrong picture or loses the device, run 13 says so
 and run 12 stands.
 
+## STAGE 4 (second agent, 2026-11-27, 22:00): the layer's own processor reads of the buffer
+
+No title run was made for this stage. Counts are from run 10's log (`ownbuf-10-reads-ab`, lines of
+its later 60 %: median, and 10th to 90th percentile in brackets) unless another run is named.
+
+### 1. Where the layer's processor reads bytes of the buffer
+
+What makes the pool special (**measured**, run 10's start lines; **read**, `rootcb.rs`, `pool_cpu.rs`):
+the title's view heap starts at `0x292d0000` and has 1,245,184 slots of 32 bytes; the pool is its
+slots 360,448-1,245,183. The title's tables are blocks of its frame allocator, so **a table's
+records lie in the pool**, beside the constants the records name. The host's view heap reaches the
+title's slot 720,000, so the lower 11 MiB of the pool are also "the title's own slots".
+
+| # | where (file, function) | a frame | why it reads |
+|---|---|---|---|
+| 1 | `host.rs` `HostList::root_constants_held` makes `Step::Fill`; `run_deferred` does it with `copy_mapped` at the submission (worker threads with wide fills; at the recording with `VICTORY_POOL_EARLY` or `VICTORY_ROOT_EARLY`). Asked by `draw.rs` `State::table_constant` and the rest table (line 2446) | out of the pool 1,262 fills [691-1,915] (**measured**), 136-381 KB (**measured** in `p1-census` and `next-all` of 27 Nov, 330-2,180 copies there); past the pool 2,007 [290-2,769], 595 KB [104-916], **on the card since stage 1** | a table's constant buffer is bound as a root constant buffer view (form 1, installed): its address must lie on 256 bytes and what a shader reads past its size must be zeros, so each is copied into the list's upload memory |
+| 2 | the other makers of `Step::Fill`: `defer_constants` (`draw.rs` 4401, 4880, 5006: a constant buffer a slot shows), `fill_scratch`/`defer_fill` (`draw.rs` 1151: a root view off its alignment), `defer_fill_buffer` (`list.rs` 1546) | inside row 1's count of fills out of the pool; their share was **not counted apart** (the new line does) | the same copy, for a view in a slot or a root view |
+| 3 | title copies with a source in the buffer: `host.rs` `run_deferred` `Step::Copy`, and `host/place.rs` `Placed::prepare` | 6.0 of 36.7 KB on the processor and 18.8 of 157.7 KB at their place (run 8: 32-46 and 6-14, 250-420 KB); **all out of the pool** | the title's own `CopyBufferRegion` from a frame block; the layer takes the source's bytes from title memory |
+| 4 | port 2, `descriptor.rs` `sync_heaps` (`changes_in_place`) | 50,206 slots told [22,441-63,801], each record read and compared, 0.6 ms; 16 pages read whole by the fallback (64 KB) | the title's six patched stores say which slot changed, not what was stored |
+| 5 | tables at draws: `draw.rs` `State::tables` (4703, 4868, 5066), `still_shown`, `own_table`; `descriptor::record_at`, `descriptor::view`; `tablefill.rs` `note_now`, `note_from` | 3,770 tables asked, 2,721 made with 17,889 slots [5,036-25,431]; 46,725 buffer views and 29,293 texture views gone through (31,630 and about 20,000 skipped) | 12 bytes of each record (the layer's tag, index, generation) to find the view a slot shows |
+| 6 | the tellings' compare (`ownbuf.rs` `changed_runs`) | looked at: give-backs 16.3 MB, bulk write-back 17.1 MB, arenas 30.1 MB, material heap 35.8 MB, lists' reads 7.2 MB | to find what the title changed; **gone with the mirror** |
+| 7 | `draw.rs` `State::rectangles` (`defer_host_read`, `read_into`) | not counted | a rectangle list's vertices are expanded on the processor |
+| 8 | `texture.rs` 789 (`ownbuf::texture_read`) | 0 (no line in run 10) | a texture upload out of the buffer |
+
+Not processor reads: exact copies of ranges in the buffer (`shadow::exact`, 387 asked, 133 made a
+frame) are taken from `B` on the card (`from_owned`); refreshes of `B` are left out (`is_owned`).
+Diagnostics only: tripwire, census, look, verify, `slots_text`, `print_4k`, `describe`, the read
+sites. The layer's stores into the buffer (`queue.rs` `cpu_wrote`, `watch.rs` landing) are writes.
+
+How many of rows 4 and 5 fall on pool addresses and how many on the heap's lower 11.5 MiB is **not
+counted**; `VICTORY_OWN_BUFFER_READ_SITES_POOL=1` gives the layer's pages in the pool (run 13).
+
+What it would cost through the bus (**derived** from stage 3's 7 us for 256 bytes and 0.8-3.4 us
+for a load): row 1 about 9 ms a frame, row 4 40-170 ms, row 5 14-61 ms for the made slots alone. So
+rows 4 and 5, not the fills, are what forbids a mapped pool first.
+
+### 2. What replaces each read
+
+- **Row 1, built: `VICTORY_OWN_BUFFER_FILLS_CARD=1`.** A fill out of the pool is a copy from `B`
+  on the card in the batch ahead of the submission's lists, as fills past the pool already are; its
+  source is told at that submission first (`take_batch`), and the tripwire compares it. Row 2's
+  `defer_constants` fills stay on the processor (`FillTo::Slot` is not a buffer the batch writes).
+- **Row 1, the end: no copy.** A constant buffer becomes an address in `B`. **Needed from P4**:
+  the translation that reads constants as raw bytes (form 2, or port 5) in a library built for it,
+  because the title allocates constants on 16 bytes (**read**, `writers-buffer.md`; the new line
+  counts those on 256 and off 16) and form 1 needs 256. **Needed in the layer**: the bind through
+  `B`'s read path (`read_by`, `B`'s state in that list), not `rootcb::placed` as it stands, which
+  only keeps the buffer alive; and the copy kept where a shader reads past the buffer's size (470 a
+  frame in run 10). Not built: it changes the translation and cannot be checked without a run.
+- **Root constants, the answer asked for.** Nearly all fills out of the pool are root constants:
+  1,262 fills a frame in run 10 against 330-2,180 root constants' copies out of the pool in the two
+  runs that counted them (**derived**, across runs; the new line counts both in one run). The title
+  has the values in processor memory at the store in three of four writers (**read**,
+  `writers-buffer.md` 116-119, 268-270): `+0x4d9f200` (source `r12`, size `r14`, destination `rbx`
+  at `+0x4d9f272`), `+0x4d9f510` (source `r15`, size `rbx`, destination `r14` at `+0x4d9f551`),
+  `+0x378c0` (`memcpy` at `+0x378f6`, source `r8`, size `r9`). The fourth, `+0x248d6d0`, lets a
+  callback write the destination: there is no source, only `+0x4da8e70`'s entry (offset in `r9d`,
+  size at `[rsp+0x28]`). A record kept at those stores would cost a second copy of 136-381 KB a
+  frame on the title's threads; with P4 none is needed, so I would not build it.
+- **Row 3, built: `VICTORY_OWN_BUFFER_COPIES_CARD=1`.** A title copy whose source lies in the
+  buffer is done on the card from `B` at its place in the list (`place.rs` `shaders_own`).
+- **Rows 4 and 5: a record kept where it is written.** This is `fast/bindholders` (host descriptors
+  made at the filler `+0x4d9efd0`/`+0x4eec8e0`, a table bound as a run) and `VICTORY_TABLE_FILL`; I
+  build nothing there. **What the end state asks of them** (**read**, `bindholders.rs` 556 at the
+  fill and 179 at a bind; `tablefill.rs` 279, 318, 328): they read the 32 bytes back out of the
+  table, which is the pool. The filler copies each record from its holder (pointer at the holder's
+  `+0x18` or `+0x38`; `bindholders.rs` 788 reads it there in its check), so the same bytes are in
+  processor memory at the fill; and the check at a bind must compare a kept value, not the
+  table's. Port 2's stores must hand over the value they store.
+- **Row 6**: gone with the mirror. **Row 7**: a card-side expansion or a kept copy; count it first.
+
+### 3. Showing the cost in a run
+
+- **Run 13 gets one more variable: `VICTORY_OWN_BUFFER_BUS_PROBE=250-262`** (seconds since `B` was
+  made; acts only with a mapped `B`). In that window every read of rows 1 to 3 that the processor
+  makes is made once more **through `B`'s mapping**, timed, compared with the title's bytes and
+  thrown away. The picture cannot depend on it. The frames of that window are slower, so the two
+  phases it overlaps are left out of the sets' times; it lies behind the read sites' window (225 s),
+  which lies behind the rounds that count. Its line gives KB and ms a frame, MB/s, us a read, and
+  the KB that differed (meaningful in the direct sets only: with copies the mapping lags a batch).
+- **Not offered: reading the fills from the mapping for real.** `run_deferred` runs ahead of
+  `take_batch` (**read**, `host.rs` 6566, 6651), so with notes the mapping lacks the bytes when the
+  fill reads; the picture would change.
+- **Run 14: `VICTORY_AB=8,VICTORY_OWN_BUFFER_FILLS_CARD+VICTORY_OWN_BUFFER_COPIES_CARD`** on the
+  base run 13 chooses, with `VICTORY_OWN_BUFFER_CHECK=reads`, `VERIFY` and the dense capture. Not in
+  run 13: a third bit would halve the rounds of its four sets.
+- Without any switch, runs 12 and 13 now print the bytes of the fills out of the pool, the root
+  constants' share of them and their alignment.
+
+### 4. The end state as I now see it
+
+1. **Mapped card memory the title writes into**: one buffer `B` in a GPU upload heap, all 174 MB in
+   one piece (arenas and shaders index from the pool's base). Written and never read back by the
+   title: the pool's constants and tables, arenas 4 and 5 and the material heap (write-combined on
+   the console; their bookkeeping lies outside, `gfxalloc.md`).
+2. **Must stay ordinary memory, or lose its reader**: the view heap's lower 11.5 MiB (the layer's
+   records, at the same distance below the pool); in the buffer, what the title's processor reads:
+   the slab pools' free links, the frame pool's 0x18-byte nodes (`+0x4e9b480`, `+0x50b8970`), the
+   matrix pools' links (`+0x1f95ff0`, `+0x26785e0`), and data read back (`+0x3261fd0`, `+0x21f9b10`,
+   `+0x4eea460`; `+0x51fc252` may read what shaders wrote).
+3. **Open**: the fifth placeholder cannot simply stay ordinary memory beside a mapped pool, because
+   offsets are taken from one processor base (`[+0x75df1b8]`) and shaders index the whole buffer.
+   Either every reader in it is patched or moved (M13 and the readers of item 2), or those ranges
+   keep today's mirror and telling. Per-site reads a frame decide (run 13's read sites).
+4. **Title patches**: in `+0x1e86440` the stores of the pool's base (`+0x1e86513`), the fourth and
+   fifth placeholders' bases (`+0x1e86547`, `+0x1e86578`), and `+0x247ac20`'s store of the
+   processor's base `[+0x75df1b8]`, all to `B`'s mapping; the card's base `[+0x75df138]`
+   (`+0x1e8651a`) stays, so the records' 47-48-bit card addresses and the layer's lookup do not
+   change. **Unread**: the rest of `+0x1e86440` (what else it derives from those registers, and the
+   title's own commit of the old range) and every allocator object that keeps an absolute pointer.
+5. **Address width**: the mapping lay at `0x1581e2e0000`. Users that subtract the base's low dword
+   stay right (174 MB is below 4 GiB, **derived**). Whether any code keeps a processor pointer of
+   the buffer in 32 bits is **not read**. Cheapest test: the title's buffer as ordinary memory
+   placed above 4 GiB, today's design otherwise, one run.
+6. **M13 allocators that matter for cost**: the three that keep bookkeeping in the buffer (item 2);
+   every allocation or release there is a load of 0.8-3.4 us. The arena allocator and the material
+   heap do not matter.
+7. **Order, and what each step needs measured first**: (a) runs 12 and 13: mapped `B` and direct
+   tellings by frame time and frames, the bus probe, pages per site with the pool; (b) run 14: the
+   fills and copies on the card; (c) records kept at the fill and at port 2's stores
+   (`fast/bindholders`), until the layer's pages in the pool read 0; (d) the address-width run;
+   (e) M13, until no title site reads the pool or the fourth placeholder; (f) the readers of the
+   fifth placeholder, by their counts; (g) the bases redirected, pool and fourth placeholder's
+   writers first, judged by frame time and captured frames against run 11 (no mirror is left to
+   verify against, and the read census must be made before, on ordinary memory); (h) the mirror,
+   the tellings, the compare and the hooks removed.
+
 ## HAND-OVER of the first agent (2026-11-27, 18:20)
 
 **State in one paragraph.** Branch `fast/ownbuffer` (worktree `.worktrees\ownbuffer`, off `fast/next`

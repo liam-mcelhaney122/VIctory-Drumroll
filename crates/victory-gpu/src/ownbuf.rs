@@ -524,6 +524,7 @@ fn owned() -> Option<&'static Owned> {
     // write-back counted as one outside the buffer and was lost: the identity
     // matrices and the set-up's other ranges, 2.9 KB that never went up
     // (measured, run `ownbuf-8-heap`, the look).
+    MADE_AT.store(crate::host::coarse_ms(), Relaxed);
     POOL_END.store(extent.p4, Relaxed);
     P5_START.store(extent.p5, Relaxed);
     SPAN[0].store(extent.start, Relaxed);
@@ -1070,7 +1071,121 @@ static FILLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// buffer past its pool, which shaders write and the title's memory does not
 /// show.
 pub(crate) fn card_fill_wanted(src: usize, len: usize, shared: bool) -> bool {
-    shared && touches(src as u64, len as u64) && src as u64 >= POOL_END.load(Relaxed)
+    let touches = touches(src as u64, len as u64);
+    let pool = (src as u64) < POOL_END.load(Relaxed);
+    if touches && pool {
+        // (The only caller is `HostList::root_constants_held`: a table's
+        // constant buffer bound as a root view, one count for each copy.)
+        POOL_ROOT[0].fetch_add(1, Relaxed);
+        POOL_ROOT[1].fetch_add(len as u64, Relaxed);
+        POOL_ROOT[2].fetch_add(u64::from(src % 256 == 0), Relaxed);
+        POOL_ROOT[3].fetch_add(u64::from(src % 16 != 0), Relaxed);
+    }
+    shared && touches && (!pool || fills_card())
+}
+
+/// Since the last line: root constants' copies whose source lies in the pool
+/// (asked at the recording), their bytes, those that start on 256 bytes (a
+/// root constant buffer view could name them in `B` as they lie), those that
+/// start off 16 bytes (the title's allocator is read to give 16).
+static POOL_ROOT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether the fills out of the pool are done on the card from `B` too
+/// (`VICTORY_OWN_BUFFER_FILLS_CARD=1`; off: on the processor from the
+/// title's memory, as ever).
+///
+/// The fills are the constant buffers the layer binds as root views: a copy
+/// of each into upload memory of the list, 690-1,900 a frame out of the pool
+/// (measured, run `ownbuf-10-reads-ab`, 10th to 90th percentile of its
+/// lines) of 136-381 KB a frame (measured by `VICTORY_POOL_EARLY`'s count in
+/// the runs `p1-census` and `next-all` of 27 Nov; the line of this module
+/// has the bytes now). Once the title writes the buffer straight into card
+/// memory each of those would be read back through the bus (7 us for 256
+/// bytes on this PC). On the card it is a copy from `B`, whose bytes of the
+/// source are told at the submission just before the batch is recorded
+/// (`take_batch`; the tripwire compares the fills' sources ahead of that:
+/// `VICTORY_OWN_BUFFER_CHECK`).
+fn fills_card() -> bool {
+    crate::opted!("VICTORY_OWN_BUFFER_FILLS_CARD")
+}
+
+/// Whether a title copy whose source lies in the buffer is done on the card
+/// from `B` at its place in the list (`VICTORY_OWN_BUFFER_COPIES_CARD=1`; off:
+/// its source is taken from the title's memory on the processor at the
+/// submission, `crate::host::place`): 32-46 copies a frame, 250-420 KB, all
+/// out of the pool (measured, run `ownbuf-8-heap`).
+pub(crate) fn copies_card(src: u64, len: u64) -> bool {
+    inside(src, len) && crate::opted!("VICTORY_OWN_BUFFER_COPIES_CARD") && {
+        COPIES_CARD.fetch_add(1, Relaxed);
+        true
+    }
+}
+
+/// Since the last line: title copies out of the buffer done on the card from
+/// `B` ([`copies_card`]); fills out of the pool left to the processor, their
+/// bytes.
+static COPIES_CARD: AtomicU64 = AtomicU64::new(0);
+static POOL_FILL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The window of the bus probe, in milliseconds since `B` was made
+/// (`VICTORY_OWN_BUFFER_BUS_PROBE=<from>-<to>`, seconds; unset: none).
+fn bus_probe_window() -> Option<(u64, u64)> {
+    static WINDOW: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    *WINDOW.get_or_init(|| probe_window(&std::env::var("VICTORY_OWN_BUFFER_BUS_PROBE").ok()?))
+}
+
+/// `<from>-<to>` in seconds as milliseconds, if both are numbers, neither is
+/// negative and the second is the later.
+fn probe_window(text: &str) -> Option<(u64, u64)> {
+    let (from, to) = text.trim().split_once('-')?;
+    let (from, to) = (from.trim().parse::<f64>().ok()?, to.trim().parse::<f64>().ok()?);
+    (from.is_finite() && to.is_finite() && from >= 0.0 && to > from).then_some(((from * 1000.0) as u64, (to * 1000.0) as u64))
+}
+
+/// When `B` was made ([`crate::host::coarse_ms`]).
+static MADE_AT: AtomicU64 = AtomicU64::new(0);
+/// Since the last line: reads the probe made through `B`'s mapping, their
+/// bytes, their nanoseconds, the bytes that were not what the title's
+/// memory held.
+static PROBE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The bus probe (`VICTORY_OWN_BUFFER_BUS_PROBE`, with a mapped `B`): the
+/// layer is about to read `[src, src + len)` of the buffer from the title's
+/// memory on the processor (a fill, a copy's source). Inside the window the
+/// same bytes are read once more **through `B`'s mapping**, timed, compared
+/// with the title's and thrown away: what that read would cost if the
+/// title's memory were the mapping, with nothing of the picture depending on
+/// it. (A difference is a byte `B` did not hold yet at that moment, or one a
+/// shader wrote.)
+pub(crate) fn bus_probe(src: usize, len: usize) {
+    let Some((from, to)) = bus_probe_window() else { return };
+    let Some(o) = OWNED.get() else { return };
+    if o.mapped == 0 || len == 0 || !inside(src as u64, len as u64) {
+        return;
+    }
+    let now = crate::host::coarse_ms().saturating_sub(MADE_AT.load(Relaxed));
+    if now < from || now >= to {
+        return;
+    }
+    thread_local! {
+        static READ: std::cell::RefCell<(Vec<u8>, Vec<u8>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    let _ = READ.try_with(|read| {
+        let mut read = read.borrow_mut();
+        let (mapped, title) = &mut *read;
+        mapped.resize(len, 0);
+        title.resize(len, 0);
+        let began = std::time::Instant::now();
+        // SAFETY: inside `B`'s mapping, which stays mapped, into a vector of
+        // ours of that length.
+        unsafe { std::ptr::copy_nonoverlapping((o.mapped + (src - o.extent.start as usize)) as *const u8, mapped.as_mut_ptr(), len) };
+        let took = began.elapsed().as_nanos() as u64;
+        let differ = if read_title(src as u64, title) { mapped.iter().zip(title.iter()).filter(|(a, b)| a != b).count() as u64 } else { 0 };
+        PROBE[0].fetch_add(1, Relaxed);
+        PROBE[1].fetch_add(len as u64, Relaxed);
+        PROBE[2].fetch_add(took, Relaxed);
+        PROBE[3].fetch_add(differ, Relaxed);
+    });
 }
 
 /// A fill of upload memory of ours from `[src, src + len)` at a submission
@@ -1083,12 +1198,16 @@ pub(crate) fn card_fill(src: usize, len: usize, to: Option<(&ID3D12Resource, u64
     if !touches(src as u64, len as u64) {
         return false;
     }
-    if (src as u64) < POOL_END.load(Relaxed) {
+    let pool = (src as u64) < POOL_END.load(Relaxed);
+    if pool && !(fills_card() && to.is_some()) {
         FILLS[3].fetch_add(1, Relaxed);
+        POOL_FILL_BYTES.fetch_add(len as u64, Relaxed);
+        bus_probe(src, len);
         return false;
     }
     let (Some((buffer, at)), Some(o)) = (to, OWNED.get()) else {
         FILLS[2].fetch_add(1, Relaxed);
+        bus_probe(src, len);
         return false;
     };
     let from = src as u64 - o.extent.start;
@@ -1195,6 +1314,7 @@ fn touches(address: u64, len: u64) -> bool {
 pub(crate) fn cpu_copied(dst: usize, src: usize, len: usize) {
     if touches(src as u64, len as u64) {
         ASKS[4].fetch_add(1, Relaxed);
+        bus_probe(src, len);
     }
     if touches(dst as u64, len as u64) {
         tell(dst as u64, len as u64, Kind::Ours);
@@ -2082,6 +2202,20 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
     }
     if reads_told() && !read.is_empty() {
         tell_all(&read, Kind::Read, false);
+    }
+    // The sources of the fills out of the pool that the card does from `B`
+    // ([`fills_card`]) are read by the card just below: told like the
+    // lists' reads (a fill's bytes may lie in a block another context still
+    // holds; the processor's fill read them in the title's memory).
+    if fills_card() {
+        let p4 = o.extent.p4 - o.extent.start;
+        let sources: Vec<(u64, u64)> = state()
+            .as_ref()
+            .map(|st| st.fills.iter().filter(|f| f.0.is_some() && f.2 < p4).map(|f| (o.extent.start + f.2, o.extent.start + f.2 + f.3)).collect())
+            .unwrap_or_default();
+        if !sources.is_empty() {
+            tell_all(&joined(sources), Kind::Read, false);
+        }
     }
     if pool_whole() {
         tell_all(&[(o.extent.start, o.extent.p4)], Kind::PoolWhole, false);
@@ -3012,12 +3146,31 @@ pub(crate) fn log(frames: f64) {
     let copies = COPIES.swap(0, Relaxed);
     if fills.iter().any(|&v| v != 0) || copies != 0 {
         tracing::info!(
-            "own buffer: fills out of the buffer past its pool done on the card from B per frame: {:.1} ({:.1} KB); left to the CPU (no destination the card writes): {:.1}; fills out of the pool (the CPU's): {:.1}; title copies within the buffer done on the card: {:.1}",
+            "own buffer: fills out of the buffer done on the card from B per frame (past its pool, and out of it with VICTORY_OWN_BUFFER_FILLS_CARD, now {}): {:.1} ({:.1} KB); left to the CPU (no destination the card writes): {:.1}; fills out of the pool on the processor: {:.1} ({:.1} KB read from the title's memory); title copies within the buffer done on the card: {:.1}; title copies out of it done on the card from B (VICTORY_OWN_BUFFER_COPIES_CARD): {:.1}; root constants' copies asked out of the pool (tables' constant buffers bound as root views; the other fills out of the pool are of other kinds): {:.1} ({:.1} KB), {:.1} of them starting on 256 bytes, {:.1} off 16",
+            fills_card(),
             fills[0] as f64 / f,
             fills[1] as f64 / 1024.0 / f,
             fills[2] as f64 / f,
             fills[3] as f64 / f,
+            POOL_FILL_BYTES.swap(0, Relaxed) as f64 / 1024.0 / f,
             copies as f64 / f,
+            COPIES_CARD.swap(0, Relaxed) as f64 / f,
+            POOL_ROOT[0].swap(0, Relaxed) as f64 / f,
+            POOL_ROOT[1].swap(0, Relaxed) as f64 / 1024.0 / f,
+            POOL_ROOT[2].swap(0, Relaxed) as f64 / f,
+            POOL_ROOT[3].swap(0, Relaxed) as f64 / f,
+        );
+    }
+    let probe: Vec<u64> = PROBE.iter().map(|c| c.swap(0, Relaxed)).collect();
+    if probe[0] != 0 {
+        tracing::warn!(
+            "own buffer bus probe (VICTORY_OWN_BUFFER_BUS_PROBE) per frame: {:.0} reads of the layer's (fills and copies out of the buffer on the processor) made once more through B's mapping: {:.1} KB in {:.2} ms ({:.1} MB/s, {:.2} us a read); {:.1} KB were not what the title's memory held",
+            probe[0] as f64 / f,
+            probe[1] as f64 / 1024.0 / f,
+            probe[2] as f64 / 1e6 / f,
+            probe[1] as f64 / (1 << 20) as f64 / (probe[2] as f64 / 1e9).max(1e-9),
+            probe[2] as f64 / 1e3 / probe[0] as f64,
+            probe[3] as f64 / 1024.0 / f,
         );
     }
     if order[0] != 0 {
@@ -3201,6 +3354,19 @@ mod tests {
         assert_eq!(bad, 1, "the block outside the heap");
         // A material that cannot be read: nothing, counted.
         assert_eq!(material_blocks(&read, 0x7000, heap), (vec![], 1));
+    }
+
+    /// The bus probe's window: seconds, from before to, as milliseconds.
+    #[test]
+    fn the_probe_window_is_two_times_in_order() {
+        assert_eq!(super::probe_window("250-262"), Some((250_000, 262_000)));
+        assert_eq!(super::probe_window(" 0.5 - 2 "), Some((500, 2_000)));
+        assert_eq!(super::probe_window("262-250"), None);
+        assert_eq!(super::probe_window("5-5"), None);
+        assert_eq!(super::probe_window("250"), None);
+        assert_eq!(super::probe_window("a-b"), None);
+        assert_eq!(super::probe_window("1-inf"), None);
+        assert_eq!(super::probe_window(""), None);
     }
 
     /// A measurement, not a test (ignored; run with `--ignored --nocapture`):
