@@ -52,13 +52,15 @@ pub(crate) enum Part {
     OwnMirror,
     /// An entry gone through: its view made readable and noted.
     OwnReadable,
+    /// Tables bound by the run their fill left (`crate::bindholders`).
+    Runs,
 }
 
-const PARTS: usize = 17;
+const PARTS: usize = 18;
 const NAMES: [&str; PARTS] = [
     "keys", "own tables", "tables again", "slots taken", "views looked up", "views made", "descriptors copied", "holds",
     "made readable", "title's slots", "constant buffers", "other slots", "in place", "own checked", "own entries skipped",
-    "own entries mirrored", "own entries made readable",
+    "own entries mirrored", "own entries made readable", "bound by runs",
 ];
 
 /// Whether the parts are timed.
@@ -264,6 +266,6 @@ mod tests {
         assert_eq!((sums[Part::Hold as usize][1], laps), (2, 2));
         assert_eq!(sums[Part::Copy as usize], [0, 0]);
         assert!(per_ns() > 0.1);
-        assert_eq!(NAMES.len(), Part::OwnReadable as usize + 1);
+        assert_eq!(NAMES.len(), Part::Runs as usize + 1);
     }
 }
