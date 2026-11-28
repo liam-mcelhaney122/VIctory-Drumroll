@@ -275,7 +275,7 @@ pub fn run(
     // and destructor tell the layer of every buffer object.
     // (The owned resources hear of buffers through them too.)
     #[cfg(windows)]
-    if execute && (victory_hle::port_classes::wanted() || victory_hle::ownres::wanted()) {
+    if execute && (victory_hle::port_classes::wanted() || victory_hle::ownres::wanted() || victory_hle::cardua::wanted()) {
         use victory_hle::port_classes::{Class, Row, Told, adopt, gone_hook, hooked, made_hook, making_hook};
         use victory_loader::buffer_hook::{GONE, Hooked, MADE, MAKING, apply};
         let size = image.info().size_of_image as usize;
@@ -309,7 +309,7 @@ pub fn run(
     // buffer lock and unlock tell the layer first. The buffer classes want
     // the lock too: a buffer the title locks is one it writes.
     #[cfg(windows)]
-    if execute && (victory_hle::port_locks::wanted() || victory_hle::port_classes::wanted() || victory_hle::ownres::wanted()) {
+    if execute && (victory_hle::port_locks::wanted() || victory_hle::port_classes::wanted() || victory_hle::ownres::wanted() || victory_hle::cardua::wanted()) {
         use victory_loader::port_locks::{Hooked, LOCK, UNLOCK, apply};
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, nothing of it has run yet, and the
@@ -348,6 +348,38 @@ pub fn run(
             println!("own resources: R5's writers {}", if told.is_ok() { "patched" } else { "not patched" });
             victory_hle::ownres::told_hooked(told.is_ok());
         }
+    }
+    // Unordered-access buffers the title never reads back, in card memory of
+    // ours (VICTORY_CARD_UA): its buffer memory's allocation and free go
+    // through the layer; both or neither.
+    #[cfg(windows)]
+    if execute && victory_hle::cardua::wanted() {
+        let size = image.info().size_of_image as usize;
+        let [allocating, freeing, cell] = victory_hle::cardua::hook_addresses();
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // hooks and the cell are the layer's statics.
+        let applied = unsafe { victory_loader::card_ua::apply(image.base(), size, allocating, freeing, cell) };
+        match &applied {
+            Ok(()) => println!("card UA buffers: the title's buffer memory allocation and free patched"),
+            Err(why) => println!("card UA buffers: nothing patched: {why}"),
+        }
+        victory_hle::cardua::hooked(applied.is_ok());
+    }
+    // Processor-part pieces on pages of their own (VICTORY_PIECE_SPLIT=1):
+    // the title's piece allocator asks the layer which page; all three
+    // places or none.
+    #[cfg(windows)]
+    if execute && victory_hle::piecesplit::wanted() {
+        let size = image.info().size_of_image as usize;
+        let [kind, walk, new_page] = victory_hle::piecesplit::hook_addresses();
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // hooks are the layer's.
+        let applied = unsafe { victory_loader::piece_split::apply(image.base(), size, kind, walk, new_page) };
+        match &applied {
+            Ok(()) => println!("piece split: the title's piece allocator patched"),
+            Err(why) => println!("piece split: nothing patched: {why}"),
+        }
+        victory_hle::piecesplit::hooked(applied.is_ok());
     }
     // The title's allocator bookkeeping in the graphics buffer
     // (VICTORY_GFX_ALLOC=count, check or 1): its slab links, pool-block

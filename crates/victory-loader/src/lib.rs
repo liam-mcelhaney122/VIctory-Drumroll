@@ -28,6 +28,10 @@ pub mod buffer_sites;
 #[cfg(windows)]
 pub mod own_resources;
 #[cfg(windows)]
+pub mod card_ua;
+#[cfg(windows)]
+pub mod piece_split;
+#[cfg(windows)]
 pub mod gfx_alloc;
 mod crash;
 #[cfg(windows)]

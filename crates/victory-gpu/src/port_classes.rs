@@ -81,10 +81,11 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Re
 use std::sync::{OnceLock, RwLock};
 
 /// What a title buffer is for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Class {
     /// Not known: watched as before.
+    #[default]
     Unknown = 0,
     /// Shaders write it, the title's processor never reads it (acted on by
     /// `crate::cardonly` through `crate::port_buffers`).
@@ -572,6 +573,51 @@ pub extern "system" fn made(kept: *const [usize; 15], _stack: usize) {
     ANY.store(true, Relaxed);
 }
 
+/// What the table holds of the way of making of a creation now running on
+/// this thread (`crate::cardua`, asked at the creation's allocation).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WaySoFar {
+    /// The way of making, as [`made`] will key it.
+    pub(crate) made: Made,
+    /// Whether the table has the way (it made a buffer of it before).
+    pub(crate) known: bool,
+    /// Its buffers ended by the title's destructor so far.
+    pub(crate) ended: u64,
+    /// Its buffers the title locked, whatever their class.
+    pub(crate) locks: u64,
+    /// Its class by what the title's code says (a row, the usage word).
+    pub(crate) class: Class,
+    /// Every buffer of it so far lay in memory the title asked for
+    /// write-combined (and there was one).
+    pub(crate) write_combined: bool,
+}
+
+/// [`WaySoFar`] of the creation of `object` on this thread, asked inside
+/// title+0x6dc20 before the object owns memory: its flags are taken with the
+/// "owns its memory" bit (+0x10 bit 2), which the creation sets right after
+/// an allocation and [`made`] reads. `None` if the creation's beginning was
+/// not told on this thread or the object cannot be read.
+pub(crate) fn way_so_far(object: usize) -> Option<WaySoFar> {
+    if !WORKING.load(Relaxed) {
+        return None;
+    }
+    let began = BEGAN.get().filter(|b| b.object == object)?;
+    let o = Object::read(object)?;
+    let made = Made { path: began.stack[0], place: began.stack[1], usage: o.usage, flags: (o.flags | 4) & FLAGS_KEPT, init: began.init, table: o.table };
+    let by_code = TOLD.get().map_or(Class::Unknown, |t| class_of(&made, t).0);
+    let found = with(|table| {
+        table.by_made.get(&made).map(|&i| {
+            let k = &table.kinds[i as usize];
+            (k.count.load(Relaxed).saturating_sub(k.alive.load(Relaxed)), k.locks.load(Relaxed), k.memory.load(Relaxed) == 1)
+        })
+    })
+    .flatten();
+    Some(match found {
+        Some((ended, locks, write_combined)) => WaySoFar { made, known: true, ended, locks, class: by_code, write_combined },
+        None => WaySoFar { made, class: by_code, ..WaySoFar::default() },
+    })
+}
+
 /// The title's buffer destructor begins: `rcx` is the object.
 pub extern "system" fn gone(kept: *const [usize; 15], _stack: usize) {
     if (!ANY.load(Relaxed) && !crate::ownres::wanted()) || kept.is_null() {
@@ -638,6 +684,10 @@ struct Kind {
     made: Made,
     class: AtomicU8,
     why: u8,
+    /// Where the title's allocator put its buffers: bit 0 some in memory the
+    /// title asked for write-combined (`PAGE_WRITECOMBINE`, 0x400), bit 1
+    /// some elsewhere (`crate::cardua`).
+    memory: AtomicU8,
     /// Buffers made, alive, and their bytes.
     count: AtomicU64,
     alive: AtomicU64,
@@ -807,6 +857,8 @@ impl Table {
         }
         let kind = self.kind(made, told);
         let row = &self.kinds[kind as usize];
+        let combined = crate::shadow::is_write_combined(start, u64::from(len).max(1));
+        row.memory.fetch_or(if combined { 1 } else { 2 }, Relaxed);
         row.count.fetch_add(1, Relaxed);
         row.alive.fetch_add(1, Relaxed);
         row.bytes.fetch_add(u64::from(len), Relaxed);

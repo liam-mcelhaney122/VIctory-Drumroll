@@ -1088,6 +1088,8 @@ fn frame_ends() {
     crate::copychanges::frame();
     crate::port_locks::frame();
     crate::ownres::frame();
+    crate::cardua::frame();
+    crate::piecesplit::frame();
     crate::gfxalloc::frame();
     crate::bufmap::frame();
     crate::ab::presented(|switch, was, will| {

@@ -50,6 +50,12 @@ pub use victory_gpu::port_buffers;
 pub use victory_gpu::port_classes;
 #[cfg(windows)]
 pub use victory_gpu::ownres;
+/// Unordered-access buffers in card memory of ours (VICTORY_CARD_UA), for the launcher.
+#[cfg(windows)]
+pub use victory_gpu::cardua;
+/// Processor-part pieces on pages of their own (VICTORY_PIECE_SPLIT), for the launcher.
+#[cfg(windows)]
+pub use victory_gpu::piecesplit;
 /// The title's allocator bookkeeping in the graphics buffer (VICTORY_GFX_ALLOC), for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::gfxalloc;

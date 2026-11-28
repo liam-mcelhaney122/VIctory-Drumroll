@@ -2867,7 +2867,7 @@ pub(crate) fn write_combined_freed(at: usize, len: usize) {
 
 /// Whether all of `[start, start + len)` lies in write-combined title memory
 /// (in one region the title asked for so: regions are hundreds of MB to GB).
-fn is_write_combined(start: u64, len: u64) -> bool {
+pub(crate) fn is_write_combined(start: u64, len: u64) -> bool {
     let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
     all.iter()
         .any(|&(from, to)| from <= start && start + len <= to)
@@ -4708,6 +4708,10 @@ impl Shadow {
             crate::ownbuf::read_by(list, address, len);
             return;
         }
+        // The pool of unordered-access buffers (`crate::cardua`): card memory itself.
+        if crate::cardua::is_pool(self.id) {
+            return;
+        }
         // Another copy of the owned buffer's memory (a view's own bytes,
         // `exact`): taken from `B` on the card at this place of the list, not
         // from the title's memory, which lacks what shaders wrote.
@@ -4835,6 +4839,8 @@ impl Shadow {
         if self.place.is_some() {
             // (The owned buffer: counted, and a test, `crate::ownbuf`.)
             crate::ownbuf::shader_writes(self.id, list);
+            // (The pool of unordered-access buffers: counted, `crate::cardua`.)
+            crate::cardua::shader_wrote(self.id, len);
             return;
         }
         // (Counted: another copy than the owned buffer over its memory.)
@@ -7229,6 +7235,10 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if let Some(owned) = crate::ownbuf::lookup(address, len) {
         return Some(owned);
     }
+    // Unordered-access buffers in card memory of ours (`crate::cardua`).
+    if let Some(pool) = crate::cardua::lookup(address, len) {
+        return Some(pool);
+    }
     let end = address.checked_add(len.max(1))?;
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
@@ -7237,6 +7247,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     // The title's graphics buffer, owned (`crate::ownbuf`): one range test.
     if let Some(owned) = crate::ownbuf::lookup(address, len) {
         return Some(owned);
+    }
+    // Unordered-access buffers in card memory of ours (`crate::cardua`).
+    if let Some(pool) = crate::cardua::lookup(address, len) {
+        return Some(pool);
     }
     let quick = quick_find();
     if quick {

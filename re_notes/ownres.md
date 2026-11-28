@@ -1280,3 +1280,236 @@ Set 0 (flags off) 51.7 ms, set 1 (flags on) 56.4 ms.
 - The flag patch removes the flag stores' faults (about 25 a frame) but not the others.
 - Landing 1.3 MB a frame: small UA general-heap buffers (16), the allocation patch at `+0x6dce2`.
 - Refusals "no unit" about 4,500 a frame: reads of memory outside every unit.
+
+## 18. After `ownres-units`: the combined run's settings, and the two title-side ends (2026-11-28, built, not run)
+
+### 18.0 The settings the combined run carries (unit copies and the flags patch, fixed, not alternated)
+
+On top of the installed settings and the redirect as run 24 carried them:
+
+```
+VICTORY_OWN_RESOURCES=1
+VICTORY_OWN_RESOURCES_COPIES=1
+VICTORY_OWN_RESOURCES_SMALL=1
+VICTORY_PORT_WRITES_FLAGS=1
+```
+
+No `VICTORY_AB`. `VICTORY_OWN_RESOURCES` puts in the buffer creation's hooks (`port_classes`) and
+the lock's (`port_locks`) by itself. The two switches below stay off in it (unset).
+
+### 18.1 Unordered-access buffers in card memory of ours (`VICTORY_CARD_UA`, built)
+
+**What it ends**: `ownres-units`' landing account, class "unknown" in the general heaps, about 83
+landings and 660 KB a frame; the 1,508 card-only refusals of 16 ("no whole 64 KiB block").
+
+**The places** (read, `victory_loader::card_ua`, both byte-checked against the build's file in a
+test):
+- title+0x6dce2 `call title+0x2474690` inside the buffer creation title+0x6dc20: `cl`/`dl` memory
+  flags, `r8d` bytes, `r9d` 0x10; `rsi` the object, `ebp` the usage word, `rbx` the initialiser.
+  A null result fails the creation; any other is the memory, given to the device as it is (outside
+  the title's translated window, title+0x6dd20..).
+- title+0x1086b0 frees it (`rdx`): callers title+0x6de1a, +0x4fafe3b (the object's memory release
+  title+0x4fafe10), +0x193e30b, jumps +0x4fb0567, +0x4ec54f0.
+
+**The patch**: the call is pointed at a thunk (the 15-register stub) whose hook writes the memory
+into the kept `rax`; 0 sends the thunk on to title+0x2474690 with the title's own arguments. The
+free's first 6 bytes go to a thunk that calls the layer only for `rdx` in the pool's range (two
+words the layer sets; none before the pool exists), else runs them and goes on at +0x1086b6.
+Both or neither; tests run both thunks on stand-ins.
+
+**Which buffers, from what the title says** (`cardua::decide`, pure, tested):
+- usage bit 0x80;
+- no row names its place read back or dynamic;
+- the way of making (`port_classes::Made`, the key the classes table already has: factory,
+  place, usage, flags, initialiser, object class) has had **no buffer the title locked**: the
+  title reads shader-written memory through its lock (`readers.md` 4), and a way it locked is one
+  it reads;
+- and at least `VICTORY_CARD_UA_AFTER` (3) buffers of the way have **ended**, each without a lock
+  in its whole life; or, instead of these last two, every buffer of the way so far lay in memory the
+  title asked for write-combined (18.5). The read-back buffers are made once and kept (three generations read every
+  frame): they never qualify. The landed ones are made and ended over and over (280,987 made,
+  247,480 ended in `ownres-units`).
+- at most `VICTORY_CARD_UA_MOST` KiB (1024), while the pool (`VICTORY_CARD_UA_MB`, 64) has room;
+  256-byte alignment.
+- What the rule leaves landing: the first three buffers of each way, and any way the title locks.
+  It uses the title's lock calls over whole lives, never a watch of memory.
+
+**The memory: mapped card memory, not a range that faults.** Chosen because the processor does
+touch the bytes: the creation copies an initialiser in (title+0x6dd0b), and the layer's own
+processor paths write title memory by address. One heap `D3D12_HEAP_TYPE_GPU_UPLOAD` with a
+placed buffer over it (as `B`), mapped once; the title's pointer is the mapping. A touch is
+then never wrong, only slow (0.8-3.4 us a load on this PC); it is counted.
+- Every ask inside the pool is answered by one copy in place (`Shadow::owned`): no refresh, no
+  watch, no guard, no landing. Card-only, the classes' answers and the owned resources leave
+  copies in place alone (read: `card_only_fits_as`, `port_classes` and `ownres` test `place`).
+- A free gives the room back after the submissions sent before it have run
+  (`host::retire_after_submissions`).
+
+**The seam with the owned buffer's file** (`shadow.rs`, four lines, all after the owned buffer's own
+line):
+- `peek` and `lookup` ask `cardua::lookup` right after `ownbuf::lookup`;
+- `Shadow::refresh` returns for the pool's copy (`cardua::is_pool`);
+- `Shadow::gpu_writes` counts the writes declared on it.
+Elsewhere: `watch.rs` (the check's fault, diagnostics), `port_locks.rs` (a lock of pool memory
+counted), `queue.rs` (the line), `run.rs` (the patch).
+
+**Counts a frame** (line `card UA buffers a frame`):
+- made in the pool and KB; given back and KB; pool in use;
+- shader writes declared on them and KB (each was a landing before);
+- refusals by reason;
+- **touches by the processor** (must be 0): the title's locks of pool memory, always; with
+  `VICTORY_CARD_UA=check` (diagnostics) also every first access to a 64 KiB block of the pool in a
+  frame, by instruction (the pool is made inaccessible after each frame).
+- If Windows will not change the protection of the mapping, the check says so and counts locks
+  only. **Not known**: whether `VirtualProtect` works on a GPU-upload mapping; the first check run
+  answers it.
+
+### 18.2 Processor-part pieces on pages of their own (`VICTORY_PIECE_SPLIT`, built)
+
+**Read first** (what could break, and what was read about it):
+- **The callers.** title+0x52384c0 has one caller, the chunk allocator (title+0x14c73b), under
+  its lock (title+0x71bfad8); `r8b = (index >= first count)`: 0 for the processor's parts.
+  title+0x5238590 is called only from title+0x52384e2, and title+0x3ab6e0 (the new page's
+  insertion) only from title+0x5238559.
+- **The lists.** Sixteen heads at `[title+0x71bfb08]`+0x74 (record pointer at +0), by free 4 KiB
+  units; the link is in record bits 41-61. They are changed by the allocation
+  (title+0x5238590), the free (title+0x4f8f0a0: unlinks the page and puts it back by its new
+  free units, or, empty, hands it to the page release title+0xe8890 > title+0x221b7d0, which
+  clears bits 62 and 63 and joins buddies), and the new page path.
+- **A page handed to the card later** (bit 63 set after the fact through title+0x555b2c0): avoided
+  by design. The mapping is left as the title makes it (operation 0, both sides), so no page
+  changes sides.
+  - The read change at title+0x5238566 (operation 1 for a processor part's new page) was **not
+    built**. Operation 1 sets bit 63 too whenever `[title+0x71bfaa8]` is 0 (+0x221bad0, 14.3), and
+    that global's value is not known. The guard faults come from sharing a 64 KiB block, not from
+    the card's mapping.
+- **Free and reuse.** The free needs nothing: a page keeps its place in our page set while it
+  holds pieces. Released and made again for pieces, it is noted anew at title+0x5238566 by the
+  piece's kind. A stale note can only keep a page from one kind; it never puts a card part on a
+  page without bit 63, which is still asked.
+- **The page budget.** The bytes in use (title+0x98d26d8) against the limit (title+0x9c3e060) are
+  checked by the chunk allocator before it starts (title+0x14c6d2: over, it fails at once and
+  sets title+0x98d26d0) and by the new page path (title+0x5238518: equal, the piece fails;
+  title+0x14c81f takes back what that chunk allocation placed).
+  - Separation costs at most the partly filled pages of each kind and free-unit list (16 a kind
+    at once). Fragmentation over time is not known.
+  - Both numbers are in the line. At the limit, allocations fail as when the heap is full today.
+
+**The patch** (`victory_loader::piece_split`, three places, all or none, byte-checked):
+- title+0x52384d0 (10 bytes taken): notes the kind for this thread;
+- title+0x52385b6 (`test dl, dl` / `jne`, 8 bytes): to a thunk whose hook picks and unlinks the
+  page. With one it goes to title+0x52385fe (where the two paths meet: `rbx = rdi =` page,
+  `eax = -1`, as both paths have them); with none, to the way out (title+0x52386be, `eax = -1`:
+  a new page);
+- title+0x5238566 (5 bytes): notes the new page by the kind.
+
+**The pick** (`piecesplit::pick`, pure, tested): lists from the piece's units up, as the title's
+do.
+- A processor part takes only a page of our set.
+- A card part takes only a page outside it with bit 63 (the title's own test).
+- The unlink is the title's own (head, or the record before it relinked).
+- At most 65,536 steps (a broken link gives up: a new page).
+- Tests: kinds kept apart, the list whole after a middle unlink, lists below the units never
+  read, the card's bit still asked, a looping list.
+
+**Counts a frame** (line `piece split a frame`): pieces placed by kind, new pages by kind, none
+found by kind, processor pages since the start, the heap's MB in use and its limit. The guard
+faults by instruction come from the fault books as in 17.2 (`tiled_fault_sites.py`).
+
+**Not known until it runs**: whether the processor parts' pages leave the guarded blocks. They
+should, if the guards are only on blocks that card-part reads ask for (14.3). A window that
+reaches over a processor page would still guard it.
+
+### 18.3 The "no unit" refusals (from `ownres-units`' own lines)
+
+- **What is counted.** "No unit" is counted at each refresh ask a list records, for every copy that
+  is not in place, in any region: `Shadow::refresh` > `owned_resource` > `ownres::answer`. So the
+  count is a number of asks, not of refreshes or bytes.
+- **Where the asks are.** In the same second of the run (18:09:51):
+  - 3,325 no-unit refusals and 387 "kind not answered", against 970 refresh steps a frame;
+  - of those steps, 28 lie on the tiled heap's card side: windows 7.5, title-buffer copies 20.6;
+  - the rest are in the general heaps: heaps-9 card copies of views, about 480 refresh steps a
+    frame, plus windows and title buffers, about 150;
+  - and the pool, card copies of views, about 305.
+
+  So the bulk of the no-unit asks are views of memory that is no loaded or streamed resource (the
+  general heaps' card copies and the frame pool). The run had no split by region of the refusals
+  themselves; the line now has one (tiled processor side, tiled card side, elsewhere).
+- **The 14.7 windows.** The tiled heap's window refreshes still left (14.7 a frame on average,
+  7.5 in that second) are among these refusals by construction. An ask inside a final unit is
+  answered by the unit's own copy first, so an ask that reaches a window is a "no unit" or a
+  "kind not answered" (streamed pages, R5 and video units are not answered). Which of the two
+  for those windows, the new split says.
+- **Who made that memory**: not in this run's files (no census of the tiled ranges outside units).
+  The fastest check is the combined run's new split. If the tiled card side's share is large, the
+  census lines name the views.
+
+### 18.4 The check run these two need (described; not queued)
+
+Neither switch alternates within a run (both decide where memory is when it is made), so one run
+with both on, against `ownres-units` by counts:
+- settings 18.0 plus `VICTORY_CARD_UA=check` and `VICTORY_PIECE_SPLIT=1`, the redirect as run 24,
+  own warmed cache (second run, warm `--again`, 0 to make), frames saved, fault books at 120, 128,
+  136, 144 s;
+- what it must show:
+  - pool buffers made with 0 touches (locks and check faults, by instruction; the creation's own
+    initialiser copy is expected in the check and is named apart);
+  - the `[land]` account's heaps-9 "unknown" down from 660 KB a frame;
+  - piece split: placed by kind, new pages, the heap's use against its limit, no allocation
+    failure (title+0x98d26d0);
+  - guard faults on the tiled processor side by instruction against 17.2 (`+0x4dd1d87` 12 a
+    frame);
+  - the picture.
+- Counts only unless the driver background is under the gate.
+
+### 18.5 What the console kit's headers settled (2026-11-28; kit read by the research agent, cited by header and line only)
+
+- **The allocation at title+0x6dce2 passes no memory type.** Read:
+  - title+0x2474690 uses `cl` (the object's flag bits 3-4) only to round to 128 bytes;
+  - `dl` picks one of two heaps from a table at title+0xaad45b0 (title+0x4fc99c0: slot 2 for
+    `dl` <= 1 through title+0x221ad20, slot 0 otherwise);
+  - both then allocate through title+0x4fac3c0.
+
+  So nothing at the call decodes against `XMemFlags` (`xmem.h:59-89`) or the `XALLOC_ATTRIBUTES`
+  types (`xmem.h:427-439`). The title's declaration is where the heaps' memory came from:
+  `XMemVirtualAlloc` (`xmem.h:100-106`) with its protection, which `ownres-units`' log names
+  (`title memory asked for as protection ...`). Decoded with the kit's values
+  (`xmemvirtualalloc.md:127-137`):
+
+  | region | protection | read as |
+  |---|---|---|
+  | `0x900000000`+1162 MB | `0x22004` | read-write, graphics read-write, graphics coherent: cached, card-coherent |
+  | `0x948a00000`+1277 MB | `0x2404` | read-write, write-combine, graphics read-write: **write-combined** |
+  | `0x998800000`+194 MB (x2) | `0x22004` | cached, card-coherent |
+  | `0x9b6000000`+3977 MB | `0x2004` | read-write, graphics read-write: cached, not coherent |
+  | `0x998700000`+64 KB | `0x42404` | write-combined, no cache |
+
+- **Write-combined does not mean never read.** `readers.md`'s read-back buffer `0x98be71430`
+  (`0x1910` bytes, read by a memcpy at title+0x82c84f) lies in the write-combined region. What the
+  title's own declaration says there is that it accepts slow processor reads, as card memory the
+  processor maps gives (0.8-3.4 us a load on this PC).
+- **So `cardua::decide` takes it as a second rule** (built, tested). The layer already keeps the
+  write-combined regions: `shadow::title_memory_write_combined`, from xmem's `asked & 0x400`.
+  - The classes table now notes, per way of making, whether all its buffers so far lay there
+    (`Kind::memory`).
+  - Such a way is ours from its second buffer on, locked or not. It is still never ours with a
+    read-back or dynamic row, nor over the size.
+  - Other memory keeps the lock rule (no lock ever, three ended).
+  - The line counts the buffers made by this rule apart (`made_write_combined`).
+- **The usage word.** Resource flag 0x4 is `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`
+  (`d3d12_xs.h:14989`), and usage 0x88 fits shader resource plus unordered access
+  (`xg_xs.h:304-316`): consistent with bit 0x80 as the title's unordered-access bind flag, which the
+  rule asks first. `0x1c80` was not used for anything here.
+- **Page mapping, for 18.2.** The piece allocator's new page goes through title+0xf7c20 >
+  title+0x221bad0, which appends a mapping command to the title's own batch:
+  - each command is one dword, operation in bits 29-31, page in bits 8-28, count-1 below
+    (title+0x221bb77..);
+  - and it sets the record bits through title+0x555b2c0.
+
+  So a processor-only page (operation 1) is something the title's own mapping batch expresses.
+  The kit's `CopyPageMappingsX` changes only the card's page tables (`d3d12_xs.h:21648`), and
+  `XMemMapPhysicalPages` maps both sides; which of them the batch's consumer calls was not read.
+  The separating patch still leaves the operation alone (18.2): operation 1 marks bit 63 too when
+  `[title+0x71bfaa8]` is 0, and the faults come from sharing a 64 KiB block, not from the card's
+  mapping. If a later run shows processor pages still guarded through the card's side, operation
+  1 at title+0x5238569 is the title's own way to say it, once that global is read.
