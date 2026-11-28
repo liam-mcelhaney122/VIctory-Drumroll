@@ -861,3 +861,169 @@ cause line by caller were tried on a made-up line of the format only: no log has
 
 Then, only if the check is 0 with both on, the timing run without the check (binding by holder
 with its working parts against the old path, `VICTORY_AB=8,VICTORY_BIND_HOLDERS`, frames saved).
+
+### 10.16 Check run `bh-s4` (2026-11-28): no slot our device never wrote; several title threads fill one table together; the check is not 0 in three lines
+
+Run `20261128-090228-bh-s4`, binary of `327f9edb4` at `bench\bindholders-exe\victory.exe` (sha256
+begins `298a825965b84358333d2c5a`), warm step with `--again` directly before (3,265 pipelines made,
+7 without a host pipeline, 0 not saved), settings of 10.15 point 7. Everything below is measured in
+its `run.log` unless it says read or derived. Readers: `bench\bindholders-exe\bh4lines.py`, and beside it
+`s4diff.py` (lines with differences), `s4samples.py` (the hook's samples),
+`s4direct.py` (the cause lines' samples).
+
+**Gates: clean.** Driver background threads 0.6 ms a frame mean, 0.0 median, 10.0 most (47 frame
+lines); last `slow_loads` 5 (864 ms); draws dropped "being made": 0 in the world (three lines before
+it: 169, 3, 3). The headline (61.19 ms a frame) is a check run's: no time result. 321 lines of the
+bind holders line; 278 in the four sets with each set's first second left out (outside on / at
+record on 69, off / off 72, on / off 69, off / on 68). The picture was not judged: in a check run a
+table whose records changed goes the old way, so its frames show the checked path only.
+
+**1. Changed records of the second filler's tables, by cause (slots a frame, medians; outside on).**
+
+| cause | at record on | at record off | most in a line |
+|---|---|---|---|
+| never written by our device since the table is known | 0 | 0 | 0 in all 321 lines |
+| neither record a view's | 0 | 0 | 0 in all 321 lines |
+| in no table of the second filler | 0 | 0 | 0 |
+| the table holds our device's last write, written before the table's latest fill hook, the run has not | 11 | 7 | 6,259 |
+| the same, written after the hook | 1 | 1 | 391 (outside on) |
+| the table holds something else than our device's last write there | 50 | 126 | 2,186 |
+| binds found stale for it | 98 | 167 | 2,186 (was 1,610 median, 4,559 most in `bh-s3`) |
+| records not the table's at the fill's own hook | 4 | 5 | 16 (was 31 median, 76 most) |
+
+By the title's caller of our device (the last write our device noted at the slot; slots a frame
+averaged over the 69 lines of outside on / at record on; the call chain is our device's caller, its
+caller, and that one's: `0x7ffb42230014` and `0x7ffb42160014` lie in no module and are two of the
+fill hook's three stubs):
+
+| slots a frame | cause | chain |
+|---|---|---|
+| 440.7 | before the hook, the run has not | `+0x4fd2bdd` (copier `+0x4fd2b50`) < `+0x4fd2a3f` (filler) < stub `…230014` |
+| 93.5 | not our device's last | the same chain, stub `…160014` |
+| 35.6 | not our device's last | the same chain, stub `…230014` |
+| 28.5 | before the hook | the same chain, stub `…160014` |
+| 19.5 | not our device's last | `+0x4e31d5e` (the block view's copy, `+0x4e31bb0`) < `+0x102a0b` (`+0x102830`) < `+0x47df94` |
+| 9.2 | after the hook | the same |
+| under 1.5 each | after the hook / not our device's last | `+0x4e31d5e` < `+0x4d5a53` (`+0x4d5880`) < twelve callers |
+
+The records are views of placed memory in nearly every sample (kind 2: 40 bits of address, a shape
+number). Over the 207 samples of "not our device's last write" in the 175 cause lines: the table's
+record is the same placed address with another shape (143), or the same shape with another address
+(55; shape `0x4edb` is the 0x7fc-byte block's, whose address moves by 0x800 or 0x1000 a use), 9
+others; in 190 of 207 the run has exactly what our device noted last. So the table holds a record of
+the very form our device's two writers put in that slot, and our note is of another write.
+
+**2. Several threads of the title fill one table together (measured at the first fills; read: the
+flag is tested and set without a lock).** The hook's 96 samples all fall in the first 27 ms of the
+world, all at table `0x3f400000` (26 slots): 25 of the 31 moments (one slot within 1 ms) have 2-4
+samples, each sample with its own holder and its own record address (holders 0x20 apart within one
+thread's array, the threads' arrays far apart), within 14-1,100 us of each other: four threads were
+in the fill hook of one table at once, each having copied its own context's holders. All four
+holders showed one record (say placed `0x493c2710`, shape `0x4ede`) and the table another (shape
+`0x4eff`; the table's shape number is 0x21 above the holder's in 80 samples and 0x1e in 12, the
+address differs in 4): **derived:** a fifth
+filling thread whose context holds views of the same memory made with another shape wrote last. In
+steady state 140-165 of the 3,970-4,000 slots a frame that the hook takes from our device's writes
+were last copied from another record than this thread's holder has (in 69 of 69 lines).
+
+**3. Verdict on a writer outside our device: none shown, and none needed; not excluded by proof.**
+- Shown: no changed slot of a bound table was one our device had never written (0 in 321 lines);
+  every device path that writes a view record tells the layer (read: `record`, `copy_simple`,
+  `copy` through `copy_simple`; `titlewrite::put` has this one caller); the copiers' direct store
+  (taken when the device object's byte at `+0x18` is 0) is not taken (3,970-4,000 slots a frame
+  come from the device's notes).
+- The class an outside writer would fall in (the table holds something else than our last note)
+  is not empty: 50-126 slots a frame. **Derived, not proven:** it is the order of two threads'
+  writes. Our device stores the 32 bytes, then notes them under the table's lock (`copied_into`);
+  two threads writing one slot can store in one order and note in the other, and the table then
+  holds the first note's record until the next fill. The samples fit (the table's record has the
+  form of a device write to that slot; the run agrees with the note), an outside writer storing a
+  view of the same address with another shape does not suggest itself.
+- The same race explains the other two classes: `patch_run` and the hook's `keep_run` read a run,
+  change it and keep it with no order between threads (a run kept from an older snapshot replaces a
+  newer one: "before the hook, the run has not", in bursts, since such a run is then bound all
+  frame), and `refreshed` on a list thread does the same against a title thread's hook.
+- What proves it: store and note under one lock for a slot of a known table, and a count of writes
+  for the table that a run carries (10.16 point 7). With that, "the table holds something else than
+  our last note" can only be an outside writer.
+
+**For a side store of records fed at our device's descriptor calls** (the owned buffer's): the
+store's order of writes is not the memory's where two title threads write one slot, unless the two
+are written under one lock (or one seqlock) for the slot. A compare against the memory then shows
+differences that are no outside writer: 50-126 slots a frame here, all in tables of the second
+filler; none seen in tables of the first fillers (own records changed "no device write seen": 0, as
+in 10.13). Either order is one the title's own race allows.
+
+**4. The check of bound runs.**
+- Outside on (138 lines, both sets): 44,100-49,700 slots compared a frame, **0 differences in every
+  line**, all kinds. The check counts only runs it bound: a table found stale goes the old way.
+- Record cells (at record on, 137 lines): 25,500-30,600 slots a frame answered by the thread's cell,
+  8,900-10,200 asked of the store, **0 cells not their record's words in every line**; 6,400-8,200
+  records taken as this thread's device call wrote them.
+- Constant buffers from the run: 10,700-15,200 a frame, **0 not the table's in every line**.
+- **Not 0: three lines, all "outside holders, bytes"** (the same view, another descriptor), all in
+  sets with outside off: 14:06:22 (off / off; 2 slots), 14:08:45 and 14:08:46 (off / on; 10 and 89).
+  They are 234 s and 377-378 s after the launch (169 s and 312-313 s after the harness saw the
+  world); `bh-s3`'s three lines were 226 s and 378-379 s after its launch (156 s and 308-309 s):
+  **about the same two places of the film in both runs** (derived: within 1-13 s by either clock;
+  the film's start against either clock is not fixed), in whatever set of switches was on then.
+- **`VICTORY_BIND_GONE` did not remove them** (it was on: in those seconds it sent 2,758, 1,094 and
+  3,423 tables a frame the old way, and 2, 10 and 89 slots still differed). So 10.15's derived cause
+  (a host copy let go between a run's fill and its bind) is not the cause, or not all of it. The
+  switch costs 560-1,240 tables a frame sent the old way of 5,150-10,300 bound, and 18-24 runs made
+  up again; it has shown no gain: off again until a cause is placed.
+- Candidate (derived, not looked into): a view whose resource gets its first host copy after the
+  store made its descriptor: nothing is let go, so no count moves, and a making now gives another
+  descriptor. Both places are cuts of the film. What places it: the check logging the first
+  differences whole (the view, its resource, whether the store's descriptor is the null one, the
+  counts at the entry's making and now).
+
+**5. The fill by parts, at record on against off (ms of the title's threads a frame, medians; the
+check is on in all of it, so these are not the fill's costs in a timing run).**
+
+| | outside on: cells / no cells | outside off: cells / no cells |
+|---|---|---|
+| the fill | 50.3 / 58.3 | 51.7 / 57.1 |
+| making | 10.8 / 13.4 | 8.6 / 12.5 |
+| finding what the slots show, with the making | 28.7 / 34.7 | 29.0 / 35.8 |
+| keeping runs | 9.5 / 10.6 | 9.7 / 10.6 |
+| naming slots | 4.9 / 5.8 | 5.7 / 5.7 |
+| reads of the view heap by the fill (holders' records that lie there) | 1,914 / 23,883 | 2,137 / 22,002 |
+| entries made again because a host copy was let go | 1,266 / 1,125 | 620 / 815 |
+
+The cells take 6-8 ms of 57-58 and nine tenths of the fill's reads of the heap. Three quarters of
+the slots are answered by a cell and the finding fell by a sixth only: the check reads every
+answered record to compare it (51,000-61,000 reads a frame, site "fill (check)"), so the part is
+not measured here. Not at the floor: 620-1,270 entries a frame are made again after any host copy
+was let go (the store's count is as coarse as the run's).
+
+**6. Reads of the view heap, records a frame (medians; the check's own left out: the bind's
+compare 527,000-633,000, "fill (check)", `bindholders.rs:1733` / `1747`, `draw.rs:2427`).**
+
+| where | outside on, cells on | outside off, cells off |
+|---|---|---|
+| the fill (holders' records in the heap) | 1,914 | 22,002 |
+| `own_table` (tables bound the old way) | 5,034 | 66,834 |
+| `record_at` `draw.rs:4217` (readiness of old-way tables) | 3,825 | 47,445 |
+| `view` `draw.rs:2387` (constant buffers of tables without a run) | 255 | 3,690 |
+| "made afresh" | 7,033 | 6,301 |
+| `sync_heaps` | 11,313 | 18,480 |
+| `record_at` `draw.rs:756` (the heap pass's counts: diagnostics builds only) | 12,743 | 13,182 |
+| `record_at` `draw.rs:5121`, `4997` | 2,176, 2,038 | 2,376, 1,516 |
+| `view` `function.rs:250`, `host.rs:2558` | 842, 592 | 900, 584 |
+| `view` `draw.rs:5000`, `5189`, `3309`, `1828`, `3708` | 412, 258, 136, 104, 4 | 388, 241, 153, 96, 4 |
+
+Binds without a run: 197 a frame (5,742 with outside off); entries of tables gone the old way 9,900
+a frame (74,300).
+
+**7. Next build (proposed; not built).**
+1. Store and note under the table's lock for a slot of a known table of the second filler, with a
+   count of the table's writes; a run carries the count of its snapshot; a run is kept only over
+   one of a lower count; `patch_run` goes (a bind whose run's count is not the table's makes the run
+   up again from the notes). A bind then needs no read of the table to know its run is current,
+   which is what the redirect needs. In the check the table is compared with the notes under the
+   lock: a difference there is an outside writer, nothing else.
+2. The check logs the first byte differences whole (point 4).
+3. `VICTORY_BIND_GONE` stays a switch, off.
+Then one check run of the same form (`VICTORY_AB=8,VICTORY_BIND_OUTSIDE,VICTORY_BIND_AT_RECORD`,
+without `VICTORY_BIND_GONE`), and the timing run only after it.
