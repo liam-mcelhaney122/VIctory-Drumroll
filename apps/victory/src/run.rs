@@ -334,6 +334,24 @@ pub fn run(
         }
         victory_hle::ownres::hooked(applied.is_ok(), victory_hle::ownres::TILED_HEAP);
     }
+    // The title's allocator bookkeeping in the graphics buffer
+    // (VICTORY_GFX_ALLOC=count, check or 1): its slab links, pool-block
+    // nodes, fixed-pool links and slot-block moves go through the layer; all
+    // of the rows or none.
+    #[cfg(windows)]
+    if execute && victory_hle::gfxalloc::wanted() {
+        use victory_loader::gfx_alloc::{TABLE, apply};
+        use victory_loader::own_resources::{SIZE_OF_IMAGE, STAMP};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // hooks are the layer's.
+        let applied = unsafe { apply(image.base(), size, &victory_hle::gfxalloc::hook_addresses(), &TABLE, STAMP, SIZE_OF_IMAGE) };
+        match &applied {
+            Ok(rows) => println!("gfx alloc: {rows} rows of the title's allocator bookkeeping patched"),
+            Err(why) => println!("gfx alloc: nothing patched: {why}"),
+        }
+        victory_hle::gfxalloc::hooked(applied.is_ok());
+    }
     // The allocator census (VICTORY_ALLOC_CENSUS=1, diagnostics): where the
     // title's pool of frame blocks is described. Nothing is patched.
     #[cfg(windows)]

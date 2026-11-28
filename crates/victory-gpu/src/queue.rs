@@ -1084,6 +1084,7 @@ fn frame_ends() {
     crate::copychanges::frame();
     crate::port_locks::frame();
     crate::ownres::frame();
+    crate::gfxalloc::frame();
     crate::bufmap::frame();
     crate::ab::presented(|switch, was, will| {
         if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
