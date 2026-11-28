@@ -1818,8 +1818,22 @@ shape nobody has seen, 256 shapes otherwise; four more threads resolving records
 
 So a title thread executes 75 to 98 ns a placed view with four others writing and four reading,
 against 778 to 914 ns under the one lock (and that with a table of a few thousand shapes, not the
-tree of millions of the redirect's runs). The bench's part for the moved reservation (each view a
-new entry under the lock alone in the form of before) is in 10.26's build.
+tree of millions of the redirect's runs).
+
+**The redirect's case in the bench (measured 2026-11-28 15:55, the bench extended: the views'
+addresses in a moved reservation, 100,000 views a writer, each at an address of its own).**
+
+| | ns a view, by writer (5 at once) | records the 4 readers resolved a second |
+|---|---|---|
+| fronts and shards (named whole by offset) | 119, 85, 73, 101, 90 and 83, 79, 78, 73, 80 | 95.2 and 114.1 million |
+| the form of before (a new table entry each, the lock taken alone) | 6,731, 6,688, 7,019, 7,108, 6,891 and 6,962, 6,457, 7,432, 7,440, 7,341 | 1.9 and 2.0 million |
+
+At 3,000 such views a frame that is 19 to 22 ms a frame of the title's threads in the form of
+before (derived; the same order as run 25's 35.6 ms, which had the tree of millions besides)
+against 0.22 to 0.36 ms now. The other rounds of this run: 72 to 159 ns against 832 to 967 ns.
+(A first run of the extended bench, 14:54, had its reservation narrower than the addresses it
+used, so both forms wrote a new entry a view: 657 to 1,430 ns a view by shards against 6,563 to
+8,552 under the one lock. That is what a view costs where it cannot be named whole.)
 
 **What the title's threads now spend in our descriptor writes a frame (an estimate, not measured in
 the title).** Views written a frame: 3,000 to 4,800 of placed memory and 1,800 to 2,400 constant
@@ -1849,3 +1863,121 @@ diagnostics passes (no warning in the files touched). Built: `target\diag\victor
 **Not covered:** no title run yet (the one asked for: `VICTORY_AB=8,VICTORY_VIEWS_FRONT` under the
 redirect with `VICTORY_OWN_RESOURCES=1`, the timeline on). The shapes still grow by 700 to 850
 thousand a film; what varies in them is to be read from `VICTORY_VIEWS_SHAPES=1` in that run.
+
+### 10.26 The fill written down (`VICTORY_BIND_LATE`, `VICTORY_BIND_AHEAD`; 2026-11-28): the title's thread writes the fill down, our threads make the run; built and unit-tested, not run in the title
+
+Asked by the orchestrating agent after `bh-s6` and `bh-m1`: the fill is on six title threads (about
+10 ms a frame on each of five), the translation it saves is on our four, and a present's chain
+passes through it (10.24: 6.3 and 1.7 ms a frame in the two windows with it on).
+
+**What the fill at the hook costs, by parts (measured, medians of the lines with it on; ms a frame
+added up over the title's threads, and per table).**
+
+| | fills a frame | slots a fill | fill | of it naming slots | finding what the slots show | of that making descriptors | keeping runs |
+|---|---|---|---|---|---|---|---|
+| `bh-s5t` (no check) | 5,815 | 6.5 | 56.7 ms, 9.7 us | 3.2 | 35.9 | 11.4 | 11.0 |
+| `bh-m1` (check, redirect) | 5,981 | 6.5 | 51.9 ms, 8.7 us | 6.3 | 31.1 | 6.8 | 7.9 |
+
+Per frame 39,000 slots: 16,000 of holders outside the context, 13,800 of its own, 2,700 default
+records, 8,200 constant buffers; 25,000 answered by the thread's cell, 10,000 asked of the store
+(the own holders' records made anew, 7,300 to 7,600 taken as this thread's device call wrote
+them). Against it stands what binding by holder saves the list threads: 22 ms a frame added up
+(163 against 185, `bh-s5t`). **So the work, moved as it is, costs our threads more than twice
+what it saves them** (derived): the form has to take it off the title's threads without putting
+all of it on the four list threads, whose calls already run 54 to 59 ms of a 65 ms frame
+(`bh-m1`, window 208 s, check on).
+
+**What must be captured at the fill's moment (read in the fillers and in our device's write path;
+what each depends on).**
+
+| what the run is made from | can it change between the fill and the translation | so |
+|---|---|---|
+| which holder the context has in each slot the layout names (`ctx+0x40/0x39c0/0x5540 + 8n`) | yes: the title binds others for its next draw | written down (8 bytes a named slot; the holder is the store's key) |
+| where the holder has its record (`holder+0x18` or `+0x38`) | the pointer of an own holder stays; any pointer is read by the filler just before | read at the fill, only its record kept |
+| the record's 32 bytes | yes: an own holder's record is written in place at its next make (`+0x4d9f200`), and our device may write any record again | **written down** (32 bytes a named slot; taken from this thread's own device call where that wrote it last, else read: ordinary memory, or the side store where the record lies on the mapping) |
+| the layout's entries | assumed not while a pipeline lives; read by the filler just before | read at the fill, only what they name kept |
+| the table's own slots | not read at all in this form (with `VICTORY_BIND_FROM_HOLDERS`) | nothing |
+| which view a record's words name (`descriptor::forgets`, the views table) | a resource released meanwhile: its words name no view | looked at when the run is made: a null descriptor, as the old way makes at the same moment (the fill at the hook kept the resource alive through the store instead) |
+| which host copy a view shows (`copies_gone`, `cardonly::promotions`, `shadow::answers_moved`) | yes | looked at when the run is made and again at every bind (`Run::current`), as before; made nearer the bind, the run is taken before such a move less often |
+| the store's places | a place made again | the stamps, checked at the copy as before |
+| port 2's marks of the table's slots | the heaps' sync reads marked slots on our threads | taken out at the fill (as the fill at the hook does for a run kept); a run that cannot be made marks them again |
+
+The side store is not what this form reads at translation: the records are in the written fill.
+(Under the redirect the side store would hold the same bytes at the table's slots until the lists
+have run, measured in `bh-m1`: 0 of 68.5 million slots compared at binds differed. Writing the
+bytes down costs 32 bytes a slot and makes the form independent of the redirect and of the side
+store's forgetting.)
+
+**What is built.**
+
+- `Written` (table, the fill's frame, per slot what the layout names and the record's 32 bytes,
+  the run once made) is kept at the table's address in the runs' map in place of a run
+  (`Kept::Written`); a later fill of the address replaces it as it replaces a run.
+- **On the title's thread** (`write_down`): the naming loop as before (the layout's entries, the
+  context's slots, the holders' record pointers), then per named slot the record's bytes, three
+  allocations, one lock of the table's stripe of the map, the unmark. No store, no views table, no
+  descriptor. A span of its own (`bind holders: a table's fill written down`), and the fill's
+  per-thread line counts it.
+- **The run is made by whoever asks first** (`built`): `bindholders::run(table)` at a bind (or
+  for a draw's constant buffers) finds the written fill and makes the run on its list thread, by
+  the same code as the fill at the hook (`run_of`: the store's front, its stripes, the making),
+  with the written records in place of the cells. Nobody waits for another's making: two that
+  ask at once both make it, the first to finish is the fill's run for all, counted.
+- **`VICTORY_BIND_AHEAD=1`: threads of ours ahead of the binds** (`VICTORY_BIND_AHEAD_THREADS`, 2
+  unless set, 1 to 4; `victory-bind-ahead-N`): the title's thread also puts the written fill into
+  a queue of its own (one more uncontended lock, nothing woken: no system call), and those
+  threads take the fills and make their runs; a bind that comes first makes it itself. They sleep
+  a quarter of a millisecond when the queues are empty. This is the form that can leave the list
+  threads what binding by holder saves them; without it the making is on the list threads.
+- **Left at the hook:** the second filler's tables (some 40 fills a frame; their runs come from
+  our device's notes under the table's lock, and a bind already makes them up again from the
+  notes when they are behind).
+- Counts and a line (`bind holders, fills written down ...`): fills written down and their ms and
+  us a fill on the title's threads; runs made and their ms and us a run; how many ahead, how many
+  asked for by a bind first; made twice, not put at the table, queue full, slots marked again.
+
+**What remains on the title's threads (measured where said, else derived).**
+
+- The written fill itself, without the naming loop (measured on this PC, 2026-11-28 14:55,
+  `bench_fills_written_down_by_five_threads`, run alone through the machine queue: a table of 7
+  named slots, their records read, the fill kept at an address filled again every 512 fills, a
+  frame every 1,200 fills so that old fills age out): **383 ns a fill with five threads writing
+  at once** (351 to 393 by thread), 274 ns with one alone.
+- The naming loop before it (the layout's entries, the context's slots, the holders' record
+  pointers): 0.54 us a fill as the fill at the hook counts it (measured, `bh-s5t`: 3.15 ms in 5,815
+  fills; with the check's bookkeeping 1.05 us, `bh-m1`).
+- **Together about 0.9 us a fill, against 8.7 to 9.9 us at the hook: 5 to 6 ms a frame added up
+  over the title's threads instead of 52 to 57** (derived from the two figures; the line counts
+  it in the title as "fills written down ... us a fill", and the fill's per-thread line as ms by
+  thread). With `VICTORY_BIND_AHEAD` one more uncontended lock and a push (not in the bench).
+
+**What it costs on our threads (derived from the parts above, to be measured by the line):** the
+finding and the keeping, 39 to 47 ms a frame added up (7 to 8 us a run), less what the views'
+lock cost inside it (the fill's `view_of` took that lock shared on the title's threads; 10.25).
+At the bind that is 10 to 12 ms a frame on each of four list threads against the 5.5 ms each that
+binding by holder saves them; with two threads ahead it is about half of each of those two
+threads' time, and the list threads keep their saving where the run is made before the bind.
+
+**Tests.** Measured 2026-11-28, diag profile, `--features diagnostics`: 753 unit tests pass, 0 fail
+(48 ignored), at the second try; at the first, 752 passed and one failed,
+`writers::tests::the_first_write_to_each_page_is_noted_with_its_callers` (a page's protection not
+yet read-only: one of the two guard-page timing tests that fail now and then under load; nothing
+of it is touched here). New: `a_run_made_of_a_fill_written_down_takes_its_place_unless_the_table_was_filled_again`,
+`a_record_is_taken_as_it_stands_at_the_fill`, `a_fill_written_down_keeps_what_the_filler_copied`.
+The device test `a_table_bound_by_its_run_is_the_table_made_from_its_records` ran whole with two
+new parts: a fill written down makes nothing at the fill; the first ask makes the run, with the
+one record not in the store made then, from the record as it stood at the fill (written again
+after the fill: the run shows the fill's); a second ask gives the same run; a fill handed ahead
+is made by a thread of ours without an ask, and an ask then makes nothing. The check without
+diagnostics passes (no warning in the files touched). Commits `93340a2a9` (the views' round
+trip, 10.25) and `9ae3bb0b3`.
+
+**Not covered, and what a run has to say.** No title run yet. A run with
+`VICTORY_AB=8,VICTORY_BIND_LATE,VICTORY_BIND_AHEAD` (binding by holder on for the whole film; the
+four combinations come one after another, two of them the fill at the hook) has the fill at the
+hook, the run made at the bind, and the run made ahead in one film; to read: the
+written fill's us on the title's threads, the runs' ms by who made them, how many fills are never
+bound (written against made), the title threads' and the list threads' time per set in the
+timeline, the present's chain per set, the frame per set. The check
+(`VICTORY_BIND_HOLDERS_CHECK=1`) compares every bound run with the old making as before and
+applies to runs made late; a check run of this form has not been made.

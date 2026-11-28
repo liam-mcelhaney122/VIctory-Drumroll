@@ -905,8 +905,13 @@ mod tests {
     /// five threads writing at once and four resolving records beside them,
     /// one placed view in 44 of a shape not seen before (run `bh-s6`'s rate):
     /// nanoseconds a view by thread, with the fronts and with the lock of
-    /// before. Not a test of anything: run by name with `--ignored
-    /// --nocapture`.
+    /// before. Then the same with the views' addresses in a reservation the
+    /// owned buffer's redirect moved (past 1 TiB): named whole now, each a
+    /// new table entry under the lock taken alone in the form of before
+    /// (what the title's threads did in the owned buffer's runs 24 and 25,
+    /// there in one tree of millions of keys; a quarter of the views, for
+    /// the memory the entries take). Not a test of anything: run by name
+    /// with `--ignored --nocapture`.
     #[test]
     #[ignore = "a measurement: run alone, by name"]
     fn bench_placed_views_by_five_threads() {
@@ -914,16 +919,31 @@ mod tests {
         const READERS: usize = 4;
         const VIEWS: usize = 400_000;
         const HOT: u32 = 256;
-        for (round, old) in [(0u32, false), (1, true), (2, false), (3, true)] {
+        // (64 GiB, what the record's bits can say of a moved reservation:
+        // the views' addresses below lie up to 41 GiB into it. With one of
+        // 4 GiB they lay outside it and were entries in both forms: 657 to
+        // 1,430 ns a view by shards against 6,563 to 8,552 under the one
+        // lock, measured 2026-11-28.)
+        const MOVED: (u64, u64) = (0x182_9000_0000, 0x192_9000_0000);
+        for (round, old, moved) in [(0u32, false, false), (1, true, false), (2, false, false), (3, true, false), (4, false, true), (5, true, true), (6, false, true), (7, true, true)] {
+            let views = if moved { VIEWS / 4 } else { VIEWS };
+            let base = if moved { MOVED.0 } else { 0 };
+            if moved {
+                super::super::TEST_MOVED.set(MOVED);
+            }
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let start = Arc::new(Barrier::new(WRITERS + READERS));
             // Records for the readers: the hot shapes at some addresses.
-            let records: Arc<Vec<[u32; 2]>> = Arc::new((0..HOT).map(|k| words_for(placed(0x100 + round, 1 + k, 0x5_0000_0000 + u64::from(k) * 0x1000))).collect());
+            let records: Arc<Vec<[u32; 2]>> = Arc::new((0..HOT).map(|k| words_for(placed(0x100 + round, 1 + k, base + 0x5_0000_0000 + u64::from(k) * 0x1000))).collect());
+            super::super::TEST_MOVED.set((0, 0));
             let readers: Vec<_> = (0..READERS)
                 .map(|_| {
                     let (stop, start, records) = (stop.clone(), start.clone(), records.clone());
                     std::thread::spawn(move || {
                         TEST_OLD.set(old);
+                        if moved {
+                            super::super::TEST_MOVED.set(MOVED);
+                        }
                         start.wait();
                         let mut looks = 0u64;
                         while !stop.load(Relaxed) {
@@ -941,13 +961,18 @@ mod tests {
                     let start = start.clone();
                     std::thread::spawn(move || {
                         TEST_OLD.set(old);
+                        if moved {
+                            super::super::TEST_MOVED.set(MOVED);
+                        }
                         start.wait();
                         let began = std::time::Instant::now();
                         let mut sum = 0u64;
                         let mut state = 0x9E37_79B9u32.wrapping_mul(t as u32 + 1);
-                        for n in 0..VIEWS {
+                        for n in 0..views {
                             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                            let address = 0x6_0000_0000 + (n as u64) * 0x40;
+                            // (In the moved reservation: each thread's own
+                            // part of it, so no two write one address.)
+                            let address = base + 0x6_0000_0000 + (t as u64) * 0x1_0000_0000 * u64::from(moved) + (n as u64) * 0x40;
                             let view = if n % 44 == 43 {
                                 // A shape nobody has seen: this thread's own count of elements.
                                 placed(0x200 + round * 16 + t as u32, 0x1_0000 + n as u32, address)
@@ -957,19 +982,20 @@ mod tests {
                             let words = words_for(std::hint::black_box(view));
                             sum = sum.wrapping_add(u64::from(words[0]));
                         }
-                        (began.elapsed().as_nanos() as f64 / VIEWS as f64, sum)
+                        (began.elapsed().as_nanos() as f64 / views as f64, sum)
                     })
                 })
                 .collect();
             let each: Vec<f64> = writers.into_iter().map(|t| t.join().expect("a writer").0).collect();
-            let took = each.iter().cloned().fold(0.0, f64::max) * VIEWS as f64;
+            let took = each.iter().cloned().fold(0.0, f64::max) * views as f64;
             stop.store(true, Relaxed);
             let looks: u64 = readers.into_iter().map(|t| t.join().expect("a reader")).sum();
             println!(
-                "placed views, {} writers and {} readers at once, {}: ns a view by writer {:?}; the readers resolved {:.1} million records a second",
+                "placed views{}, {} writers and {} readers at once, {}: ns a view by writer {:?}; the readers resolved {:.1} million records a second",
+                if moved { " in the moved reservation" } else { "" },
                 WRITERS,
                 READERS,
-                if old { "the lock of before" } else { "fronts and shards" },
+                if old { "the form of before" } else { "fronts and shards" },
                 each.iter().map(|ns| ns.round() as u64).collect::<Vec<_>>(),
                 looks as f64 / took * 1000.0,
             );
