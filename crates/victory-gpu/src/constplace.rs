@@ -91,9 +91,12 @@ pub(crate) enum Region {
     Below4G = 10,
     /// Anything else.
     Elsewhere = 11,
+    /// The buffer of ours the title's constants tables are made over (`crate::consttable`):
+    /// card memory the processor maps. A copy out of it is a view that module refused.
+    Table = 12,
 }
 
-const REGIONS: usize = 12;
+const REGIONS: usize = 13;
 const REGION_NAMES: [&str; REGIONS] = [
     "res-pool",
     "res-p4",
@@ -107,17 +110,20 @@ const REGION_NAMES: [&str; REGIONS] = [
     "pool-a",
     "below-4g",
     "elsewhere",
+    "own-table",
 ];
 
 /// What is known of an address besides `B`: the side of the tiled heap (1 the processor's,
 /// 2 the card's, 0 neither or not known), whether it lies in the reservation's first two
-/// parts, in the title's image, in a thread's stack.
+/// parts, in the title's image, in a thread's stack, in the buffer of ours the constants
+/// tables are made over.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Lies {
     pub(crate) side: u8,
     pub(crate) low: bool,
     pub(crate) image: bool,
     pub(crate) stack: bool,
+    pub(crate) table: bool,
 }
 
 /// Where the byte at `address` lies: in `b` by its part; else as `lies` says; else by its
@@ -134,6 +140,9 @@ pub(crate) fn region(b: Option<&Buffer>, lies: Lies, address: u64) -> Region {
         } else {
             Region::Pool
         };
+    }
+    if lies.table {
+        return Region::Table;
     }
     if lies.low {
         return Region::Low;
@@ -201,6 +210,11 @@ pub(crate) enum Why {
 }
 
 const WHYS: usize = 5;
+/// The name of the reason at `why`'s place.
+pub(crate) fn why_name(why: usize) -> &'static str {
+    WHY_NAMES[why]
+}
+
 const WHY_NAMES: [&str; WHYS] = ["no constant buffer there", "the translation's form (a constant buffer view: 256 bytes)", "elsewhere", "read past the title's view", "off 4 bytes"];
 
 /// Where a root view of a table's constant buffer is bound.
@@ -436,6 +450,7 @@ fn lies(address: u64) -> Lies {
         low: crate::ownbuf::redirect_low().is_some_and(|(start, end)| at >= start && at < end),
         image: crate::callers::in_title(at).is_some(),
         stack: in_a_stack(address),
+        table: crate::consttable::holds(address),
     }
 }
 
@@ -661,6 +676,8 @@ const STACKS_EVERY: u64 = 8;
 
 /// With the frame lines: constants in place over `frames`.
 pub(crate) fn line(frames: f64) {
+    // (The constants tables' own line, with its own switch.)
+    crate::consttable::line(frames);
     if !asked() {
         return;
     }
@@ -801,7 +818,9 @@ mod tests {
         assert_eq!(region(Some(&b), none, b.p5), Region::Fifth);
         assert_eq!(region(Some(&b), none, b.end - 1), Region::Fifth);
         // The buffer comes first, whatever else is said of the address.
-        assert_eq!(region(Some(&b), Lies { side: 1, low: true, image: true, stack: true }, b.start + 16), Region::Pool);
+        assert_eq!(region(Some(&b), Lies { side: 1, low: true, image: true, stack: true, table: true }, b.start + 16), Region::Pool);
+        // The buffer of ours for the constants tables: before everything else that is said.
+        assert_eq!(region(Some(&b), Lies { table: true, low: true, image: true, ..none }, 0x1eb_69ef_0000), Region::Table);
         // Outside it: the reservation's first two parts, the tiled heap's sides, the image, a
         // stack, in that order; then the address.
         assert_eq!(region(Some(&b), Lies { low: true, ..none }, b.start - 0x10_0000), Region::Low);
@@ -830,6 +849,7 @@ mod tests {
             Region::PoolA,
             Region::Below4G,
             Region::Elsewhere,
+            Region::Table,
         ];
         for (n, r) in all.iter().enumerate() {
             assert_eq!(*r as usize, n);
@@ -837,6 +857,7 @@ mod tests {
         assert_eq!(all.len(), REGIONS);
         assert_eq!(REGION_NAMES[Region::Heaps9 as usize], "heaps-9");
         assert_eq!(REGION_NAMES[Region::Elsewhere as usize], "elsewhere");
+        assert_eq!(REGION_NAMES[Region::Table as usize], "own-table");
     }
 
     #[test]

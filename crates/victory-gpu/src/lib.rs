@@ -88,6 +88,14 @@ mod rootlayout;
 #[cfg(windows)]
 mod constplace;
 #[cfg(windows)]
+mod consttable;
+/// `VICTORY_CONSTANTS_TABLE=1` (`consttable`), for the launcher: the title's buffer creation is
+/// to tell the layer at its beginning (`port_classes::making_hook`).
+#[cfg(windows)]
+pub fn constants_table_wanted() -> bool {
+    consttable::wanted()
+}
+#[cfg(windows)]
 pub mod port_descriptors;
 #[cfg(windows)]
 pub mod tablefill;

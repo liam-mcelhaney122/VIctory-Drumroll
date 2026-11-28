@@ -4459,6 +4459,7 @@ pub(crate) mod place;
 pub(crate) mod resting;
 pub(crate) mod rec;
 mod send;
+mod tablecopy;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
