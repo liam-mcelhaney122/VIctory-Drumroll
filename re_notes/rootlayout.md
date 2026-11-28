@@ -2646,3 +2646,163 @@ still answers the film's content, the views table, the fence wait and the pipeli
 **The driver's threads**: this folder's binary is new again, and a new binary or a newly warmed
 library runs with busy driver threads in its first runs. The frame will
 probably be a figure again and not a time; a time needs a second run of the same binary.
+
+### 17.15 The owned resources' tip merged with the seam decided, and the run's set changed (2026-11-28, from 16:27)
+
+Decided by the orchestrating session on 17.12's open point: the small form. The chain sampler
+asks a ten-region function of its own, the trunk's test helper goes, the account's rows stay as
+the owned-resources agent built them.
+
+| commit | what |
+|---|---|
+| `3a56f025a` | merge of `fast/ownres` `65c2c822d` (on top of `4f23a29b6`): the piece split's count of the tiled heap's failure-flag stores, the revised `VICTORY_CARD_UA` with its census (both unset in the combined run), the account's rows by the title's declared regions; the line `own resources on the title's threads, a second` and `VICTORY_DSTORAGE_LINE`. No conflict of text. The merge alone does not build its tests (two `region_name` under `cfg(test)`). |
+| `8f95ddb34` | the seam: `chainsample::region` and `region_outside` (the ten regions in the old numbering, which a fault cell's key and a sample's word hold in four bits and `PLACES` names), through `ownbuf::redirect_part` (a small accessor of the reservation's parts, diagnostics builds). `account::region_name` under `cfg(test)` (the trunk's helper) is gone; the sampler's test holds its places against its own regions. |
+| `bf42c91fc` | the sampler's region count is used outside the tests too (a warning of the build before; no change of behaviour). |
+| `b5a90a352` | `VICTORY_FAULT_BOOK_WORLD=1` (off unless set): the fault book's moments count in seconds of the film. See below. |
+
+**Why the sampler keeps the ten** (**read**): beside the four bits, the declared regions' table
+is behind a read-write lock (`declared::row`), and the sampler's rule is to ask no lock (its
+fault count runs in the guard-fault handler). With `VICTORY_CHAIN_SAMPLE` unset nothing of it
+runs. The other seams of 17.12 stand: `cardua::wanted()` (the switch or a census) is what the
+launcher's creation-hook block and my `afe294a12` both ask, and `4f23a29b6` changed only the
+allocation patch to `patch_wanted()`; the gate of `5cc4b2781` (`port_classes::way_at` only with
+diagnostics) merged with the agent's rewrite of `cardua.rs` and still stands at its line.
+
+**The fault book's clock** (**read** and **measured**). `VICTORY_FAULT_BOOK_AT` counts from the
+first call of `faultbook::frame()`, the first frame's end, about 1.2 s after the log's first
+line. The world (the first frame of 500 draws) began 60 to 119 s after the log's first line in
+today's 37 runs with a world (`clock_offset.py`; this folder's runs: 82.4, 94.9, 86.5), and in
+the owned resources' two runs the books asked at 120, 128, 136, 144 were written at 38.1, 46.4,
+53.8, 62.2 s and at 30.0, 38.6, 46.8, 54.1 s of the film. So `152,156,160,164` as given would
+have lain at about 66 to 80 s of the film, not at the cut to the bar. With the new switch the
+moments count from the capture's world start (`capture::world_began`, which needs
+`VICTORY_CAPTURE_WORLD`; the run sets it), and no book begins before it. **The timeline's
+moments are on the first clock too** (`combined1`: 200 s was 114.6 s of the film); they are
+left as granted, and the report names the film seconds they fell on.
+
+**The run's set, as now granted** (`run_combined.sh`): 17.14's, with `VICTORY_DSTORAGE_LINE=1`
+in place of the `VICTORY_LOG` filter, and `VICTORY_FAULT_BOOK=<bench\rootlayout-exe\books-<label>\book>`,
+`VICTORY_FAULT_BOOK_AT=152,156,160,164`, `VICTORY_FAULT_BOOK_WORLD=1`.
+
+**Built and tested** (**measured**, through the machine queue, 16:31 to 17:01):
+
+| what | result |
+|---|---|
+| build, `diag` with diagnostics, `8f95ddb34` | exit 0 |
+| `victory-gpu`, `b5a90a352` | 822 passed, 0 failed, 49 ignored; the card tests ran (the same 10 expected panics of tests of panics as before) |
+| `victory-loader`, `b5a90a352` | 105 + 2 + 1 passed |
+| `victory-hle`, `b5a90a352` | 174 + 1 + 1 passed, 7 ignored |
+| build, `diag` without diagnostics, `b5a90a352` | exit 0 |
+| build, `diag` with diagnostics, `b5a90a352` (the staged one) | exit 0 |
+
+**Staged** (17:01): `bench\rootlayout-exe\victory.exe` is the diagnostics build of `b5a90a352`
+(sha1 `b5f97d23...`); beside it `victory-a639e26c4.exe` (sha1 `1d86cc15...`) and the older ones.
+**The plan** with it (17:01): 83,619 known, 3,273 made before, 0 bad, 0 to make, 0 to put in the
+pipeline library, translation `d665f6ac...` (the same as before: nothing of the translator or the
+pipelines changed).
+
+**Full-size frames.** Asked by the orchestrating session after the user saw coarse meshes on the
+screen: the picture is also to be judged shot by shot at full size from 100 s of the film on.
+The run's `VICTORY_CAPTURE_FULL` therefore names every second from 100 to 246 (and the seven
+earlier ones). **Read** (`capture.rs`, `full`): a full-size picture is taken only of a frame that
+is saved anyway (every 16th), as one copy of its rows and a file made by a thread of its own, so
+the title's side pays one copy of the picture about once a second; the file's making is a
+thread's work for a fraction of a second each. Run 24's capture has full-size frames at 98, 121,
+126, 131, 136, 151, 196 and 206 s only; elsewhere its half-size frames are the reference.
+
+### 17.16 The run `combined2` (2026-11-28, 17:02 local; binary `b5a90a352`): the film is faulty again, the reads are late (**measured**)
+
+Run folder `%LOCALAPPDATA%\DexNom Runtime\bench\20261128-170207-combined2`; the set of 17.15
+(`combined1`'s set, `VICTORY_PIECE_SPLIT=1`, `VICTORY_FENCE_WAIT=1`, `VICTORY_DSTORAGE_LINE=1`,
+fault books at 152,156,160,164 on the film's clock). Outputs beside the staged binary:
+`combined2.txt`, `combined2-cut-seconds.txt`, `combined2-all-seconds.txt`, `combined2-shots.txt`,
+`combined2-timeline-rank.txt`, `combined2-against-combined1-10-150.txt`, `sheets-combined2\`.
+
+**Gates.** Device kept, outcome ok, 331.3 s, the world 247.0 s (from 22:03:24.647 UTC). Driver
+background 118.5 ms a frame (median 125.0): busy, so 66.93 ms a frame over 29 lines is a figure,
+not a time. This was the first title run of this binary and the first after the library's warm of
+16:22. Library: made 0, loaded 3,255, 0 dropped while being made; no frame line of the world with
+"being made". 0 failed reads. Failure-flag stores of the tiled heap 0 0 0 through the whole run
+(heap 1,426 to 2,595 of 3,977 MB). Peak pagefile 23,267 MB; working set at the 12,000 MB ceiling.
+
+**The disturbance of the other agent's search** (22:07:30 to 22:10:10 UTC) begins at film second
+245.4: it covers the film's last 1.6 s only. The timeline's windows (film seconds 124.1, 130.9,
+139.0, 147.0), the four fault books (156.5, 159.2, 161.8, 165.3) and every frame line before
+243.7 s lie before it.
+
+**The picture, shot by shot against run 24** (`shots.py`; this run's saved frames above run 24's
+at the same film place; run 24 lies 4.7 to 4.9 s behind from 100 s on). Looked at, not counted:
+
+| film s | what is seen | this run / run 24 |
+| --- | --- | --- |
+| 52.3 to about 55 | card: art missing, text on black | `frame-2686.png` / `frame-3479.png` |
+| 99.5 to 152.4 | whole (apart 0.0 to 5.5, detail 0.94 to 1.04); the close-up banded in both | full size: `full-3726-126s.png` / `full-4695-131s.png`, `full-4046-146s.png` / `full-5047-151s.png` |
+| 152.4 to 157.0, 160.4 to 164.7 | cards whole | `frame-4166.png` / `frame-5175.png`, `frame-4254.png` / `frame-5263.png` |
+| 157.0 to 160.3 | the beach: the bridge and the boat in the middle distance missing for the whole shot; the black shape in the sky and the black patches at the glare are in run 24 too | `frame-4198.png`, `frame-4238.png` (= `full-4238-160s.png`) / `frame-5223.png`, `frame-5255.png` |
+| 164.7 to 168.0 | the bar: no room, the characters before the open world, a flat block at the right; never arrives in the shot | `full-4374-165s.png` / `frame-5327.png` |
+| 168.1 to 171.5 | card: art missing, text over the city | `full-4454-168s.png` / `frame-5367.png` |
+| 171.6 to 173.0 | card: art and ground missing, text on black | `full-4550-172s.png` / `frame-5439.png` |
+| 173.1 to 176.5 | card: the card before it in grey with smears | `frame-4590.png` / `frame-5471.png` |
+| 176.6 to 180.3 | the kitchen: no room, no props; the woman in the beach clothes (177.1 s), then in an orange top (179.9 s) | `full-4686-177s.png`, `full-4766-180s.png` / `frame-5559.png`, `frame-5631.png` |
+| 180.4 to 181.5 | her right clothes; fridge, hood and stove as plain blocks, still above the city | `frame-4782.png` / `frame-5655.png` |
+| 181.6 on | the kitchen whole by 182.1 s (5.5 s after the cut) | `full-4806-182s.png` / `frame-5687.png` |
+| 187.6 to 222.3 | rooms whole; the man in the earlier green shirt, not the tank top, to the end of the couch scene (never arrives) | `frame-5006.png`, `frame-5270.png`, `full-5686-221s.png` / `frame-5903.png`, `frame-6175.png`, `frame-6647.png` |
+| 222.3 to 244 | equal to run 24 (apart 0.0 to 0.3) | |
+
+Not judged: 244 s on (run 24's capture ends); full size against full size only where run 24 has
+full frames (126 and 146 s here). The trunk's run 27 sheet `s27-bar.png` shows the same two
+faults (the beach in other clothes, the woman before the dark horizon with a block at the left).
+Draws a frame misjudge: 411 to 1,132 at 156 to 164 s where the cards are whole.
+
+**The reads are late.** The line "dstorage a second" has three stretches with five to six of the
+six workers inside the file read and little read: 40 to 54 s (3.9 to 50 MB/s, 300 to 970 requests
+waiting), 156 to 176 s (1.2 to 36 MB/s against 83 to 241 at 153 to 155 s and 144 to 371 when the
+queue drains at 177 to 180 s; longest request 148 to 763 ms; 420 to 1,670 waiting, 2,934 at 177 s,
+0 at 180 s), 224 to 237 s (3.5 to 48 MB/s; no fault seen in the picture there). Staging waits 0,
+failed reads 0. So requests were issued, stood and came late; none was refused. The textures
+brought show it: from 150.9 to 171.8 s this run uploaded 6,315 textures (317 MB), run 24 over the
+same film 28,986 (1,419 MB); at the film's end 174,567 (8,038 MB) against 195,807 (9,266 MB).
+The disk alone (`disk_reads.py`: six threads, 48 KiB buffered random reads of the six largest
+archives, nothing else running) gives 3,630 reads a second, 178 MB/s, median 1.50 ms, longest
+70 ms. **Not known** why the reads are slow in those stretches. Run 24 had the same working-set
+ceiling and a whole film; it has no request line. Checks proposed: outside counters beside the
+next run (`\Memory\Pages Output/sec`, `\PhysicalDisk(_Total)\Avg. Disk sec/Read`), a run with
+`VICTORY_DSTORAGE_IO=direct`, a run with the ceiling lifted.
+
+**The owned resources' hooks at the cut.** 154 to 156 s: hooks 348 to 536 ms a second and
+`flush()` 333 to 524 ms a second over all title threads, longest single call 85.4 ms, the table
+lock's longest wait 16.2 ms, 7 to 8 frames a second with a longest frame of 366 to 546 ms. From
+157 s on 4 to 210 ms a second. No call or lock wait of hundreds of ms. Fault books (40 frames
+each): 72.0, 16.9, 51.7, 33.8 guard faults a frame on the tiled heap's processor side, 2.01, 0.46,
+1.53, 2.53 ms a frame.
+
+**The frame, from the timeline** (four windows of 8 frames in the close-up, 3,000 to 3,600 draws;
+32 frames of 58.5 ms; `combined1` 74.6 ms; the driver busy in both):
+
+- The chain behind the present, 55.76 ms a frame: our list threads 12.97 (recording 5.21, long
+  list calls 4.09, woken and not running 1.75); our submitting thread 9.78 (the present 3.21, the
+  lists' steps 2.36); the card running 9.76; the title's threads 7.62 (0.89 of it our descriptor
+  writes on them); relay and landing 3.45; other helpers 2.35; parts under 0.15 ms, not
+  attributed, 8.95. "A wait nobody seen here ended (Sleep)" 0.06 ms (`combined1` 9.00).
+- Threads' running time a frame, 586.4 ms (ten of twelve processors): our list threads 164.0
+  (list calls 94.8, of them `execute_indirect` 66.6), the title's job workers 102.1, the driver
+  74.5, this run's diagnostics 47.9, DirectStorage workers 45.6, the title's five threads idling
+  at `title+0x43c421e` 43.3 (`combined1` 80.2), our submitting thread 33.8, relay and landing
+  29.7, other helpers 22.8, heap sync 5.8, the presenting thread 4.6, the render thread 3.6.
+- The card: 25.13 ms running 19.1 submissions, 32.20 ms idle a frame.
+- The views path on the title's threads: "a view written into a descriptor slot" 3.20 ms a frame
+  in 32.9 calls (run 25: 35.6 ms); "descriptors copied by the device, one range" 11.42 ms in 36.7
+  calls, longest 26.25 ms.
+- Waits we end on the title's threads: the render thread in `fencewait::poll` 27.49 ms a frame
+  (24.22 ended by the relay, 3.27 by the submitting thread); the presenting thread 23.29 ms a
+  frame in "a present waits for the one before it to be sent".
+
+**The account, 10 to 150 s, against `combined1`:** the submission's steps 10.55 to 7.04 ms a
+frame; refreshes 10.64 MB and 9.64 ms to 8.65 MB and 6.17 ms; guards 144.2 blocks and 66.1 faults
+to 85.9 and 27.1 (the piece split); root-constant copies 0.58 to 0.57 MB; card sends 4.85 to
+4.22 MB. Card copies checked: 7,469 alike, 0 differing. Views round trip 586,191 checked, 0 faults.
+
+**After the run:** `fast/bindholders` `9bb67e8b0` merged as `e62567ee3` (no conflict of text);
+suites on it: `victory-gpu` 823 passed, 0 failed, 49 ignored; `victory-loader` 105 + 2 + 1;
+`victory-hle` 174 + 1 + 1, 7 ignored; the build without diagnostics exit 0. Not staged: the
+staged binary is still `b5a90a352`.
