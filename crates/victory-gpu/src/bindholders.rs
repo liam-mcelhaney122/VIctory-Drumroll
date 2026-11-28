@@ -1687,6 +1687,9 @@ struct OutsideTable {
 static OUTSIDE: std::sync::RwLock<Vec<Arc<OutsideTable>>> = std::sync::RwLock::new(Vec::new());
 /// The span they lie in (first byte, end): what a write outside it costs.
 static OUTSIDE_SPAN: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(0)];
+/// The slots of the longest of them (raised before the table's own length):
+/// how far in front of an address a table that reaches it can begin.
+static OUTSIDE_LONGEST: AtomicUsize = AtomicUsize::new(0);
 
 fn device_on() -> bool {
     #[cfg(test)]
@@ -1754,6 +1757,7 @@ fn outside_at(address: u64) -> Option<(Arc<OutsideTable>, usize)> {
 fn outside_known(table: u64, slots: usize) -> Arc<OutsideTable> {
     let grown = |known: &Arc<OutsideTable>| {
         if known.len.load(Acquire) < slots {
+            OUTSIDE_LONGEST.fetch_max(slots, Release);
             let mut all = lock_slots(known, false);
             if all.len() < slots {
                 all.resize(slots, OutsideSlot::default());
@@ -1908,9 +1912,18 @@ pub(crate) fn forgotten(base: u64, size: u64) {
     if base >= OUTSIDE_SPAN[1].load(Relaxed) || end <= OUTSIDE_SPAN[0].load(Relaxed) {
         return;
     }
+    let began = cycles();
     let tables: Vec<Arc<OutsideTable>> = {
         let all = OUTSIDE.read().unwrap_or_else(|e| e.into_inner());
-        all.iter().filter(|t| t.start < end && t.start + t.len.load(Acquire) as u64 * 32 > base).cloned().collect()
+        // (The tables lie in the order of their first bytes: none that begins
+        // at the block's end or behind it, and none that begins so far in
+        // front of the block that the longest table known does not reach it.
+        // The title takes some 80 blocks a frame, measured in the owned
+        // buffer's run 24: every table is not looked at for each.)
+        let reach = OUTSIDE_LONGEST.load(Acquire) as u64 * 32;
+        let first = all.partition_point(|t| t.start.saturating_add(reach) <= base);
+        let behind = all.partition_point(|t| t.start < end);
+        all.get(first..behind).unwrap_or(&[]).iter().filter(|t| t.start + t.len.load(Acquire) as u64 * 32 > base).cloned().collect()
     };
     for table in tables {
         let mut slots = lock_slots(&table, false);
@@ -1927,6 +1940,12 @@ pub(crate) fn forgotten(base: u64, size: u64) {
             count(Count::OutsideForgotten, 1);
         }
     }
+    count(Count::OutsideForgetCycles, cycles().wrapping_sub(began));
+}
+
+/// The tables of the second filler known so far (for the line).
+fn outside_tables() -> usize {
+    OUTSIDE.read().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 /// Our device copies `record`, the 32 bytes at `src`, into the slot at
@@ -2447,9 +2466,10 @@ pub(crate) enum Count {
     AnswersMoved,
     OutsideSideDiffers,
     OutsideForgotten,
+    OutsideForgetCycles,
 }
 
-const COUNTS: usize = Count::OutsideForgotten as usize + 1;
+const COUNTS: usize = Count::OutsideForgetCycles as usize + 1;
 static SUMS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 thread_local! {
@@ -2639,7 +2659,7 @@ pub(crate) fn line(frames: f64) {
         c(Count::OutsideRefreshed),
     );
     tracing::info!(
-        "bind holders, the second filler's tables as our device writes them, per frame: the tables' lock taken by {:.0} writes of our device, {:.0} of them waited for it ({:.4} ms waited; {:.4} ms in those writes with their store and note), {:.0} other takes waited ({:.4} ms); {:.0} binds found the table written since their run was taken, {:.0} runs made up again from the notes for it, {:.0} runs not kept over one taken later, {:.0} fills that kept no run for a named slot not noted yet; check under the lock: {:.0} noted slots compared at the fills' hooks, {:.0} of them not the note (a writer outside our device), {:.0} slots compared at binds; {:.2} times a buffer object came over memory another has a copy of or went from it, {:.0} binds whose run was taken before that (VICTORY_BIND_ANSWERS now {}); the side store: {:.0} tables without a run for a noted slot that is not its record, {:.0} tables whose notes went with a pool block taken again",
+        "bind holders, the second filler's tables as our device writes them, per frame: the tables' lock taken by {:.0} writes of our device, {:.0} of them waited for it ({:.4} ms waited; {:.4} ms in those writes with their store and note), {:.0} other takes waited ({:.4} ms); {:.0} binds found the table written since their run was taken, {:.0} runs made up again from the notes for it, {:.0} runs not kept over one taken later, {:.0} fills that kept no run for a named slot not noted yet; check under the lock: {:.0} noted slots compared at the fills' hooks, {:.0} of them not the note (a writer outside our device), {:.0} slots compared at binds; {:.2} times a buffer object came over memory another has a copy of or went from it, {:.0} binds whose run was taken before that (VICTORY_BIND_ANSWERS now {}); the side store: {:.0} tables without a run for a noted slot that is not its record, {:.0} tables whose notes went with a pool block taken again ({:.4} ms in the takes' look for them among {} tables known)",
         c(Count::OutsideWriteLocks),
         c(Count::OutsideWriteWaited),
         c(Count::OutsideWriteWaitCycles) / per_ms(),
@@ -2658,6 +2678,8 @@ pub(crate) fn line(frames: f64) {
         if answers_on() { "on" } else { "off" },
         c(Count::OutsideSideDiffers),
         c(Count::OutsideForgotten),
+        c(Count::OutsideForgetCycles) / per_ms(),
+        outside_tables(),
     );
     #[cfg(feature = "diagnostics")]
     stale_line(frames);
@@ -2721,8 +2743,29 @@ mod tests {
 
     #[test]
     fn counts_fit_their_table() {
-        assert_eq!(COUNTS, Count::OutsideForgotten as usize + 1);
+        assert_eq!(COUNTS, Count::OutsideForgetCycles as usize + 1);
+    }
 
+    /// A block's take looks only at the tables that can reach the block: one
+    /// that begins in front of it and reaches into it is found, whatever
+    /// other tables are known in front of both.
+    #[test]
+    fn a_block_taken_again_finds_a_table_that_begins_in_front_of_it() {
+        TEST_FROM_HOLDERS.set(true);
+        // (One allocation: a short table, a long one behind it, the block in
+        // the long one's last slots.)
+        let at = table_of(64);
+        let short = outside_known(at, 2);
+        let long = outside_known(at + 8 * 32, 48);
+        assert!(copy_noted(at, 0x9000, [1, 2, 3, 4], |_| {}));
+        assert!(copy_noted(at + (8 + 47) * 32, 0x9020, [5, 6, 7, 8], |_| {}));
+        let (short_seen, long_seen) = (short.writes.load(Acquire), long.writes.load(Acquire));
+        forgotten(at + (8 + 40) * 32, 16 * 32);
+        assert_eq!(short.writes.load(Acquire), short_seen, "the short table ends in front of the block");
+        assert_eq!(long.writes.load(Acquire), long_seen + 1, "the long one reaches into it");
+        assert!(matches!(long.slots.lock().expect("the notes")[47].last, Last::Nothing));
+        assert!(matches!(short.slots.lock().expect("the notes")[0].last, Last::Copied(..)));
+        TEST_FROM_HOLDERS.set(false);
     }
 
     /// A table of `n` slots in memory of the test's own (never freed: the
