@@ -1249,3 +1249,128 @@ before the store is told. Not placed; it belongs to port 2's telling, not to the
 **Decision.** The check is 0 for everything of the second filler's runs, and the byte differences
 are placed (not theirs): the timing run `bh-s5t` was queued under the orchestrating agent's rule
 (`VICTORY_AB=8,VICTORY_BIND_HOLDERS`, parts on, no check, frames saved, same cache).
+
+### 10.19 Timing run `bh-s5t` (2026-11-28): binding by holder with all its parts against the old way, no check
+
+Run `20261128-111656-bh-s5t` (launched 16:16:56Z), the same staged binary (`232d1c971`, sha256
+begins `08d07a27cc28aa62456edec3`), `VICTORY_AB=8,VICTORY_BIND_HOLDERS` with from holders, no
+compare, unmark, the second filler's runs (`VICTORY_BIND_OUTSIDE`) and the record cells
+(`VICTORY_BIND_AT_RECORD`) on, no check, `VICTORY_BIND_GONE` not set, `VICTORY_TABLE_READS=1`, frames
+saved to `bench\bindholders-exe\frames-s5t`. Chain `s5tchain.sh`: the warm step waited in the
+machine queue from 10:31:32 to about 11:16 local (3,265 in the library, 0 not saved), the run
+followed at 11:16:56. Queued under the orchestrating agent's rule after 10.18 (the check 0 for the
+second filler's runs, the byte differences placed).
+
+**Cache and library.** `bench\bindholders-exe\cache-own` again; the run loaded
+`host-pipelines.bin` of 293,650,886 bytes (the file of 03:30:31, which the warm step left as it
+was) and saved it with one pipeline more (293,665,836 bytes, 11:22 local). The cache bands (10.18):
+**the frames are no picture result** and were not looked at.
+
+**Gates (measured): clean.** Driver background threads 0.0 ms CPU a frame in every one of 47
+lines; last `slow_loads` 1 (242 ms); "dropped while being made: 0" since the start in the last
+pipeline line, and no line of drops by reason names a pipeline being made (only the seven compute
+pipelines the card refuses and the ray-tracing structure builder); no device removal. One host
+pipeline was made in the world (pixel shader `3fcf2e878b000017`, 16:20:45Z; the frame line there
+shows 1 pipeline queued, which is the queue's length and no count of draws). Headline 54.59 ms a
+frame over the whole film, both sides mixed.
+
+**By pairs over the same film seconds (21 phases of 8 s a side in the world):**
+
+| figure | on against the off phases around it, median ratio | phases lower | median on | median off |
+|---|---|---|---|---|
+| ms a frame (`abmore.py`) | 0.986 | 15 of 23 | 44.8 | 44.7 |
+| ms a frame (`abphases.py`, the world's phases) | 0.981 | 13 of 20 | 47.0 | 46.4 |
+| list calls translated by our threads, ms a frame | 0.829 | 17 of 20 | 163.4 | 185.3 |
+| microseconds a list call | 0.812 | 17 of 20 | 6.47 | 8.15 |
+| CPU user ms a frame, all threads | 0.946 | 14 of 23 | 326.0 | 307.5 |
+| CPU kernel ms a frame | 0.922 | 14 of 23 | 56.0 | 52.0 |
+| submitting, ms | 1.026 | 8 of 23 | 42.6 | 40.1 |
+
+(The medians of a column are over different film seconds; the ratio is the pair figure.) The list
+threads' translation is 17-19 % cheaper; the frame's time does not follow it in a way one run can
+show (1-2 % lower, 13-15 phases of 20-23): the card binds the frame on this PC.
+
+**The fill and the bind by parts (measured, per frame, median of 139 lines with the switch on; all
+threads added up):** fill on the title's threads 59.5 ms: finding what the slots show 37.7 (of it
+making descriptors 11.8), keeping runs 11.8, naming slots 3.3. Bind on the list threads 56.5 ms.
+5,984 tables filled, 6,018 runs kept, 4 fills too long; 11,531 tables bound by a run, 250 without;
+cells answered 27,112, asked of the store 10,325; constants taken from the run 13,487; of the
+second filler's 40 tables 36 runs kept and 22 made up again from the notes at a bind.
+
+**The lock as it would ship (no check; per frame, median / max):**
+
+| | takes by our device's writes | of them waited | ms waited by writes | ms in the noted writes | other takes that waited | ms those waited |
+|---|---|---|---|---|---|---|
+| binding by holder on | 3,633 / 4,184 | 57 / 215 | 0.55 / 6.69 | 1.05 / 7.59 | 1 / 3 | 0.14 / 3.45 |
+| off (the writes are noted all the same) | 3,526 / 4,250 | 71.5 / 240 | 0.20 / 2.35 | 0.91 / 2.98 | 0 | 0 |
+
+The noted write is 0.29 us (store and note). The waits with the switch off are the title's own
+threads writing one table together (nothing else takes the lock then): 2 writes in 100. With the
+runs on, 0.7 ms a frame is waited in all, against 59.5 ms of fill: not free, small. The per-slot
+sequence with a compare-and-swap stays in reserve; these figures do not ask for it.
+
+**Reads of the view heap by the layer (records a frame, median):**
+
+| site | off | on |
+|---|---|---|
+| fill | 0 | 1,911 |
+| own_table | 51,551 | 3,112 |
+| made afresh | 43,385 | 0 |
+| sync_heaps | 37,501 | 9,881 |
+| `record_at` | 77,473 | 13,393 |
+| `view` | 14,637 | 2,040 |
+| bind | 0 | 0 |
+| in all | 224,547 | 30,337 |
+
+Of `record_at` with the switch on, 11,605 are `draw.rs:756` (the heap pass's counts, diagnostics
+builds only). What a build without diagnostics still reads, largest first: `sync_heaps` 9,881,
+own_table 3,112, the fill 1,911, `record_at draw.rs:4222` 1,320 (`table_entry`'s quick path),
+`view host.rs:2558` 892, `view function.rs:250` 633 (textures picked by index), `view draw.rs:2387`
+187, `draw.rs:1828` 106, `draw.rs:3314` 93: about 18,100 records a frame.
+
+**`VICTORY_BIND_AT_RECORD`: on (decided from `bh-s5` and this run).** 0 cells not their record's
+words in every line of both runs; the fill's reads of the heap fall from 22,000 to 2,100 records a
+frame; the fill is 6-12 ms a frame shorter with them (`bh-s5`, check run: 57.9 and 51.2 against
+64.0 and 62.9 by sets).
+
+### 10.20 What a merge onto the owned buffer's side store needs (`fast/ownbuffer` at `1832d4df1`; read, a trial merge in memory, nothing built)
+
+`git merge-tree --write-tree fast/bindholders fast/ownbuffer` (tree `7ff735103`): one file with
+conflicts, `descriptor.rs`, four hunks; `bindholders.rs`, `draw.rs`, `tablefill.rs`,
+`port_descriptors.rs` merge by themselves.
+
+1. **`descriptor::record`** (a view made in a slot): the owned buffer's `side_put(handle, bytes)`
+   goes into the `write` closure, so that the mapping's bytes, the side store's bytes and the note
+   change under the table's lock (`made_noted`) for a slot of a known table, and without it elsewhere.
+2. **`descriptor::copy_simple`**: the source records are read once, as now; where the source lies
+   on the mapping they come from the side store (`side_at(src, len)`: 32 bytes a record;
+   `record_words` gives 12), else from memory, counted by `records_copy_source`. Each record is
+   stored by `titlewrite::put` and `side_copied_as(to, record, from, 32)` inside `put`, under the
+   lock. The owned buffer's form (`side_copied` after the put, reading the source again) has the
+   order `bh-s4` measured between the store and the note, now between the mapping and the side
+   store: two threads copying into one slot can leave the mapping with one record and the side
+   store with the other.
+3. **`record_at` and `view`**: both changes together (the count by caller, then
+   `ownbuf::record_words`).
+4. **One store.** The note's 32 bytes (`Last::Copied`, `Last::Made`'s words) are what the side store
+   holds; after the merge a note keeps what the side store lacks (the source address of a copy, a
+   made view), and the fill hook's snapshot, `made_up` and the check read the side store's bytes of
+   the table under the lock. The count of writes moves where the side store's bytes of a slot
+   change.
+5. **Writers of the side store the count does not see.** The side store is also fed by the title's
+   patched stores (stubs, no lock possible), by the title's `memcpy`/`memmove` into the heap, and
+   zeroed by `port_descriptors::forget` when the title takes a pool block (run 24). For the second
+   filler's tables `bh-s5` measured no write but our device's, so the count holds there; the check
+   under the lock (side store against note) carries over as the proof, and `forget` over a known
+   table has to drop its notes (or move its count).
+6. **Whether the mapping has to agree with the side store at all**: not for the layer once every
+   reader takes the side store (the lock then orders side store, note and count; the mapping's write
+   can lie outside it). It has to for the title only if the title reads a record's bytes back
+   itself: none found by reading the second filler's family (10.17), not proven
+   (`VICTORY_READ_SITES` over the heap would).
+7. **Readers the check added on this branch** (`outside_checked`, the hook's compare, the fill's
+   "read back out of the table") read the table's memory; under the redirect they go through
+   `records_run` / `record_words`, counted as the check's.
+8. **To do after the merge**: unit tests and the device test, then one check run under
+   `VICTORY_OWN_BUFFER_REDIRECT=1` with the side store read: "table against note" becomes "side
+   store against note", and the mapping against the side store is the owned buffer's own compare.
