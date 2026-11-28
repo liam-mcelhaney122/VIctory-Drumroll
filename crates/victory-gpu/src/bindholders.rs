@@ -141,6 +141,27 @@ pub(crate) enum Holder {
     Nothing,
 }
 
+/// What a run's slot shows, copied out of the store's entry (no count taken
+/// on the entry: a count a slot, taken on title threads and given back on
+/// list threads, was a third of the fill's time, run `bh-ab3`). The store's
+/// entry holds the resource; an entry let go goes through the host's
+/// `retire_resource` (dropped only `bury_lag` submissions after every one
+/// running or queued then), and a run is bound within `RUN_FRAMES` of its
+/// fill: the resource outlives every list that copied the descriptor.
+#[derive(Clone)]
+pub(crate) struct SlotView {
+    pub(crate) view: View,
+    pub(crate) words: [u32; 3],
+    pub(crate) word: u32,
+    pub(crate) texture: bool,
+}
+
+impl SlotView {
+    fn of(side: &Side) -> SlotView {
+        SlotView { view: side.view.clone(), words: side.words, word: side.word, texture: side.texture }
+    }
+}
+
 /// One slot of a run.
 #[derive(Clone)]
 pub(crate) struct RunSlot {
@@ -150,7 +171,7 @@ pub(crate) struct RunSlot {
     pub(crate) holder: Holder,
     /// The record words the filler wrote.
     pub(crate) words: [u32; 3],
-    pub(crate) side: Option<Arc<Side>>,
+    pub(crate) side: Option<SlotView>,
 }
 
 /// A table as the fill left it: per slot the store's place and what it shows.
@@ -370,7 +391,7 @@ fn copies_epoch() -> u64 {
 
 /// What the store gives for a slot whose holder is `holder` (0: none) and
 /// whose 32 record bytes are `record`, read in the table at `handle`.
-fn slot_of(store: &Store, holder: u64, own: bool, record: [u64; 4], handle: u64, now: u64) -> Result<(u32, u32, Arc<Side>), Count> {
+fn slot_of(store: &Store, holder: u64, own: bool, record: [u64; 4], handle: u64, now: u64) -> Result<(u32, u32, SlotView), Count> {
     let key: Key = (holder, record);
     let (forgets, gone) = (crate::descriptor::forgets(), copies_epoch());
     let slot = front_slot(&key);
@@ -379,7 +400,7 @@ fn slot_of(store: &Store, holder: u64, own: bool, record: [u64; 4], handle: u64,
         let f = f.borrow();
         match f.get(slot) {
             Some(Some((k, place, stamp, side, frame, fg, gn))) if *k == key && *frame == now && *fg == forgets && *gn == gone && store.stamps[*place as usize].load(Acquire) == *stamp => {
-                Some((*place, *stamp, side.clone()))
+                Some((*place, *stamp, SlotView::of(side)))
             }
             _ => None,
         }
@@ -413,14 +434,15 @@ fn slot_of(store: &Store, holder: u64, own: bool, record: [u64; 4], handle: u64,
         }
         if valid {
             e.seen = now;
-            let found = (e.place, e.stamp, e.side.clone());
+            let (place, stamp, side) = (e.place, e.stamp, e.side.clone());
             drop(stripe);
+            let found = (place, stamp, SlotView::of(&side));
             FRONT.with(|f| {
                 let mut f = f.borrow_mut();
                 if f.is_empty() {
                     f.resize(FRONT_SLOTS, None);
                 }
-                f[slot] = Some((key, found.0, found.1, found.2.clone(), now, forgets, gone));
+                f[slot] = Some((key, place, stamp, side, now, forgets, gone));
             });
             return Ok(found);
         }
@@ -446,10 +468,12 @@ fn slot_of(store: &Store, holder: u64, own: bool, record: [u64; 4], handle: u64,
     let Some((place, stamp, side)) = store.make(view, words) else {
         return Err(Count::Full);
     };
-    stripe.map.insert(key, Entry { place, stamp, side: side.clone(), seen: now, forgets, gone });
+    let found = SlotView::of(&side);
+    let old = stripe.map.insert(key, Entry { place, stamp, side, seen: now, forgets, gone });
     drop(stripe);
+    drop(old);
     count(why, 1);
-    Ok((place, stamp, side))
+    Ok((place, stamp, found))
 }
 
 impl Store {
@@ -493,22 +517,30 @@ fn runs_of(table: u64) -> &'static Mutex<Runs> {
 
 fn keep_run(run: Run) {
     let (table, frame) = (run.table, run.frame);
-    let mut runs = runs_of(table).lock().unwrap_or_else(|e| e.into_inner());
-    runs.map.insert(table, Arc::new(run));
-    runs.order.push_back((table, frame));
-    while let Some(&(t, f)) = runs.order.front() {
-        if f + RUN_FRAMES > frame {
-            break;
-        }
-        runs.order.pop_front();
-        if runs.map.get(&t).is_some_and(|r| r.frame == f) {
-            runs.map.remove(&t);
+    let run = Arc::new(run);
+    // (Runs let go are dropped after the lock: dropping one gives back what
+    // its slots copied.)
+    let mut gone: Vec<Arc<Run>> = Vec::new();
+    {
+        let mut runs = runs_of(table).lock().unwrap_or_else(|e| e.into_inner());
+        gone.extend(runs.map.insert(table, run));
+        runs.order.push_back((table, frame));
+        while let Some(&(t, f)) = runs.order.front() {
+            if f + RUN_FRAMES > frame {
+                break;
+            }
+            runs.order.pop_front();
+            if runs.map.get(&t).is_some_and(|r| r.frame == f) {
+                gone.extend(runs.map.remove(&t));
+            }
         }
     }
+    drop(gone);
 }
 
 fn drop_run(table: u64) {
-    runs_of(table).lock().unwrap_or_else(|e| e.into_inner()).map.remove(&table);
+    let gone = runs_of(table).lock().unwrap_or_else(|e| e.into_inner()).map.remove(&table);
+    drop(gone);
 }
 
 /// Whether a run starts within 64 slots before `table` (a table bound past
