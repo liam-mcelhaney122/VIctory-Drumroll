@@ -1374,3 +1374,35 @@ conflicts, `descriptor.rs`, four hunks; `bindholders.rs`, `draw.rs`, `tablefill.
 8. **To do after the merge**: unit tests and the device test, then one check run under
    `VICTORY_OWN_BUFFER_REDIRECT=1` with the side store read: "table against note" becomes "side
    store against note", and the mapping against the side store is the owned buffer's own compare.
+
+### 10.21 A count for buffer objects that share memory, and `VICTORY_BIND_ANSWERS` (built 2026-11-28; unit-tested; not run in the title)
+
+For the byte differences placed in 10.18.
+
+- **`crate::shadow::answers_moved`** (counted in every run, whatever the switch): moves, under the
+  write lock of the buffers' table, when a title buffer is registered over memory another buffer
+  object has a copy of (`register`), and when one that had its copy is released from memory another
+  object holds (`unregister`). From either moment `lookup` gives another copy for that memory. The
+  first 64 are logged whole ("a title buffer came over / that had its copy went from memory another
+  buffer object holds": start, length, both objects), which is the measurement 10.18 lacks: which
+  objects, and how often. The other object is looked for among the 64 entries that start below the
+  range's end, as `lookup` walks them (`shares`).
+- **`VICTORY_BIND_ANSWERS`** (off unless set): the count is part of the store's epoch
+  (`copies_epoch`), so an entry made before it moved is made again; a run carries it
+  (`Run.answers`) and is not the table's once it moved (`Run::current`, counted as "binds whose run
+  was taken before that"); a run of the second filler is made up again from the notes (`run`,
+  `made_up`). Off, nothing changes: the binary behaves as the one `bh-s5t` timed.
+- **The second line of the per-frame log** ends with the count's moves a frame, the binds it sent
+  the old way, and the switch.
+- **Not known:** how often the count moves. It also moves where the new object would not have been
+  the innermost for any view (a lower object address at the same start): such a move costs a
+  remake and is no fault. If it moves in most frames, the switch costs what `VICTORY_BIND_GONE`
+  costs and a narrower test is needed (the move counted only where the innermost entry changes).
+- **For a run:** the switch on for the whole film, not inside `VICTORY_AB` (turning it re-makes the
+  whole store at every phase).
+
+**Tests** (`diag`, `--features diagnostics`, through `cargo_slot.py`): `victory-gpu` 734 passed, 0
+failed, 45 ignored (one new: `shadow::shares_tests::another_object_over_the_same_memory_is_found`);
+the device test ran whole; the build without `diagnostics` compiles; `victory` built. Not covered
+by a test: `register` and `unregister` moving the count (they need a host copy), the run's test of
+it. The staged binary is still the build of `232d1c971`: staged anew only directly before a run.

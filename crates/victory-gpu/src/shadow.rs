@@ -7063,10 +7063,56 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// How often a title buffer came over memory another buffer object has a
+/// copy of, or one that had its copy went from memory another object holds.
+/// From then on [`find`] gives another copy for that memory (its innermost
+/// entry is another one), and no copy was let go: `crate::host::copies_gone`
+/// stands. A descriptor made of a view of that memory before the count moved
+/// names the copy of before. Measured, run `bh-s5`: unordered views of three
+/// buffers bound from descriptors made in the same frame named another host
+/// buffer than a making gave, each time right after the buffer's memory had
+/// got a copy made anew, six of them with no copy let go in between.
+static ANSWERS_MOVED: AtomicU64 = AtomicU64::new(0);
+
+/// See [`ANSWERS_MOVED`].
+pub(crate) fn answers_moved() -> u64 {
+    ANSWERS_MOVED.load(Ordering::Acquire)
+}
+
+/// Of `map`, an entry other than `(start, resource)` that holds some of
+/// `[start, end)` (`with_copy`: and has its copy), among the 64 that start
+/// below `end`, from the nearest, as [`lookup`] walks them.
+fn shares<T>(map: &BTreeMap<(u64, usize), Entry<T>>, start: u64, end: u64, resource: usize, with_copy: bool) -> Option<(u64, usize)> {
+    map.range(..(end, 0))
+        .rev()
+        .take(64)
+        .find(|(key, e)| **key != (start, resource) && e.end > start && (!with_copy || e.shadow.is_some()))
+        .map(|(key, _)| *key)
+}
+
+/// [`ANSWERS_MOVED`] moves (under the write lock of [`BUFFERS`]); the first
+/// 64 are logged whole.
+fn answer_moved(came: bool, (start, resource): (u64, usize), len: u64, other: (u64, usize)) {
+    ANSWERS_MOVED.fetch_add(1, Ordering::AcqRel);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 64 {
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            len,
+            object = format_args!("{resource:#x}"),
+            other_start = format_args!("{:#x}", other.0),
+            other_object = format_args!("{:#x}", other.1),
+            "a title buffer {} memory another buffer object holds: views of that memory are made on another copy from here on",
+            if came { "came over" } else { "that had its copy went from" }
+        );
+    }
+}
+
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let mut map = buffers();
     buffer_changed(start);
+    let other = shares(&map, start, start + len, resource, true);
     map.insert(
         (start, resource),
         Entry {
@@ -7074,6 +7120,9 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
             shadow: None,
         },
     );
+    if let Some(other) = other {
+        answer_moved(true, (start, resource), len, other);
+    }
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
@@ -7081,12 +7130,44 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     let gone = {
         let mut map = buffers();
         buffer_changed(start);
-        map.remove(&(start, resource))
+        let gone = map.remove(&(start, resource));
+        if let Some(e) = &gone
+            && e.shadow.is_some()
+            && let Some(other) = shares(&map, start, e.end, resource, false)
+        {
+            answer_moved(false, (start, resource), e.end - start, other);
+        }
+        gone
     };
     // A card-only copy (`crate::cardonly`) gives its bytes back to title
     // memory first, and opens it: the title may read it as another buffer.
     if let Some(copy) = gone.and_then(|e| e.shadow) {
         crate::cardonly::demote_copy(&copy, "its title buffer was released");
+    }
+}
+
+#[cfg(test)]
+mod shares_tests {
+    use super::*;
+
+    #[test]
+    fn another_object_over_the_same_memory_is_found() {
+        let entry = |end, copy: bool| Entry { end, shadow: copy.then(|| Arc::new(())) };
+        let mut map: BTreeMap<(u64, usize), Entry<()>> = BTreeMap::new();
+        map.insert((0x1000, 1), entry(0x2000, true));
+        // The same memory as another object: found. Not itself.
+        assert_eq!(shares(&map, 0x1000, 0x2000, 2, true), Some((0x1000, 1)));
+        assert_eq!(shares(&map, 0x1000, 0x2000, 1, true), None);
+        // Memory beside it, below and above: none.
+        assert_eq!(shares(&map, 0x2000, 0x3000, 2, true), None);
+        assert_eq!(shares(&map, 0x800, 0x1000, 2, true), None);
+        // A part of it, and memory that holds it.
+        assert_eq!(shares(&map, 0x1800, 0x1900, 2, true), Some((0x1000, 1)));
+        assert_eq!(shares(&map, 0x800, 0x4000, 2, true), Some((0x1000, 1)));
+        // One without its copy: only where no copy is asked for.
+        map.insert((0x3000, 3), entry(0x4000, false));
+        assert_eq!(shares(&map, 0x3000, 0x4000, 4, true), None);
+        assert_eq!(shares(&map, 0x3000, 0x4000, 4, false), Some((0x3000, 3)));
     }
 }
 

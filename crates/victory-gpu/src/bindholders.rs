@@ -119,6 +119,22 @@ pub(crate) fn gone_on() -> bool {
     crate::opted!("VICTORY_BIND_GONE")
 }
 
+/// `VICTORY_BIND_ANSWERS`: a stored descriptor and a run taken before a title
+/// buffer came over memory another buffer object has a copy of, or went from
+/// it (`crate::shadow::answers_moved`), are not used: a view of that memory is
+/// made on another copy from then on, which neither the record's words nor
+/// `crate::host::copies_gone` say (run `bh-s5`, `re_notes/bindholders.md`
+/// 10.18). Off unless set: not run in the title yet. The comings and goings
+/// are counted either way.
+pub(crate) fn answers_on() -> bool {
+    crate::opted!("VICTORY_BIND_ANSWERS")
+}
+
+/// `crate::shadow::answers_moved` where [`answers_on`], else 0.
+fn answers_now() -> u64 {
+    if answers_on() { crate::shadow::answers_moved() } else { 0 }
+}
+
 /// Told by `crate::tablefill::hooked`: whether all three filler calls tell
 /// the layer (a table of a call not patched would have no run, which only
 /// sends it the old way, but a run left at its address by an earlier fill
@@ -244,6 +260,10 @@ pub(crate) struct Run {
     /// only with `VICTORY_BIND_GONE` (measured, run `bh-s4`: with it the
     /// lines with byte differences stayed).
     gone: u64,
+    /// [`answers_now`] at the fill: a buffer object came over memory another
+    /// has a copy of since, or went from it, and a view of that memory shows
+    /// another copy than the run's.
+    answers: u64,
     /// Whether a slot holds a constant buffer's record (it reads nothing
     /// through the run: such a table is bound so only where constant buffers
     /// are root views, `crate::rootcb`).
@@ -269,6 +289,10 @@ impl Run {
     pub(crate) fn current(&self, n: u32) -> (bool, u32) {
         if self.cards != crate::cardonly::promotions() {
             count(Count::Promoted, 1);
+            return (false, 0);
+        }
+        if self.answers != answers_now() {
+            count(Count::AnswersMoved, 1);
             return (false, 0);
         }
         // (Not in the tests: they share one process, and another's host
@@ -572,7 +596,7 @@ fn front_slot(key: &Key) -> usize {
 /// made on another copy, which `copies_gone` does not say: measured by the
 /// check, run `bh-check2`). An entry made before it moved is made again.
 fn copies_epoch() -> u64 {
-    crate::host::copies_gone().wrapping_add(crate::cardonly::promotions())
+    crate::host::copies_gone().wrapping_add(crate::cardonly::promotions()).wrapping_add(answers_now())
 }
 
 /// What the store gives for a slot whose holder is `holder` (0: none) and
@@ -1023,7 +1047,7 @@ pub(crate) fn run(table: u64) -> Option<Arc<Run>> {
     if run.outside.is_some() {
         let why = if run.behind() {
             Some(Count::OutsideMadeUp)
-        } else if gone_on() && run.gone != crate::host::copies_gone() {
+        } else if (gone_on() && run.gone != crate::host::copies_gone()) || run.answers != answers_now() {
             Some(Count::OutsideRefreshed)
         } else {
             None
@@ -1284,7 +1308,7 @@ fn fill_now(fill: Fill, context: u64, kind: u32) {
     let words_of = |record: &[u64; 4]| [record[0] as u32, (record[0] >> 32) as u32, record[1] as u32];
     // (Read before the slots are looked up: a copy let go meanwhile sends
     // the run to be made up again.)
-    let mut run = Run { table, frame: now, cards: crate::cardonly::promotions(), gone: crate::host::copies_gone(), constants: false, slots: Vec::with_capacity(slots), outside: known.clone() };
+    let mut run = Run { table, frame: now, cards: crate::cardonly::promotions(), gone: crate::host::copies_gone(), answers: answers_now(), constants: false, slots: Vec::with_capacity(slots), outside: known.clone() };
     // Slots of a table of the second filler whose copy's source is the
     // record the layout's holder has: that holder is the store's key.
     let mut keyed: Vec<(usize, u64, u64, bool)> = Vec::new();
@@ -1684,8 +1708,8 @@ fn made_up(run: &Arc<Run>, why: Count) -> Option<Arc<Run>> {
         return None;
     }
     let now = crate::frame::current();
-    let (cards, gone) = (crate::cardonly::promotions(), crate::host::copies_gone());
-    let stands = cards == run.cards && gone == run.gone;
+    let (cards, gone, answers) = (crate::cardonly::promotions(), crate::host::copies_gone(), answers_now());
+    let stands = cards == run.cards && gone == run.gone && answers == run.answers;
     let mut constants = run.constants;
     let mut slots = Vec::with_capacity(run.slots.len());
     for (was, slot) in run.slots.iter().zip(&written) {
@@ -1714,7 +1738,7 @@ fn made_up(run: &Arc<Run>, why: Count) -> Option<Arc<Run>> {
         });
     }
     count(why, 1);
-    Some(keep_run(Run { table: run.table, frame: run.frame, cards, gone, constants, slots, outside: Some((table.clone(), seen)) }))
+    Some(keep_run(Run { table: run.table, frame: run.frame, cards, gone, answers, constants, slots, outside: Some((table.clone(), seen)) }))
 }
 
 /// The check: who asks our device for a write (the title's return addresses).
@@ -2238,9 +2262,10 @@ pub(crate) enum Count {
     OutsideLockedCompared,
     HookNoteCompared,
     HookNotNote,
+    AnswersMoved,
 }
 
-const COUNTS: usize = Count::HookNotNote as usize + 1;
+const COUNTS: usize = Count::AnswersMoved as usize + 1;
 static SUMS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 thread_local! {
@@ -2309,8 +2334,8 @@ pub(crate) fn line(frames: f64) {
     let c = |w: Count| n[w as usize];
     // How often every entry had to be looked at again: host copies let go,
     // views of released resources.
-    static LAST: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-    let moved = [crate::host::copies_gone(), crate::descriptor::forgets(), crate::cardonly::promotions()];
+    static LAST: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let moved = [crate::host::copies_gone(), crate::descriptor::forgets(), crate::cardonly::promotions(), crate::shadow::answers_moved()];
     let moves: Vec<f64> = moved.iter().zip(&LAST).map(|(&now, last)| now.saturating_sub(last.swap(now, Relaxed)) as f64 / frames).collect();
     if let Some(store) = store() {
         let free = store.free.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -2430,7 +2455,7 @@ pub(crate) fn line(frames: f64) {
         c(Count::OutsideRefreshed),
     );
     tracing::info!(
-        "bind holders, the second filler's tables as our device writes them, per frame: the tables' lock taken by {:.0} writes of our device, {:.0} of them waited for it ({:.4} ms waited; {:.4} ms in those writes with their store and note), {:.0} other takes waited ({:.4} ms); {:.0} binds found the table written since their run was taken, {:.0} runs made up again from the notes for it, {:.0} runs not kept over one taken later, {:.0} fills that kept no run for a named slot not noted yet; check under the lock: {:.0} noted slots compared at the fills' hooks, {:.0} of them not the note (a writer outside our device), {:.0} slots compared at binds",
+        "bind holders, the second filler's tables as our device writes them, per frame: the tables' lock taken by {:.0} writes of our device, {:.0} of them waited for it ({:.4} ms waited; {:.4} ms in those writes with their store and note), {:.0} other takes waited ({:.4} ms); {:.0} binds found the table written since their run was taken, {:.0} runs made up again from the notes for it, {:.0} runs not kept over one taken later, {:.0} fills that kept no run for a named slot not noted yet; check under the lock: {:.0} noted slots compared at the fills' hooks, {:.0} of them not the note (a writer outside our device), {:.0} slots compared at binds; {:.2} times a buffer object came over memory another has a copy of or went from it, {:.0} binds whose run was taken before that (VICTORY_BIND_ANSWERS now {})",
         c(Count::OutsideWriteLocks),
         c(Count::OutsideWriteWaited),
         c(Count::OutsideWriteWaitCycles) / per_ms(),
@@ -2444,6 +2469,9 @@ pub(crate) fn line(frames: f64) {
         c(Count::HookNoteCompared),
         c(Count::HookNotNote),
         c(Count::OutsideLockedCompared),
+        moves[3],
+        c(Count::AnswersMoved),
+        if answers_on() { "on" } else { "off" },
     );
     #[cfg(feature = "diagnostics")]
     stale_line(frames);
@@ -2455,7 +2483,7 @@ mod tests {
 
     #[test]
     fn counts_fit_their_table() {
-        assert_eq!(COUNTS, Count::HookNotNote as usize + 1);
+        assert_eq!(COUNTS, Count::AnswersMoved as usize + 1);
 
     }
 
@@ -2532,7 +2560,7 @@ mod tests {
         let at = table_of(1);
         let known = outside_known(at, 1);
         let frame = crate::frame::current();
-        let run = |seen: u64| Run { table: at, frame, cards: 0, gone: 0, constants: false, slots: Vec::new(), outside: Some((known.clone(), seen)) };
+        let run = |seen: u64| Run { table: at, frame, cards: 0, gone: 0, answers: 0, constants: false, slots: Vec::new(), outside: Some((known.clone(), seen)) };
         let first = keep_run(run(5));
         let older = keep_run(run(3));
         assert!(Arc::ptr_eq(&first, &older));
@@ -2551,7 +2579,7 @@ mod tests {
         // SAFETY: the test's own memory.
         let put = |r: &[u64; 4]| unsafe { (at as *mut [u64; 4]).write(*r) };
         assert!(copy_noted(at, source, [1, 0, 0, 0], put));
-        let run = Run { table: at, frame: crate::frame::current(), cards: 0, gone: 0, constants: false, slots: Vec::new(), outside: Some((known.clone(), known.writes.load(Acquire))) };
+        let run = Run { table: at, frame: crate::frame::current(), cards: 0, gone: 0, answers: 0, constants: false, slots: Vec::new(), outside: Some((known.clone(), known.writes.load(Acquire))) };
         assert!(!run.behind());
         assert!(copy_noted(at, source, [1, 0, 0, 0], put));
         assert!(!run.behind());
