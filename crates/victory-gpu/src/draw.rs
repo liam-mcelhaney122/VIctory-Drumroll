@@ -2688,9 +2688,13 @@ impl State {
         if !crate::constplace::asked() {
             return list.root_constants(address as *const u8, size, c.bytes);
         }
-        // (What stays a copy, by where its bytes lie: `VICTORY_CONSTANTS_IN_PLACE`'s line.)
-        let (gpu, fresh) = list.root_constants_fresh(address as *const u8, size, c.bytes)?;
-        crate::constplace::copied(address, size, c.bytes, raw, false, fresh);
+        // `VICTORY_CONSTANTS_READ_LENGTH`: the copy takes no more of the title's bytes than the
+        // program reads at offsets its code names (the list's key of a copy holds that length,
+        // so a copy made at another length is not taken for it). What stays a copy is counted
+        // by where its bytes lie.
+        let take = crate::constplace::copy_length(size, c.bytes, !c.dynamic, crate::constplace::read_length());
+        let (gpu, fresh) = list.root_constants_fresh(address as *const u8, take, c.bytes)?;
+        crate::constplace::copied(address, size, c.bytes, raw, crate::constplace::Kind::Root, fresh, take);
         Some(gpu)
     }
 
@@ -2746,11 +2750,22 @@ impl State {
                         crate::constplace::bound(address, size);
                         continue;
                     }
-                    let Some((buffer, gpu)) = list.root_constants_held(address as *const u8, size, c.bytes) else {
+                    // `VICTORY_CONSTANTS_READ_LENGTH`: as in `table_constant`, for a buffer read
+                    // only at offsets the code names; one read at an offset the program
+                    // computes keeps the view's length. (A table made before the switch changed
+                    // holds copies of the other length, which hold what is read as well.)
+                    let bounded = !c.dynamic;
+                    let take = if crate::constplace::asked() {
+                        crate::constplace::copy_length(size, c.bytes, bounded, crate::constplace::read_length())
+                    } else {
+                        size
+                    };
+                    let Some((buffer, gpu)) = list.root_constants_held(address as *const u8, take, c.bytes) else {
                         return false;
                     };
-                    crate::constplace::copied(address, size, c.bytes, raw, true, true);
-                    let bytes = size.max(c.bytes).max(1);
+                    let kind = if bounded { crate::constplace::Kind::Table } else { crate::constplace::Kind::Computed };
+                    crate::constplace::copied(address, size, c.bytes, raw, kind, true, take);
+                    let bytes = take.max(c.bytes).max(1);
                     if raw {
                         // SAFETY: a live buffer.
                         let base = unsafe { buffer.GetGPUVirtualAddress() };

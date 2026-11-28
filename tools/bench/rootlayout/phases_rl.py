@@ -87,6 +87,18 @@ LINES = [
         ("ss_views", r"title root views (\d+) \("),
         ("ss_ours", r"root views of ours (\d+) \("),
     ]),
+    ("draws/frame, dropped", [
+        ("prep_ms", r"\(" + N + r" preparing"),
+        ("copies_ms", r"preparing: copies " + N + r" ms"),
+        ("copies_mb", r"preparing: copies [\d.]+ ms " + N + r" MB"),
+    ]),
+    ("constants in place per frame", [
+        ("cp_bound", r"\): (\d+) views bound in the buffer"),
+        ("cp_binds", r"left as copies: (\d+) binds"),
+        ("cp_copies", r"binds, (\d+) copies made"),
+        ("cp_kb", r"copies made, " + N + r" KB copied"),
+        ("cp_read_kb", r"KB copied, " + N + r" KB of them read"),
+    ]),
 ]
 SUBMIT = ["s_ask", "s_under", "s_steps", "s_snap", "s_cardcopy", "s_send", "s_lock", "s_plan", "s_flights", "s_records", "s_endrec"]
 

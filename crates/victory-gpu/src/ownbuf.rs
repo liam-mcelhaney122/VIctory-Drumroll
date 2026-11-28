@@ -254,6 +254,14 @@ pub fn redirect_low_end() -> usize {
     redirect::low_end()
 }
 
+/// The reservation's first two parts, which are ordinary memory ahead of the
+/// mapping: `[start, end)`; `None`: nothing lies on a mapping
+/// (`crate::constplace` counts what lies there).
+pub(crate) fn redirect_low() -> Option<(usize, usize)> {
+    let end = redirect::low_end();
+    (end != 0).then(|| (redirect::low_start(), end))
+}
+
 /// For `xmem`: a call of the title's on memory of the mapping was answered
 /// as done (0 `VirtualFree`, 1 `VirtualProtect`, 2 `XMemMapPhysicalPages`).
 pub fn redirect_answered(which: usize, at: usize, len: usize, kind: u32) {

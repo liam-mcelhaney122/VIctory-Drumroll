@@ -1,17 +1,19 @@
 """The warm step for the run with constants in place (VICTORY_ROOT_CONSTANTS=2 under the redirect):
 the binary staged at bench\\rootlayout-exe\\victory.exe and a cache of its own, cache-place.
 
-The cache's book (the title's pipelines and shaders as the title creates them) is the redirect
-runs' own, bench\\ownbuffer-exe\\cache-own, by hard links (no copy; a run adds to the book only
-what the title newly creates): 58 of its pipelines are in no book of rootlayout's, 47 of them
-drawn with (book_keys.py). The early list (keys the runs drew with) is that cache's too, as a
-copy of its text.
+The cache's book (the title's pipelines and shaders as the title creates them) is a copy of the
+redirect runs' own, bench\\ownbuffer-exe\\cache-own (files of its own inside the runtime's
+folder, so that a run with this cache adds nothing to that one's book): 58 of its pipelines
+are in no book of rootlayout's, 47 of them drawn with (book_keys.py). The early list (keys the
+runs drew with) is that cache's too, as a copy of its text. The pipeline library
+(host-pipelines.bin) is never copied or linked: it is made here, from empty.
 
 Usage: python warm_place.py <limit|all> [--plan] [--again] KEY=VALUE...   (KEY= removes one)
 The environment is launch-settings.txt, then the redirect's set, then form 2 and the switch,
 then the overrides."""
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -25,7 +27,7 @@ cache = stage / "cache-place"
 for name in ("known-pipelines.bin", "known-shaders.bin"):
     to = cache / "pipelines" / name
     if not to.exists():
-        os.link(book / name, to)
+        shutil.copyfile(book / name, to)
 early = cache / "pipelines" / "early-pipelines.txt"
 if not early.exists():
     early.write_bytes((book / "early-pipelines.txt").read_bytes())

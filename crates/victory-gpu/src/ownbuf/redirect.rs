@@ -221,6 +221,12 @@ pub(crate) fn low_end() -> usize {
     if redirected() { PLACE[1].load(Relaxed) } else { 0 }
 }
 
+/// Where the reservation's first two parts begin (ordinary memory, up to
+/// [`low_end`]); 0: nothing is moved onto a mapping.
+pub(crate) fn low_start() -> usize {
+    if redirected() { PLACE[0].load(Relaxed) } else { 0 }
+}
+
 /// `B` made ahead, until [`super::owned`] takes it.
 pub(super) struct Premade {
     pub(super) made: super::Made,
