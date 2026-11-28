@@ -1315,6 +1315,41 @@ pub(crate) fn is_owned(id: u64) -> bool {
     }
 }
 
+/// Whether a list whose shaders write `B` takes the other copies of the
+/// buffer's memory from `B` again when they are next asked for
+/// (`VICTORY_OWN_BUFFER_WRITES_FORGET=1`; off: a test, with `VICTORY_AB` on
+/// and off while the title runs).
+///
+/// What it is for: a view off its copy's element size reads a copy of its
+/// own bytes (`crate::shadow::exact`), which [`from_owned`] takes from `B`
+/// at the view's place in the list, once a list. A shader of the same list
+/// that writes `B` behind that place leaves the copy with the bytes from
+/// before: `Shadow::gpu_writes` does nothing for a buffer in place, and with
+/// `VICTORY_READS_ONCE` a draw does not even ask again until the list writes
+/// title memory. Read in the code, not seen in a run; 365 such copies were
+/// asked for a frame and 120 taken in run `ownbuf-14-cost-hooks-fills`.
+fn writes_forget() -> bool {
+    crate::opted!("VICTORY_OWN_BUFFER_WRITES_FORGET")
+}
+
+/// Since the last line: shader writes declared on `B`, and those at which
+/// the list had copies of the buffer's memory to forget ([`writes_forget`]).
+static SHADER_WRITES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Shaders of `list` write the copy numbered `id` in place: if it is `B`,
+/// counted, and with [`writes_forget`] the list forgets the copies of the
+/// buffer's memory it took before.
+pub(crate) fn shader_writes(id: u64, list: &crate::host::HostList) {
+    let owned = OWNED_ID.load(Relaxed);
+    if owned == 0 || owned != id {
+        return;
+    }
+    SHADER_WRITES[0].fetch_add(1, Relaxed);
+    if writes_forget() && list.owned_written(SPAN[0].load(Relaxed) as usize, SPAN[1].load(Relaxed) as usize) {
+        SHADER_WRITES[1].fetch_add(1, Relaxed);
+    }
+}
+
 /// The layer made an exact copy of a range (`crate::shadow::exact`): counted
 /// when it lies in `B`, whose shader writes such a copy does not see.
 pub(crate) fn exact_asked(address: u64, len: u64) {
@@ -3357,6 +3392,15 @@ pub(crate) fn log(frames: f64) {
             wide[0] as f64 / f,
             wide[1] as f64 / (1 << 20) as f64 / f,
             wide[2] as f64 / f,
+        );
+    }
+    let written = [SHADER_WRITES[0].swap(0, Relaxed), SHADER_WRITES[1].swap(0, Relaxed)];
+    if written[0] != 0 {
+        tracing::info!(
+            "own buffer: shader writes declared on B per frame: {:.1}; at {:.1} of them the list forgot copies of the buffer's memory it had taken from B (VICTORY_OWN_BUFFER_WRITES_FORGET, now {})",
+            written[0] as f64 / f,
+            written[1] as f64 / f,
+            writes_forget(),
         );
     }
     let probe: Vec<u64> = PROBE.iter().map(|c| c.swap(0, Relaxed)).collect();

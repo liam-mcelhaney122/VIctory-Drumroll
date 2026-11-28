@@ -8285,6 +8285,23 @@ impl HostList {
         self.deferred().refreshed.insert((std::sync::Arc::as_ptr(shadow) as usize, address, len))
     }
 
+    /// The list's shaders write the owned buffer (`crate::ownbuf`, a test):
+    /// the list forgets the refreshes of other copies of memory in `[from,
+    /// to)`, so that what reads them next takes them again. Whether there
+    /// was one to forget (the draws ask again then, as after a title write).
+    pub(crate) fn owned_written(&self, from: usize, to: usize) -> bool {
+        let forgot = {
+            let mut deferred = self.deferred();
+            let before = deferred.refreshed.len();
+            deferred.refreshed.retain(|key| key.1 == usize::MAX || key.1 < from || key.1 >= to);
+            deferred.refreshed.len() != before
+        };
+        if forgot {
+            self.wrote_title();
+        }
+        forgot
+    }
+
     /// The refresh step itself, of a range [`HostList::refresh_new`] said
     /// is new to the list (or of more around it).
     pub(crate) fn push_refresh(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {

@@ -4751,6 +4751,8 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            // (The owned buffer: counted, and a test, `crate::ownbuf`.)
+            crate::ownbuf::shader_writes(self.id, list);
             return;
         }
         // (Counted: another copy than the owned buffer over its memory.)

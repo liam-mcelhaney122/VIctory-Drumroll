@@ -1105,7 +1105,7 @@ before I name its cost.
   "likeliest" is ruled out as the whole cause.
 - **Not to be read as a cause**: more strays with bit 2 on and fewer with `WIDE` (3 in 1,816
   against 9-13 in 1,619). The strays crowd in one stretch of the film (the street and the raised
-  hands, about 90-134 s of the world: 7 of this run's 12 clear ones, and the same stretch in runs 14
+  hands, the phases at about 90-134 s since `B` was made: 7 of this run's 12 clear ones, and the same stretch in runs 14
   and 15), and a set is in that stretch or not by where its phases fall: phases 12 and 14 (bit 2
   on, `WIDE` off) lay in it. Counts by set are confounded by the shot; the next run uses shorter
   phases for that reason.
@@ -1129,7 +1129,7 @@ dwords for that reason (**read**, `unit_at`); the fifth never was.
 - **Question 2** (bit 1, `FORCE`, stage 2's switch, run 12c too short to count it): or when the
   ranges the title writes back and what an arena handed out go up whatever the mirror holds (the
   opposite case: a store of bytes the mirror already holds, over bytes a shader wrote since)?
-- **How it is judged**: strays by bit; phases of 6 s, so the stretch where they crowd (about 90-134 s)
+- **How it is judged**: strays by bit; phases of 6 s, so the stretch where they crowd (about 90-134 s since `B` was made)
   holds six or seven phases and every set lies in it at least once. At 4 in 1,000 about 6 a side
   are expected; 0 against 6 or more would be a result, less is not.
 - Fixed on: `B` mapped, notes, pool lines, direct tellings, fills and copies on the card, the heap
@@ -1138,6 +1138,69 @@ dwords for that reason (**read**, `unit_at`); the fifth never was.
   one failure each, a different test each time (`watch::tests::askings_are_cut_where_one_was_refused`,
   `writers::tests::the_first_write_to_each_page_is_noted_with_its_callers`), both passing alone:
   guard-page tests of other modules, not touched by this change. `victory-loader` 77 passed.
+
+### 19. Run 18: what it says (`20261128-023625-ownbuf-18-p5-dwords-force`, `a4cff1dc6`)
+
+Ran to its end; no `being made` in the world; no device loss; **the driver's background threads at
+1.1 ms a frame** (as quiet as run 17).
+
+**The candidate's cost** (**measured**; set 0 is the candidate: `B` mapped, notes, pool lines,
+direct tellings, fills and copies on the card, the heap by reads, `WIDE`):
+
+| set | phases | ms a frame | run 17 in the same windows | ratio | joined telling: ms | pieces |
+|---|---|---|---|---|---|---|
+| 0, the candidate | 10 | 54.1 | 48.0 | **1.13** | 7.8 | 2,400 |
+| 1, `P5_DWORDS` | 10 | 60.4 | 50.0 | 1.21 | 16.4 | 30,800 |
+| 2, `FORCE` | 10 | 57.3 | 52.6 | 1.09 | 8.1 | 780 |
+| 3, both | 10 | 60.1 | 53.5 | 1.12 | 8.4 | 1,340 |
+
+Timelines (8 frames; sets 1, 2, 3 at 208, 216, 224 s): frame 54.3, 51.6, 49.9 ms; `submissions
+joined` 44.7, 42.5, 42.0; `take_batch` 17.6, 17.6, 16.9; of it the tellings at the submission
+10.8, 10.5, 10.5. (The one at 200 s holds one telling of 39 ms; not used.) Against run 17's
+29-35 ms of `submissions joined`: **the owned buffer adds about 10-13 ms to the submitting thread
+and about 6 ms to the frame.** `FORCE` sends 7.5 MB a frame in place of 3.2 and costs nothing that
+shows, the writes into the mapping being what they are.
+
+**Stray frames** (90 candidates, each looked at; cards left out):
+
+| set | frames | clear | uncertain |
+|---|---|---|---|
+| 0, the candidate | 912 | 1 (3856, with 3861 behind it) | 1 (4247) |
+| 1, `P5_DWORDS` | 821 | 3 (3956, 3963 of one phase; 4366) | 1 (3899) |
+| 2, `FORCE` | 872 | 0 | |
+| 3, both | 826 | 0 | |
+
+- **`P5_DWORDS` does not remove them** (3-4 with it on). The line's other bytes are not the cause.
+- **With `FORCE` on: none in 1,698 frames; with it off 4-6 in 1,733** (**measured**). At the rate
+  of the frames with it off about 5 were to be expected, so this is a lead and not yet a result.
+  It is stage 2's case: a store of bytes the mirror already holds, over bytes a shader wrote
+  since, is left out by the compare, and `B` keeps the shader's bytes where the console would hold
+  the processor's.
+- **The whole run strays less than runs 14 to 16**: 4-6 in 3,431 frames (1.2-1.7 in 1,000) against
+  4-5 in 1,000 there, and the shot with the raised hands, which held 7-10 of them in each of those
+  runs, holds none here in any set. Two things differ from run 16's sets without `WIDE`: `WIDE`
+  is on for the whole run (run 16: 3 in 1,816 frames with it, 9-13 in 1,619 without), and the
+  driver's background threads are quiet. **Which of the two it is, is not known**; that a faster
+  compare should change the picture has no reason I can give, and I do not claim it.
+
+### 20. Run 19 (as it starts): forced tellings again, and copies taken before a shader's write
+
+**The change it carries**: `VICTORY_OWN_BUFFER_WRITES_FORGET` (off unless set, a test). **Read**
+(`shadow.rs` `refresh` and `gpu_writes`, `ownbuf.rs` `from_owned`, `listcost.rs`): a view off its
+copy's element size reads a copy of its own bytes, which is taken from `B` at the view's place in
+the list, **once a list**; a shader of the same list that writes `B` behind that place leaves the
+copy as it was (`gpu_writes` returns at once for a buffer in place), and with
+`VICTORY_READS_ONCE=1` (installed) a draw does not ask again until the list writes title memory.
+So a draw behind the write can read the bytes from before it. With the switch a shader's write
+declared on `B` makes the list forget the copies of the buffer's memory it took, and the draws
+ask again. A new line counts the shader writes declared on `B` a frame and at how many of them
+the list had such a copy: **if that count is 0 the case does not occur and the question is closed
+without counting frames.** Shared files touched: `shadow.rs` (two lines in `gpu_writes`),
+`host.rs` (`HostList::owned_written`, new).
+
+- **Question 1** (bit 0, `FORCE`): does run 18's 0 in 1,698 hold in another 1,700 frames?
+- **Question 2** (bit 1, `WRITES_FORGET`): does the case occur (the count), and do strays go?
+- Fixed on: the candidate of run 18. 6 s phases. No tripwire, no verifier. Timelines as before.
 
 ## HAND-OVER of the first agent (2026-11-27, 18:20)
 
