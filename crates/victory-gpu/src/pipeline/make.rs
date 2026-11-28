@@ -104,8 +104,21 @@ impl Pending {
         self.make_with(|| {
             let _building = crate::timeline::span("pipeline: build a host pipeline");
             let began = Instant::now();
+            let _ = super::library::take_made();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), self.root.as_deref(), self.plain);
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            // Under `VICTORY_TITLE_ROOTS`: which pipelines a run compiles although it was warmed
+            // (`re_notes/rootlayout.md` 11): the layout, and whether an earlier run drew with it.
+            if crate::rootlayout::on() && super::library::take_made() {
+                tracing::info!(
+                    key = %self.key,
+                    layout = if made.as_ref().is_some_and(|p| p.fixed.is_some()) { "fixed" } else { "per-pipeline" },
+                    in_early_list = super::library::listed_early(&self.key),
+                    ms = began.elapsed().as_millis() as u64,
+                    shaders = ?self.shaders,
+                    "a host pipeline was compiled in this run: the library did not have it (VICTORY_TITLE_ROOTS)"
+                );
+            }
             made
         });
     }

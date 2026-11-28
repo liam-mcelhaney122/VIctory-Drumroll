@@ -285,6 +285,44 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// For `victory warm --used` under `VICTORY_TITLE_ROOTS` (`crate::rootlayout`): per pipeline in
+/// the file, what the other layout's form of the same title pipeline shares with it (a hash of
+/// its shaders and graphics state: the entry without its key), and whether it names a title root
+/// signature (the fixed layout's form). `None` without the switch.
+///
+/// A title pipeline has a key per layout, and the early list holds the key a run drew with: a
+/// pipeline drawn only in runs of one layout was made by the warm step in that layout alone, and
+/// the other was compiled in the run that first drew with it (`rl-ab1`: nine such).
+pub fn forms(dir: &Path) -> Option<Vec<(u64, bool)>> {
+    if !crate::rootlayout::on() {
+        return None;
+    }
+    let mut rooted: HashSet<[u8; 16]> = HashSet::new();
+    walk_entries(dir, ROOTS, |_, bytes| {
+        if let Some((id, _)) = bytes.split_first_chunk::<16>() {
+            rooted.insert(*id);
+        }
+    });
+    let mut out = Vec::new();
+    walk_pipelines(dir, |_, e| out.push(form_of(e, &rooted)));
+    Some(out)
+}
+
+/// [`forms`] for one entry of the pipelines' file.
+fn form_of(entry: &[u8], rooted: &HashSet<[u8; 16]>) -> (u64, bool) {
+    let (id, rest) = entry.split_at(entry.len().min(16));
+    let hash = blake3::hash(rest);
+    let group = u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap_or([0; 8]));
+    (group, <[u8; 16]>::try_from(id).is_ok_and(|id| rooted.contains(&id)))
+}
+
+/// Whether the run uses both root layouts (`VICTORY_AB` naming `VICTORY_TITLE_ROOTS`): the warm
+/// step then makes both forms of every pipeline an earlier run drew with; else, under the
+/// switch, the fixed layout's form.
+pub fn both_forms() -> bool {
+    crate::rootlayout::alternates()
+}
+
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {
@@ -585,6 +623,25 @@ mod tests {
             assert_eq!(std::fs::read(dir.join(PIPELINES)).unwrap(), [11, 12]);
             assert_eq!(book.lock().unwrap().added, 0);
         }
+    }
+
+    /// The two forms of a title pipeline (one key each, the same shaders and state) are one
+    /// group, and the one whose key names a root signature is the fixed layout's.
+    #[test]
+    fn the_forms_of_a_title_pipeline_are_one_group() {
+        let entry = |id: u8, rest: &[u8]| {
+            let mut e = vec![id; 16];
+            e.extend(rest);
+            e
+        };
+        let rooted: HashSet<[u8; 16]> = [[2u8; 16]].into();
+        let (plain, fixed, other) = (entry(1, b"shaders and state"), entry(2, b"shaders and state"), entry(3, b"others"));
+        let (a, b, c) = (form_of(&plain, &rooted), form_of(&fixed, &rooted), form_of(&other, &rooted));
+        assert_eq!(a.0, b.0);
+        assert_ne!(a.0, c.0);
+        assert_eq!((a.1, b.1, c.1), (false, true, false));
+        // A torn entry is its own group and no fixed form.
+        assert!(!form_of(&[9; 7], &rooted).1);
     }
 
     /// Under `VICTORY_TITLE_ROOTS=1` a pipeline's title root signature is written beside it,
