@@ -292,6 +292,14 @@ pub fn redirect_low_end() -> usize {
     redirect::low_end()
 }
 
+/// The reservation's first two parts, which are ordinary memory ahead of the
+/// mapping: `[start, end)`; `None`: nothing lies on a mapping
+/// (`crate::constplace` counts what lies there).
+pub(crate) fn redirect_low() -> Option<(usize, usize)> {
+    let end = redirect::low_end();
+    (end != 0).then(|| (redirect::low_start(), end))
+}
+
 /// For `xmem`: a call of the title's on memory of the mapping was answered
 /// as done (0 `VirtualFree`, 1 `VirtualProtect`, 2 `XMemMapPhysicalPages`).
 pub fn redirect_answered(which: usize, at: usize, len: usize, kind: u32) {
@@ -935,6 +943,44 @@ fn make_buffer(device: &ID3D12Device, bytes: u64, mapped: bool) -> Option<Made> 
         );
     }
     Some(Made { heap, buffer, mapped: data as usize })
+}
+
+/// For card tests of what binds into `B` (`crate::rootlayout`'s raw root views): a buffer made
+/// as `B` is made for `extent`, in the card's own memory or in card memory the processor maps,
+/// and the copy that stands for it. It is nobody's `B`: nothing here knows of it.
+#[cfg(test)]
+pub(crate) fn made_for_test(device: &ID3D12Device, extent: Extent, mapped: bool) -> Option<(ID3D12Resource, Arc<Shadow>)> {
+    let made = make_as(device, extent, extent.len().next_multiple_of(64 << 10), mapped)?;
+    Some((made.buffer, made.shadow))
+}
+
+/// `B`'s parts, once it is made: for those that bind into it and count what
+/// lies in it by part (`crate::constplace`).
+pub(crate) fn extent() -> Option<Extent> {
+    OWNED.get().map(|o| o.extent)
+}
+
+/// A buffer of ours in card memory the processor maps, beside `B` and made as `B` is
+/// ([`make_buffer`]: its line in the log speaks of `B`), for title buffers whose memory the
+/// layer answers itself (`crate::consttable`): the buffer, where the processor writes it, and
+/// the card's address of its first byte. `bytes` rounded up to 64 KiB, all zero. It and its
+/// heap stay for the run. `None` without a host, without card memory the processor maps, or
+/// if the host refuses.
+pub(crate) fn mapped_beside(bytes: u64) -> Option<(ID3D12Resource, usize, u64)> {
+    let host = crate::host::host()?;
+    if bytes == 0 || !host.mapped_card_memory() {
+        return None;
+    }
+    let bytes = bytes.next_multiple_of(64 << 10);
+    let made = make_buffer(&host.device, bytes, true)?;
+    // SAFETY: the mapping covers the buffer (`make_buffer` mapped all of it).
+    unsafe { std::ptr::write_bytes(made.mapped as *mut u8, 0, bytes as usize) };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { made.buffer.GetGPUVirtualAddress() };
+    let out = (made.buffer.clone(), made.mapped, gpu);
+    // (The heap is to outlive the buffer placed in it: neither is let go.)
+    std::mem::forget(made);
+    Some(out)
 }
 
 /// Lookups answered by `B`, in parts by thread (thousands a frame from the

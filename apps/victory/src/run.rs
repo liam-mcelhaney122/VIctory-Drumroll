@@ -305,6 +305,17 @@ pub fn run(
         println!("buffer classes: the title's buffer creation {} at its beginning and {} at its end, its buffer destructor {}", said(making), said(made), said(gone));
         hooked(making, made, gone);
     }
+    // The title's constants tables over card memory of ours (VICTORY_CONSTANTS_TABLE): they hear
+    // of the two creations through the creation's beginning, placed here where the classes above
+    // did not place it (alone: the classes stay off).
+    #[cfg(windows)]
+    if execute && victory_hle::constants_table_wanted() && !(victory_hle::port_classes::wanted() || victory_hle::ownres::wanted()) {
+        use victory_loader::buffer_hook::{Hooked, MAKING, apply};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the hook is the layer's.
+        let making = unsafe { apply(image.base(), size, victory_hle::port_classes::making_hook(), &MAKING) } == Hooked::Done;
+        println!("constants table: the title's buffer creation {} at its beginning", if making { "patched" } else { "not patched: the tables stay in the title's memory" });
+    }
     // The lock census (VICTORY_LOCK_CENSUS=1, diagnostics): the title's
     // buffer lock and unlock tell the layer first. The buffer classes want
     // the lock too: a buffer the title locks is one it writes.

@@ -172,8 +172,18 @@ pub extern "system" fn create_deserializer(
 #[repr(C)]
 struct RootSignature {
     object: Object,
-    /// The serialized form, kept for translating pipelines later.
-    blob: Vec<u8>,
+    /// The serialized form: the host's (see the module notes), read back for the fixed host
+    /// layout of `crate::rootlayout`.
+    blob: std::sync::Arc<[u8]>,
+}
+
+/// The blob of the title's root signature `this` (null: none).
+pub(crate) fn blob_of(this: This) -> Option<std::sync::Arc<[u8]>> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our root signatures.
+    Some(unsafe { &*this.cast::<RootSignature>() }.blob.clone())
 }
 
 /// Device method.
@@ -189,7 +199,7 @@ pub(crate) extern "system" fn create(
         return E_INVALIDARG;
     }
     // SAFETY: the title passes `size` bytes.
-    let blob = unsafe { std::slice::from_raw_parts(blob, size) }.to_vec();
+    let blob: std::sync::Arc<[u8]> = unsafe { std::slice::from_raw_parts(blob, size) }.into();
     tracing::debug!(size, "root signature");
     let root = Box::new(RootSignature {
         object: Object::new(&FUNCTIONS),

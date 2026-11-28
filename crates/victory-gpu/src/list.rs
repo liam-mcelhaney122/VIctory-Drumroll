@@ -1323,6 +1323,12 @@ extern "system" fn copy_buffer_region(
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
+        // Into one of the title's constants tables that lie in a buffer of ours
+        // (`VICTORY_CONSTANTS_TABLE`, `crate::consttable`): on the card, here.
+        if crate::consttable::copy(list, to as usize, from as usize, len as usize) {
+            with_state(this, |_, state| state.copied());
+            return;
+        }
         buffer_copy(this, list, to, from, len as usize);
     }
     #[cfg(not(windows))]

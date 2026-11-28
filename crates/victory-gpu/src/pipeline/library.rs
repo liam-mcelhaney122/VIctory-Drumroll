@@ -323,6 +323,26 @@ fn static_samplers_kept() -> bool {
     }
 }
 
+thread_local! {
+    /// Whether this thread compiled a pipeline the library did not have since [`take_made`].
+    static MADE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread compiled a pipeline the library did not load since the last asking.
+pub(crate) fn take_made() -> bool {
+    MADE_HERE.replace(false)
+}
+
+/// The early list as this run found it (keys earlier runs drew with), for telling a pipeline
+/// first drawn in this run from one the library should have had.
+static LISTED: OnceLock<HashSet<String>> = OnceLock::new();
+
+/// Whether the title pipeline with `key` was in the early list when the run began.
+pub(crate) fn listed_early(key: &str) -> bool {
+    drop(used());
+    LISTED.get().is_some_and(|l| l.contains(key))
+}
+
 /// Names the pipeline this thread makes next.
 pub(crate) fn label(text: String) {
     LABEL.with(|l| *l.borrow_mut() = text);
@@ -629,6 +649,7 @@ pub(crate) fn pipeline(
         create()?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
+    MADE_HERE.set(true);
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());
         format!(
@@ -845,6 +866,9 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
             .unwrap_or_default();
         let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
         tracing::info!(pipelines = set.len(), "title pipelines to start early");
+        if crate::rootlayout::on() {
+            let _ = LISTED.set(set.clone());
+        }
         *used = Some(set);
     }
     used

@@ -35,6 +35,10 @@ mod writer;
 
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
+/// Under `VICTORY_TITLE_ROOTS=1` (`crate::rootlayout`): per pipeline (length, then its key and
+/// the blob of the title root signature it names), so that `victory warm` makes it with the fixed
+/// layout of that signature.
+const ROOTS: &str = "known-roots.bin";
 /// Stages by their number in the files.
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -49,8 +53,8 @@ struct Book {
     dir: PathBuf,
     keys: HashSet<[u8; 16]>,
     shaders: HashSet<[u8; 32]>,
-    /// Not yet written: shaders, then pipelines.
-    new: [Vec<u8>; 2],
+    /// Not yet written: shaders, pipelines, root signatures.
+    new: [Vec<u8>; 3],
     added: usize,
 }
 
@@ -72,8 +76,9 @@ fn book() -> Option<&'static Recorder> {
             walk_pipelines(&dir, |_, bytes| {
                 keys.extend(bytes.first_chunk::<16>().copied());
             }),
+            walk_entries(&dir, ROOTS, |_, _| {}),
         ];
-        for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
+        for (file, end) in [SHADERS, PIPELINES, ROOTS].iter().zip(ends) {
             let path = dir.join(file);
             if std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
                 && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path)
@@ -91,7 +96,7 @@ fn book() -> Option<&'static Recorder> {
 }
 
 /// The title created a pipeline.
-pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
+pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>, root: Option<&[u8]>) {
     let Some(recorder) = book() else { return };
     let mut id = [0u8; 16];
     for (at, b) in id.iter_mut().enumerate() {
@@ -122,6 +127,11 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     }
     book.new[1].extend((entry.len() as u32).to_le_bytes());
     book.new[1].extend(entry);
+    if let Some(root) = root {
+        book.new[2].extend(((16 + root.len()) as u32).to_le_bytes());
+        book.new[2].extend(id);
+        book.new[2].extend(root);
+    }
     book.added += 1;
 }
 
@@ -150,7 +160,7 @@ fn flush_book(book: &Mutex<Book>) {
         }
         (book.dir.clone(), std::mem::take(&mut book.new), std::mem::take(&mut book.added))
     };
-    for (file, bytes) in [SHADERS, PIPELINES].into_iter().zip(&mut new) {
+    for (file, bytes) in [SHADERS, PIPELINES, ROOTS].into_iter().zip(&mut new) {
         if bytes.is_empty() {
             continue;
         }
@@ -218,8 +228,13 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
 
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
-fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
-    let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
+fn walk_pipelines(dir: &Path, f: impl FnMut(usize, &[u8])) -> u64 {
+    walk_entries(dir, PIPELINES, f)
+}
+
+/// [`walk_pipelines`] for any file of length-prefixed entries.
+fn walk_entries(dir: &Path, file: &str, mut f: impl FnMut(usize, &[u8])) -> u64 {
+    let bytes = std::fs::read(dir.join(file)).unwrap_or_default();
     let (mut at, mut n) = (0, 0);
     while let Some(head) = bytes.get(at..at + 4) {
         let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
@@ -268,6 +283,44 @@ pub fn keys(dir: &Path) -> Vec<String> {
         all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
     });
     all
+}
+
+/// For `victory warm --used` under `VICTORY_TITLE_ROOTS` (`crate::rootlayout`): per pipeline in
+/// the file, what the other layout's form of the same title pipeline shares with it (a hash of
+/// its shaders and graphics state: the entry without its key), and whether it names a title root
+/// signature (the fixed layout's form). `None` without the switch.
+///
+/// A title pipeline has a key per layout, and the early list holds the key a run drew with: a
+/// pipeline drawn only in runs of one layout was made by the warm step in that layout alone, and
+/// the other was compiled in the run that first drew with it (`rl-ab1`: nine such).
+pub fn forms(dir: &Path) -> Option<Vec<(u64, bool)>> {
+    if !crate::rootlayout::on() {
+        return None;
+    }
+    let mut rooted: HashSet<[u8; 16]> = HashSet::new();
+    walk_entries(dir, ROOTS, |_, bytes| {
+        if let Some((id, _)) = bytes.split_first_chunk::<16>() {
+            rooted.insert(*id);
+        }
+    });
+    let mut out = Vec::new();
+    walk_pipelines(dir, |_, e| out.push(form_of(e, &rooted)));
+    Some(out)
+}
+
+/// [`forms`] for one entry of the pipelines' file.
+fn form_of(entry: &[u8], rooted: &HashSet<[u8; 16]>) -> (u64, bool) {
+    let (id, rest) = entry.split_at(entry.len().min(16));
+    let hash = blake3::hash(rest);
+    let group = u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap_or([0; 8]));
+    (group, <[u8; 16]>::try_from(id).is_ok_and(|id| rooted.contains(&id)))
+}
+
+/// Whether the run uses both root layouts (`VICTORY_AB` naming `VICTORY_TITLE_ROOTS`): the warm
+/// step then makes both forms of every pipeline an earlier run drew with; else, under the
+/// switch, the fixed layout's form.
+pub fn both_forms() -> bool {
+    crate::rootlayout::alternates()
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
@@ -322,6 +375,15 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             entries.insert(n, bytes.to_vec());
         }
     });
+    // The title root signatures they name, under `VICTORY_TITLE_ROOTS=1`.
+    let mut roots: HashMap<[u8; 16], Vec<u8>> = HashMap::new();
+    if crate::rootlayout::on() {
+        walk_entries(dir, ROOTS, |_, bytes| {
+            if let Some((id, blob)) = bytes.split_first_chunk::<16>() {
+                roots.insert(*id, blob.to_vec());
+            }
+        });
+    }
     let mut read = |hash: &[u8; 32]| {
         let &(_, at, len) = places.get(hash)?;
         let mut bytes = vec![0; len as usize];
@@ -333,10 +395,22 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
         let began = std::time::Instant::now();
+        let root = entry.first_chunk::<16>().and_then(|id| roots.get(id));
         let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref(), root.map(Vec::as_slice), root.is_none()))
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+    }
+    // Under `VICTORY_TITLE_ROOTS`: how many took a fixed layout and why others did not (a line
+    // per process, appended beside the book: a warm step has no frame lines).
+    if crate::rootlayout::on() && !which.is_empty() {
+        use std::io::Write;
+        let line = format!("{} asked: {}\n", which.len(), crate::rootlayout::summary());
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("warm-roots.txt"))
+            .and_then(|mut f| f.write_all(line.as_bytes()));
     }
 }
 
@@ -541,7 +615,7 @@ mod tests {
                 dir: dir.into(),
                 keys: HashSet::new(),
                 shaders: HashSet::new(),
-                new: [vec![1], vec![11]],
+                new: [vec![1], vec![11], Vec::new()],
                 added: 1,
             });
             std::fs::create_dir(dir.join(blocked)).unwrap();
@@ -560,6 +634,52 @@ mod tests {
             assert_eq!(std::fs::read(dir.join(PIPELINES)).unwrap(), [11, 12]);
             assert_eq!(book.lock().unwrap().added, 0);
         }
+    }
+
+    /// The two forms of a title pipeline (one key each, the same shaders and state) are one
+    /// group, and the one whose key names a root signature is the fixed layout's.
+    #[test]
+    fn the_forms_of_a_title_pipeline_are_one_group() {
+        let entry = |id: u8, rest: &[u8]| {
+            let mut e = vec![id; 16];
+            e.extend(rest);
+            e
+        };
+        let rooted: HashSet<[u8; 16]> = [[2u8; 16]].into();
+        let (plain, fixed, other) = (entry(1, b"shaders and state"), entry(2, b"shaders and state"), entry(3, b"others"));
+        let (a, b, c) = (form_of(&plain, &rooted), form_of(&fixed, &rooted), form_of(&other, &rooted));
+        assert_eq!(a.0, b.0);
+        assert_ne!(a.0, c.0);
+        assert_eq!((a.1, b.1, c.1), (false, true, false));
+        // A torn entry is its own group and no fixed form.
+        assert!(!form_of(&[9; 7], &rooted).1);
+    }
+
+    /// Under `VICTORY_TITLE_ROOTS=1` a pipeline's title root signature is written beside it,
+    /// under its key, and read back whole.
+    #[test]
+    fn a_pipelines_root_signature_is_written_beside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (id, blob) = ([7u8; 16], b"root signature blob".to_vec());
+        let mut root = ((16 + blob.len()) as u32).to_le_bytes().to_vec();
+        root.extend(id);
+        root.extend(&blob);
+        let book = Mutex::new(Book {
+            dir: dir.into(),
+            keys: HashSet::new(),
+            shaders: HashSet::new(),
+            new: [Vec::new(), Vec::new(), root],
+            added: 1,
+        });
+        flush_book(&book);
+        let mut read = Vec::new();
+        let end = walk_entries(dir, ROOTS, |_, bytes| {
+            let (id, blob) = bytes.split_first_chunk::<16>().unwrap();
+            read.push((*id, blob.to_vec()));
+        });
+        assert_eq!(read, [(id, blob.clone())]);
+        assert_eq!(end, 4 + 16 + blob.len() as u64);
     }
 
     #[test]

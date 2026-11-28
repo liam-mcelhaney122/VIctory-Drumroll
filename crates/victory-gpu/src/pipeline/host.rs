@@ -151,6 +151,31 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// A copy whose input elements point into its own names.
+    pub(crate) fn duplicate(&self) -> GraphicsState {
+        let names = self.names.clone();
+        let inputs = self
+            .inputs
+            .iter()
+            .zip(&names)
+            .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC { SemanticName: PCSTR(name.as_ptr().cast()), ..*e })
+            .collect();
+        GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs,
+            names,
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
+    }
+
     /// Whether the draws are a pass over the screen: no vertex input, no
     /// depth or stencil, a target. Such passes fill tables once; their shaders
     /// are few. (After Belobug/VIctory-Belobug-AMD 18e57db8.)
@@ -358,6 +383,11 @@ pub(crate) fn bounded_root_srvs() -> bool {
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
+    /// Bound by the title's root signature's fixed layout (`crate::rootlayout`), with the
+    /// title-roots form of its translation.
+    pub(crate) titled: bool,
+    /// With `titled`: the heap sampler slot of each of its immediate samplers.
+    pub(crate) sampler_slots: Vec<u32>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
@@ -392,9 +422,71 @@ fn root_dwords(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
         self.shader
-            .translated()
+            .translated_in(self.titled)
             .expect("host pipelines are made from translated shaders")
     }
+}
+
+/// Under `VICTORY_TITLE_ROOTS=1`: the fixed layout of the title's root signature `blob` and the
+/// heap sampler slots of each stage's immediate samplers, when every stage's title-roots
+/// translation fits it; else `None`, the reason counted (`crate::rootlayout::fell_back`).
+fn fixed_for(
+    blob: Option<&[u8]>,
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY)],
+) -> Option<(Arc<crate::rootlayout::Fixed>, Vec<Vec<u32>>)> {
+    use crate::rootlayout::fell_back;
+    let blob = blob.filter(|_| crate::rootlayout::on())?;
+    let fixed = match crate::rootlayout::fixed(blob) {
+        Ok(fixed) => fixed,
+        Err(why) => {
+            fell_back(why);
+            return None;
+        }
+    };
+    let mut slots = Vec::with_capacity(stages.len());
+    for (shader, _) in stages {
+        let Some(t) = shader.translated_in(true) else {
+            fell_back("no title-roots translation");
+            return None;
+        };
+        if let Err(why) = fixed.layout.fits(&t.host) {
+            if why == "table constant buffers" {
+                crate::rootlayout::why_no_table_views(&fixed.layout, &t.host, shader);
+            }
+            fell_back(why);
+            return None;
+        }
+        let mut mine = Vec::with_capacity(t.host.static_samplers.len());
+        // (`VICTORY_TITLE_ROOTS_SAMPLERS=static`: static samplers in the signature, no slots.)
+        let heap = crate::rootlayout::sampler_mode() != crate::rootlayout::SamplerMode::Static;
+        for sampler in t.host.static_samplers.iter().filter(|_| heap) {
+            let Some(slot) = crate::rootlayout::sampler_slot(sampler) else {
+                fell_back("samplers");
+                return None;
+            };
+            mine.push(slot);
+        }
+        slots.push(mine);
+    }
+    // A root SRV is one host parameter for both stages, and `bind` gives it the view the stage
+    // asks for: one that begins on the 16 bytes below the address where the program adds the
+    // rest itself (`USER_VIEW_BIAS`), else one from the address. Stages that read one slot
+    // differently cannot share the parameter.
+    let biased = |shader: &Arc<Shader>, slot: u8| {
+        shader.translated_in(true).is_some_and(|t| {
+            t.host.user_data.iter().any(|u| u.slot == slot && u.root == victory_shader::RootType::Other(victory_shader::emit::USER_VIEW_BIAS))
+        })
+    };
+    if let [(first, _), (second, _)] = stages
+        && let (Some(a), Some(b)) = (first.translated_in(true), second.translated_in(true))
+        && a.host.root_srvs.iter().any(|&slot| {
+            slot < victory_shader::emit::SLOT_FAULTS && b.host.root_srvs.contains(&slot) && biased(first, slot) != biased(second, slot)
+        })
+    {
+        fell_back("root view read two ways");
+        return None;
+    }
+    Some((fixed, slots))
 }
 
 pub(crate) struct HostPipeline {
@@ -415,6 +507,9 @@ pub(crate) struct HostPipeline {
     pub(crate) rects: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
+    /// The title root signature's fixed layout it is bound by (`crate::rootlayout`), if any;
+    /// `root` is then that layout's.
+    pub(crate) fixed: Option<Arc<crate::rootlayout::Fixed>>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -468,7 +563,42 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
-    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+    ///
+    /// Under `VICTORY_TITLE_ROOTS=1`, `title_root` (the blob of the title root signature the
+    /// pipeline names) gives the fixed layout of `crate::rootlayout` where every stage fits it
+    /// and the host takes the pipeline; else the layout of what the shaders read, the reason
+    /// counted.
+    /// `plain`: today's layout asked for on purpose (the other form of a title pipeline under
+    /// `VICTORY_AB`), not counted as a fallback.
+    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, title_root: Option<&[u8]>, plain: bool) -> Option<HostPipeline> {
+        use crate::rootlayout::fell_back;
+        if !crate::rootlayout::on() || plain {
+            return Self::build(shaders, g, None);
+        }
+        let Some(root) = title_root else {
+            fell_back("no root signature named");
+            return Self::build(shaders, g, None);
+        };
+        match Self::build(shaders, g, Some(root)) {
+            Some(p) => {
+                if p.fixed.is_some() {
+                    crate::rootlayout::made_fixed();
+                }
+                Some(p)
+            }
+            None => {
+                // (Refused with the fixed signature, as a stage that reads a parameter the
+                // title's visibility hides from it is: once more with the other layout.)
+                let p = Self::build(shaders, g, None);
+                if p.is_some() {
+                    fell_back("host refused the pipeline");
+                }
+                p
+            }
+        }
+    }
+
+    fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, title_root: Option<&[u8]>) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -503,10 +633,14 @@ impl HostPipeline {
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
+        // The title's root signature's fixed layout where the switch is on and every program
+        // fits it (`crate::rootlayout`); else the layout below, made from what the programs read.
+        let fixed = fixed_for(title_root, &stages);
+        let titled = fixed.is_some();
         {
             let _shaders = crate::timeline::span("pipeline: get translated shaders");
             for (s, _) in &stages {
-                s.translated()?;
+                s.translated_in(titled)?;
             }
         }
         let host = host()?;
@@ -524,6 +658,70 @@ impl HostPipeline {
         .is_ok()
             && options.AnisoFilterWithPointMipSupported.as_bool();
 
+        let (root, root_blob, bound, static_samplers) = if let Some((fixed, slots)) = &fixed {
+            let layout = &fixed.layout;
+            let mut bound = Vec::with_capacity(stages.len());
+            for (&(shader, visibility), slots) in stages.iter().zip(slots) {
+                let t = &shader.translated_in(true)?.host;
+                let pixel = visibility == D3D12_SHADER_VISIBILITY_PIXEL;
+                let views = |list: &[u8]| -> Option<Vec<(u8, u32)>> {
+                    list.iter().map(|&slot| Some((slot, layout.view_param(slot)?))).collect()
+                };
+                crate::rootlayout::note_table_views(t.table_cbvs.root.len(), t.table_cbvs.heap.len());
+                bound.push(Stage {
+                    shader: shader.clone(),
+                    titled: true,
+                    sampler_slots: slots.clone(),
+                    user_data: (crate::rootlayout::Layout::host_words_read(t) > 0)
+                        .then(|| (layout.host_words_param(pixel), layout.host_words.1)),
+                    root_cbvs: views(&t.root_cbvs)?,
+                    root_srvs: views(&t.root_srvs)?,
+                    root_uavs: views(&t.root_uavs)?,
+                    // (`VICTORY_TITLE_ROOTS_CBV`: the layout's raw root view of each; `fits`
+                    // let none through that has none.)
+                    table_cbvs: t
+                        .table_cbvs
+                        .root
+                        .iter()
+                        .map(|c| Some((*c, layout.cbv_param(pixel, c.register)?)))
+                        .collect::<Option<Vec<_>>>()?,
+                    table_cbv_rest: None,
+                });
+            }
+            if crate::rootlayout::sampler_mode() == crate::rootlayout::SamplerMode::Static {
+                // The layout's parameters with this pipeline's static samplers.
+                let mut samplers = Vec::new();
+                for &(shader, visibility) in &stages {
+                    let t = &shader.translated_in(true)?.host;
+                    for (n, s) in t.static_samplers.iter().enumerate() {
+                        samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                            Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
+                            AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+                            AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+                            AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+                            MipLODBias: s.mip_lod_bias,
+                            MaxAnisotropy: s.max_anisotropy,
+                            ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+                            BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+                            MinLOD: s.min_lod,
+                            MaxLOD: s.max_lod,
+                            ShaderRegister: n as u32,
+                            RegisterSpace: SAMPLER_SPACE,
+                            ShaderVisibility: visibility,
+                        });
+                    }
+                }
+                match crate::rootlayout::host_root_with(&host.device, layout, &samplers) {
+                    Ok((root, blob)) => (root, blob, bound, !samplers.is_empty()),
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "host refused a fixed root signature with static samplers");
+                        return None;
+                    }
+                }
+            } else {
+                (fixed.root.clone(), fixed.blob.clone(), bound, false)
+            }
+        } else {
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
         // The ranges table parameters point at, alive until the root
@@ -535,6 +733,8 @@ impl HostPipeline {
             let t = &shader.translated()?.host;
             let mut stage = Stage {
                 shader: shader.clone(),
+                titled: false,
+                sampler_slots: Vec::new(),
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
@@ -726,11 +926,13 @@ impl HostPipeline {
                 return None;
             }
         };
+        (root, root_blob, bound, !samplers.is_empty())
+        };
         // Not from the library if it has static samplers (their places in the
         // driver's table differ between runs: `library::with_static_samplers`).
-        let _samplers = super::library::with_static_samplers(!samplers.is_empty());
+        let _samplers = super::library::with_static_samplers(static_samplers);
         let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
+            stages.get(i).and_then(|(s, _)| s.translated_in(titled)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
@@ -787,6 +989,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
+                fixed: fixed.as_ref().map(|f| f.0.clone()),
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -840,6 +1043,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
+                fixed: fixed.as_ref().map(|f| f.0.clone()),
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -854,8 +1058,8 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
+            let ps = stages.get(1).and_then(|(s, _)| s.translated_in(titled));
+            let vs = &stages[0].0.translated_in(titled)?.host.dxil;
             match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
@@ -956,6 +1160,7 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
+            fixed: fixed.as_ref().map(|f| f.0.clone()),
             name: format!("{shaders:?}"),
             slots: g.slots(),
             inputs: g.elements(),
@@ -1165,7 +1370,7 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
-fn root_signature(
+pub(crate) fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],

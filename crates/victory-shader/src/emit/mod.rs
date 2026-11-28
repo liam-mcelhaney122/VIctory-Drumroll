@@ -126,6 +126,9 @@ pub use shader::{
     constants_in_slot, constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 pub use shader::{TABLE_CBV_SPACE, table_constants_form, table_constants_raw, table_constants_root};
+pub use shader::{HOST_WORD_SPACE, TITLE_PIXEL_TABLE_SPACE, TITLE_ROOT_SPACE, USER_SAMPLER, host_word_register, title_roots, title_roots_switch, with_title_roots};
+pub use shader::{heap_samplers, title_roots_static};
+pub use shader::{TITLE_CBV_MOST, TITLE_CBV_PIXEL_SPACE, TITLE_CBV_SPACE, title_cbv_space, title_roots_cbv};
 
 /// The most constant buffers of tables one program reads through registers of their own
 /// ([`table_constants_root`]); a further one is read through the heap. (A register is a byte in
@@ -358,6 +361,16 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    // The title-roots form (only when it is the form: other fingerprints keep their bytes).
+    if title_roots() {
+        out.extend_from_slice(b"title-roots");
+        if title_roots_static() {
+            out.extend_from_slice(b" static samplers");
+        }
+        if title_roots_cbv() {
+            out.extend_from_slice(b" table constants raw by stage");
+        }
+    }
     out
 }
 
@@ -1584,6 +1597,24 @@ mod tests {
 
     #[test]
     fn immediate_sampler_slots_distinguish_comparison_uses() {
+        let out = sampled_pixel(false);
+        let sampler = StaticSampler::from_words([0; 4]);
+        let comparison = StaticSampler {
+            filter: sampler.filter | 0x80,
+            ..sampler
+        };
+        assert_eq!(out.samplers, [[0; 4]; 2]);
+        assert_eq!(out.static_samplers, [sampler, comparison]);
+        #[cfg(windows)]
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut out.dxil.clone()).unwrap();
+        }
+    }
+
+    /// A pixel program reading a table (slot 0, user data 0) and sampling with two immediate
+    /// samplers (one used with comparison too), translated in the title-roots form or not.
+    fn sampled_pixel(title_roots: bool) -> HostShader {
         let words = [
             0xBE81_0380u32, // s_mov_b32 s1, 0
             0xF40C_0000,
@@ -1658,17 +1689,34 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
-        let out = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        super::with_title_roots(title_roots, || emit(&c, &native, &p, &st, &io, &res)).unwrap()
+    }
 
-        let sampler = StaticSampler::from_words([0; 4]);
-        let comparison = StaticSampler {
-            filter: sampler.filter | 0x80,
-            ..sampler
-        };
+    /// The title-roots form (`re_notes/rootlayout.md`): the table's offset is read by its slot
+    /// from `b0 space 5` (a pixel program's tables), the samplers from the heap at host words 0 and 1 (`b1 space 4`, a
+    /// pixel program's), and no static sampler or user-data block is declared; the module
+    /// validates.
+    #[test]
+    fn the_title_roots_form_reads_by_slot_and_samples_from_the_heap() {
+        let out = sampled_pixel(true);
+        let table = UserData { index: 0, slot: 0, root: RootType::Table, dword: 0 };
+        let sampler = |n| UserData { index: n, slot: 0, root: RootType::Other(super::USER_SAMPLER), dword: n };
+        let mut reads = out.user_data.clone();
+        reads.sort_by_key(|u| (u.root == RootType::Table, u.index));
+        assert_eq!(reads, [sampler(0), sampler(1), table]);
+        // The words and their decoded forms stay: the host makes the heap samplers from them.
         assert_eq!(out.samplers, [[0; 4]; 2]);
-        assert_eq!(out.static_samplers, [sampler, comparison]);
+        assert_eq!(out.static_samplers.len(), 2);
+        assert!(out.root_cbvs.is_empty() && out.root_srvs.is_empty() && out.root_uavs.is_empty());
+        let plain = sampled_pixel(false);
+        assert_eq!(plain.user_data, [table], "the other form is unchanged");
+        assert_ne!(plain.dxil, out.dxil);
         #[cfg(windows)]
-        if let Some(path) = super::validator::Validator::default_path() {
+        {
+            let Some(path) = super::validator::Validator::default_path() else {
+                eprintln!("no dxil.dll; not validated");
+                return;
+            };
             let mut v = super::validator::Validator::load(Some(&path)).unwrap();
             v.validate(&mut out.dxil.clone()).unwrap();
         }

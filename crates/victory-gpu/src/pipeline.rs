@@ -69,6 +69,9 @@ pub(crate) struct Shader {
     pub(crate) probe: Option<crate::lightprobe::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// The title-roots form of the translation (`crate::rootlayout`), made on first use.
+    #[cfg(windows)]
+    titled: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -123,6 +126,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                titled: OnceLock::new(),
             })
         })
         .clone()
@@ -155,18 +160,25 @@ impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
-        self.translated
+        self.translated_in(false)
+    }
+
+    /// The translation of the title-roots form (`titled`: `crate::rootlayout`) or the other,
+    /// made on first use.
+    pub(crate) fn translated_in(&self, titled: bool) -> Option<&Translated> {
+        let cell = if titled { &self.titled } else { &self.translated };
+        cell
             .get_or_init(|| {
                 let done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
-                    translate(&self.container)
+                    victory_shader::emit::with_title_roots(titled, || translate(&self.container))
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
+                    let stem = format!("{}.{}{}", self.hash, self.stage, if titled { ".titled" } else { "" });
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
@@ -182,6 +194,7 @@ impl Shader {
                         hash = %self.hash,
                         user_data = t.host.user_data.len(),
                         samplers = t.host.samplers.len(),
+                        titled,
                         "shader translated"
                     ),
                     Err(e) => tracing::warn!(
@@ -429,10 +442,15 @@ struct Pipeline {
     shaders: Vec<Arc<Shader>>,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
-    /// What its host pipeline is made from, and the host pipeline once made
+    /// What its host pipeline is made from (with its root signature's blob under
+    /// `VICTORY_TITLE_ROOTS=1`), and the host pipeline once made
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
+    /// Under `VICTORY_TITLE_ROOTS` (`crate::rootlayout`): the same with today's layout, for the
+    /// phases of `VICTORY_AB` with the switch off; `host` is the fixed layout's.
+    #[cfg(windows)]
+    plain: Option<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -471,7 +489,33 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    make::ready(pending(pipeline(this)))
+}
+
+/// [`host_pipeline`] in the layout a list decided on (`crate::draw::State::host`): the fixed
+/// layout's form if `fixed`, else today's where the pipeline has both (`VICTORY_AB` naming
+/// `VICTORY_TITLE_ROOTS`).
+#[cfg(windows)]
+pub(crate) fn host_pipeline_in<'a>(this: This, fixed: bool) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    make::ready(pending_in(pipeline(this), fixed))
+}
+
+/// The form of a title pipeline a draw takes now: the fixed layout's, or today's while
+/// `crate::rootlayout::active` is off.
+#[cfg(windows)]
+fn pending(p: &Pipeline) -> &Arc<make::Pending> {
+    pending_in(p, crate::rootlayout::active())
+}
+
+#[cfg(windows)]
+fn pending_in(p: &Pipeline, fixed: bool) -> &Arc<make::Pending> {
+    match &p.plain {
+        Some(plain) if !fixed => plain,
+        _ => &p.host,
+    }
 }
 
 /// Host pipelines queued and not made yet.
@@ -537,7 +581,7 @@ pub(crate) fn note_drop(this: This) {
         let p = pipeline(this);
         skipped_shader(p)
             .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
+            .or_else(|| make::missing(pending(p)))
     };
     if let Some(why) = why {
         if why == "being made" {
@@ -583,17 +627,37 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
     }))
 }
 
+/// The blob of the title root signature a description names, kept only under
+/// `VICTORY_TITLE_ROOTS=1` (`crate::rootlayout`).
+#[cfg(windows)]
+fn title_root(root: This) -> Option<Arc<[u8]>> {
+    if !crate::rootlayout::on() {
+        return None;
+    }
+    crate::root::blob_of(root)
+}
+
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
+    #[cfg(windows)] root: Option<Arc<[u8]>>,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
+    // Today's layout too where the fixed one may be asked for (`crate::rootlayout::active`).
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    let plain = root.as_ref().filter(|_| crate::rootlayout::alternates()).map(|_| {
+        let g = graphics.as_ref().map(|g| Box::new(g.duplicate()));
+        let plain = Arc::new(make::Pending::with_root(shaders.clone(), g, None));
+        known::note(plain.key(), &shaders, plain.graphics.as_deref(), None);
+        make::early(&plain);
+        plain
+    });
     #[cfg(windows)]
-    known::note(host.key(), &shaders, host.graphics.as_deref());
+    let host = Arc::new(make::Pending::with_root(shaders.clone(), graphics, root));
+    #[cfg(windows)]
+    known::note(host.key(), &shaders, host.graphics.as_deref(), host.root());
     #[cfg(windows)]
     {
         let kind = if host.graphics.is_some() { make::CREATED_GRAPHICS } else { make::CREATED_COMPUTE };
@@ -619,6 +683,8 @@ fn hand_out(
         #[cfg(windows)]
         host,
         #[cfg(windows)]
+        plain,
+        #[cfg(windows)]
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
@@ -643,6 +709,8 @@ pub(crate) extern "system" fn create_graphics(
         shaders,
         #[cfg(windows)]
         None,
+        #[cfg(windows)]
+        title_root(desc.root),
         iid,
         out,
     )
@@ -663,6 +731,8 @@ pub(crate) extern "system" fn create_compute(
         copy("compute", &desc.stage).into_iter().collect(),
         #[cfg(windows)]
         None,
+        #[cfg(windows)]
+        title_root(desc.root),
         iid,
         out,
     )
@@ -737,6 +807,8 @@ pub(crate) extern "system" fn create_stream(
     let mut shaders = Vec::new();
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
+    #[cfg(windows)]
+    let mut root = None;
     let mut at = 0;
     while at + 8 <= desc.size {
         // SAFETY: inside the stream the title passes.
@@ -755,6 +827,12 @@ pub(crate) extern "system" fn create_stream(
             shaders.extend(copy(stage, code));
         }
         #[cfg(windows)]
+        if kind == 0 {
+            // The root signature: a pointer at +8.
+            // SAFETY: a whole subobject of this kind lies at `at`.
+            root = title_root(unsafe { desc.stream.add(at + 8).cast::<This>().read_unaligned() });
+        }
+        #[cfg(windows)]
         // SAFETY: a whole subobject of this kind lies at `at`.
         unsafe {
             graphics.read(kind, desc.stream.add(at))
@@ -765,6 +843,8 @@ pub(crate) extern "system" fn create_stream(
         shaders,
         #[cfg(windows)]
         Some(Box::new(graphics)),
+        #[cfg(windows)]
+        root,
         iid,
         out,
     )
@@ -801,6 +881,13 @@ mod make;
 #[cfg(windows)]
 pub(crate) fn trim_library() {
     library::trim();
+}
+
+/// The folder the pipeline cache is kept in, if one is (`crate::rootlayout` keeps its known
+/// samplers there).
+#[cfg(windows)]
+pub(crate) fn library_folder() -> Option<std::path::PathBuf> {
+    library::folder()
 }
 
 /// The pipeline library's part of the report when the host device is

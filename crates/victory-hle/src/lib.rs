@@ -50,6 +50,9 @@ pub use victory_gpu::port_buffers;
 pub use victory_gpu::port_classes;
 #[cfg(windows)]
 pub use victory_gpu::ownres;
+/// The constants tables' switch (VICTORY_CONSTANTS_TABLE), for the launcher.
+#[cfg(windows)]
+pub use victory_gpu::constants_table_wanted;
 /// The title's allocator bookkeeping in the graphics buffer (VICTORY_GFX_ALLOC), for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::gfxalloc;

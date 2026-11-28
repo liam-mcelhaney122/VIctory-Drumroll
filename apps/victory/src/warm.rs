@@ -70,7 +70,31 @@ pub fn run(
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
-    let early: HashSet<&str> = early.lines().collect();
+    let mut early: HashSet<&str> = early.lines().collect();
+    // Under `VICTORY_TITLE_ROOTS`: a title pipeline an earlier run drew with in one root layout
+    // is wanted in the layouts this run binds by (its key there is another), and the run starts
+    // it early by that key, so the early list gets it too.
+    if used
+        && let Some(forms) = known::forms(&dir)
+        && forms.len() == keys.len()
+    {
+        let both = known::both_forms();
+        let drawn: HashSet<u64> = (0..keys.len()).filter(|&n| early.contains(keys[n].as_str())).map(|n| forms[n].0).collect();
+        let before = early.len();
+        for n in 0..keys.len() {
+            if (both || forms[n].1) && drawn.contains(&forms[n].0) {
+                early.insert(keys[n].as_str());
+            }
+        }
+        if early.len() > before {
+            println!("{} keys of the other root layout's forms added to the early list", early.len() - before);
+            if !plan {
+                let mut lines: Vec<&str> = early.iter().copied().filter(|l| !l.is_empty()).collect();
+                lines.sort_unstable();
+                std::fs::write(dir.join("early-pipelines.txt"), lines.join("\n"))?;
+            }
+        }
+    }
     // Those earlier runs drew with first, the others in no order (by key).
     let wanted = |have: &HashSet<&str>| {
         let mut these: Vec<usize> = (0..keys.len())

@@ -161,6 +161,19 @@ fn build() -> [u8; 32] {
             2 => bytes.extend_from_slice(b"VICTORY_ROOT_CONSTANTS=2"),
             _ => {}
         }
+        // One host root signature per title root signature (`VICTORY_TITLE_ROOTS=1`): a set of
+        // its own, both forms ([`host_shader`] keys the title-roots one apart), so the stores of
+        // runs without it are left as they are. Only when on.
+        if victory_shader::emit::title_roots_switch() {
+            bytes.extend_from_slice(b"VICTORY_TITLE_ROOTS=1");
+            // (Its variants make other pipelines: only when on, so the set made so far keeps its key.)
+            if victory_shader::emit::title_roots_static() {
+                bytes.extend_from_slice(b" static samplers");
+            }
+            if victory_shader::emit::title_roots_cbv() {
+                bytes.extend_from_slice(b" table constants raw by stage");
+            }
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -209,6 +222,24 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
             *h.finalize().as_bytes()
         }
         None => build(),
+    };
+    // The title-roots form of a translation (`crate::rootlayout`), keyed apart from the other.
+    let key = if victory_shader::emit::title_roots() {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        // (2: a pixel program's tables in a space of their own.)
+        h.update(b"title-roots form 2");
+        // (`VICTORY_TITLE_ROOTS_SAMPLERS=static`: immediate samplers static again.)
+        if victory_shader::emit::title_roots_static() {
+            h.update(b" static samplers");
+        }
+        // (`VICTORY_TITLE_ROOTS_CBV=1`: tables' constant buffers as raw root views.)
+        if victory_shader::emit::title_roots_cbv() {
+            h.update(b" table constants raw by stage");
+        }
+        *h.finalize().as_bytes()
+    } else {
+        key
     };
     match CACHE.get() {
         Some(cache) => cached(cache, &key, container, translate, refresh_in_runs()),

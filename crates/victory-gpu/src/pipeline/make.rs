@@ -33,6 +33,10 @@ use super::host::{GraphicsState, HostPipeline};
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
+    /// The title root signature's blob, kept under `VICTORY_TITLE_ROOTS=1` (`crate::rootlayout`).
+    root: Option<Arc<[u8]>>,
+    /// Today's layout asked for on purpose (`HostPipeline::new`'s `plain`).
+    plain: bool,
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
@@ -55,17 +59,29 @@ unsafe impl Send for Pending {}
 unsafe impl Sync for Pending {}
 
 impl Pending {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
+        Self::with_root(shaders, graphics, None)
+    }
+
+    /// With the title root signature's blob (`crate::rootlayout`), which is then part of the key.
+    pub(crate) fn with_root(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>, root: Option<Arc<[u8]>>) -> Pending {
         let mut key = blake3::Hasher::new();
         for s in &shaders {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        if let Some(root) = &root {
+            key.update(b"title root signature");
+            key.update(root);
+        }
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
             shaders,
             graphics,
+            plain: root.is_none() && crate::rootlayout::on(),
+            root,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
@@ -79,12 +95,30 @@ impl Pending {
         &self.key
     }
 
+    /// The title root signature's blob it was created with (`crate::rootlayout`).
+    pub(super) fn root(&self) -> Option<&[u8]> {
+        self.root.as_deref()
+    }
+
     fn make(&self) {
         self.make_with(|| {
             let _building = crate::timeline::span("pipeline: build a host pipeline");
             let began = Instant::now();
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+            let _ = super::library::take_made();
+            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), self.root.as_deref(), self.plain);
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            // Under `VICTORY_TITLE_ROOTS`: which pipelines a run compiles although it was warmed
+            // (`re_notes/rootlayout.md` 11): the layout, and whether an earlier run drew with it.
+            if crate::rootlayout::on() && super::library::take_made() {
+                tracing::info!(
+                    key = %self.key,
+                    layout = if made.as_ref().is_some_and(|p| p.fixed.is_some()) { "fixed" } else { "per-pipeline" },
+                    in_early_list = super::library::listed_early(&self.key),
+                    ms = began.elapsed().as_millis() as u64,
+                    shaders = ?self.shaders,
+                    "a host pipeline was compiled in this run: the library did not have it (VICTORY_TITLE_ROOTS)"
+                );
+            }
             made
         });
     }

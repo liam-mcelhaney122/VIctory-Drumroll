@@ -452,11 +452,17 @@ thread_local! {
 /// The title's buffer creation begins: `rcx` is the object, `rdx` the
 /// initialiser or null.
 pub extern "system" fn making(kept: *const [usize; 15], stack: usize) {
-    if !WORKING.load(Relaxed) || kept.is_null() {
+    if kept.is_null() {
         return;
     }
     // SAFETY: the stub's kept registers, on this thread's stack.
     let kept = unsafe { &*kept };
+    // The title's constants tables over card memory of ours (`VICTORY_CONSTANTS_TABLE`,
+    // `crate::consttable`): first, so that what is noted below is what the creation will do.
+    crate::consttable::making(kept, stack);
+    if !WORKING.load(Relaxed) {
+        return;
+    }
     let (object, init_at) = (kept[RCX], kept[RDX]);
     let mut init = 0u8;
     if init_at != 0 {

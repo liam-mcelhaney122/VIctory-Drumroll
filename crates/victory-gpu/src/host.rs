@@ -894,6 +894,26 @@ pub(crate) fn removal_context() -> String {
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
+    // (`VICTORY_TITLE_ROOTS`: its heap samplers and whether the layouts are in use now; and
+    // the memory left at this moment: a removal with no fault of the card's may be an
+    // allocation the driver could not make.)
+    let roots = crate::rootlayout::removal_note();
+    if !roots.is_empty() {
+        let _ = write!(text, "; {roots}");
+        if let Some((free, commit)) = available_system_memory() {
+            let _ = write!(text, "; the PC has {} MB of memory free and {} MB left to commit", free >> 20, commit >> 20);
+        }
+        if let Some([budget, used, shared_budget, shared_used]) = HOST.get().and_then(|h| h.as_ref()).and_then(|h| h.video_memory()) {
+            let _ = write!(
+                text,
+                "; the card's memory: {} of {} MB of its own used, {} of {} MB of the PC's shared with it",
+                used >> 20,
+                budget >> 20,
+                shared_used >> 20,
+                shared_budget >> 20
+            );
+        }
+    }
     let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
     for (at, thread, what) in trail.iter() {
@@ -905,8 +925,11 @@ pub(crate) fn removal_context() -> String {
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed.
 pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    // (Held while it is written: whoever comes second waits for the line, and does not end the
+    // process before it is there, as happened in `rl2-ab2`.)
+    static SAID: Mutex<bool> = Mutex::new(false);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !(trail_on() || dred_any()) || std::mem::replace(&mut *said, true) {
         return;
     }
     tracing::error!("when the host device went: {}", removal_context());
@@ -4438,6 +4461,7 @@ pub(crate) mod place;
 pub(crate) mod resting;
 pub(crate) mod rec;
 mod send;
+mod tablecopy;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -6960,9 +6984,29 @@ impl Host {
         };
         let mut text = String::new();
         let mut fault_va = None;
+        // What the runtime says the device died of (hung, fault, page fault),
+        // apart from the removal reason: a removal with neither a state nor a
+        // fault address did not come from a command the card ran.
+        if let Ok(dred2) = self.device.cast::<ID3D12DeviceRemovedExtendedData2>() {
+            // SAFETY: a plain query.
+            let state = unsafe { dred2.GetDeviceState() };
+            let name = match state {
+                D3D12_DRED_DEVICE_STATE_UNKNOWN => "unknown",
+                D3D12_DRED_DEVICE_STATE_HUNG => "hung",
+                D3D12_DRED_DEVICE_STATE_FAULT => "fault",
+                D3D12_DRED_DEVICE_STATE_PAGEFAULT => "page fault",
+                _ => "another",
+            };
+            text.push_str(&format!("; device state by the removed-device data: {name} ({})", state.0));
+        }
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
         unsafe {
+            match dred.GetPageFaultAllocationOutput1() {
+                Ok(fault) if fault.PageFaultVA == 0 => text.push_str("; no page fault address"),
+                Ok(_) => {}
+                Err(e) => text.push_str(&format!("; no page fault data ({e})")),
+            }
             if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
                 && fault.PageFaultVA != 0
             {
@@ -8178,14 +8222,21 @@ impl HostList {
     /// lies in a buffer both the processor and the card can write
     /// ([`HostList::constants_room`]), and the card fills it where it is.
     pub(crate) fn root_constants(&self, src: *const u8, size: u32, need: u32) -> Option<u64> {
+        self.root_constants_fresh(src, size, need).map(|(gpu, _)| gpu)
+    }
+
+    /// [`HostList::root_constants`], and whether the copy was made for this
+    /// ask (false: one the list had), for those that count the copies by
+    /// where their bytes lie (`crate::constplace`).
+    pub(crate) fn root_constants_fresh(&self, src: *const u8, size: u32, need: u32) -> Option<(u64, bool)> {
         let key = (src as usize, size, need);
         if let Some(&gpu) = self.deferred().root_filled.get(&key) {
             crate::rootcb::count(crate::rootcb::Count::Again);
-            return Some(gpu);
+            return Some((gpu, false));
         }
         let (_, gpu) = self.root_constants_held(src, size, need)?;
         self.deferred().root_filled.insert(key, gpu);
-        Some(gpu)
+        Some((gpu, true))
     }
 
     /// [`HostList::root_constants`] with the buffer the copy lies in, for a
