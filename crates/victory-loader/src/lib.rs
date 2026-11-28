@@ -27,6 +27,8 @@ pub mod buffer_hook;
 pub mod buffer_sites;
 #[cfg(windows)]
 pub mod own_resources;
+#[cfg(windows)]
+pub mod gfx_alloc;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;

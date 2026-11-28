@@ -78,6 +78,8 @@ pub mod port_classes;
 #[cfg(windows)]
 pub mod ownres;
 #[cfg(windows)]
+pub mod gfxalloc;
+#[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
 mod rootcb;
