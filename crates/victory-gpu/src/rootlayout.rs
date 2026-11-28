@@ -71,6 +71,20 @@ pub(crate) fn latched() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TITLE_ROOTS_LATCH").is_none_or(|v| v != "0"))
 }
 
+/// Where the card has `size` bytes of title memory at `address`, if they lie wholly in the
+/// buffer in place a host list already keeps (`held`: the title memory it is of, start and
+/// length, and the card's address of its start; a length of 0: none) and the address there is
+/// one a raw view takes (on 4 bytes). `crate::draw::State::table_constant` asks this before it
+/// looks a buffer up.
+pub(crate) fn placed_at(held: (u64, u64, u64), address: u64, size: u64) -> Option<u64> {
+    let (start, len, gpu) = held;
+    let end = address.checked_add(size)?;
+    if len == 0 || size == 0 || address < start || end > start.checked_add(len)? {
+        return None;
+    }
+    Some(gpu + (address - start)).filter(|at| at.is_multiple_of(4))
+}
+
 /// `VICTORY_TITLE_ROOTS_RESEND=1` (diagnostics): the fixed layouts, but every root argument sent
 /// at every bind as before, so that a fault can be told apart between the layout (and its
 /// translations) and the leaving out of what the host list has.
@@ -1336,6 +1350,26 @@ mod tests {
     }
 
     /// The known samplers' file holds each sampler's fields whole, in order, each once.
+    #[test]
+    fn a_view_in_the_buffer_a_list_keeps_is_an_address_worked_out() {
+        // A buffer in place of title memory 0x1000..0x3000, the card's address of its start 0x9000_0000.
+        let held = (0x1000, 0x2000, 0x9000_0000);
+        assert_eq!(placed_at(held, 0x1000, 64), Some(0x9000_0000));
+        // On 16 bytes and not on 256, as the title's constants lie.
+        assert_eq!(placed_at(held, 0x1350, 208), Some(0x9000_0350));
+        // To the buffer's last byte, and not past it.
+        assert_eq!(placed_at(held, 0x2ff0, 16), Some(0x9000_1ff0));
+        assert_eq!(placed_at(held, 0x2ff0, 20), None);
+        assert_eq!(placed_at(held, 0x3000, 16), None);
+        // Not before it, not an address off 4 bytes, not without a buffer, not nothing.
+        assert_eq!(placed_at(held, 0xff0, 32), None);
+        assert_eq!(placed_at(held, 0x1002, 16), None);
+        assert_eq!(placed_at((0x1000, 0, 0x9000_0000), 0x1000, 16), None);
+        assert_eq!(placed_at(held, 0x1000, 0), None);
+        // No overflow at the top of the address space.
+        assert_eq!(placed_at((u64::MAX - 0x100, 0x100, 0), u64::MAX - 8, 16), None);
+    }
+
     #[test]
     fn known_samplers_read_back_as_written() {
         let plain = StaticSampler::from_words([0; 4]);

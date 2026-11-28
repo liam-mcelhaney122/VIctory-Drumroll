@@ -538,6 +538,12 @@ pub(crate) struct State {
     /// The root layout this list's draws take ([`State::host`]), decided at the first look-up
     /// after the title reset the list: 0 not yet, 1 today's, 2 the fixed one.
     form: std::sync::atomic::AtomicU8,
+    /// `VICTORY_TITLE_ROOTS_CBV_PLACE`: the host buffer in place the host list's last raw view
+    /// of a table's constant buffer lay in ([`State::table_constant`]): the title memory it is
+    /// of (start, length) and the card's address of its start; a length of 0: none yet. The
+    /// host list keeps that buffer, so a view in the same memory is an address worked out, with
+    /// no look-up and nothing more to keep.
+    placed_in: [AtomicU64; 3],
 }
 
 impl Drop for State {
@@ -1836,6 +1842,8 @@ impl State {
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.own_samplers = false;
+        // (The new host list keeps nothing yet.)
+        self.placed_in[1].store(0, Ordering::Relaxed);
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2584,18 +2592,29 @@ impl State {
         // `VICTORY_TITLE_ROOTS_CBV_PLACE`: the title's bytes where a host buffer has them in
         // place (renderer port 1's memory), on any 4 bytes: no copy. Not where the program reads
         // past the title's view (the copy is as long as the program reads).
-        if raw
-            && size > 0
-            && c.bytes <= size
-            && crate::rootlayout::table_views_in_place()
-            && let Some(shadow) = crate::shadow::find(address, u64::from(size))
-            && shadow.in_place()
-            && shadow.gpu(address).is_multiple_of(4)
-        {
-            shadow.refresh(list, address, u64::from(size));
-            crate::rootcb::count(crate::rootcb::Count::Placed);
-            PLACED_VIEW.set(true);
-            return Some(shadow.gpu(address));
+        if raw && size > 0 && c.bytes <= size && crate::rootlayout::table_views_in_place() {
+            // In the buffer the list's last such view lay in (the title's constants are one
+            // region in place): the address is worked out; the list keeps the buffer already.
+            let [start, len, gpu] = self.placed_in.each_ref().map(|a| a.load(Ordering::Relaxed));
+            if let Some(at) = crate::rootlayout::placed_at((start, len, gpu), address, u64::from(size)) {
+                crate::rootcb::count(crate::rootcb::Count::Placed);
+                PLACED_VIEW.set(true);
+                return Some(at);
+            }
+            if let Some(shadow) = crate::shadow::find(address, u64::from(size))
+                && shadow.in_place()
+                && shadow.gpu(address).is_multiple_of(4)
+            {
+                // (Keeps the buffer for the list until it is reset; in place nothing is copied.)
+                shadow.refresh(list, address, u64::from(size));
+                let (start, len) = shadow.span();
+                self.placed_in[0].store(start, Ordering::Relaxed);
+                self.placed_in[2].store(shadow.gpu(start), Ordering::Relaxed);
+                self.placed_in[1].store(len, Ordering::Relaxed);
+                crate::rootcb::count(crate::rootcb::Count::Placed);
+                PLACED_VIEW.set(true);
+                return Some(shadow.gpu(address));
+            }
         }
         PLACED_VIEW.set(false);
         if size > 0
