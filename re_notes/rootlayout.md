@@ -800,3 +800,168 @@ signature's registers, so a pipeline made is a translation whose bindings the si
   in `B` (through `B`'s read path, its state in that list) where it now asks for a buffer in
   place; the measure is the fills out of the pool a frame (1,262 in the owned buffer's run 10)
   going to none but the reads past a buffer's size (470 a frame there).
+
+## 14. The turn (2026-11-28, from 03:40): the runs as they were made
+
+The order the parent set: `rl2-on1`, `rl2-ab2` (the two that decide the removal), then P4's warm
+step and P4's run; if the removal shows in the first two, one further run on it at most before P4.
+
+### 14.1 Before the first run
+
+- **Other branches' runs since the restart of 20:42** (**read**: `summary.txt` and `run.log` of
+  every run folder made since, `exited early` and `887A000`): 22 runs without this switch
+  (`bh-check` to `bh-check4`, `bh-ab1` to `bh-ab4`, `ownbuf-12` to `ownbuf-21`, `bh-s2`, `bh-s2t`),
+  **no device removal in any**. One ended early (`ownbuf-12-cost-stray`, an access violation while
+  loading, code 0xC0000005: that branch's own). So since the restart: 22 runs without the switch,
+  none removed; 2 with it, one removed (`rl-ab1`).
+- **Caches** (**read**, file dates): `cache-b`'s library was saved at 21:34 on 2026-11-27 and its
+  warm step (`warmAB2.txt`, "0 made before") began at 20:43, both after the restart, so the driver
+  takes it. `cache-p4`'s library is of 00:38 today. `cache-a` (warmed 16:02 to 16:46, before the
+  restart) is not used in this turn.
+- **Every run and warm step below names its own `VICTORY_CACHE_DIR`** (`cache-b` for the fault
+  runs, `cache-p4` for P4): this worktree's `bench.py` would otherwise use the installed cache.
+- **Warm step first** (12, "Before the runs"): `cache-b`, `VICTORY_AB=8,VICTORY_TITLE_ROOTS`,
+  `VICTORY_ROOT_CONSTANTS=0`, the fault runs' binary (`d80bb0210`). It makes both layouts' forms
+  of every pipeline an earlier run drew with, so that `rl2-on1` and `rl2-ab2` are runs that count.
+
+### 14.2 The warm step in `cache-b` (03:37 to 03:56, `rootlayout-exe\warm2.txt`)
+
+**Measured**: 1,263 keys of the other layout's forms added to the early list (6,462 keys now);
+4,116 made before under `b207e8ab3e9e2a8b`, **2,299 made** in 566 s (4 have no host pipeline, no
+worker ended), **2,299 put in the library** in 472 s (none not saved). The library is 669 MB;
+`known-samplers.bin` holds 19 samplers.
+
+### 14.3 `rl2-on1` (`20261128-035939-rl2-on1`, binary `d80bb0210`, `VICTORY_TITLE_ROOTS=1` alone)
+
+**Measured** (the run's log and `summary.txt`, read whole for the lines named):
+- **Whole, no device removal**: `(ok)`, 235 s, the sample of 60 s to its end. No `device removed`
+  line, no `887A000`.
+- **A run that counts**: no "being made" count above 0 after the title's first frames (the last
+  one is `2 being made` at 8 draws a frame, 50 s before the world); driver background threads
+  0.0 ms a frame in all 12 frame lines.
+- **Pipelines**: 3,249 pipelines and 65 title signatures with fixed layouts, none kept
+  per-pipeline; binds 5,619 a frame with fixed layouts, 0 with per-pipeline ones (the last line).
+  **Two host pipelines compiled in the run**, both `layout="fixed" in_early_list=false` (keys
+  `9c507d6f...`, `9f5c80e1...`; 21 and 15 ms): pipelines no earlier run had drawn with. So the
+  pipelines a warmed run still compiles are the ones the early list does not hold (11.4's
+  derivation, now seen per pipeline), and none of the 6,462 listed was missing from the library.
+  The 14 `host pipeline refused ... The parameter is incorrect` lines are seven compute pipelines
+  twice each (`02384a60fda6f2d0`, `2da4beb386509b77`, `369cbe906ea72764`, `5dc3b25986622949`,
+  `6b82bc7d22016cb5`, `6f225b641c5b0708`, `926c46bab3b86bd6`): the 64-lane wave programs this card
+  refuses in every run of every branch (the parent's finding), not this switch's.
+- **Samplers**: 19 known from earlier runs and in every heap from its making; **4 more registered
+  in the run and written into the one live heap** (slots 1938 to 1941, 23 known now). No removal
+  followed: a late sampler write into a live heap is not by itself the trigger.
+- **Memory**: 7.1 to 8.7 GB left to commit on the PC over the sample (private 23.2 to 24.7 GB);
+  the card 7.5 of 11.3 GB, shared 8.0 of 15.6 GB. Windows in the card's memory: `supported=true`,
+  none placed (no `put in the card's memory` line).
+- **Picture**: 507 frames saved, 413 of them in the world; loud-colour figures green max 0.034 %,
+  magenta max 3.18 % (the film's own pink credits), flat saturated cells none. The sheet of twelve
+  (`rootlayout-exe\sheets-on1\sheet-on1.png`) **looked at**: faces lit and textured, credit text
+  whole, no black face, no block of a wrong colour.
+- **Times** (one run, no comparison in it; for the record): 54.7 ms a frame mean over the 12
+  frame lines, preparing thread 44.6 ms, list calls by our threads 181 ms a frame.
+
+So of three switch-on runs since the restart with nothing else changed, two ran whole
+(`rl-dred1`, `rl2-on1`) and none of the whole-run ones alternated; the one removal (`rl-ab1`)
+alternated. `rl2-ab2` is the run that tells whether that is the alternation's.
+
+### 14.4 `rl2-ab2` (`20261128-040523-rl2-ab2`, binary `d80bb0210`, `VICTORY_AB=8,VICTORY_TITLE_ROOTS`, `--stacks 40 --sample 120`)
+
+**The device was removed again** (**measured**, the run's log):
+- `host GPU device removed ... device state by the removed-device data: unknown (0); no page fault
+  address; breadcrumbs (done/count, list) []; device removed: ... (0x887A0005)` at 09:06:53.720 UTC,
+  12 s after the world began (during the settling time, so no sample and no stacks).
+- **39 ms after the switch went on**: phase 10 (switch off, 2,117 draws a frame) ended at
+  09:06:53.679; the first error (`the host device went while textures picked by index were made
+  ready`, a list thread's first call to notice) is at 09:06:53.718. In `rl-ab1` the removal came
+  5.9 s into a phase with the switch on (phase 16, off, ended 02:27:50.658; removal 02:27:56.580).
+  Both alternating runs lost the device in a phase with the switch on, after a phase with it off;
+  the phases with it off never.
+- **Not the memory** (suspect 4 of 11.2, the one still standing): 4 s before the removal the PC had
+  5,935 MB free and 8,820 MB left to commit, the process 23,214 MB private (`rl2-on1` ran whole at
+  23,153 to 24,714 MB); the card 6,509 of 11,316 MB, shared 6,287 of 15,570 MB.
+- **Not the library**: nothing was compiled in the run (`made=0`, the save wrote 0 bytes: the
+  mapped file was not replaced), 6,456 pipelines loaded, none "being made" in the world.
+- **Not a fault the driver logs**: no event of any provider in the System or Application log
+  between 04:05 and 04:08 local time (**read** with `Get-WinEvent`), so no `nvlddmkm` 153.
+- **Samplers**: 23 known and in every heap from its making; none registered in the run.
+- The line `when the host device went: ...` (memory, library, sampler state at the removal) is
+  missing: the list thread that found the removal was still putting it together when the
+  submitting thread ended the process 3 ms later.
+
+**What the three runs of this binary and the two before say together** (since the restart, the
+table fix in all): switch on alone, 2 runs, 0 removed (`rl-dred1`; `rl2-on1`, 157 s in the
+world); alternating, 2 runs, 2 removed (`rl-ab1`, `rl2-ab2`), in the fifth and the second phase
+of the world with the switch on; switch absent, 22 runs of other branches, 0 removed.
+**The removal belongs to the alternation, not to the fixed layout as a run uses it.** The
+alternation is a diagnostics tool of this branch (`rootlayout::alternates` is false in a build
+without `diagnostics`), so nothing a player's run does shows it; but the measurement the parent
+wants (on against off in one run) needs it.
+
+**What an alternating run does that a switch-on run does not, by reading** (`pipeline.rs`
+`pending`, `ab.rs`, `draw.rs` `State::bind`):
+- The switch is a global bit that changes on the title's presenting thread
+  (`ab::presented`), while four threads of ours are in the middle of translating lists. Every
+  look-up of a title pipeline's host form (`pipeline::host_pipeline`) asks the bit anew: there
+  are 12 look-ups in `State`'s methods, up to three in one draw (the bind's, `completes_rects`
+  or `rectangles`, and `drew`'s, which may record a light-probe pass with what it is given).
+- So after a change, **one host list holds binds of both layouts** (per-pipeline root
+  signatures with static samplers and tables; fixed ones with directly indexed heaps, our
+  sampler heap where the title set none, offsets as constants), and a draw's look-ups can
+  disagree. By reading, `bind` handles each change of form inside a list (the root signature,
+  the pipeline and the heaps are compared by host object, `self.sent` is reset when the root
+  signature changes), and I did not find the call that goes wrong. A title list that stays open
+  over a change (the 5.9 s of `rl-ab1`) is in the same position as the lists of the frame the
+  change falls in (the 39 ms of `rl2-ab2`).
+- Not ruled out by this: something that both layouts' pipelines being alive does to the driver
+  (6,456 pipelines loaded against 3,247 in `rl2-on1`), independent of lists.
+
+### 14.5 The one further run on the removal: the layout decided once a title list (built before it)
+
+The parent's order: P4's warm step and run come first; this is the one run on the removal after.
+
+**The change it carries** (commit below; `State::host`, `pipeline::host_pipeline_in`,
+`rootlayout::latched`): a title list takes the layout the switch has at its first pipeline
+look-up and keeps it until the title resets the list, so no host list holds binds of both
+layouts and every look-up of a draw agrees. It changes nothing in a run that does not alternate
+(the switch never changes there). `VICTORY_TITLE_ROOTS_LATCH=0` takes it away again. With it,
+`host::log_removal_context` is held until its line is written (the missing line of 14.4).
+
+**The run**: `rl3-ab` = `rl2-ab2` with this binary (`VICTORY_AB=8,VICTORY_TITLE_ROOTS`,
+`--sample 120`, `cache-b`, frames saved).
+- **If it runs whole**: at the rate of the two runs before (2 removals in 7 world phases with the
+  switch on), the 10 such phases of this run without one have a chance of about 1 in 30 by luck
+  (**derived**: (5/7)^10): the removal is
+  what a list holding both layouts does, the change is its fix, and the run is the measured
+  run (frame time, list threads, submitting thread, root calls by phase; pictures by `picdiff.py`).
+- **If the device is removed again**: lists holding both layouts are not the cause; what is left
+  is both layouts' pipelines alive at once, and the removal line now says the memory and the
+  library's state. The measurement then has to come from two runs of one binary (`rl2-on1`
+  against a run with the switch absent) over the same stretches of the film.
+
+### 14.6 P4's warm step in `cache-p4` (04:10 to 04:23, `rootlayout-exe\warm-p4-all.txt`)
+
+- **The list warmed**: a run under `VICTORY_TITLE_ROOTS=1` that does not alternate the layout
+  binds the fixed layout's forms alone, so `cache-p4`'s early list was cut to them: of the 6,465
+  keys of `cache-b`'s and `cache-p4`'s lists together, 3,209 fixed-layout forms, 1 per-pipeline
+  form with no fixed form in the book, 48 keys the book does not hold; the 3,207 per-pipeline
+  forms that have a fixed form are left out (script `p4_early.py` in my scratchpad; the list with
+  all forms is kept beside it as `early-pipelines.all-forms.txt`). This halves the warm step.
+- **Measured**: 800 made before under `62f6224182328c84`; **2,808 made** in 729 s (7 have no host
+  pipeline: the 64-lane compute programs; no worker ended), **2,808 in the library** in 19 s.
+  In the library pass (`warm-roots.txt`, the six workers' lines): 2,800 pipelines with fixed
+  layouts, **none kept per-pipeline for any reason**; **9,692 constant buffers of tables as raw
+  root views in 3,707 stages**; 615 tables still read through the heap (a read at a computed
+  offset, or a ninth buffer).
+
+### 14.7 `p4-ab1`: the run of 13.7 (as it starts)
+
+Binary `rootlayout-exe\p4\victory.exe` (`8b103a09f`), `cache-p4`, `VICTORY_TITLE_ROOTS=1`,
+`VICTORY_TITLE_ROOTS_CBV=1`, `VICTORY_AB=8,VICTORY_TITLE_ROOTS_CBV_PLACE`, `VICTORY_ROOT_CONSTANTS=0`,
+`VICTORY_PORT_CBV` unset, `--sample 120 --stacks 40`, frames in `frames-p4`. The layout does not
+alternate (the switch that does only chooses where a raw view's address comes from: the title's
+bytes in place, or a copy), so by 14.4 no removal is expected. For: the picture with tables'
+constant buffers as raw root views (first time `bind` runs with them); views sent a frame and of
+them in place; tables made a frame against `rl2-on1` (the fixed layout without P4); the fills that
+remain; frame time, list threads and submitting thread by phase.
