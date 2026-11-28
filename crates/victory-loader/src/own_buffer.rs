@@ -520,11 +520,213 @@ pub unsafe fn apply_block_taken(base: usize, size: usize, hook: usize) -> bool {
     false
 }
 
+/// The arena door for a bottom allocation, title+0x4e333d0 (`size ecx, kind
+/// edx, align r8, arena r9d`; the address comes back in `rax`).
+pub const ARENA_DOOR: usize = 0x4e333d0;
+
+/// Where the title keeps the address of an object's array of 0x40-byte
+/// records, fresh from an arena: `mov [rsi+0x298], rax` (taken: seven bytes
+/// that name no address), right behind the call of [`ARENA_DOOR`] with
+/// `count << 6` bytes. Read in the image (`re_notes/ownbuffer.md` section
+/// 36): title+0x4f13a50 takes the array from arena 1 at two places (the count
+/// from `[rsi+0x364]`, from `[rsi+0x358]`), title+0x792d0 from arena 2; both
+/// stored the count at `[rsi+0x228]` just before. The hook finds the arena's
+/// address in `rax` and the object in `rsi` among the kept registers, and
+/// what it leaves in the kept `rax` is what the title stores and goes on
+/// with (`rax` is read again behind the third place only: as the destination
+/// of the copy that fills the array). The stack is even at all three (eight
+/// pushes and `sub rsp, 0xf8`; eight pushes and `sub rsp, 0x68`, the
+/// `sub rsp, 0x20` around the call taken back); no jump of either routine
+/// lands on them; each stands behind a call, so no register a call may
+/// change holds anything.
+pub const RECORDS_MADE: [Entry; 3] = [
+    Entry {
+        at: 0x4f140af,
+        bytes: &[0x48, 0x89, 0x86, 0x98, 0x02, 0x00, 0x00, 0x48, 0xc7, 0x86, 0xa0, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        taken: 7,
+        what: "an object's record array taken from arena 1 (its parts counted at +0x364)",
+        even: true,
+    },
+    Entry {
+        at: 0x4f14395,
+        bytes: &[0x48, 0x89, 0x86, 0x98, 0x02, 0x00, 0x00, 0x40, 0xf6, 0xc5, 0x1c, 0x0f, 0x84, 0xa2, 0x02, 0x00, 0x00],
+        taken: 7,
+        what: "an object's record array taken from arena 1 (its parts counted at +0x358)",
+        even: true,
+    },
+    Entry {
+        at: 0x793c7,
+        bytes: &[0x48, 0x89, 0x86, 0x98, 0x02, 0x00, 0x00, 0x48, 0x8b, 0x8f, 0x10, 0x01, 0x00, 0x00],
+        taken: 7,
+        what: "an object's record array taken from arena 2",
+        even: true,
+    },
+];
+
+/// What stands ahead of each place of [`RECORDS_MADE`], up to it: the count
+/// stored at `[rsi+0x228]`, `shl .., 6`, the door's arguments where they are
+/// loaded here, the call of the door. Compared before any place is patched.
+pub const RECORDS_MADE_AHEAD: [Site; 3] = [
+    Site {
+        at: 0x4f14098,
+        bytes: &[0x8b, 0x8e, 0x64, 0x03, 0x00, 0x00, 0x89, 0x8e, 0x28, 0x02, 0x00, 0x00, 0xc1, 0xe1, 0x06, 0xe8, 0x24, 0xf3, 0xf1, 0xff, 0x4c, 0x89, 0xf9],
+        what: "the record array's count and its allocation (arena 1, +0x364)",
+    },
+    Site {
+        at: 0x4f14381,
+        bytes: &[0x8b, 0x8e, 0x58, 0x03, 0x00, 0x00, 0x89, 0x8e, 0x28, 0x02, 0x00, 0x00, 0xc1, 0xe1, 0x06, 0xe8, 0x3b, 0xf0, 0xf1, 0xff],
+        what: "the record array's count and its allocation (arena 1, +0x358)",
+    },
+    Site {
+        at: 0x7939b,
+        bytes: &[
+            0x44, 0x89, 0xa6, 0x28, 0x02, 0x00, 0x00, 0x41, 0xc1, 0xe4, 0x06, 0x48, 0x83, 0xec, 0x20, 0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xe1, 0xba, 0x04,
+            0x00, 0x00, 0x00, 0x41, 0xb9, 0x02, 0x00, 0x00, 0x00, 0xe8, 0x0d, 0xa0, 0xdb, 0x04, 0x48, 0x83, 0xc4, 0x20,
+        ],
+        what: "the record array's count and its allocation (arena 2)",
+    },
+];
+
+/// Where the object keeps the array's count (a dword), for the hooks.
+pub const RECORDS_COUNT: usize = 0x228;
+
+/// Makes the three places of [`RECORDS_MADE`] tell `hooks` (one each, as
+/// [`apply`]), or none: every byte of the places and of what stands ahead of
+/// them is compared first; if one cannot be patched after others were, those
+/// get their bytes back.
+///
+/// # Safety
+/// As [`apply`].
+pub unsafe fn apply_records_made(base: usize, size: usize, hooks: [usize; 3]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let holds = |at: usize, bytes: &[u8]| {
+        at.checked_add(bytes.len()).is_some_and(|end| end <= size)
+            // SAFETY: inside the mapped image (checked just before).
+            && unsafe { std::slice::from_raw_parts((base + at) as *const u8, bytes.len()) } == bytes
+    };
+    for (entry, ahead) in RECORDS_MADE.iter().zip(&RECORDS_MADE_AHEAD) {
+        if !holds(ahead.at, ahead.bytes) || !holds(entry.at, entry.bytes) {
+            let site = format_args!("{:#x}", entry.at);
+            tracing::warn!(site = %site, what = entry.what, "own buffer: the record arrays' allocations are not patched, the title's bytes there are not the ones expected (another build?)");
+            return false;
+        }
+    }
+    for (i, (entry, hook)) in RECORDS_MADE.iter().zip(hooks).enumerate() {
+        // SAFETY: the caller's.
+        if unsafe { apply(base, size, hook, entry) } == Hooked::Done {
+            continue;
+        }
+        for first in &RECORDS_MADE[..i] {
+            let (at, mut old) = (base + first.at, 0);
+            // SAFETY: an earlier place's bytes, which nothing runs yet, put
+            // back as they were compared above.
+            unsafe {
+                if VirtualProtect(at as *const _, first.taken, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
+                    std::ptr::copy_nonoverlapping(first.bytes.as_ptr(), at as *mut u8, first.taken);
+                    VirtualProtect(at as *const _, first.taken, old, &mut old);
+                    FlushInstructionCache(GetCurrentProcess(), at as *const _, first.taken);
+                    tracing::warn!(site = %format_args!("{:#x}", first.at), "own buffer: a record array's allocation has its bytes back, another could not be patched");
+                } else {
+                    tracing::error!(site = %format_args!("{:#x}", first.at), "own buffer: a record array's allocation stays patched (Windows would not make it writable again) though another is not");
+                }
+            }
+        }
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+
+    /// The record arrays' places: each begins with `mov [rsi+0x298], rax`,
+    /// taken whole; what stands ahead ends where the place begins, stores the
+    /// count at `[rsi+0x228]` and calls the arena door.
+    #[test]
+    fn the_record_arrays_places_stand_behind_the_door() {
+        for (entry, ahead) in RECORDS_MADE.iter().zip(&RECORDS_MADE_AHEAD) {
+            assert_eq!(&entry.bytes[..entry.taken], &[0x48, 0x89, 0x86, 0x98, 0x02, 0x00, 0x00]);
+            assert!(entry.even && entry.bytes.len() > entry.taken);
+            let call = ahead.bytes.iter().rposition(|&b| b == 0xe8).unwrap();
+            assert_eq!(called(ahead, call), ARENA_DOOR, "{}", ahead.what);
+            // Behind the call: nothing, `mov rcx, r15`, or `add rsp, 0x20`.
+            assert!(matches!(&ahead.bytes[call + 5..], [] | [0x4c, 0x89, 0xf9] | [0x48, 0x83, 0xc4, 0x20]));
+            assert_eq!(ahead.at + ahead.bytes.len(), entry.at);
+            // `mov [rsi+0x228], ecx` or `mov [rsi+0x228], r12d`.
+            let count = (RECORDS_COUNT as u32).to_le_bytes();
+            assert!(ahead.bytes.windows(6).any(|w| w[..2] == [0x89, 0x8e] && w[2..] == count) || ahead.bytes.windows(7).any(|w| w[..3] == [0x44, 0x89, 0xa6] && w[3..] == count));
+        }
+        // The arena each asks for: `mov r9d, 2` only at the third.
+        assert!(RECORDS_MADE_AHEAD[2].bytes.windows(6).any(|w| w == [0x41, 0xb9, 0x02, 0x00, 0x00, 0x00]));
+    }
+
+    static MOVED: AtomicUsize = AtomicUsize::new(0);
+    extern "system" fn moved(kept: *const [usize; 15], _stack: usize) {
+        // SAFETY: the stub's kept registers, which it puts back from there.
+        let kept = unsafe { &mut *(kept as *mut [usize; 15]) };
+        MOVED.store(kept[14], Relaxed);
+        kept[14] += 0x1000;
+    }
+
+    /// A routine built as the title's third place is (the door called, the
+    /// address stored in the object and handed on in `rax`): patched, the
+    /// hook's answer is what the object holds and what the routine goes on
+    /// with; with other bytes ahead nothing is patched.
+    #[test]
+    fn a_patched_place_stores_what_the_hook_answers() {
+        // SAFETY: (all of the test) code of its own in memory of its own.
+        unsafe {
+            let size = 0x800_0000usize;
+            let image = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(image, 0);
+            for at in [0x79000usize, 0x4e33000, 0x4f14000] {
+                assert!(!VirtualAlloc((image + at) as *const _, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+            }
+            // The door: mov eax, 0x5000 / ret.
+            std::ptr::copy_nonoverlapping([0xb8u8, 0x00, 0x50, 0x00, 0x00, 0xc3].as_ptr(), (image + ARENA_DOOR) as *mut u8, 6);
+            let write = |site: &Site| std::ptr::copy_nonoverlapping(site.bytes.as_ptr(), (image + site.at) as *mut u8, site.bytes.len());
+            for (entry, ahead) in RECORDS_MADE.iter().zip(&RECORDS_MADE_AHEAD) {
+                write(ahead);
+                std::ptr::copy_nonoverlapping(entry.bytes.as_ptr(), (image + entry.at) as *mut u8, entry.bytes.len());
+            }
+            let hook = moved as *const () as usize;
+            // Another byte ahead of the second place: none is patched.
+            *((image + RECORDS_MADE_AHEAD[1].at) as *mut u8) ^= 1;
+            assert!(!apply_records_made(image, size, [hook; 3]));
+            assert_eq!(*((image + RECORDS_MADE[0].at) as *const u8), 0x48);
+            *((image + RECORDS_MADE_AHEAD[1].at) as *mut u8) ^= 1;
+            assert!(apply_records_made(image, size, [hook; 3]));
+            assert_eq!(*((image + RECORDS_MADE[0].at) as *const u8), 0xe9);
+            // Behind the third place's store: ret (in place of the load that follows in the title).
+            *((image + RECORDS_MADE[2].at + 7) as *mut u8) = 0xc3;
+            // The third place's code from its `sub rsp, 0x20` on, entered with
+            // the object in rsi: a caller that sets rsi and r12 and calls it.
+            let mut object = [0u8; 0x2a8];
+            // (The stack is even in the place's code, as in the title's: 8 at
+            // the caller's entry, two pushes, 0x20, the call's return address.)
+            let mut caller: Vec<u8> = vec![0x56, 0x41, 0x54, 0x48, 0x83, 0xec, 0x20]; // push rsi / push r12 / sub rsp, 0x20
+            caller.extend([0x48, 0xbe]); // mov rsi, object
+            caller.extend((object.as_mut_ptr() as u64).to_le_bytes());
+            caller.extend([0x41, 0xbc, 0x03, 0x00, 0x00, 0x00]); // mov r12d, 3
+            caller.extend([0xe8, 0, 0, 0, 0]); // call the place's code
+            let from = image + 0x79000 + caller.len();
+            let rel = ((image + RECORDS_MADE_AHEAD[2].at) as isize - from as isize) as i32;
+            let n = caller.len();
+            caller[n - 4..].copy_from_slice(&rel.to_le_bytes());
+            caller.extend([0x48, 0x83, 0xc4, 0x20, 0x41, 0x5c, 0x5e, 0xc3]); // add rsp, 0x20 / pop r12 / pop rsi / ret
+            std::ptr::copy_nonoverlapping(caller.as_ptr(), (image + 0x79000) as *mut u8, caller.len());
+            let routine: extern "system" fn() -> usize = std::mem::transmute(image + 0x79000);
+            assert_eq!(routine(), 0x6000, "the routine goes on with the hook's answer");
+            assert_eq!(MOVED.load(Relaxed), 0x5000, "the hook saw the door's answer");
+            assert_eq!(u64::from_le_bytes(object[0x298..0x2a0].try_into().unwrap()), 0x6000, "the object holds the hook's answer");
+            assert_eq!(u32::from_le_bytes(object[RECORDS_COUNT..RECORDS_COUNT + 4].try_into().unwrap()), 3, "the count the place stored");
+        }
+    }
 
     /// Where an instruction of `site`, `len` bytes from `skip` on, with its
     /// displacement `tail` bytes before its end, points.

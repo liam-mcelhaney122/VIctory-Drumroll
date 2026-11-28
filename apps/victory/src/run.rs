@@ -482,6 +482,16 @@ pub fn run(
             println!("own buffer: {} of the 5 allocator routines that read bookkeeping in the buffer count their calls", placed.iter().filter(|p| **p).count());
             victory_hle::ownbuf::alloc_readers_hooked(&placed);
         }
+        // The title's record arrays answered with ordinary memory beside the
+        // fifth part (VICTORY_OWN_BUFFER_TWIN, off unless asked for): the
+        // three places that take one from an arena, all or none, every byte
+        // compared first.
+        if done && victory_hle::ownbuf::twin_wanted() {
+            // SAFETY: as above.
+            let placed = unsafe { victory_loader::own_buffer::apply_records_made(image.base(), size, victory_hle::ownbuf::twin_hooks()) };
+            println!("own buffer: the record arrays' allocations {} (VICTORY_OWN_BUFFER_TWIN)", if placed { "are answered beside the fifth part" } else { "are not patched" });
+            victory_hle::ownbuf::twin_hooked(placed);
+        }
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given

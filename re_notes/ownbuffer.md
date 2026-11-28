@@ -2418,6 +2418,164 @@ By faulting instruction (faults a frame, us a fault in the handler): `title+0x4e
 
 Not measured: how much of the chain is a thread standing ready without a processor.
 
+### 36. The record arrays `title+0x3261fd0` reads: the parts' protections, who makes the arrays, the twin; run 26 before it runs
+
+The task (orchestrator, after run 25): end the title's reads of card-mapped memory in
+`title+0x3261fd0` (11.5 ms a frame on one worker, 3.3 of it at loads from the mapping). Step 1 was
+reading only (decompiled C, disassembly by `tools/title/dis.py`; nothing ran). Each statement is
+marked.
+
+**The parts' protections: what the title itself says of each part (read, `title+0x1e86440`; the
+constants from the console kit's `xmemvirtualalloc.md:80-137` and `xmem.h:60-61,100-106`).**
+`XMemVirtualAlloc` has five parameters; the fifth, the page protection, lies at `[rsp+0x20]`.
+
+- The reservation (`+0x1e8649a`): `(0, the five sizes added, 0x42000, 7, 1)`: `MEM_RESERVE |
+  MEM_RESERVE_PLACEHOLDER`, `XMEM_GRAPHICS_32BIT_ADDRESS`, `PAGE_NOACCESS` (`mov dword ptr
+  [rsp+0x20], 1` at `+0x1e8648f`).
+- The five parts, each `(part, size, 0x20406000, 0x27, protection)`: `MEM_RESERVE |
+  MEM_REPLACE_PLACEHOLDER | MEM_64K_PAGES`, `XMEM_GRAPHICS_32BIT_ADDRESS | XMEM_MAPPABLE`:
+
+| part | call | protection | the processor | the card |
+|---|---|---|---|---|
+| first | `+0x1e8659e` | `0x1004` | cached (`PAGE_READWRITE`) | reads (`PAGE_GRAPHICS_READONLY`) |
+| second | `+0x1e865d0` | `0x1404` | **write-combined** | reads |
+| pool (third) | `+0x1e86600` | `0x8404` | **write-combined** | executes and reads (`0x8000`) |
+| fourth | `+0x1e86630` | `0x2404` | **write-combined** | reads and writes (`PAGE_GRAPHICS_READWRITE`) |
+| fifth | `+0x1e8666c` | `0x2004` | **cached** | reads and writes; **not** coherent (no `0x20000`) |
+
+  The fifth call's address is `[rbp+8]`, the value stored to `[image+0x75df150]` at `+0x1e86578`,
+  its size `[rbp+0x80]`; the fourth's is `rbx`, stored to `[image+0x75df148]`.
+- **Derived:** the fifth part is the kit's cached, noncoherent kind (`graphics-memory-overview.md`
+  80-99: supported on this console; "special care" for the two caches). That is why the title
+  writes it back with `clwb` before the card may read it (`writers-buffer.md`: `+0x4e4b670`, the
+  bulk write-back `+0x2678250`), and it is the title's own word that its processor reads the fifth
+  part freely. By the rule "card-mapped only where the title asked for write-combined" the pool,
+  the fourth and the second part belong on a mapping, the fifth and the first do not.
+- **Why the fifth part is on the mapping all the same (read, section 3):** the title turns a
+  pointer into a card address by a 32-bit difference from one base, and `B` is one resource whose
+  mapping is one range; the fifth part's addresses are that range's tail. Ordinary memory cannot
+  lie there while `B` is mapped whole. So the fifth part off the mapping means either what is
+  built here (the processor's readers answered beside it, allocation by allocation), or `B`'s tail
+  not written by the title at all (ordinary memory there, the title's write-backs copied to the
+  card, the card's writes fetched: the mirror's work for that part again).
+
+**Who makes the array (read).** The reader's object (`[rsp+0xa0]` in `title+0x3261fd0`; a class
+with a vtable, count `[object+0x228]`, array `[object+0x298]`, last frame's array `[object+0x2a0]`,
+flags `[object+0x33c]`, `[object+0x33d]`) takes the array **anew every frame from an arena**,
+through the bottom door `+0x4e333d0(count << 6, kind 4, align 1, arena)`:
+
+| place | routine | arena | when | the count |
+|---|---|---|---|---|
+| `+0x4f140a7` (stored at `+0x4f140af`) | `+0x4f13a50`, a part added to the object, kind `0xc` | 1 | the object's frame stamp `[object+0x10]` is not this frame's (`+0x4ee1290`) | `[object+0x364]` |
+| `+0x4f14390` (stored at `+0x4f14395`) | `+0x4f13a50`, the other kinds | 1 | the same | `[object+0x358]` |
+| `+0x793be` (stored at `+0x793c7`) | `+0x792d0` (caller `+0x4eea9a0`) | **2** | flags say so (`[param+0xb4] & 0x3e == 8`, `[object+0x33c] & 2`) | `[[param+0x110]+0x98]` (a word) |
+
+Arena 1 is two slices of 18 MiB, arena 2 three of 2.5 MiB, both in the fifth part
+(`writers-buffer.md` 2.2); the reset `+0x26784b0` moves each to its next slice every frame. So an
+array lives one frame as the current one; `+0x792d0` keeps the pointer one more frame as
+`[object+0x2a0]` (`mov rax,[rsi+0x298]; mov [rsi+0x2a0],rax` at `+0x79378`).
+
+**Who writes it (read).** The processor only, in the frame it was taken: `+0x4f13a50` copies a
+part's records from the part's own data (`memcpy(array + first*0x40, [[part+0x110]+0x90],
+[[part+0x110]+0x98] << 6)`) or stores a record built on the stack (two 32-byte halves at
+`record+0x00` and `record+0x20`, from a box the part's method at vtable `+0x238` gives, through
+`+0x4f14830`); `+0x792d0` copies all `count` records from `[[param+0x110]+0x90]`. With flag
+`[object+0x33d] & 0x10` clear the reader does not use the array at all but the part's own data at
+`[[object+0x220]+0x90]` (`+0x326370a`): memory that is no arena's.
+
+**Who reads it, and whether the card does (read, then derived).**
+- The processor: `title+0x3261fd0` (the loop `+0x326488f`..`+0x326589c` and the loop at
+  `+0x32632b7`; it hands a record to `+0x4d9d730` at `+0x3265001`), `title+0x16ef290` (through
+  `+0x4d9d730`, text_0016 line 217570), `title+0x536d5f0` (through `+0x4d9d730`), `+0x4f13a50` and
+  `+0x792d0` themselves (the copies into `[object+0x2a0]`). `+0x4d9d730` turns a record's first
+  0x30 bytes into four rows of 16 on the caller's stack.
+- What the card gets are those four rows: `title+0x16ef290` writes them to the buffer at
+  `[image+0x840dc78]` and writes that back (`+0x4e4b670([image+0x840dc78], n << 6)` at its end).
+- **Derived: the card does not read the array where the arena put it.** No routine that uses the
+  object's fields (`+0x298` with `+0x228` or `+0x33d`: `+0x792d0`, `+0x4f13a50`, `+0x3261fd0`,
+  `+0x16ef290`, `+0x536d5f0`) turns the array's address into a buffer offset or a slot number
+  (their uses of `+0x4da8e10` and of `[image+0xa943aa0]` take other pointers), and the reader works
+  the same on data that lies in no arena. Not shown: that no other code reaches the array through
+  a pointer of its own, or that no view over the whole buffer is indexed into an arena's bottom at
+  an array. **No past run's account can say** (asked for by the orchestrator): the accounts name
+  views and copies by region, not by address inside the fifth part, and the block map of
+  `pools-174-ab` shows nearly every block read through whole-buffer views. **What will say is the
+  picture** of a run with the switch on: an array the card reads would be missing where the arena
+  put it.
+
+**What else the title's processor reads in the fifth part (measured, run 25, 80-220 s, ms a frame
+at instructions whose operand lay in the fifth part; all title threads).** 3.95 ms in all:
+
+| what | ms a frame | where |
+|---|---|---|
+| the record arrays | 3.06 + part of 0.155 | `+0x32648e6` 1.68, `+0x3264967` 1.29, `+0x3263332` 0.08; `+0x4d9d730` 0.155 (its callers not told apart) |
+| transforms at `[object+0x58]` (arena 1's bottom, `gfxalloc.md`) | 0.38 | `+0x4eea460` (callers `+0x4eea140`, `+0x558e1b0`) |
+| the 48-byte matrices (arena 3; the card reads them by index) | 0.17 | `+0x3263aef`..`+0x3263b58` in `title+0x3261fd0` |
+| not read further | 0.10, 0.05, 0.03 | `+0x50ebafa`/`+0x50ebb01`; `+0x3264343`..`+0x32643be`; the rest |
+
+So the processor does not read much more of the fifth part than this array: the arrays are
+three quarters of it. The second choice of the task (a processor-side copy by patching the loop's
+loads) and the third (other sub-allocations first) are not taken.
+
+**What is built (`fast/ownbuffer`, off by default).**
+
+1. **`VICTORY_OWN_BUFFER_TWIN=1`** (needs `VICTORY_OWN_BUFFER_REDIRECT=1`; with `VICTORY_AB`
+   naming it, on and off in a run). `crates/victory-gpu/src/ownbuf/twin.rs`: ordinary memory as
+   long as the fifth part, made when first needed; an address of the fifth part has its twin at
+   the same offset. `victory_loader::own_buffer::RECORDS_MADE`: the three stores `mov
+   [rsi+0x298], rax` behind the door's call are taken to a stub (`48 89 86 98 02 00 00`, seven
+   bytes that name no address; the stack is even at all three; no jump lands on them; each stands
+   behind a call). The hook finds the arena's address in the kept `rax` and the object in `rsi`,
+   reads the count the title has just stored at `[rsi+0x228]`, and leaves the twin's address in
+   the kept `rax`: the title stores that and fills and reads ordinary memory. All three or none:
+   every byte of the three places and of what stands ahead of each (the count's store, the
+   shift, the arguments, the door's call) is compared first; a place that cannot be patched after
+   another was gives that one its bytes back.
+   - The arena hands the range out as before and it stays unused, so the twin range is the
+     caller's alone for as long as the arena's would be, whichever slice; that is why the switch
+     may change while the title runs (**derived** from the arenas' own rule; an array taken before
+     a change stays where it was taken until the next frame's).
+   - Not moved: `[object+0x2a0]` where it is a fresh copy in arena 1 (`+0x4f143c0`, `+0x4f147d4`,
+     `+0x79c57`): `title+0x3261fd0` does not read it. Where it is last frame's pointer it is the
+     twin's by itself.
+   - Nothing of ours watches or tells the twin.
+2. **The timeline's flaw of run 25** (`timeline/hooks.rs`): the wrappers of the waits that may be
+   long (the two waits for an object, the two sleeps, the wait on an address, the two sleeps at a
+   condition variable, the wait for several objects) note when they began while nothing is
+   recorded too, and a wait is recorded if a recording is under way **when it ends**. An idle
+   worker's wait that began before a recording is then the chain's part, not "outside our spans".
+   The trace file's time begins at the first event that is not a wait (`report.rs`). The locks'
+   wrappers stay as they were.
+3. **The sampler** (`chainsample.rs`): `VICTORY_CHAIN_SAMPLE_THREADS=<offset>+<offset>` (only the
+   title's threads that run one of these functions; a thread whose function is not seen yet is
+   looked at every sixteenth time until it is, then let go if it is not one of them),
+   `VICTORY_CHAIN_SAMPLE_AFTER=<seconds>` (no thread is stopped before); before each stop the
+   scheduler is asked what it has the thread at (`NtQueryInformationThread`, class 40: on a
+   processor, ready for one, waiting; context switches), counted per thread as `R` rows: **point
+   samples, so their shares are time shares**, which is the ready time run 25 could not give; a
+   table is written at each phase of `VICTORY_AB` with the switches' bits in its `S` row.
+   `chain.py --ab <bits>` adds up the stretches of one phase kind, `--function` prints one line.
+
+**Run 26, before it runs.** `ownbuf-26-twin-records`, `go.py 26`. **What it is for:** whether the
+twin ends the reads of the mapping in `title+0x3261fd0`, and what that does to the chain. **Which
+change it carries:** the three items above, on run 25's settings (`CANDIDATE`, the redirect, its
+records, `VICTORY_OWN_RESOURCES=1`), `VICTORY_AB=10,VICTORY_OWN_BUFFER_TWIN` (phases of 10 s, off
+first), no frames saved.
+- 0-166 s after the first present: **no sampler** (the world begins at about 66 s: run 25's log).
+  Timelines at 104, 114, 124, 134, 144, 154 s (off, on, off, on, off, on). **The driver's
+  background figure per frame line before 166 s against after** answers whether run 25's busy
+  driver threads came from the sampler.
+- From 166 s: the sampler on the five workers (`title+0x43c4140`) and the presenting thread
+  (`title+0x2481e90`), 2,000 times a second. Timelines at 174, 184, 194, 204, 214, 224, 244, 254 s
+  (on, off, on, off, on, off, off, on).
+- **Read first:** the driver's background per frame line, `slow_loads`, `being made` in the
+  world; then the twin's line (arrays a frame by place, KB; "outside the fifth part" must be 0);
+  then `chain.py --ab 0` against `--ab 1`: `title+0x3261fd0` ms a frame against run 25's 11.5 (and
+  3.3 at the mapping), the samples a thread gets a second (2,000 asked), the `R` rows; then the
+  chains of the timelines by phase.
+- **What it cannot say:** the picture. No frame is saved, and a missing array would show there
+  only. Until a run with frames, "the card does not read the array" stays derived.
+
 ### What the fault looks like (measured: saved frames against a run without the switch)
 
 Reference without the switch: `C:\Users\Liam\AppData\Local\Temp\claude\0a4fa67e713e57f0\

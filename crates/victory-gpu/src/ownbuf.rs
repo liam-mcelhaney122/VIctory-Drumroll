@@ -73,6 +73,8 @@ mod redirect;
 
 #[path = "ownbuf/records.rs"]
 mod records;
+#[path = "ownbuf/twin.rs"]
+mod twin;
 #[path = "ownbuf/account.rs"]
 pub(crate) mod account;
 
@@ -268,6 +270,23 @@ pub fn alloc_reader_hooks() -> [usize; 5] {
 /// Told by the launcher: which of them are in place.
 pub fn alloc_readers_hooked(placed: &[bool]) {
     redirect::alloc_readers_hooked(placed);
+}
+
+/// Whether the title's record arrays are to be answered with ordinary
+/// memory beside the fifth part (`VICTORY_OWN_BUFFER_TWIN=1`, or named in
+/// `VICTORY_AB`; with the reservation on a mapping).
+pub fn twin_wanted() -> bool {
+    twin::wanted()
+}
+
+/// Their hooks, in the order of `victory_loader::own_buffer::RECORDS_MADE`.
+pub fn twin_hooks() -> [usize; 3] {
+    twin::hooks()
+}
+
+/// Told by the launcher: whether the three places are patched.
+pub fn twin_hooked(done: bool) {
+    twin::hooked(done);
 }
 
 /// For `xmem`: the title asks for a reservation of `size` bytes at an
@@ -3582,6 +3601,7 @@ mod checking {
 /// For the frame-rate line.
 pub(crate) fn log(frames: f64) {
     redirect::log(frames);
+    twin::log(frames);
     account::log(frames);
     if !on() {
         return;

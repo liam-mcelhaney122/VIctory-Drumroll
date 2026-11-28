@@ -228,6 +228,29 @@ RUNS = {
             "VICTORY_CAPTURE_FULL": "",
         },
     ),
+    "26": (
+        "ownbuf-26-twin-records",
+        "run 26: the title's record arrays ([object+0x298], read by title+0x3261fd0) answered with ordinary memory beside the fifth part (VICTORY_OWN_BUFFER_TWIN), on and off in 10 s phases; run 25's settings otherwise. The sampler looks at the five workers and the presenting thread only, 2,000 times a second, from 166 s on (the first 100 s of the world without it: the driver's background before and after it starts); a table at each phase. Timelines in both phases, before and with the sampler. No frames saved.",
+        {
+            **CANDIDATE,
+            "VICTORY_OWN_BUFFER_REDIRECT": "1",
+            "VICTORY_OWN_BUFFER_REDIRECT_RECORDS": "1",
+            "VICTORY_OWN_RESOURCES": "1",
+            "VICTORY_AB": "10,VICTORY_OWN_BUFFER_TWIN",
+            "VICTORY_CHAIN_SAMPLE": "2000",
+            "VICTORY_CHAIN_SAMPLE_FILE": str(HERE / "tl26" / "chain.tsv"),
+            # The workers' function and the presenting thread's (run 25's table of threads).
+            "VICTORY_CHAIN_SAMPLE_THREADS": "0x43c4140+0x2481e90",
+            # The world begins about 66 s after the first present (run 25's log).
+            "VICTORY_CHAIN_SAMPLE_AFTER": "166",
+            # Four seconds into a phase each: off, on, off, on, off, on without the sampler; then on, off, .. with it.
+            "VICTORY_TIMELINE": "104+114+124+134+144+154+174+184+194+204+214+224+244+254,24," + str(HERE / "tl26" / "timeline.json"),
+            "VICTORY_CAPTURE": "",
+            "VICTORY_CAPTURE_WORLD": "",
+            "VICTORY_CAPTURE_DENSE": "",
+            "VICTORY_CAPTURE_FULL": "",
+        },
+    ),
     "22h": (
         "ownbuf-22h-high",
         "run 22h: the address-width question alone: the graphics reservation above 4 GiB as ordinary memory (REDIRECT=high), everything else run 20's set",
