@@ -301,6 +301,10 @@ pub(crate) struct Unit {
     /// The frame it was last made final in.
     #[allow(dead_code)]
     since: u64,
+    /// The place routine whose write-back call made it final (an image
+    /// offset; 0: not a write-back).
+    #[allow(dead_code)]
+    by: u32,
     taken: [AtomicU64; SLOTS],
 }
 
@@ -482,7 +486,7 @@ impl Life {
         }
         self.units.insert(
             start,
-            Unit { len, kind, state: State::Filling, inflight: 0, generation, epoch, object, since: 0, taken: fresh() },
+            Unit { len, kind, state: State::Filling, inflight: 0, generation, epoch, object, since: 0, by: 0, taken: fresh() },
         );
         epoch
     }
@@ -502,6 +506,21 @@ impl Life {
         u.generation = generation;
         u.since = frame;
         len
+    }
+
+    /// The place routine whose write-back made `start` final.
+    pub(crate) fn finished_by(&mut self, start: u64, by: u32) {
+        if let Some(u) = self.units.get_mut(&start) {
+            u.by = by;
+        }
+    }
+
+    /// What the proof says of the unit holding `at`: start, length, kind,
+    /// the frame it was made final in, who did.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    fn about(&self, at: u64) -> Option<(u64, u64, Kind, u64, u32)> {
+        let (&s, u) = self.units.range(..=at).next_back()?;
+        (at - s < u.len).then_some((s, u.len, u.kind, u.since, u.by))
     }
 
     /// A buffer or texture made final as it is made.
@@ -832,7 +851,9 @@ impl std::ops::DerefMut for LifeMut {
 fn life_mut() -> LifeMut {
     let h = heap();
     let mut guard = LIFE.write().unwrap_or_else(|e| e.into_inner());
-    let life = guard.get_or_insert_with(|| Life { refused: refused_of(&std::env::var("VICTORY_OWN_RESOURCES_NOT").unwrap_or_default()), ..Life::default() });
+    // R5 is left out unless the switch names what to leave out itself
+    // (run ownres-check3: its memory changed after creation, 13 of 7,712 looks).
+    let life = guard.get_or_insert_with(|| Life { refused: refused_of(&std::env::var("VICTORY_OWN_RESOURCES_NOT").unwrap_or_else(|_| "brought".into())), ..Life::default() });
     if let Some(h) = h
         && life.page_span == 0
     {
@@ -1031,7 +1052,7 @@ extern "system" fn chunks_free(kept: *const [usize; 15], _stack: usize) {
 
 /// The calls of title+0x50f75c0: the map in `rcx` is placed; its physical
 /// chunks are final. The return address names the place routine.
-extern "system" fn done(kept: *const [usize; 15], _stack: usize) {
+extern "system" fn done(kept: *const [usize; 15], stack: usize) {
     if !WORKING.load(Relaxed) || kept.is_null() {
         return;
     }
@@ -1047,11 +1068,14 @@ extern "system" fn done(kept: *const [usize; 15], _stack: usize) {
     }
     let frame = crate::frame::current();
     let finals: Vec<(u64, u64)> = physical.iter().filter(|c| plausible(c.0, c.1)).map(|&(at, len)| (to_card(at), len)).collect();
+    // SAFETY: the thunk's stack pointer as it was: the call's return address.
+    let by = if stack >= 0x1_0000 { crate::callers::in_title(unsafe { *(stack as *const usize) }).unwrap_or(0) as u32 } else { 0 };
     let mut bytes = 0;
     {
         let mut life = life_mut();
         for &(start, len) in &finals {
             bytes += life.finish(start, len, frame);
+            life.finished_by(start, by);
         }
     }
     count(N_DONE_BYTES, bytes);
@@ -1472,8 +1496,10 @@ mod proof {
     /// them again).
     /// The pieces looked at, by their range: the generation they were
     /// first looked at in and the digest of the title's bytes then.
-    static DIGESTS: Mutex<Option<HashMap<(usize, usize), (u64, u128)>>> = Mutex::new(None);
-    const DIGESTS_MOST: usize = 200_000;
+    static DIGESTS: Mutex<Option<HashMap<(usize, usize), (u64, Vec<u128>)>>> = Mutex::new(None);
+    const DIGESTS_MOST: usize = 50_000;
+    /// Changes said in the log so far (the first ones only).
+    static SAID: AtomicU64 = AtomicU64::new(0);
 
     /// The proof's question for an owned answer's piece `[from, to)`: did
     /// title memory change there within the generation it is owned at? The
@@ -1493,13 +1519,23 @@ mod proof {
             READS[2].fetch_add(1, Relaxed);
             return false;
         }
-        let digest = crate::texture::digest(&title).0;
+        let digest: Vec<u128> = title.chunks(4096).map(|c| crate::texture::digest(c).0).collect();
         let mut digests = DIGESTS.lock().unwrap_or_else(|e| e.into_inner());
         let digests = digests.get_or_insert_with(HashMap::new);
         match digests.get(&(from, to)) {
-            Some(&(g, d)) if g == generation => {
-                let differing = if d == digest { 0 } else { (to - from) as u64 };
+            Some((g, d)) if *g == generation => {
+                let changed: Vec<usize> = d.iter().zip(&digest).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect();
+                let differing = changed.len() as u64 * 4096;
                 drop(title);
+                if differing != 0 && SAID.fetch_add(1, Relaxed) < 40 {
+                    let about = with(|life| life.about(card)).flatten();
+                    tracing::warn!(
+                        piece = format_args!("{from:#x}+{:#x}", to - from),
+                        pages = ?changed,
+                        unit = ?about.map(|(s, n, k, since, by)| format!("{s:#x}+{n:#x} {k:?} final at frame {since} (now {}) by title+{by:#x}", crate::frame::current())),
+                        "own resources proof: title memory of an owned piece changed within its generation, nobody telling"
+                    );
+                }
                 checked(from, to, differing);
                 differing != 0
             }
