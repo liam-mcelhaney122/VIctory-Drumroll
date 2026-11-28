@@ -405,3 +405,164 @@ dwords).
 `20261127-213105-rl-dred1`; `rootlayout-exe\frames-ab1\`, `sheets-ab1\`, `warmAB2.txt`, `ab1.txt`,
 `dred1.txt`. Binary `a2056ba82` staged; `cache-b` warmed for both layouts (fingerprint after the
 restart). Runs of this turn used: 2 of 5 (plus the warm step).
+
+## 11. Second agent (Fable, 2026-11-27 night): the reading before any run
+
+No title run yet (the turn is another agent's). Words as in the head of this note.
+
+### 11.1 The five switch-on runs are two different faults
+
+| run | binary | removal reason | removed-device data | driver errors in the System log (`nvlddmkm` id 153) |
+|---|---|---|---|---|
+| `rl-bookB` | before the table fix | 0x887A0006 (hung) | (not printed) | 842 between 14:56 and 14:58 |
+| `rl-runB` | before the table fix | 0x887A0006 (hung) | list 16 stopped at command 32 of 43, the lists after it not started | 54 between 17:00 and 17:02 |
+| `rl-runB-resend` | before the table fix | 0x887A0006 (hung) | list 4 stopped at 95 of 200 | 30 between 17:05 and 17:06 |
+| `rl-ab1` | `a2056ba82`, with the fix | **0x887A0005** (removed) | **no breadcrumb node at all, no fault address** | **none** |
+| `rl-dred1` | `a2056ba82`, with the fix | none (ran to its end) | - | none |
+
+- **Read** in the run logs (`host GPU device removed` lines) and **measured** in the System event log
+  (`Get-WinEvent`, provider `nvlddmkm`, 2026-11-27 14:00 to 2026-11-28 01:00: 926 events, every one
+  inside one of the three runs before the fix; none in `rl-bookA`, `rl-runA`, `rl-ab1`, `rl-dred1`).
+  No event of any provider in System or Application between 21:24 and 21:31 (`rl-ab1`), no error
+  report, no live kernel dump.
+- So the three hangs before `e7070b637` are GPU faults the driver logged, starting before the world
+  (in `rl-bookB` 30 s after the start), which is what a vertex or mesh stage reading past its copy of
+  a table does. **The table fix ended them**: two runs after it have no driver error at all
+  (**derived**: 926 events in three runs before, 0 in two after).
+- **The fault left is one removal in two runs**, of another kind: reason 0x887A0005, the
+  removed-device data empty (`rl-runB`'s had a node for every list, so the data works on this card with
+  these settings), the driver silent, the submitting thread 1.5 ms into preparing a submission with nothing
+  of ours running on the card. A removal with no stopped list, no fault address and no driver event
+  did not come from a command the card ran; it came from the runtime or the driver's user-mode side
+  refusing something (**derived**; which call, the logs do not say: `GetDeviceRemovedReason` gives
+  the same code as the failing calls, and without the debug layer nothing names the cause).
+- Of 126 run folders of 2026-11-27/28 under `bench\`, the four above are the only ones with a removal
+  (**measured**: `grep` of every `run.log`), so it belongs to the switch or to what only `rl-ab1` did
+  (the in-run alternation: two host pipelines per title pipeline, both layouts' pipelines alive).
+
+### 11.2 Per suspect: what the code does
+
+1. **A table offset past its heap, a stage reading another stage's copy.** `HostPipeline::build`
+   makes at most two stages (vertex or mesh, pixel) or one compute stage (`pipeline\host.rs`
+   `stages`): no third stage shares `b<i> space 3` or the host words `b0 space 4`. The rectangle
+   geometry stage is ours and reads no root parameter. **Cannot happen** (read); and the driver
+   logged no fault after the fix.
+2. **A root argument left unset.** `bind` sets the host root signature only when its pointer
+   differs and then empties `State::sent` (`Sent::reset`), so everything a stage reads is sent
+   again: title constants and table offsets per slot the stage reads (`fixed_words`), the host
+   words as one block, root views through `send_view` (never skipped for value 0). Parameters no
+   stage of the pipeline reads stay unset or stale; the card never reads them. Every writer of root
+   arguments outside `bind` was read (`grep` of every `Set*Root*` in the crate): on title lists only
+   `dispatch` (`USER_DISPATCH_THREADS_X`, forgets the word in `sent`), the split indirect dispatch
+   (`USER_GROUP_BASE` set to 65,535 and back to 0, the value `bind` sent), and our compute passes
+   (`ambient`, `lightprobe`, the indirect clamp), which zero `host_roots[1]` and so empty `sent`
+   at the next bind. `State::replay` (a new host list) zeroes both. **Cannot happen** (read).
+3. **A constants call past its parameter.** `send_constants` sends `first + n <= values.len()`, and
+   the three callers pass exactly the parameter's count (`Constants(n)` cut to the layout's `n`, 1
+   for a table, the layout's host word count). `compute_word` takes parameter and index from the
+   stage of the pipeline it was bound with. **Cannot happen** (read).
+4. **The sampler heap.** (a) Every host sampler heap is 2,048 slots and gets our block at its making
+   (`descriptor\host.rs`), the index is clamped to 2,047 in the shader; (b) `SAMPLERS.heaps` keeps
+   every heap alive for ever, so none is released under a list; (c) a list without a title sampler
+   heap gets ours when a fixed pipeline with immediate samplers binds. **One hole found by
+   reading**: the test was `self.heaps[1] == 0`, the *second place* empty, not "no sampler heap
+   with a host heap"; a list whose title sampler heap had no host heap, or stood alone in the first
+   place with a fallback, would draw with the fixed layout and no sampler heap or the fallback's
+   one slot. Not seen in a run (nothing logs it). **Closed** in this commit: the test is now whether
+   the host list has a whole sampler heap (the title's host heap or ours), and a draw that can get
+   none is dropped and said once.
+5. **Heap samplers written from pipeline workers into heaps the card reads** (the first agent's
+   first suspect). `sampler_slot` writes a *new* slot, which no pipeline reads until the one being
+   made is ready, under one lock with heap creation. In `rl-ab1` the last pipeline made before the
+   removal ended 13.8 s before it (the trail), and registration happens at the start of a
+   pipeline's making: **no sampler was written in the 13 s before the removal** (derived from the
+   trail; registrations themselves were not logged). Unlikely as the trigger; taken away anyway
+   (11.3).
+6. **A heap, pipeline or root signature released while in use.** Fixed root signatures live in
+   `FIXED` for ever; a host pipeline holds a clone and the list holds pipeline and root
+   (`bind_pipeline`); sampler heaps as in 4. Under the alternation a title pipeline has two host
+   pipelines, each held by the lists that bound it. **Nothing new is released under the switch**
+   (read), so no release switch was built.
+7. **The alternation itself** (`rl-ab1` only). A list translated across a phase change binds both
+   layouts; `bind` handles that by the root signature's pointer. Draw entry points look the
+   pipeline up twice (`prepare`, then `drew`; `completes_rects`), so one draw per thread at a phase
+   change may run its after-work with the other layout's object: a wrong decision for one draw,
+   no invalid call (the dispatch paths use one look-up). **Can happen, cannot remove the device**
+   (read).
+8. **Memory.** `rl-ab1` peaked at 45.3 of 51.1 GB commit, 7.5 GB of the card's 11.3 GB budget and
+   7.2 GB spilled into shared memory; `rl-runA` (switch off, no removal) reached 49.5 of 50.5 GB.
+   Both layouts' pipelines alive is more driver memory in `rl-ab1` than in any other run. **Not
+   excluded**; 0x887A0005 without a fault is also what a failed allocation inside the driver's
+   user-mode side gives. The removal report now says the device state the runtime names, which is
+   "unknown" for such a removal and "hung", "fault" or "page fault" for one the card caused.
+
+### 11.3 What the next binary carries (all under `VICTORY_TITLE_ROOTS`, nothing changes without it)
+
+- **Removal report**: the device state of the removed-device data (`GetDeviceState`: hung, fault,
+  page fault, unknown), "no page fault address" said, and a line of the fixed layouts: sampler
+  mode, heap samplers known and how many were written into live heaps in the run and how long ago,
+  host sampler heaps, title signatures, whether the layouts were in use at that moment.
+- **`VICTORY_TITLE_ROOTS_SAMPLERS`** takes the sampler suspects away one at a time in one binary:
+  - unset (**early**, the default now): the samplers earlier runs met are kept in
+    `pipelines\known-samplers.bin` and written into every host sampler heap at its making; a
+    warmed run writes none into a live heap, and each one it still registers is logged.
+  - `late`: as `rl-ab1` had it (registered on first use from the worker).
+  - `static`: the fixed layout's parameters with the pipeline's own static samplers, no heap
+    samplers (a third form of the translations, a store key and library names of its own; needs
+    its own book run and warm step). For the case that early registration does not end the fault.
+- **The sampler heap test of 11.2 item 4.**
+- **`VICTORY_TITLE_ROOTS_RESEND=1`** stays (every argument at every bind).
+
+### 11.4 The pipelines compiled in warmed runs ("The parameter is incorrect")
+
+- `LoadPipeline` answers `E_INVALIDARG` for a name the library does not hold as well as for a
+  description that differs (`library.rs` `pipeline`): the nine lines of `rl-ab1` are **pipelines the
+  library never had**, not refused loads. Every warmed run of both layouts has them: `made=` in the
+  last `host pipeline library saved` line is 42 in `rl-runA` (switch off), 29 in `rl-runB`, 24 in
+  `rl-dred1`, 6 in `rl-ab1` at its last save (**read**).
+- Why the warm step misses them: it makes the keys of `early-pipelines.txt` (`victory warm --used`),
+  the keys earlier runs *drew with*. A title pipeline has **one key per layout** (`Pending::with_root`
+  hashes the title signature's blob in), so a pipeline drawn only in runs or phases of one layout
+  was made in that layout alone; and `cache-b` is a cache of this branch with two or three runs
+  behind it (4,153 keys, about 2,070 title pipelines), where the installed cache has the keys of
+  many runs (3,254, all per-pipeline keys). **Derived** from the code and the two files; that each
+  of the nine was absent from the early list is not proven for the nine themselves (the trail names
+  shaders, not keys): the next binary logs, for every pipeline a run compiles, its key, its layout
+  and whether the early list had it.
+- **Built**: `victory warm --used` under the switch takes, for every title pipeline an earlier run
+  drew with in either layout, the forms the run will bind by (both under `VICTORY_AB`, the fixed one
+  under the switch alone), found in the book as entries equal but for the key (`known::forms`), and
+  adds their keys to the early list so the run starts them at creation. With the installed cache's
+  early keys merged into `cache-b`'s list first (a text merge into this branch's cache; the installed
+  file is only read), the warm step covers what every earlier run of any branch drew.
+
+### 11.5 P4 by reading: a root view per constant buffer range
+
+- **Measured** from `cache-b\pipelines\known-roots.bin` (83,561 pipelines, **92 distinct title
+  root signatures**, all version 1.1; a parser of the RTS0 part, in the scratchpad, not in the
+  repository): every descriptor table range is one descriptor (8,143 SRV, 464 CBV, 316 UAV ranges
+  in all); a signature has **0 to 17 constant buffer ranges** (none in 31 signatures, 1 in 13, 9 in
+  13, 14 to 17 in 11), 0 to 24 static samplers, 0 to 9 parameters and 0 to 30 dwords of its own.
+  No signature has a root CBV parameter; 30 have a root SRV and 16 a root UAV parameter (the 64
+  signatures the runs met had no root UAV: the book holds every pipeline the title creates).
+- A root view is 2 dwords. With the layout as built (title parameters, a pixel copy of each
+  table's offset, host words at their least of 4 per stage, strides 2, memory and faults 4) the
+  room left is 20 to 50 dwords: **every signature's constant buffer ranges fit as root views**,
+  and the tightest keeps 6 dwords after them (3 more host words a stage).
+- What it takes: (1) `rootlayout::title_root` keeps each table's ranges (kind, register,
+  position in the table); `Layout::new` adds a root CBV, or a raw root SRV under
+  `VICTORY_PORT_CBV`/form 2, per constant buffer range, registers `b<k>`/`t<k>` in a space of
+  their own numbered by (parameter, position in the table), so the number is the signature's, not
+  the program's; (2) the translator, in the title-roots form, reads a table's constant buffer at
+  (slot, descriptor position) from that register instead of the heap (today's `table_cbvs` path
+  numbers them per program: `rootcb.rs`), which is a new translation form and store key;
+  (3) `bind` sends the view's address where the title's table has the buffer (`table_constant`,
+  as `VICTORY_ROOT_CONSTANTS` does), filtered by `sent`; (4) the host words lose room: in the
+  tightest signature 7 a stage instead of 16, and a program there with more than 7 distinct
+  immediate samplers plus other words would fall back, unless the sampler slots are packed four
+  to a word (a slot is 7 bits above `SAMPLER_FIRST`).
+- The 256-byte rule stays for root CBVs (a console buffer on any 16 bytes); only the raw SRV form
+  reads on any 4 bytes, so P4 proper needs the raw form here too.
+- **Not built**: it is a third change of the translation form on top of two not yet proven on the
+  title, and the cause of the removal is not in hand. Size by reading: about 250 lines in
+  `rootlayout.rs`/`host.rs`/`draw.rs` and 100 in the translator, plus a book run and warm step.
