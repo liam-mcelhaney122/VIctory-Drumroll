@@ -1,11 +1,14 @@
 """What the title's threads were found at (VICTORY_CHAIN_SAMPLE_FILE), between two of the file's tables, per frame.
 
-    python tools/bench/ownbuf/chain.py <chain.tsv> [--from S] [--to S] [--top N] [--thread ID]
+    python tools/bench/ownbuf/chain.py <chain.tsv> [--from S] [--to S] [--top N] [--ab BITS] [--function NAME]
 
-The file holds a table every ten seconds, each all of it since the sampler began; the tables nearest
-to --from and --to (seconds since the sampler began; default: the first and the last) are taken
-apart. Every figure is per frame presented between them: ms of wall time over all sampled threads,
-and of it the ms on a processor (the thread's cycles in that time).
+The file holds a table every ten seconds and one at each phase of VICTORY_AB, each all of it since
+the sampler began; the tables nearest to --from and --to (seconds since the sampler began; default:
+the first and the last) are taken apart. With --ab only the stretches between two tables in which
+the switches of VICTORY_AB stood as BITS (a bit each, as the S row's last column says) are added up.
+Every figure is per frame presented in what is added up: ms of wall time over all sampled threads,
+and of it the ms on a processor (the thread's cycles in that time). --function prints one line for
+the title function of that name (title+0x...) and ends.
 """
 import argparse
 import collections
@@ -20,7 +23,7 @@ def tables(path):
         for line in f:
             row = line.rstrip("\n").split("\t")
             if row[0] == "S":
-                now = {"S": row, "T": {}, "K": {}, "B": {}, "F": {}}
+                now = {"S": row, "T": {}, "K": {}, "B": {}, "F": {}, "R": {}}
             elif now is None:
                 continue
             elif row[0] == "T" and len(row) >= 9:
@@ -31,9 +34,29 @@ def tables(path):
                 now["B"][tuple(row[1:4])] = [int(x) for x in row[4:7]]
             elif row[0] == "F" and len(row) >= 5:
                 now["F"][tuple(row[1:3])] = [int(x) for x in row[3:5]]
+            elif row[0] == "R" and len(row) >= 7:
+                now["R"][row[1]] = [int(x) for x in row[2:7]]
             elif row[0] == "E":
                 out.append(now)
                 now = None
+    return out
+
+
+def added(some):
+    """Tables added up: every count is one since the sampler began, so the sum of some tables less
+    the sum of the tables before each of them is what lies in those stretches."""
+    out = {"S": list(some[-1]["S"]), "T": {}, "K": {}, "B": {}, "F": {}, "R": {}}
+    for i in (2, 3, 7, 8, 9):
+        total = sum(float(t["S"][i]) for t in some)
+        out["S"][i] = f"{total:.3f}" if i == 2 else str(int(total))
+    for t in some:
+        for kind in ("K", "B", "F", "R"):
+            for key, v in t[kind].items():
+                old = out[kind].get(key)
+                out[kind][key] = [x + y for x, y in zip(old, v)] if old else list(v)
+        for key, (v, names) in t["T"].items():
+            old = out["T"].get(key)
+            out["T"][key] = ([x + y for x, y in zip(old[0], v)] if old else list(v), names)
     return out
 
 
@@ -43,20 +66,32 @@ def main():
     ap.add_argument("--from", dest="start", type=float)
     ap.add_argument("--to", dest="end", type=float)
     ap.add_argument("--top", type=int, default=30)
+    ap.add_argument("--ab", type=int)
+    ap.add_argument("--function")
     args = ap.parse_args()
     all_ = tables(args.file)
     if len(all_) < 2:
         raise SystemExit(f"{len(all_)} whole tables in {args.file}: two are needed")
     secs = [float(t["S"][2]) for t in all_]
     pick = lambda want, default: default if want is None else min(range(len(all_)), key=lambda i: abs(secs[i] - want))
-    a, b = all_[pick(args.start, 0)], all_[pick(args.end, len(all_) - 1)]
+    first, last = pick(args.start, 0), pick(args.end, len(all_) - 1)
+    if args.ab is None:
+        a, b = all_[first], all_[last]
+        said = f"tables {a['S'][1]} ({a['S'][2]} s) to {b['S'][1]} ({b['S'][2]} s)"
+    else:
+        # The stretches that end with a table whose phase stood so.
+        ends = [i for i in range(first + 1, last + 1) if len(all_[i]["S"]) > 12 and all_[i]["S"][12] == str(args.ab)]
+        if not ends:
+            raise SystemExit(f"no stretch between tables {first} and {last} with the switches at {args.ab}")
+        a, b = added([all_[i - 1] for i in ends]), added([all_[i] for i in ends])
+        said = f"{len(ends)} stretches with VICTORY_AB's switches at {args.ab}, between tables {first} ({secs[first]} s) and {last} ({secs[last]} s)"
     sa, sb = a["S"], b["S"]
     frames = max(int(sb[3]) - int(sa[3]), 1)
     hz, rate = float(sb[5]), float(sb[6])
     span = float(sb[2]) - float(sa[2])
     ms = lambda ticks: ticks * 1e3 / hz / frames
     cms = lambda cycles: cycles / rate * 1e3 / hz / frames
-    print(f"tables {sa[1]} ({sa[2]} s) to {sb[1]} ({sb[2]} s): {span:.1f} s, {frames} frames, {span * 1e3 / frames:.2f} ms a frame")
+    print(f"{said}: {span:.1f} s, {frames} frames, {span * 1e3 / frames:.2f} ms a frame")
     process = (int(sb[7]) - int(sa[7])) / 1e4 / frames
     print(f"the process on processors: {process:.1f} ms a frame = {process / (span * 1e3 / frames):.2f} processors busy on average")
     print(f"the sampler's own thread: {cms(int(sb[9]) - int(sa[9])):.2f} ms a frame on a processor; not counted (the sampler late): {ms(int(sb[8]) - int(sa[8])):.2f} ms a frame")
@@ -130,6 +165,13 @@ def main():
         if rest:
             print(f"  {ms(sum(v[0] for _, v in rest)):8.3f} {cms(sum(v[1] for _, v in rest)):8.3f} {sum(v[2] for _, v in rest) / frames:8.2f}  ({len(rest)} more)")
 
+    if args.function:
+        v, at = title.get(args.function, [0, 0, 0]), [0, 0, 0]
+        for key, w in touching.items():
+            if key.startswith(args.function + " "):
+                at = [x + y for x, y in zip(at, w)]
+        print(f"{args.function}: {ms(v[0]):.3f} ms a frame found there, {cms(v[1]):.3f} on a processor, {v[2] / frames:.2f} samples a frame; of it at instructions that touched the mapping {ms(at[0]):.3f} ms ({cms(at[1]):.3f} on a processor)")
+        return
     show("where the title's threads were, all of them added up", buckets, 10)
     wall, ran = buckets["title code"][0], buckets["title code"][1]
     print(f"\ntitle code: {ms(wall):.2f} ms a frame found there, {cms(ran):.2f} on a processor; the rest ({ms(wall) - cms(ran):.2f}) stood there without one (not given a processor, or in the kernel for a fault)")
@@ -151,6 +193,18 @@ def main():
     for key, v in sorted(t.items(), key=lambda r: -r[1][1]):
         name, entry, root, gone = b["T"][key][1]
         print(f"  {ms(v[0]):8.2f} {cms(v[1]):8.2f}  {key:>6} {name:44} {entry:18} {root}{' (ended)' if gone == '1' else ''}")
+
+    r = diff("R", 5)
+    if r:
+        print("\nthreads by the scheduler's word just before each sample: samples; share on a processor, ready for one, waiting, other; ms a frame ready; context switches a frame")
+        frame_ms = span * 1e3 / frames
+        for key, v in sorted(r.items(), key=lambda row: -row[1][1]):
+            n = max(sum(v[:4]), 1)
+            name = b["T"].get(key, ([], ["", "", "", ""]))[1]
+            print(f"  {n:8d}  {100 * v[0] / n:5.1f}% {100 * v[1] / n:5.1f}% {100 * v[2] / n:5.1f}% {100 * v[3] / n:5.1f}%  {frame_ms * v[1] / n:7.3f}  {v[4] / frames:8.2f}  {key:>6} {name[0]:32} {name[2]}")
+        n = max(sum(sum(v[:4]) for v in r.values()), 1)
+        ready = sum(v[1] for v in r.values())
+        print(f"  all of them: ready for a processor {100 * ready / n:.2f}% of the samples = {frame_ms * len(r) * ready / n:.3f} ms a frame added up over {len(r)} threads")
 
     f = diff("F", 2)
     if f:

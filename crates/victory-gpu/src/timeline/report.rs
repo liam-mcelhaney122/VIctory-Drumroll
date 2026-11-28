@@ -508,6 +508,14 @@ impl Trace {
 /// The cause of what a thread did outside every span.
 const OUTSIDE: &str = "outside our spans";
 
+/// Where the trace file's time begins, of events in the order of their
+/// beginnings: at the first that is not a wait. A wait that ended in the
+/// recording may have begun long before it (an idle thread's); it stands at
+/// 0 in the file.
+fn file_start(events: &[Event]) -> u64 {
+    events.iter().find(|e| e.kind != Kind::Wait).or(events.first()).map_or(0, |e| e.t0)
+}
+
 fn ms(ticks: u64) -> f64 {
     ticks as f64 * 1e3 / frequency() as f64
 }
@@ -835,7 +843,7 @@ pub(super) fn chrome(
     threads: &Threads,
     out: &mut impl std::io::Write,
 ) -> std::io::Result<()> {
-    let start = trace.events.first().map_or(0, |e| e.t0);
+    let start = file_start(&trace.events);
     let us = |t: u64| t.saturating_sub(start) as f64 * 1e6 / frequency() as f64;
     write!(out, "{{\"traceEvents\":[\n{{\"ph\":\"M\",\"pid\":1,\"tid\":0,\"name\":\"thread_name\",\"args\":{{\"name\":\"the card\"}}}}")?;
     for (id, (_, name, begun)) in &threads.all {
@@ -890,11 +898,12 @@ pub(super) fn chrome(
                 write!(
                     out,
                     ",\n{{\"ph\":\"X\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"cat\":\"wait\",\"cname\":\"grey\",\
-                     \"name\":\"wait\",\"args\":{{\"what\":\"{}\",\"object\":\"{:#x}\",\"fence\":\"{}\",\"at\":\"{}\"}}}}",
+                     \"name\":\"wait\",\"args\":{{\"what\":\"{}\",\"object\":\"{:#x}\",\"fence\":\"{}\",\"at\":\"{}\",\"began before the recording, ms\":{:.1}}}}}",
                     e.name,
                     e.a,
                     e.b,
-                    escaped(&site)
+                    escaped(&site),
+                    ms(start.saturating_sub(e.t0))
                 )?;
             }
             _ => write!(
@@ -1103,6 +1112,38 @@ mod tests {
         );
         // End to end: no part of the frame is missing or counted twice.
         assert!(chain.windows(2).all(|p| p[0].from == p[1].to));
+    }
+
+    /// A wait that began before the recording and ended in it (run 25: an
+    /// idle worker's, which the wrappers did not record then) is the
+    /// chain's part from the frame's start, not "outside our spans"; and the
+    /// trace file's time does not begin with it.
+    #[test]
+    fn a_wait_from_before_the_recording_is_the_chains_part() {
+        let events = vec![
+            event(Kind::Frame, "present", 1, (1000, 1000), 0, 0),
+            event(Kind::Frame, "present", 1, (2000, 2000), 0, 0),
+            event(Kind::Span, "present", 1, (1900, 2000), 0, 0),
+            event(Kind::Wait, "WaitForSingleObject", 1, (1500, 1880), 7, 0),
+            event(Kind::Wake, "SetEvent", 2, (1870, 1870), 7, 0),
+            // Thread 2 ran 70 ticks after a wait since long before the recording.
+            event(Kind::Wait, "SleepConditionVariableSRW", 2, (40, 1800), 9, 0),
+        ];
+        let trace = Trace::new(events, &[]);
+        assert_eq!(
+            causes(&trace.chain(1, 2000, 1000)),
+            [
+                (1, 1900, 2000, "present"),
+                (1, 1880, 1900, OUTSIDE),
+                (1, 1870, 1880, "woken, not running yet"),
+                (2, 1800, 1870, OUTSIDE),
+                (2, 1000, 1800, "a wait nobody seen here ended (SleepConditionVariableSRW)"),
+            ]
+        );
+        assert_eq!(trace.events[0].t0, 40);
+        assert_eq!(file_start(&trace.events), 1000);
+        assert_eq!(file_start(&trace.events[..1]), 40, "nothing but waits");
+        assert_eq!(file_start(&[]), 0);
     }
 
     /// A wait nobody was seen to end (a timer) is a cause of its own, and

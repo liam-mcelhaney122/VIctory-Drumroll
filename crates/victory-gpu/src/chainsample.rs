@@ -69,6 +69,24 @@ unsafe extern "system" {
 struct Asked {
     hz: u32,
     file: Option<PathBuf>,
+    /// `VICTORY_CHAIN_SAMPLE_THREADS=<offset>+<offset>..`: only the title's
+    /// threads that run one of these functions (image offsets, hex) are
+    /// sampled; empty: all of them. Run 25: 51 threads at 1,000 Hz came to
+    /// 250-300 Hz each.
+    threads: Vec<usize>,
+    /// `VICTORY_CHAIN_SAMPLE_AFTER=<seconds>`: nothing is sampled (no
+    /// thread is stopped) until that long after the first present.
+    after: f64,
+}
+
+/// The image offsets of `a+b` or `a,b` (hex, with or without `0x`).
+fn offsets(text: &str) -> Vec<usize> {
+    text.split(['+', ','])
+        .filter_map(|t| {
+            let t = t.trim();
+            usize::from_str_radix(t.strip_prefix("0x").or(t.strip_prefix("0X")).unwrap_or(t), 16).ok()
+        })
+        .collect()
 }
 
 fn asked() -> Option<&'static Asked> {
@@ -77,7 +95,9 @@ fn asked() -> Option<&'static Asked> {
         .get_or_init(|| {
             let hz = std::env::var("VICTORY_CHAIN_SAMPLE").ok()?.trim().parse::<u32>().ok().filter(|hz| *hz != 0)?;
             let file = std::env::var_os("VICTORY_CHAIN_SAMPLE_FILE").filter(|f| !f.is_empty()).map(PathBuf::from);
-            Some(Asked { hz: hz.clamp(10, 4000), file })
+            let threads = std::env::var("VICTORY_CHAIN_SAMPLE_THREADS").map(|t| offsets(&t)).unwrap_or_default();
+            let after = std::env::var("VICTORY_CHAIN_SAMPLE_AFTER").ok().and_then(|s| s.trim().parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(0.0);
+            Some(Asked { hz: hz.clamp(10, 4000), file, threads, after })
         })
         .as_ref()
 }
@@ -132,7 +152,13 @@ pub(crate) fn frame() {
     FRAMES.fetch_add(1, Relaxed);
     if !STARTED.swap(true, Relaxed) {
         match std::thread::Builder::new().name("victory-chain-sample".into()).spawn(move || run(asked)) {
-            Ok(_) => tracing::info!(hz = asked.hz, file = ?asked.file, "the title's threads are sampled (VICTORY_CHAIN_SAMPLE)"),
+            Ok(_) => tracing::info!(
+                hz = asked.hz,
+                file = ?asked.file,
+                after_seconds = asked.after,
+                only = ?asked.threads.iter().map(|t| format!("title+{t:#x}")).collect::<Vec<_>>(),
+                "the title's threads are sampled (VICTORY_CHAIN_SAMPLE); after that many seconds, and only those that run these functions (none named: all)"
+            ),
             Err(_) => tracing::warn!("no thread to sample the title's threads"),
         }
     }
@@ -686,6 +712,66 @@ struct Thread {
     ran: u64,
     samples: u64,
     gone: bool,
+    /// Whether it is one of the threads asked for (`None`: its function is
+    /// not seen yet; it is looked at now and then until it is).
+    picked: Option<bool>,
+    /// Samples by what the scheduler said of it just before it was stopped
+    /// (on a processor, ready for one, waiting, other), and its context
+    /// switches since it is sampled.
+    states: [u64; 4],
+    switches: u64,
+    switched: Option<u32>,
+}
+
+/// `SYSTEM_THREAD_INFORMATION`, as `NtQueryInformationThread` gives it for
+/// one thread (class 40, `ThreadSystemThreadInformation`).
+#[repr(C)]
+struct Scheduled {
+    kernel: i64,
+    user: i64,
+    made: i64,
+    wait_time: u32,
+    start: usize,
+    client: [usize; 2],
+    priority: i32,
+    base_priority: i32,
+    switches: u32,
+    state: u32,
+    reason: u32,
+}
+
+/// How the scheduler has the thread now (0 on a processor, 1 ready for
+/// one, 2 waiting, 3 other: the kernel's states 2 running; 1 ready, 3
+/// standby, 7 deferred ready; 5 waiting), and its context switches so far. `None`: the system does not
+/// say (the class is not documented; [`scheduler_says`] tries it once).
+fn scheduled(handle: *mut c_void) -> Option<(usize, u32)> {
+    // SAFETY: a sized out structure of plain numbers.
+    let (s, got) = unsafe {
+        let mut s: Scheduled = std::mem::zeroed();
+        let mut got = 0u32;
+        if NtQueryInformationThread(handle, 40, (&raw mut s).cast(), size_of::<Scheduled>() as u32, &mut got) < 0 {
+            return None;
+        }
+        (s, got)
+    };
+    if got as usize != size_of::<Scheduled>() {
+        return None;
+    }
+    let state = match s.state {
+        2 => 0,
+        1 | 3 | 7 => 1,
+        5 => 2,
+        _ => 3,
+    };
+    Some((state, s.switches))
+}
+
+/// Whether [`scheduled`] can be believed here: it answers for the calling
+/// thread, and says it runs.
+fn scheduler_says() -> bool {
+    // SAFETY: this thread's own handle.
+    let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() };
+    (0..8).filter(|_| matches!(scheduled(me), Some((0, _)))).count() == 8
 }
 
 /// What was taken of a thread while it stood.
@@ -738,6 +824,10 @@ fn open(id: u32, name: String) -> Option<Thread> {
             ran: 0,
             samples: 0,
             gone: false,
+            picked: Some(true),
+            states: [0; 4],
+            switches: 0,
+            switched: None,
         })
     }
 }
@@ -903,6 +993,10 @@ struct Sampler {
     /// A time longer than this between two samples of a thread is not
     /// counted (ticks).
     most: u64,
+    /// The functions whose threads are sampled (image offsets; empty: all).
+    only: &'static [usize],
+    /// Whether the scheduler is asked about a thread before it is stopped.
+    states: bool,
 }
 
 impl Sampler {
@@ -962,7 +1056,12 @@ impl Sampler {
                 let titles = crate::callers::in_title(start).is_some() || text == "title-main";
                 let name = if text.is_empty() { crate::callers::name(start) } else { text };
                 match titles.then(|| open(id, name)).flatten() {
-                    Some(thread) => self.threads.push(thread),
+                    Some(mut thread) => {
+                        if !self.only.is_empty() {
+                            thread.picked = None;
+                        }
+                        self.threads.push(thread);
+                    }
                     None => {
                         self.others.insert(id);
                     }
@@ -984,12 +1083,17 @@ impl Sampler {
             index,
             touching,
             most,
+            only,
+            states,
+            others,
             ..
         } = self;
         let thread = &mut threads[i];
         if thread.gone {
             return;
         }
+        // The scheduler's word first: stopping the thread changes it.
+        let said = if *states { scheduled(thread.handle) } else { None };
         let copy = stack.as_mut_ptr().cast::<u8>();
         // SAFETY: an open thread that is not this one; the copy has the room.
         let Some(mut taken) = (unsafe { take(thread, copy) }) else {
@@ -1019,6 +1123,19 @@ impl Sampler {
             });
             if let Some(root) = root {
                 thread.root = root;
+                if thread.picked.is_none() {
+                    let picked = crate::callers::in_title(root.1).is_some_and(|f| only.contains(&f));
+                    thread.picked = Some(picked);
+                    if !picked {
+                        // Not one of those asked for: let go for good.
+                        thread.gone = true;
+                        others.insert(thread.id);
+                        // SAFETY: the handle opened for it, used no more.
+                        unsafe { windows_sys::Win32::Foundation::CloseHandle(thread.handle) };
+                        THREADS.fetch_sub(1, Relaxed);
+                        return;
+                    }
+                }
             }
             let mut what = u64::from(leaf.class);
             if leaf.class == 0 {
@@ -1060,6 +1177,11 @@ impl Sampler {
                 frames: [key[0] as usize, key[1] as usize, key[2] as usize, key[3] as usize],
             });
         }
+        if let Some((state, switches)) = said {
+            thread.states[state] += 1;
+            thread.switches += u64::from(thread.switched.map_or(0, |before| switches.wrapping_sub(before)));
+            thread.switched = Some(switches);
+        }
         let Some(last) = &thread.last else {
             return;
         };
@@ -1090,7 +1212,7 @@ impl Sampler {
     }
 
     /// The whole table since the start, behind what the file holds.
-    fn write(&self, file: &std::path::Path, n: u64, began: u64, clock: (u64, u64), round_trip: u64) {
+    fn write(&self, file: &std::path::Path, n: u64, began: u64, clock: (u64, u64), round_trip: u64, phase: u32) {
         use windows_sys::Win32::Foundation::FILETIME;
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetProcessTimes};
         let now = ticks();
@@ -1111,15 +1233,17 @@ impl Sampler {
         // presented, the counter and its ticks a second, cycles a tick, the
         // process's processor time (100 ns), ticks not counted, the
         // sampler's own cycles, a fault's round trip (ns), faults without a
-        // cell.
+        // cell, and the switches of `VICTORY_AB` that were on since the
+        // table before this one (a bit each; `-`: none change).
         let _ = writeln!(
             text,
-            "S\t{n}\t{:.3}\t{}\t{now}\t{}\t{rate:.6}\t{process}\t{}\t{own}\t{round_trip}\t{}",
+            "S\t{n}\t{:.3}\t{}\t{now}\t{}\t{rate:.6}\t{process}\t{}\t{own}\t{round_trip}\t{}\t{}",
             (now - began) as f64 / frequency() as f64,
             FRAMES.load(Relaxed),
             frequency(),
             LOST_ALL.load(Relaxed),
             FAULT_OVER.load(Relaxed),
+            if phase == u32::MAX { "-".to_string() } else { phase.to_string() },
         );
         names(|names| {
             // T: a thread: ticks, cycles, samples, its name, where it
@@ -1137,6 +1261,12 @@ impl Sampler {
                     names.text(t.root.1),
                     u8::from(t.gone)
                 );
+            }
+            // R: a thread by the scheduler's word just before each sample
+            // (on a processor, ready for one, waiting, other: samples), and
+            // its context switches while sampled.
+            for t in self.threads.iter().filter(|t| t.states.iter().any(|s| *s != 0)) {
+                let _ = writeln!(text, "R\t{}\t{}\t{}\t{}\t{}\t{}", t.id, t.states[0], t.states[1], t.states[2], t.states[3], t.switches);
             }
             // K: a kind of sample: where (0 title, 1 ours, 2 system, 3 no
             // module), what the instruction touched and how, a register in
@@ -1223,8 +1353,13 @@ fn run(asked: &'static Asked) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)
     };
+    // Nothing is stopped, measured or listed before the time asked for.
+    if asked.after > 0.0 {
+        std::thread::sleep(std::time::Duration::from_secs_f64(asked.after));
+    }
     let clock = (clock(), ticks());
     let round_trip = fault_round_trip();
+    let states = scheduler_says();
     // The processor's clock against the counter's: a first value now, a
     // better one with every table.
     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1234,7 +1369,9 @@ fn run(asked: &'static Asked) {
         hz = asked.hz,
         fault_round_trip_ns = round_trip,
         cycles_a_second = rate * hz as f64,
-        "chain sample: begins; a write fault nothing is done about takes that long from the instruction to the one behind it"
+        scheduler_states = states,
+        "chain sample: begins; a write fault nothing is done about takes that long from the instruction to the one behind it; \
+         whether the scheduler says of each thread what it has it at (on a processor, ready, waiting)"
     );
     let mut sampler = Sampler {
         threads: Vec::new(),
@@ -1246,26 +1383,37 @@ fn run(asked: &'static Asked) {
         index: HashMap::new(),
         touching: HashMap::new(),
         most: (period * 20).max(hz / 50),
+        only: &asked.threads,
+        states,
     };
     let began = ticks();
     let (mut list_at, mut write_at, mut written) = (0u64, began + EVERY * hz, 0u64);
-    loop {
+    // The phase of `VICTORY_AB` under way: a table is written when it ends,
+    // so that what lies between two tables lies in one phase.
+    let mut phase = crate::ab::now();
+    for round in 0u64.. {
         let t0 = ticks();
         if t0 >= list_at {
             sampler.list();
             list_at = t0 + 2 * hz;
         }
         for i in 0..sampler.threads.len() {
-            sampler.one(i);
+            // (A thread whose function is not seen yet: every sixteenth
+            // time, so that the others are looked at as often as asked.)
+            if sampler.threads[i].picked == Some(true) || round % 16 == 0 {
+                sampler.one(i);
+            }
         }
         let t1 = ticks();
         WORKED.fetch_add(t1 - t0, Relaxed);
-        if t1 >= write_at {
+        let now = crate::ab::now();
+        if t1 >= write_at || now.1 != phase.1 {
             if let Some(file) = &asked.file {
-                sampler.write(file, written, began, clock, round_trip);
+                sampler.write(file, written, began, clock, round_trip, phase.0);
             }
             written += 1;
             write_at = ticks() + EVERY * hz;
+            phase = now;
         }
         let left = (t0 + period).saturating_sub(ticks());
         if left == 0 {
@@ -1291,6 +1439,49 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::AtomicU32;
+
+    #[test]
+    fn the_functions_asked_for_are_read_as_offsets() {
+        assert_eq!(offsets("0x43c4140+2481e90, 0X10"), [0x43c4140, 0x2481e90, 0x10]);
+        assert!(offsets("").is_empty());
+        assert!(offsets("workers").is_empty());
+    }
+
+    /// The scheduler's word on a thread: the calling thread runs; a thread
+    /// that sleeps is found waiting, and its context switches go up.
+    #[test]
+    fn the_scheduler_says_what_a_thread_is_at() {
+        assert_eq!(size_of::<Scheduled>(), 0x50);
+        assert!(scheduler_says(), "the class is answered here, and this thread runs");
+        let (stop, id) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(0)));
+        let sleeper = {
+            let (stop, id) = (stop.clone(), id.clone());
+            std::thread::spawn(move || {
+                // SAFETY: a plain query.
+                id.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Relaxed);
+                while !stop.load(Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            })
+        };
+        while id.load(Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        let thread = open(id.load(Relaxed), "sleeper".into()).expect("a thread of our own");
+        assert_eq!(thread.picked, Some(true));
+        let before = scheduled(thread.handle).expect("answered").1;
+        let found: Vec<usize> = (0..200)
+            .filter_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                scheduled(thread.handle).map(|s| s.0)
+            })
+            .collect();
+        assert_eq!(found.len(), 200);
+        assert!(found.iter().filter(|s| **s == 2).count() > 150, "mostly waiting: {found:?}");
+        assert!(scheduled(thread.handle).expect("answered").1 > before, "it woke in between");
+        stop.store(true, Relaxed);
+        sleeper.join().unwrap();
+    }
 
     #[inline(never)]
     fn spins(stop: &AtomicBool, id: &AtomicU32) -> u64 {
