@@ -165,6 +165,13 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
 /// When the world's first frame was presented ([`frame_drew`]).
 static WORLD_AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+/// [`WORLD_AT`], for diagnostics that count their moments in seconds of the
+/// film (`crate::faultbook`); `None` before the world and without
+/// `VICTORY_CAPTURE_WORLD`.
+pub(crate) fn world_began() -> Option<std::time::Instant> {
+    WORLD_AT.get().copied()
+}
+
 /// The seconds of a list like `15,20.5,98`, in order; what is no number, or
 /// negative, is left out.
 fn seconds(text: &str) -> Vec<f64> {
