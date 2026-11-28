@@ -1390,6 +1390,13 @@ and this note only. Shared files touched in this turn: `shadow.rs` (two lines in
 `host.rs` (`HostList::owned_written`, 17 lines), `host/place.rs` and `capture.rs` (stage 4, before
 the runs). Nothing changes with `VICTORY_OWN_BUFFER` unset.
 
+**The scripts the counts above were made with** are in `tools/bench/ownbuf/` (copies of my
+scratchpad's, paths made relative): `go.py` (each run's variables, the run's own cache),
+`warm_own.py`, `after.py` (a run's validity and its sets), `byset.py` (the module's lines by set),
+`windows.py` (a capture against a reference over the same milliseconds of the world),
+`oneframe.py` and `thumbs.py` (the one-frame rule and its sheet), `verify.py`. The captures
+themselves (`cap<run>`, `tl<run>`, the sheets) stay in my scratchpad, outside the repository.
+
 ## HAND-OVER of the first agent (2026-11-27, 18:20)
 
 **State in one paragraph.** Branch `fast/ownbuffer` (worktree `.worktrees\ownbuffer`, off `fast/next`
