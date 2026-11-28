@@ -87,6 +87,11 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 /// kept and the bytes of their host code. None of them is ever let go.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Microseconds spent getting shaders' translations ([`Shader::translated_in`]: from the cache or
+/// translated now, with what is worked out of them), for `victory warm`'s timing lines.
+#[cfg(windows)]
+pub(crate) static TRANSLATE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// What the shader table and the pipeline library keep in memory:
 /// containers and their bytes, translations and their bytes, the bytes of
 /// the library's file (kept whole while the library lives) and what its
@@ -171,7 +176,10 @@ impl Shader {
             .get_or_init(|| {
                 let done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
-                    victory_shader::emit::with_title_roots(titled, || translate(&self.container))
+                    let began = std::time::Instant::now();
+                    let done = victory_shader::emit::with_title_roots(titled, || translate(&self.container));
+                    TRANSLATE_US.fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                    done
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with

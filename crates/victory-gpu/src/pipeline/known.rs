@@ -360,11 +360,85 @@ pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
 }
 
+/// The two halves of [`fingerprint`], for a line that says which of them changed: the
+/// translation key's first 16 hex digits and the driver's version (0 without an adapter, `None`
+/// without a host). Opens the host.
+pub fn fingerprint_parts() -> (String, Option<i64>) {
+    let translation: String = crate::shader_cache::translation()[..8].iter().map(|b| format!("{b:02x}")).collect();
+    (translation, crate::host::host().map(|host| host.driver()))
+}
+
+/// Opens the host device now (it is opened by the first pipeline otherwise); whether there is one.
+pub fn open_host() -> bool {
+    crate::host::host().is_some()
+}
+
+/// From now on this process only loads: [`make`] reports what the library's file holds and makes
+/// nothing (`VICTORY_WARM_VERIFY=1`).
+pub fn probe_only() {
+    super::library::probe_only();
+}
+
+/// The parts earlier `victory warm` workers left in `dir` ([`save_part`]) are loaded from before
+/// anything is compiled; how many the host took. Opens the host.
+pub fn use_parts(dir: &Path) -> usize {
+    super::library::use_parts(dir)
+}
+
+/// The names of the pipelines this process stores are kept from now on, for [`save_part`].
+pub fn record_part() {
+    super::library::record_stored();
+}
+
+/// Writes what this process compiled as a part at `path`; false if it could not be written.
+pub fn save_part(path: &Path) -> bool {
+    super::library::save_part(path)
+}
+
+/// [`take_outcome`]'s bits.
+pub const LOADED: u8 = super::library::SEEN_LOADED;
+pub const FROM_PART: u8 = super::library::SEEN_PART;
+pub const MADE: u8 = super::library::SEEN_MADE;
+pub const MISSING: u8 = super::library::SEEN_MISSING;
+pub const UNKEPT: u8 = super::library::SEEN_UNKEPT;
+
+/// What the library did for the pipelines this thread made since the last asking, as bits:
+/// loaded from its file, loaded from a part, compiled, missing (a load-only process), never
+/// kept. [`make`]'s `each` asks before and after each pipeline.
+pub fn take_outcome() -> u8 {
+    super::library::take_seen()
+}
+
+/// What this process has spent so far, by name, in microseconds (`_us`), bytes or counts: reading
+/// the book ([`make`]'s files), getting translations (with how many the cache had and how many
+/// were translated now) and the library's work (`library::spent`).
+pub fn spent() -> Vec<(&'static str, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (hits, misses) = crate::shader_cache::counts();
+    let mut all = vec![
+        ("book_us", BOOK_US.load(Relaxed)),
+        ("translate_us", super::TRANSLATE_US.load(Relaxed)),
+        ("translations_cached", hits),
+        ("translations_made", misses),
+    ];
+    all.extend(super::library::spent());
+    all
+}
+
+/// Microseconds [`make`] spent reading the book's files.
+static BOOK_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Commit headroom and available physical memory of the system, in bytes.
+pub fn free_memory() -> Option<(u64, u64)> {
+    crate::host::available_system_memory().map(|(physical, commit)| (commit, physical))
+}
+
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+    let reading = std::time::Instant::now();
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
@@ -391,6 +465,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         file.read_exact(&mut bytes).ok()?;
         Some(bytes)
     };
+    BOOK_US.fetch_add(reading.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     for n in which {
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
