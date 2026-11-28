@@ -1131,6 +1131,39 @@ fn heap_reads() -> bool {
     crate::opted!("VICTORY_OWN_BUFFER_HEAP_READS")
 }
 
+/// Whether the net under the heap told by reads is left out
+/// (`VICTORY_OWN_BUFFER_NO_NET=1`, with [`heap_reads`] and without the
+/// hooks; off). With `VICTORY_AB` on and off while the title runs.
+///
+/// Why: under the hooks the net showed writes they missed. Under the reads
+/// it compares a sixteenth of the heap a submission (5-8 MB and 1.1-1.5 ms a
+/// frame in run `ownbuf-19-force-writes-forget`) to send bytes no list has
+/// read; what a list reads is told at its submission whatever the net does.
+fn no_net() -> bool {
+    crate::opted!("VICTORY_OWN_BUFFER_NO_NET")
+}
+
+/// Whether the pool's blocks are not told when their list is given back
+/// (`VICTORY_OWN_BUFFER_POOL_READS=1`; acts only with [`fills_card`] and
+/// [`reads_told`]; off). With `VICTORY_AB` on and off while the title runs.
+///
+/// What the card reads of the pool it reads as the source of a fill done on
+/// the card from `B` (a table's constant buffer bound as a root view), told
+/// at the fill's submission, or through a view a list names, told by the
+/// reads' telling over its first 64 KiB. The tables' records are read by the
+/// layer's processor in the title's memory, not in `B`. The give-backs
+/// named 23-24 MB a frame of the 52-54 MB the joined telling compared (run
+/// `ownbuf-19-force-writes-forget`), a block of 128 KiB whole each.
+///
+/// Assumed, to be shown by frames: that nothing reads the pool another way
+/// (a view longer than 64 KiB into it, a shader indexing it by address).
+fn pool_reads() -> bool {
+    crate::opted!("VICTORY_OWN_BUFFER_POOL_READS")
+}
+
+/// Since the last line: blocks given back and not told ([`pool_reads`]).
+static NOT_GIVEN: AtomicU64 = AtomicU64::new(0);
+
 /// Since the last line: fills' sources past the pool told at their
 /// submission ([`heap_reads`]), their bytes.
 static FILL_SOURCES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -2258,7 +2291,7 @@ fn at_submission() {
     materials.dedup();
     // The material heap: the processor stores into its blocks at any time and
     // nothing of the title's says so (write-combined memory).
-    if which & 1 << 8 != 0 {
+    if which & 1 << 8 != 0 && !(heap_reads() && !heap_hooks() && no_net()) {
         match heap_now() {
             Some((base, bytes)) => {
                 static SAID: std::sync::Once = std::sync::Once::new();
@@ -2626,7 +2659,11 @@ fn given_back(kept: *const [usize; 15], other: bool) {
             if other && is_retired && record.flags & 1 == 0 {
                 GIVEN[4].fetch_add(1, Relaxed);
             }
-            told(record.memory as u64, pool.block_bytes as u64, Kind::GiveBack, false);
+            if pool_reads() && fills_card() && reads_told() {
+                NOT_GIVEN.fetch_add(1, Relaxed);
+            } else {
+                told(record.memory as u64, pool.block_bytes as u64, Kind::GiveBack, false);
+            }
             at = record.next[next];
             n += 1;
         }
@@ -3383,6 +3420,13 @@ pub(crate) fn log(frames: f64) {
             "own buffer: the material heap told by what is read of it (VICTORY_OWN_BUFFER_HEAP_READS) per frame: {:.0} fills' sources past the pool told at their submission ({:.1} KB named)",
             sources[0] as f64 / f,
             sources[1] as f64 / 1024.0 / f,
+        );
+    }
+    let not_given = NOT_GIVEN.swap(0, Relaxed);
+    if not_given != 0 {
+        tracing::info!(
+            "own buffer: pool blocks given back and not told (VICTORY_OWN_BUFFER_POOL_READS; their fills' sources and the views the lists name are told at the submission) per frame: {:.1}",
+            not_given as f64 / f,
         );
     }
     let wide: Vec<u64> = WIDE_TOLD.iter().map(|c| c.swap(0, Relaxed)).collect();

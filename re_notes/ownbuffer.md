@@ -1256,6 +1256,47 @@ Ran to its end; no `being made` in the world; no device loss; the driver's backg
   `COPIES_CARD`, `HEAP_READS`, `WIDE`, `FORCE`. No tripwire, no verifier. Timelines at 200-224 s,
   dense capture, full-size frames.
 
+### 23. Run 20: what it says (`20261128-025357-ownbuf-20-candidate-whole`, the binary of run 19)
+
+Ran to its end; no `being made` in the world; no device loss; the driver's background threads at
+0.9 ms a frame. One set for the whole run: `VICTORY_OWN_BUFFER=1` with `MAPPED`, `MARKS`,
+`POOL_LINES`, `DIRECT`, `FILLS_CARD`, `COPIES_CARD`, `HEAP_READS`, `WIDE`, `FORCE`.
+
+- **Frame time** (**measured**): 4,290 world frames in 241.5 s against run 17's over the same
+  241.5 s: **56.3 ms a frame against 51.5, 1.09**. By 30 s of the world: 1.14, 1.14, 1.13, 1.09,
+  1.02, 1.14, 1.15, 0.96. The harness's own lines: 60.1 mean and 59.2 median against 53.5.
+- **The submitting thread** (**measured**, four timelines of 8 frames): frame 54.0, 62.1, 53.1,
+  56.2 ms; `submissions joined` 41.9, 49.9, 43.9, 47.7 (run 17: 28.9, 35.2, 31.9); `take_batch`
+  19.7, 20.1, 18.3, 20.2, of it the tellings at the submission 13.4, 12.5, 11.6, 12.8, the batch's
+  list 3.0-3.8, what the lists read 2.4, the fills' sources 0.5-0.7. The card runs 26.7-34.2 ms.
+  **The frame is still bound by the submitting thread, and what the owned buffer adds to it is
+  `take_batch`.**
+- **Stray frames: none** in 4,287 frames (113 candidates on the sheet, each looked at; the eight
+  with the largest share looked at beside their neighbours at the capture's size: all are cards
+  of the film changing or fading). **With forced tellings, runs 18 to 20 together: 0 clear and 1
+  uncertain in 7,776 frames; without them 19-21 in 3,571.**
+
+**The set I name as the owned buffer's from here on** is this run's. It is not made the default
+of `VICTORY_OWN_BUFFER=1` by me: every one of these stays a variable of its own until that is
+asked for.
+
+### 24. Run 21 (as it starts): two more cuts of the compare at the submission
+
+**Changes it carries** (both off unless set):
+- `VICTORY_OWN_BUFFER_POOL_READS`: the pool's blocks are not told when their list is given back.
+  What the card reads of the pool is the source of a fill done on the card from `B`, told at the
+  fill's submission, or a view a list names, told by the reads' telling; the give-backs named
+  23-24 MB a frame of the 52-54 MB the joined telling compared in run 19. **Assumed**: nothing
+  reads the pool another way (a view past 64 KiB into it, a shader indexing it by address).
+- `VICTORY_OWN_BUFFER_NO_NET`: no net under the heap told by reads (5-8 MB and 1.1-1.5 ms a
+  frame, for bytes no list has read).
+
+- **Question 1** (bit 0, `POOL_READS`): frame time and the tellings' span with it; and stray or
+  wrong frames, which with `FORCE` on are 0 in 7,776 so far: any in its phases is its own.
+  The reads' telling's line says what it now has to send that the give-backs brought before.
+- **Question 2** (bit 1, `NO_NET`): the same.
+- Fixed on: run 20's set. 6 s phases. No tripwire, no verifier. Timelines as before.
+
 ## HAND-OVER of the first agent (2026-11-27, 18:20)
 
 **State in one paragraph.** Branch `fast/ownbuffer` (worktree `.worktrees\ownbuffer`, off `fast/next`
