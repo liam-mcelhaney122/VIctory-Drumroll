@@ -924,23 +924,25 @@ const COUNTS: usize = Count::OwnChangedUnseen as usize + 1;
 static SUMS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 thread_local! {
-    static OWN: std::cell::Cell<([u64; COUNTS], u32)> = const { std::cell::Cell::new(([0; COUNTS], 0)) };
+    /// This thread's counts, added to in place (a copy of the array a count
+    /// cost more than the work counted).
+    static OWN: std::cell::RefCell<([u64; COUNTS], u32)> = const { std::cell::RefCell::new(([0; COUNTS], 0)) };
 }
 
 pub(crate) fn count(what: Count, n: u64) {
     OWN.with(|own| {
-        let (mut sums, mut laps) = own.get();
+        let Ok(mut own) = own.try_borrow_mut() else { return };
+        let (sums, laps) = &mut *own;
         sums[what as usize] += n;
-        laps += 1;
-        if laps >= 256 {
-            for (sum, n) in SUMS.iter().zip(sums) {
-                if n != 0 {
-                    sum.fetch_add(n, Relaxed);
+        *laps += 1;
+        if *laps >= 4096 {
+            for (sum, n) in SUMS.iter().zip(sums.iter_mut()) {
+                if *n != 0 {
+                    sum.fetch_add(std::mem::take(n), Relaxed);
                 }
             }
-            (sums, laps) = ([0; COUNTS], 0);
+            *laps = 0;
         }
-        own.set((sums, laps));
     });
 }
 
@@ -976,11 +978,12 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     OWN.with(|own| {
-        let (sums, _) = own.get();
-        for (sum, n) in SUMS.iter().zip(sums) {
-            sum.fetch_add(n, Relaxed);
+        if let Ok(mut own) = own.try_borrow_mut() {
+            for (sum, n) in SUMS.iter().zip(own.0.iter_mut()) {
+                sum.fetch_add(std::mem::take(n), Relaxed);
+            }
+            own.1 = 0;
         }
-        own.set(([0; COUNTS], 0));
     });
     let n: Vec<f64> = SUMS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     let c = |w: Count| n[w as usize];
