@@ -60,6 +60,17 @@ pub(crate) fn active() -> bool {
     on() && crate::opted!("VICTORY_TITLE_ROOTS")
 }
 
+/// Whether a title list keeps the layout of its first draw until the title resets it
+/// (`crate::draw::State::host`). It matters only where the switch changes in a run (`VICTORY_AB`
+/// naming it): the phase changes at a present while lists are being translated, and without this
+/// a host list held binds of both layouts and a draw's look-ups could disagree. Both runs that
+/// alternated without it lost the device in a phase with the switch on (`rl-ab1`, `rl2-ab2`:
+/// `re_notes/rootlayout.md` 14). `VICTORY_TITLE_ROOTS_LATCH=0` takes it away again (to show that).
+pub(crate) fn latched() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TITLE_ROOTS_LATCH").is_none_or(|v| v != "0"))
+}
+
 /// `VICTORY_TITLE_ROOTS_RESEND=1` (diagnostics): the fixed layouts, but every root argument sent
 /// at every bind as before, so that a fault can be told apart between the layout (and its
 /// translations) and the leaving out of what the host list has.

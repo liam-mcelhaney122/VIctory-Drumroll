@@ -913,8 +913,11 @@ pub(crate) fn removal_context() -> String {
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed.
 pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    // (Held while it is written: whoever comes second waits for the line, and does not end the
+    // process before it is there, as happened in `rl2-ab2`.)
+    static SAID: Mutex<bool> = Mutex::new(false);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !(trail_on() || dred_any()) || std::mem::replace(&mut *said, true) {
         return;
     }
     tracing::error!("when the host device went: {}", removal_context());

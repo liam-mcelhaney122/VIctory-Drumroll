@@ -492,12 +492,28 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(pending(pipeline(this)))
 }
 
+/// [`host_pipeline`] in the layout a list decided on (`crate::draw::State::host`): the fixed
+/// layout's form if `fixed`, else today's where the pipeline has both (`VICTORY_AB` naming
+/// `VICTORY_TITLE_ROOTS`).
+#[cfg(windows)]
+pub(crate) fn host_pipeline_in<'a>(this: This, fixed: bool) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    make::ready(pending_in(pipeline(this), fixed))
+}
+
 /// The form of a title pipeline a draw takes now: the fixed layout's, or today's while
 /// `crate::rootlayout::active` is off.
 #[cfg(windows)]
 fn pending(p: &Pipeline) -> &Arc<make::Pending> {
+    pending_in(p, crate::rootlayout::active())
+}
+
+#[cfg(windows)]
+fn pending_in(p: &Pipeline, fixed: bool) -> &Arc<make::Pending> {
     match &p.plain {
-        Some(plain) if !crate::rootlayout::active() => plain,
+        Some(plain) if !fixed => plain,
         _ => &p.host,
     }
 }

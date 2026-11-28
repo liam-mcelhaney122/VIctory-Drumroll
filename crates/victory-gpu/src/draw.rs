@@ -535,6 +535,9 @@ pub(crate) struct State {
     /// The host list has a sampler heap holding the fixed layouts' heap samplers: the host
     /// heap of the title's, or ours (`crate::rootlayout::own_sampler_heap`).
     own_samplers: bool,
+    /// The root layout this list's draws take ([`State::host`]), decided at the first look-up
+    /// after the title reset the list: 0 not yet, 1 today's, 2 the fixed one.
+    form: std::sync::atomic::AtomicU8,
 }
 
 impl Drop for State {
@@ -1534,6 +1537,25 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// The host pipeline of the title pipeline bound, in the root layout this list goes by.
+    /// The layout is the switch's (`crate::rootlayout::active`) at the list's first look-up and
+    /// stays until the title resets the list (`crate::rootlayout::latched`): under `VICTORY_AB`
+    /// the switch changes at a present, in the middle of lists being translated.
+    fn host<'a>(&self) -> Option<&'a HostPipeline> {
+        if !crate::rootlayout::latched() {
+            return crate::pipeline::host_pipeline(self.pipeline as This);
+        }
+        let fixed = match self.form.load(Ordering::Relaxed) {
+            0 => {
+                let fixed = crate::rootlayout::active();
+                self.form.store(1 + u8::from(fixed), Ordering::Relaxed);
+                fixed
+            }
+            form => form == 2,
+        };
+        crate::pipeline::host_pipeline_in(self.pipeline as This, fixed)
+    }
+
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
@@ -2010,7 +2032,7 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.host() else {
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -3715,7 +3737,7 @@ impl State {
             }
             return;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.host() else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
@@ -3930,7 +3952,7 @@ impl State {
     #[cfg(feature = "diagnostics")]
     fn op_text(&self, kind: String, compute: bool) -> String {
         use std::fmt::Write;
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.host() else {
             return kind;
         };
         let mut text = format!("{kind} {}", p.name);
@@ -4014,7 +4036,7 @@ impl State {
         const GLOBAL: u32 = 688;
         const DRAW_CONSTANTS: u32 = 56;
         let wanted = list_slots();
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.host() else {
             return String::new();
         };
         let Some(stage) = p.stages.iter().find(|s| wanted.iter().any(|w| s.shader.hash.starts_with(w.as_str())))
@@ -4189,7 +4211,7 @@ impl State {
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     self.mesh_scissor(list, true);
                     #[cfg(feature = "diagnostics")]
-                    if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                    if let Some(p) = self.host() {
                         list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
                     }
                     // (The host takes 65,535 groups in a dimension: more is
@@ -4199,7 +4221,7 @@ impl State {
                     }
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
-                    self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+                    self.drew(list, self.host());
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
@@ -5343,7 +5365,7 @@ impl State {
     /// builds).
     #[cfg(feature = "diagnostics")]
     fn reads(&self, compute: bool) -> Vec<String> {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.host() else {
             return vec!["no host pipeline".into()];
         };
         let mut out = Vec::new();
@@ -5399,7 +5421,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(list, self.host());
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5412,13 +5434,13 @@ impl State {
     /// Whether the bound pipeline completes rectangles itself, in the
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+        self.host().is_some_and(|p| p.rects)
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
     fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.host() else {
             return false;
         };
         let rects = u64::from(count / 3);
@@ -5504,7 +5526,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(list, self.host());
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5616,7 +5638,7 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.host() else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
