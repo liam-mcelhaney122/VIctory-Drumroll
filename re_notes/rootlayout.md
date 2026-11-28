@@ -2174,3 +2174,127 @@ serves. It must not be alternated (`VICTORY_AB` must not name it). To read in th
 
 A run alone is not needed unless the combined run loses the device with the switch on; then the
 switch-off run of the same set is the comparison.
+
+## 17. The combined branch `fast/combined` and its check run (2026-11-28, from 13:35)
+
+### 17.1 The branch (worktree `.worktrees\combined`; local only)
+
+- Base: the trunk `fast/ownbuffer` at `a6cca7d1c` (the redirect's run 24, its notes and the
+  account's counter fix `d6c042d90`, and the chain sampler of run 25, which acts only with
+  `VICTORY_CHAIN_SAMPLE`). The owned-buffer agent's worktree had one uncommitted file
+  (`timeline/report.rs`); it was not touched and is not in this branch.
+- `76f3e60e0`: merge of `fast/rootlayout` `49a6aa5cf`. No conflict of text (`run.rs`, `host.rs`,
+  `lib.rs`, `ownbuf.rs`, `ownbuf/redirect.rs` merged by themselves).
+- `baa057fc3`: merge of `fast/ownres` `6a75b0b98` (it holds the trunk at `1832d4df1`; the trunk
+  changed none of its files since). No conflict of text (`run.rs`, `port_classes.rs`).
+- `f03c4cfe5`: the one seam that needed code, `ownres::buffer_made` (17.2).
+- Not in it: `fast/bindholders`; the `card_steps::holder` seam for copies that touch the
+  reservation (they stay refused, as on `fast/ownres`).
+- **No conflict of design was found between the branches.** What each claims of title memory
+  does not overlap in what was read: the owned resources answer for units of the tiled heap and
+  title buffers outside the reservation; constants in place binds views in the reservation's
+  pool and placeholders (`B`); the constants tables take two buffer objects out of the general
+  heaps into a buffer of ours, and the one place two modules would both have claimed them is
+  the seam below. `VICTORY_CARD_COPIES` takes the submission's `Step::Copy` steps; the title's
+  copy into a constants table never becomes one (it is recorded on the card at its place in
+  the list by `consttable::copy` before `buffer_copy`).
+
+### 17.2 The seams
+
+| seam | how it stands in the combined tree |
+|---|---|
+| `ownbuf::extent`, `ownbuf::redirect_low`, `ownbuf::redirect::low_start`, `ownbuf::mapped_beside` (the root layout's, in the owned-buffer agent's files) | merged as text onto the trunk's `ownbuf.rs` and `ownbuf/redirect.rs` (the trunk added 40 and 20 lines there since the base, elsewhere in the files); they build and their tests pass against the trunk's newer code. No change was needed. |
+| `ownres::buffer_made` and `consttable::holds` | `f03c4cfe5`: a made buffer whose range lies in the constants tables' buffer of ours is not taken as an owned range (the object stays in the census counts). With `VICTORY_CONSTANTS_TABLE` off `holds` is false for every address. |
+| `shadow.rs` `lookup` asking `ownres::copy_size(key.1, len)` (the owned resources', in the owned-buffer agent's file) | stands on the trunk's `shadow.rs` unchanged (line 7290); `copy_size` gives the old size unless `VICTORY_OWN_RESOURCES_SMALL` is on and the key is a unit's. |
+| `port_classes::making` (both branches touched the file) | the root layout's call of `consttable::making` first, then the classes' own work; the owned resources' `locked_over` is elsewhere in the file. |
+| `run.rs` (both) | the owned resources' counts for the flag stores' stubs, and the root layout's block that places the creation's hook for `VICTORY_CONSTANTS_TABLE` alone; the block is not entered when the classes or the owned resources placed the hook. |
+
+### 17.3 Switches (**read**)
+
+The combined tree names fifteen switches the trunk does not: `VICTORY_CARD_COPIES`,
+`VICTORY_CARD_COPIES_CHECK`, `VICTORY_LAND_AT_LOCK`, `VICTORY_OWN_RESOURCES_SMALL`,
+`VICTORY_CONSTANTS_IN_PLACE`, `VICTORY_CONSTANTS_READ_LENGTH`, `VICTORY_CONSTANTS_TABLE`,
+`VICTORY_TITLE_ROOTS` and its seven companions. Each is read as off unless set, except
+`VICTORY_TITLE_ROOTS_LATCH`, which is on unless `0` and acts only under `VICTORY_TITLE_ROOTS`.
+So with none set the combined binary takes the trunk's paths (**derived** from how each name is
+read and from each branch's own "without the switch nothing changes" tests; **not measured** by a
+title run without switches).
+
+### 17.4 Built and tested (**measured**, 13:42 to 14:13, through the machine queue, commit `f03c4cfe5`)
+
+| what | result |
+|---|---|
+| `cargo build --profile diag -p victory --features diagnostics --bins` | exit 0 |
+| `victory-gpu` tests (`diag`, diagnostics, one thread, output shown) | 789 passed, 0 failed, 47 ignored |
+| the card tests among them (RTX 3080 Ti) | ran, none skipped: 3 copies on the card into the tables' buffer read behind and not ahead; 8 tellings through raw root views in 2 of 2 kinds of memory; 6 stores through the mapping read through raw root views |
+| `victory-loader` tests (`diag`, diagnostics) | 92 + 2 + 1 passed, 0 failed |
+| `victory-hle` tests (`diag`, diagnostics) | 174 + 1 + 1 passed, 0 failed, 7 ignored |
+| `cargo build --profile diag -p victory --bins` (no diagnostics) | exit 0 |
+
+The panics in the `victory-gpu` output are the tests that make one on purpose
+(`a_panicking_job_reaches_the_caller`, `worker_panic_refuses_pipeline_and_notifies_waiters`).
+
+### 17.5 Staged
+
+`bench\rootlayout-exe\victory.exe` is the diagnostics build of `f03c4cfe5` (with its `.pdb`,
+`victory-play.exe`, `victory-warm.exe`); the binary before it is beside it as
+`victory-8fc0be92a.exe`. Cache: `cache-place` (form 2), its library made from empty on
+2026-11-28 10:25 and used by two title runs since. The translator's sources and the pipeline
+code are the same in `8fc0be92a` and `f03c4cfe5` (**read**: `git diff` over `crates/victory-shader`,
+`pipeline/`, `shader_cache.rs`, `rootcb.rs`, `descriptor/` is empty; `rootlayout.rs` differs by
+one card test), so the cache's translations and library are this binary's too.
+
+### 17.6 Run `place1` on the picture agent's measure (**measured** offline, frames on disk)
+
+`fast/picture`'s `tools/bench/levels.py` (hollow levels) through the owned-resources agent's
+`closeup_levels.py`, world seconds 120 to 138 of `place1`'s dense capture: **43 of 45 frames with
+10 or more hollow levels (17 to 40 each)**. So `place1` is banded by the same measure that found
+the owned-resources agent's two runs clean (0 of 39, 1 of 32).
+
+The same stretch of four earlier runs of this branch (captures of every 8th frame, placed by
+the first frame-rate line of 500 draws, which lies about 5 s late): `p4-ab1` and `p4-ab2` (the
+fixed layout with tables' constants raw by stage, `cache-p4`), `rl2-on1` (the fixed layout,
+`cache-b`) and `rl2-off1` (no switch, `cache-b`) have 0 hollow levels in the close-up's frames;
+all four, the run without any switch among them, have 8 to 17 in a scene just before it, so
+that scene's figure is the film's and not a fault.
+
+What `place1` has that none of the clean runs has together: the redirect with form 2 and
+`VICTORY_CONSTANTS_IN_PLACE`. Raw reading of tables' constants alone is not it (`p4-ab1`, `p4-ab2`
+clean), and the redirect with form 1 is not it (the owned-resources agent's runs clean). Which
+of form 2 under the redirect, the bind in place, or the library made for that pair it is, is
+**not known**; no run of this section separates them.
+
+### 17.7 The check run, written before it: `combined1`
+
+One run, granted, queued once at 14:20 after the plan (`combined1-plan.txt`: 83,619 pipelines
+known, 3,263 made before, 0 bad, **0 to make, 0 to put in the pipeline library**, translation
+`d665f6ac…`) and a warm `--again` directly before it. The process list held no shell or run of
+this branch's; the queue held another agent's test and the picture agent's run, which go first.
+
+Settings (`run_combined.sh` in the session's scratch folder; each name taken from its agent's
+notes): the installed settings, then
+
+- the redirect's run-24 set (`tools/bench/ownbuf/go.py` "24"): `VICTORY_OWN_BUFFER=1`, `_MAPPED`,
+  `_MARKS`, `_POOL_LINES`, `_DIRECT`, `_FILLS_CARD`, `_COPIES_CARD`, `_HEAP_READS`, `_WIDE`, `_FORCE`,
+  `_REDIRECT=1`, `_REDIRECT_RECORDS=1`; the capture (`VICTORY_CAPTURE_WORLD=1`, `_DENSE=all`, run
+  24's `_FULL` list); the timeline at run 24's windows (200, 208, 216, 224 s, 8 frames each).
+  **No `VICTORY_AB`** (run 24 alternated `VICTORY_OWN_RESOURCES`);
+- the owned resources (`re_notes/ownres.md` 11.6, 14, 17): `VICTORY_OWN_RESOURCES=1`,
+  `VICTORY_OWN_RESOURCES_COPIES=1`, `VICTORY_OWN_RESOURCES_SMALL=1`, `VICTORY_PORT_WRITES_FLAGS=1`,
+  `VICTORY_CARD_COPIES=1` with `VICTORY_CARD_COPIES_CHECK=1` (their companions `VICTORY_CARD_STEPS=2`
+  and `VICTORY_RELAY=2` are installed), `VICTORY_LAND_AT_LOCK=1` (its companion
+  `VICTORY_CARD_ONLY=auto` is installed);
+- the root layout's: `VICTORY_ROOT_CONSTANTS=2`, `VICTORY_CONSTANTS_IN_PLACE=1`,
+  `VICTORY_CONSTANTS_TABLE=1`. `VICTORY_CONSTANTS_READ_LENGTH` is not set;
+- `--console series-s`, `--sample 150`, cache `cache-place`, frames in `frames-combined1`, the
+  timeline in `tl-combined1`.
+
+The account (`own buffer account [...]`) is on by itself with the redirect in a diagnostics
+build.
+
+What will be read, in this order: the device kept or lost; driver background, `slow_loads`,
+"being made"; the hooks' own words at the start (the constants tables made over card memory of
+ours or not, and why); the picture (the whole film, the close-up by hollow levels, 165 to 182 s,
+the card changes); then against run 24: root-constant copies by region with the tables' line,
+window refreshes over the tiled heap, guard faults, write watch, landings, the card copies'
+check, reads of the mapping; frame time as a time only if the driver's background is quiet.
