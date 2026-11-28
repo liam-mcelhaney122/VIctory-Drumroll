@@ -2121,6 +2121,99 @@ mod device_tests {
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
+    /// `VICTORY_CONSTANTS_TABLE` on the card (`crate::consttable`). The title's constants table
+    /// lies in a buffer of ours in card memory the processor maps; the title's copy into it is
+    /// recorded on the card at its place in the list ([`crate::host::HostList::table_copy`]),
+    /// and views are bound in the buffer. One list: a dispatch reading the table through a raw
+    /// root view, the copy of new bytes into the table, the same dispatch again. The first
+    /// must add up the bytes the table held before the list, the second the new ones: the
+    /// order the console has. With the new bytes in another buffer of the card's (as the
+    /// pool's block is under the redirect) and in ordinary memory (through the list's upload
+    /// memory, filled at submission). Afterwards the mapping shows the card's bytes.
+    #[test]
+    fn a_copy_on_the_card_into_the_tables_buffer_is_read_behind_it_and_not_ahead_of_it() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host GPU here; skipped");
+            return;
+        };
+        let Some(dxc) = dxc() else {
+            eprintln!("no PC dxc.exe; skipped");
+            return;
+        };
+        if !host.mapped_card_memory() {
+            eprintln!("no card memory the processor maps here; skipped");
+            return;
+        }
+        let rig = rig(host, &dxc, 1);
+        let (table, mapped, gpu) = crate::consttable::made_for_test().expect("a buffer made as the tables' is");
+        let (pool, pool_mapped, _) = crate::consttable::made_for_test().expect("a second one, for the pool's block");
+        assert!(gpu.is_multiple_of(256) && mapped != 0 && pool_mapped != 0);
+        let k = |round: u32| -> [f32; 16] { constants().map(|v| v + round as f32 * 3.5) };
+        let bytes_of = |k: &[f32; 16]| -> Vec<u8> { k.iter().flat_map(|f| f.to_le_bytes()).collect() };
+        let check = |sums: &[u32], k: &[f32; 16], what: &str| {
+            for thread in 0..64usize {
+                for lane in 0..4 {
+                    let expected: f32 = (0..4).map(|i| k[4 * i + lane] * (thread + i) as f32).sum();
+                    let got = f32::from_bits(sums[4 * thread + lane]);
+                    assert!((got - expected).abs() <= expected.abs() * 1e-5, "{what}, thread {thread} lane {lane}: {got} for {expected}");
+                }
+            }
+        };
+        // What the table held before: stored through the mapping, as an earlier frame left it.
+        let mut old = k(1);
+        // SAFETY: the mapping covers the buffer; 64 bytes inside it.
+        unsafe { std::ptr::copy_nonoverlapping(bytes_of(&old).as_ptr(), (mapped as *mut u8).add(RAW_AT as usize), 64) };
+        // SAFETY: a live buffer.
+        let out = unsafe { rig.card_out.GetGPUVirtualAddress() };
+        const BLOCK_AT: usize = 0x300;
+        for (round, own) in [(2u32, true), (3, false), (4, true)] {
+            let new = k(round);
+            let new_bytes = bytes_of(&new);
+            if own {
+                // The title's array in the pool's block: card memory, written by the processor.
+                // SAFETY: the mapping covers the buffer; 64 bytes inside it.
+                unsafe { std::ptr::copy_nonoverlapping(new_bytes.as_ptr(), (pool_mapped as *mut u8).add(BLOCK_AT), 64) };
+            }
+            let list = host.new_list().unwrap();
+            let bind = |out_at: u64| {
+                // SAFETY: an open list, live objects, addresses inside live buffers.
+                unsafe {
+                    let l = &list.list;
+                    let heaps = [host.fallback_view_heap().cloned(), own_sampler_heap().cloned()];
+                    if heaps.iter().all(Option::is_some) {
+                        l.SetDescriptorHeaps(&heaps);
+                    }
+                    l.SetComputeRootSignature(&rig.raw.0);
+                    l.SetPipelineState(&rig.raw.1);
+                    l.SetComputeRootShaderResourceView(rig.raw.2, gpu + RAW_AT);
+                    l.SetComputeRootUnorderedAccessView(rig.raw.3, out + out_at);
+                    l.Dispatch(1, 1, 1);
+                }
+            };
+            bind(0);
+            let done = if own {
+                list.table_copy(&table, RAW_AT, Some((&pool, BLOCK_AT as u64)), 0, 64)
+            } else {
+                list.table_copy(&table, RAW_AT, None, new_bytes.as_ptr() as usize, 64)
+            };
+            assert!(done, "round {round}: the copy is recorded");
+            bind(1024);
+            list.close();
+            host.execute(&[&list]);
+            let ahead = rig.out_of(host, &rig.card_out, 0);
+            let behind = rig.out_of(host, &rig.card_out, 1024);
+            check(&ahead, &old, &format!("round {round} (out of the card's buffer: {own}), the view ahead of the copy reads the old bytes"));
+            check(&behind, &new, &format!("round {round} (out of the card's buffer: {own}), the view behind the copy reads the new bytes"));
+            // SAFETY: the mapping covers the buffer; the list has run (`execute` waits).
+            let seen = unsafe { std::slice::from_raw_parts((mapped as *const u8).add(RAW_AT as usize), 64) };
+            assert_eq!(seen, &new_bytes[..], "round {round}: the mapping shows what the card copied");
+            old = new;
+        }
+        println!("3 copies on the card into the table's buffer, each read by the view behind it and not by the view ahead of it");
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
     /// The cost side of P4 on this card (ignored: a timing, run by name with `--nocapture`):
     /// the same work through the raw root view and through the constant buffer view, with the
     /// constants in the card's own memory and in the PC's memory shared with it (where the
