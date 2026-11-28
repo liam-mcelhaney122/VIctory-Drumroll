@@ -2615,6 +2615,15 @@ impl State {
     /// else a copy of them in the list's memory, filled when it is submitted.
     fn table_constant(&self, list: &HostList, compute: bool, c: &victory_shader::emit::TableCbv, raw: bool) -> Option<u64> {
         let (address, size) = self.table_constant_at(compute, c);
+        // `VICTORY_CONSTANTS_TABLE`: one of the title's constants tables that lie in a buffer of
+        // ours in card memory is bound there; its bytes come by the card's copy at its place
+        // in the list (`crate::consttable`).
+        if let Some(at) = crate::consttable::bind(address, size, c.bytes, raw) {
+            crate::rootcb::count(crate::rootcb::Count::Placed);
+            PLACED_VIEW.set(false);
+            OWNED_READ.set((0, 0));
+            return Some(at);
+        }
         // `VICTORY_CONSTANTS_IN_PLACE` with the redirect: the title's graphics buffer is the
         // mapping of a buffer of ours in card memory, so bytes of the title's in it are bound
         // at the card address of their first byte (a raw view, on any 4 bytes): no copy for
@@ -2745,6 +2754,12 @@ impl State {
                     let index = first + k as u32;
                     // `VICTORY_CONSTANTS_IN_PLACE`: the slot views the title's bytes in the
                     // title's buffer on the card's mapping itself; nothing is copied.
+                    // `VICTORY_CONSTANTS_TABLE`: the slot views a constants table of the
+                    // title's in the buffer of ours it lies in.
+                    if raw && let Some((buffer, offset)) = crate::consttable::slot(address, size, c.bytes, raw) {
+                        host.raw_at(index, &buffer, offset, u64::from(size.next_multiple_of(4)));
+                        continue;
+                    }
                     if let Some((buffer, offset)) = crate::constplace::slot_source(address, size, c.bytes, raw) {
                         host.raw_at(index, &buffer, offset, u64::from(size.next_multiple_of(4)));
                         crate::constplace::bound(address, size);
