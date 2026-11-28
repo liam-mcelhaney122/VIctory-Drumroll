@@ -1154,3 +1154,16 @@ own warmed cache, frames saved:
 - Gates as always: driver background under about 100 ms a frame. The cache made today needed its
   first runs to settle: `ownres-copies` ran at 175 ms. A warm-up run of the new library may be
   needed first, or the pair is read as counts only.
+
+### 15. The run `ownres-units` (written before it)
+
+- Binary `f49acb203` staged in `bench\ownres-exe` (the earlier one kept beside it as
+  `victory-a66ebd4b8.exe`), cache `bench\ownres-exe\cache-own` (its second run; warm `--again`
+  first, the run only if it shows 0 to make: `ownres-scripts\run_units.sh`).
+- Run 24's settings (the redirect set, from its `summary.txt`) with my folders, and
+  `VICTORY_OWN_RESOURCES=1`, `_COPIES=1`, `_SMALL=1` fixed, `VICTORY_AB=8,VICTORY_PORT_WRITES_FLAGS`,
+  fault books at 120, 128, 136, 144 s (40 frames each: phases of both kinds), frames saved, timeline.
+- The "off" side for the units' copies is run 24's account with owned resources on (window
+  refreshes 108 a frame, 12.1 MB, 13.3 ms; guard faults 132, 113.5 on the tiled heap's processor
+  side).
+- On screen: every 8 s the title's flag stores test before they write; nothing should differ.

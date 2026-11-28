@@ -1,0 +1,25 @@
+#!/bin/sh
+# The warm step again, checked (0 to make), then the run ownres-units (re_notes/ownres.md 15).
+set -e
+cd /c/Users/Liam/Desktop/dexnom-victory/.worktrees/ownres
+B="$LOCALAPPDATA/DexNom Runtime/bench/ownres-exe"
+D="$LOCALAPPDATA/DexNom Runtime/bench/ownres-data"
+mkdir -p "$D/cap-units" "$D/tl-units"
+python -I re_notes/ownres-scripts/warm_ownres.py --again > "$D/warm-units.txt" 2>&1
+grep -E "pipelines known|to make|in the library|made in" "$D/warm-units.txt"
+if ! grep -qE " 0 to make" "$D/warm-units.txt"; then
+  echo "WARM: something left to make: no run"
+  exit 3
+fi
+python tools/bench/bench.py run --label ownres-units --console series-s --exe "$B/victory.exe" --sample 150 \
+  --env "VICTORY_CACHE_DIR=$B/cache-own" \
+  --env VICTORY_OWN_BUFFER=1 --env VICTORY_OWN_BUFFER_REDIRECT=1 --env VICTORY_OWN_BUFFER_REDIRECT_RECORDS=1 \
+  --env VICTORY_OWN_BUFFER_COPIES_CARD=1 --env VICTORY_OWN_BUFFER_DIRECT=1 --env VICTORY_OWN_BUFFER_FILLS_CARD=1 \
+  --env VICTORY_OWN_BUFFER_FORCE=1 --env VICTORY_OWN_BUFFER_HEAP_READS=1 --env VICTORY_OWN_BUFFER_MAPPED=1 \
+  --env VICTORY_OWN_BUFFER_MARKS=1 --env VICTORY_OWN_BUFFER_POOL_LINES=1 --env VICTORY_OWN_BUFFER_WIDE=1 \
+  --env VICTORY_OWN_RESOURCES=1 --env VICTORY_OWN_RESOURCES_COPIES=1 --env VICTORY_OWN_RESOURCES_SMALL=1 \
+  --env VICTORY_AB=8,VICTORY_PORT_WRITES_FLAGS \
+  --env "VICTORY_FAULT_BOOK=$D/units" --env VICTORY_FAULT_BOOK_AT=120,128,136,144 \
+  --env "VICTORY_CAPTURE=$D/cap-units" --env VICTORY_CAPTURE_DENSE=all \
+  --env VICTORY_CAPTURE_FULL=15,20,40,45,70,75,98,121,126,131,136,151,196,206 --env VICTORY_CAPTURE_WORLD=1 \
+  --env "VICTORY_TIMELINE=200+208+216+224,8,$D/tl-units/timeline.json"
