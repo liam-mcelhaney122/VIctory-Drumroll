@@ -1337,6 +1337,75 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
     )
 }
 
+/// Whether the padding of a placed view's two descriptions is cleared when
+/// the title makes the view ([`tidy_placed`]). On; `VICTORY_VIEWS_PADDING=0`
+/// leaves the words as the title passed them, as before.
+fn tidies() -> bool {
+    #[cfg(windows)]
+    {
+        crate::toggled!("VICTORY_VIEWS_PADDING")
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// The words of a placed view's two descriptions no field lies in, cleared if
+/// `clear`; whether any of them was not zero.
+///
+/// The title builds the descriptions on its stack and leaves their padding
+/// as it was, and the padding is part of what a record names: measured in the
+/// run `bh-v1` (`VICTORY_VIEWS_SHAPES=1`), 625,042 shapes not seen before in
+/// one film, with 64 or more distinct values in each of the resource's words
+/// 1 and 13 and the view's words 3 and 9 (among them `0x7ffb`, the high half
+/// of a host pointer, and `0xffffffff`).
+///
+/// The layouts are the console kit's (`d3d12_xs.h`, gen9):
+/// `D3D12_RESOURCE_DESC` (line 15028) is 56 bytes with `Alignment` on 8
+/// bytes behind `Dimension` and nothing behind `Flags`: words 1 and 13.
+/// `D3D12XBOX_SHADER_RESOURCE_VIEW_DESC` (16037) has its union on 8 bytes
+/// behind `Shader4ComponentMapping` (word 3), and the union's sixth word (9)
+/// is reached by one member only, `D3D12_TEX2D_ARRAY_SRV`; a dimension the
+/// union has no member for keeps that word.
+/// `D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC` (16391) has its union's longest
+/// member, `D3D12_BUFFER_UAV`, end at 28 of 32 bytes (word 9) and nothing
+/// behind `MemoryType` (word 15).
+fn tidy_placed(unordered: bool, resource: &mut [u32; 14], desc: &mut [u32; 16], clear: bool) -> bool {
+    /// `D3D12_SRV_DIMENSION_BUFFER`, `_TEXTURE2DARRAY`, `_TEXTURECUBEARRAY`.
+    const BUFFER: u32 = 1;
+    const TEXTURE_2D_ARRAY: u32 = 5;
+    const TEXTURE_CUBE_ARRAY: u32 = 10;
+    let tail = !unordered && (BUFFER..=TEXTURE_CUBE_ARRAY).contains(&desc[1]) && desc[1] != TEXTURE_2D_ARRAY;
+    let mut found = 0;
+    let mut padding = |word: &mut u32| {
+        found |= *word;
+        if clear {
+            *word = 0;
+        }
+    };
+    padding(&mut resource[1]);
+    padding(&mut resource[13]);
+    if unordered {
+        padding(&mut desc[9]);
+        padding(&mut desc[15]);
+    } else {
+        padding(&mut desc[3]);
+        if tail {
+            padding(&mut desc[9]);
+        }
+    }
+    found != 0
+}
+
+/// A placed view as the title passed it, its padding cleared ([`tidy_placed`]).
+fn placed_view(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> View {
+    if tidy_placed(unordered, &mut resource, &mut desc, tidies()) {
+        views::padded();
+    }
+    View::Placed(unordered, resource, desc)
+}
+
 /// The record words that name the view of placed memory whose address bits
 /// are `field` ([`placed_field`]) with shape number `shape`.
 fn placed_words(shape: u32, field: u64) -> [u32; 2] {
@@ -1805,7 +1874,7 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        record(handle, View::Placed(false, resource, desc));
+        record(handle, placed_view(false, resource, desc));
     }
 }
 
@@ -1816,7 +1885,7 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        record(handle, View::Placed(true, resource, desc));
+        record(handle, placed_view(true, resource, desc));
     }
 }
 
@@ -2306,9 +2375,10 @@ mod tests {
         let null = std::ptr::null();
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
-        // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
-        let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        // A resource description and a view no other test uses (their
+        // padding zero, as a record keeps it: `tidy_placed`).
+        let resource: [u32; 14] = std::array::from_fn(|k| if [1, 13].contains(&k) { 0 } else { 0x5ee0_0000 + k as u32 });
+        let mut desc: [u32; 16] = std::array::from_fn(|k| if [3, 9, 15].contains(&k) { 0 } else { 0x7a70_0000 + k as u32 });
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,
@@ -2389,6 +2459,71 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    /// The title leaves the padding of a placed view's descriptions as its
+    /// stack had it (run `bh-v1`: 625,042 shapes in one film): views that
+    /// differ in nothing else are one view of one shape, and every word a
+    /// field lies in is kept.
+    #[test]
+    fn padding_of_a_placed_view_is_no_part_of_it() {
+        let resource: [u32; 14] = std::array::from_fn(|k| 0x9ad0_0000 + k as u32);
+        let filled = |dimension: u32| -> [u32; 16] { std::array::from_fn(|k| if k == 1 { dimension } else { 0x9ad1_0000 + k as u32 }) };
+        // The words cleared (the resource's, the view's); the others as passed.
+        let cleared = |unordered: bool, dimension: u32| {
+            let (mut r, mut d) = (resource, filled(dimension));
+            assert!(tidy_placed(unordered, &mut r, &mut d, true));
+            let of = |before: &[u32], after: &[u32]| -> Vec<usize> {
+                (0..before.len())
+                    .filter(|&k| before[k] != after[k])
+                    .inspect(|&k| assert_eq!(after[k], 0))
+                    .collect()
+            };
+            (of(&resource, &r), of(&filled(dimension), &d))
+        };
+        assert_eq!(cleared(false, 1), (vec![1, 13], vec![3, 9]), "a buffer's view");
+        assert_eq!(cleared(false, 4), (vec![1, 13], vec![3, 9]), "a 2D texture's");
+        assert_eq!(cleared(false, 10), (vec![1, 13], vec![3, 9]), "a cube array's");
+        assert_eq!(cleared(false, 5), (vec![1, 13], vec![3]), "a 2D array's member reaches word 9");
+        assert_eq!(cleared(false, 0), (vec![1, 13], vec![3]), "no member known: word 9 left");
+        assert_eq!(cleared(false, 11), (vec![1, 13], vec![3]));
+        assert_eq!(cleared(true, 1), (vec![1, 13], vec![9, 15]), "an unordered access view");
+        // Not asked to clear: found, and left.
+        let (mut r, mut d) = (resource, filled(4));
+        assert!(tidy_placed(false, &mut r, &mut d, false));
+        assert_eq!((r, d), (resource, filled(4)));
+        // Nothing in the padding: nothing found.
+        let (mut r, mut d) = ([7u32; 14], [7u32; 16]);
+        (r[1], r[13], d[1], d[3], d[9]) = (0, 0, 4, 0, 0);
+        assert!(!tidy_placed(false, &mut r, &mut d, true));
+        if !inline() || !tidies() {
+            return;
+        }
+        // Through the device's method: two views that differ in their padding
+        // only have the same record, of one shape.
+        let null = std::ptr::null();
+        let slots = [0u64; 2 * 4];
+        let (a, b) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32);
+        // SAFETY: both handles are slots of 32 bytes above.
+        let words = |handle: u64| unsafe { *(handle as *const [u32; 3]) };
+        // (Format 0x9ad2: no other test's.)
+        let mut resource: [u32; 14] = [3, 0x7ffb, 0, 0, 640, 0, 360, 0x1_0001, 0x9ad2, 1, 0, 0, 0, 0x1_0001];
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&[0x9ad2, 4, 5768, 0x4e87_c827, 0, 1, 0, 0, 0, 0x7ffb]);
+        (desc[10], desc[11]) = (0x4940_0000, 0xd);
+        create_placed_srv(null, &resource, &desc, a);
+        (resource[1], resource[13], desc[3], desc[9]) = (0xffff_ffff, 0, 0xa4, 0x52f1_d52c);
+        create_placed_srv(null, &resource, &desc, b);
+        assert_eq!(words(a), words(b), "padding is no part of a record");
+        assert_eq!(views::count_shapes(|s| s.1[8] == 0x9ad2), 1);
+        // What the record names: the fields as passed, the padding zero.
+        (resource[1], resource[13], desc[3], desc[9]) = (0, 0, 0, 0);
+        assert_eq!(view(a), Some(View::Placed(false, resource, desc)));
+        // A field that differs is another view.
+        desc[5] = 2;
+        create_placed_srv(null, &resource, &desc, b);
+        assert_ne!(words(a), words(b));
+        assert_eq!(views::count_shapes(|s| s.1[8] == 0x9ad2), 2);
     }
 
     /// A released resource's views go stale; the same view of a new
