@@ -4228,7 +4228,7 @@ impl State {
         // (A table gone the old way: why, and its slots.)
         let old = |why: Count| {
             count(why, 1);
-            count(Count::OldSlots, u64::from(n));
+            count(Count::OldSlots, group.entries.len() as u64);
             None
         };
         // (A constant buffer of the table reads nothing through it only where
@@ -4247,6 +4247,10 @@ impl State {
             return old(Count::NoHeap);
         };
         let Some(run) = crate::bindholders::run(table) else {
+            #[cfg(feature = "diagnostics")]
+            if crate::bindholders::check() && crate::bindholders::run_before(table) {
+                count(Count::NoRunPast, 1);
+            }
             return old(Count::NoRun);
         };
         if n as usize > run.slots.len() {

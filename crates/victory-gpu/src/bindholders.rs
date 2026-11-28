@@ -236,7 +236,7 @@ const SWEEP_EVERY: u64 = 32;
 const NULL_PLACE: u32 = 0;
 
 fn places_wanted() -> u32 {
-    std::env::var("VICTORY_BIND_HOLDERS_PLACES").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 16).clamp(1 << 10, 1 << 20)
+    std::env::var("VICTORY_BIND_HOLDERS_PLACES").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 18).clamp(1 << 10, 1 << 20)
 }
 
 static STORE: std::sync::OnceLock<Option<Store>> = std::sync::OnceLock::new();
@@ -300,7 +300,9 @@ impl Store {
         let odd = stamp.load(Relaxed).wrapping_add(1) | 1;
         stamp.store(odd, Release);
         std::sync::atomic::fence(Release);
+        let began = cycles();
         let (kept, word) = crate::descriptor::host::make_beside(&view, self.at(place));
+        count(Count::MakeCycles, cycles().wrapping_sub(began));
         let even = odd.wrapping_add(1);
         stamp.store(even, Release);
         MADE.fetch_add(1, Relaxed);
@@ -488,6 +490,16 @@ fn keep_run(run: Run) {
     }
 }
 
+fn drop_run(table: u64) {
+    runs_of(table).lock().unwrap_or_else(|e| e.into_inner()).map.remove(&table);
+}
+
+/// Whether a run starts within 64 slots before `table` (a table bound past
+/// a fill's first slot; diagnostics, for the count of tables without a run).
+pub(crate) fn run_before(table: u64) -> bool {
+    (1..=64u64).any(|k| table.checked_sub(k * 32).is_some_and(|at| run(at).is_some_and(|r| r.slots.len() as u64 > k)))
+}
+
 /// The run the fill left at `table`, if it is recent.
 pub(crate) fn run(table: u64) -> Option<Arc<Run>> {
     let run = runs_of(table).lock().unwrap_or_else(|e| e.into_inner()).map.get(&table).cloned()?;
@@ -515,6 +527,12 @@ pub(crate) fn filled_for_test(table: u64, layout: u64, context: u64) {
 }
 
 fn fill_now(table: u64, layout: u64, context: u64, kind: u32) {
+    // (Only while draws bind runs: an A/B then puts this work on the side
+    // that uses it. A phase that turns it on finds runs from its first fills.)
+    #[cfg(not(test))]
+    if !used() {
+        return;
+    }
     let Some(store) = store() else { return };
     let began = cycles();
     count(if kind == 0 { Count::Graphics } else { Count::Compute }, 1);
@@ -607,6 +625,8 @@ fn fill_now(table: u64, layout: u64, context: u64, kind: u32) {
         keep_run(run);
         count(Count::Runs, 1);
     } else {
+        // (A run an earlier fill left at this address is not this table's.)
+        drop_run(table);
         count(Count::Incomplete, 1);
     }
     count(Count::FillCycles, cycles().wrapping_sub(began));
@@ -843,6 +863,7 @@ pub(crate) enum Count {
     Full,
     Evicted,
     FillCycles,
+    MakeCycles,
     // The bind.
     Bound,
     BoundSlots,
@@ -857,6 +878,7 @@ pub(crate) enum Count {
     PlaceMoved,
     NoHeap,
     OldSlots,
+    NoRunPast,
     ReadyAsked,
     ReadySkipped,
     BindCycles,
@@ -958,9 +980,9 @@ pub(crate) fn line(frames: f64) {
         "bind holders per frame (VICTORY_BIND_HOLDERS now {}): fill: {:.0} tables ({:.0} for dispatches), {:.0} runs kept with {:.0} slots, {:.0} not kept ({:.0} too long); \
          slots: {:.0} outside holders, {:.0} own, {:.0} default records, {:.0} no view, {:.0} constant buffers, {:.0} of views let go; \
          made: {:.0} for outside holders, {:.0} own, {:.0} defaults, again {:.0} (copies gone) {:.0} (views released); store full {:.0}, evicted {:.0}, places in use {}; host copies let go {:.2}, releases of viewed resources {:.2}; \
-         {:.3} ms of the title's threads in the fill; \
+         {:.3} ms of the title's threads in the fill ({:.3} of it making descriptors); \
          bind: {:.0} tables bound by a run with {:.0} slots ({:.0} of them a run the list had copied already), {:.0} without a run (given from outside the fill, or bound past a fill's start), {:.0} records changed since the fill, \
-         {:.0} reading past the run, {:.0} picking by index, {:.0} not rooted, {:.0} heap with raw twins, {:.0} no dynamic room, {:.0} not in a view heap, {:.0} slots of tables gone the old way, {:.0} a place made again; \
+         {:.0} reading past the run, {:.0} picking by index, {:.0} not rooted, {:.0} heap with raw twins, {:.0} no dynamic room, {:.0} not in a view heap, {:.0} entries of tables gone the old way, {:.0} without a run lying past a run's start (check), {:.0} a place made again; \
          readiness {:.0} entries, {:.0} skipped as known; {:.3} ms of the list threads in the run binds; \
          check: {:.0} compared, {:.0} stale records, differ: {:.0} outside {:.0} own {:.0} default ({:.0} bytes, {:.0} words, {:.0} views, {:.0} gone); \
          own holders at the fill: same {:.0} graphics {:.0} compute, changed {:.0} graphics {:.0} compute: record moved {:.0}, made by our device {:.0}, copied by our device {:.0}, no device write seen {:.0}",
@@ -988,6 +1010,7 @@ pub(crate) fn line(frames: f64) {
         moves[0],
         moves[1],
         c(Count::FillCycles) / per_ms(),
+        c(Count::MakeCycles) / per_ms(),
         c(Count::Bound),
         c(Count::BoundSlots),
         c(Count::BoundAgain),
@@ -1000,6 +1023,7 @@ pub(crate) fn line(frames: f64) {
         c(Count::NoRoom),
         c(Count::NoHeap),
         c(Count::OldSlots),
+        c(Count::NoRunPast),
         c(Count::PlaceMoved),
         c(Count::ReadyAsked),
         c(Count::ReadySkipped),
