@@ -119,3 +119,75 @@ Run 24's set (`tools/bench/ownbuf/go.py` entry `24` on `fast/ownbuffer`: `CANDID
 `200+208+216+224,8`) with `VICTORY_OWN_RESOURCES=1` for the whole film in place of its alternation,
 `VICTORY_AB=8,VICTORY_FENCE_WAIT`, no `VICTORY_CHAIN_SAMPLE`; the binary of `fast/fencewait`
 staged in a folder of its own with its own warmed cache.
+
+## 6. Run 1, as it ran (measured unless marked)
+
+`20261128-154642-fencewait-1`, binary `48676d7c5` (diag, diagnostics) staged in
+`bench\fencewait-exe\`, cache `cache-fw`: the copy of `ownbuffer-exe\cache-own` without
+`host-pipelines.bin`, and without `warm-done.txt` / `warm-library.txt` (the warm's plan counts
+against those two lists, so copied they say 0 to make with an empty library: read, `warm.rs`).
+Library warmed from empty: 3,263 made in 764 s (7 have no host pipeline), 3,263 put in the
+library in 1,293 s, 0 not saved, 294 MB; `--again` 3,263 in 22 s; plan before the run: 0 to make,
+0 to put. Run with `tools/bench/fencewait/prep_and_run.py` (`go.py`: run 24's set read from the
+owned buffer's `go.py` entry 24, `VICTORY_OWN_RESOURCES=1`, `VICTORY_AB=8,VICTORY_FENCE_WAIT`,
+timeline `200+208+216+224,8`, no sampler). Readers: `tools/bench/fencewait/read_run.py`,
+`read_more.py`.
+
+**Gates.** Outcome ok; `being made: 0` in every frame line; no "device removed", no "panicked";
+the patch in (`fence wait: the title's Sleep(0) poll (+0x4fb0c22) calls the layer`). Driver
+background threads: **96.9 ms mean, 103 ms median a frame** (summary): at the line of about 100,
+so this is a **provisional** result. `slow_loads=482` (run 24: 210, run 25: 394).
+
+**Frame time, by set, each phase against the mean of its two neighbours of the other set**
+(nearly the same film; the world's 28 phases from phase 12 on, 8 s each): on phases median ratio
+**1.003 by phase means (7 lower, 7 higher), 1.021 by phase medians (5 lower, 8 higher)**; off
+phases 1.036 by means (5 lower, 9 higher), 0.986 by medians (7 lower, 7 higher). **No change
+measurable** in either direction at this noise (phase means 41-95 ms).
+
+**The fence-wait line, medians of the world's lines:**
+
+| | calls a frame | waits a frame | waits seen met | us from the fence's set to the thread seeing it: mean / worst of the line | worst in the run | timeouts |
+|---|---|---|---|---|---|---|
+| off (the title's `Sleep(0)`) | 11,574 | 1.0 | 0.7 | 63.5 / 243.5 | 1,900 | - |
+| on (wait on the fence) | 1.0 | 1.0 | 0.9 | 5.0 / 8.0 | 2,519 | 0 |
+
+So the title's poll calls `Sleep(0)` about 11,600 times a frame (the timeline sees only the 61-75
+of them that last 50 us or more), and sees its fence about 60 us late on the mean, a quarter of a
+millisecond at the worst of most lines: the poll costs a processor, not frame time. With the
+switch the render thread waits once a frame and wakes 5 us after the fence is set; 0 timeouts.
+
+**The chain's `Sleep` part per set** (timelines classified by what the render thread 8128 does
+in them: a report is written seconds after its frames, so the phase line's time does not place
+it): at 200 s (on: 8128 waits in `fencewait::poll` on the condition variable, 4.1 waits and
+16.1 ms a frame, ended by `victory-relay`) "a wait nobody seen here ended (Sleep)" is not among
+the chain's parts; at 208 s (off: 74.4 `Sleep` calls of 50 us or more a frame through
+`fencewait::poll`, 12.1 ms) it is 3.91 ms a frame. 216 and 224 hold both modes (phase changes
+inside them). Other title threads still sleep (`+0x3da3da9`, `+0x25a595c`, `+0x43ae2ad`,
+`+0x1e951bb`, `+0x3a1a214`): not this poll.
+
+**What else, on against off (world lines, medians):** our clock's card busy 47 % / 50 %; the
+submitting thread worked 47.8 / 45.4 ms, the title waited at presents 23.6 / 23.2 ms; its steps:
+asking the write watch 4.4 / 4.4, bytes under flights' writes 1.2 / 1.2, the lists' steps 22.0 /
+21.4 ms. The card in the two clean timelines (different film): 200 s (on) 25.2 ms running, 34.3
+idle; 208 s (off) 30.4 running, 45.8 idle. Nothing moves beyond noise.
+
+**The next limit, from the on timeline's chain (200 s, 59.6 ms frames):** no single part: a title
+worker outside our spans 5.6 ms, our submission's lists' steps 4.1, the title's
+`XMemMapPhysicalPages` 3.7, woken-not-running 3.5, the card 3.1, the line's present 2.9, a
+streaming request 2.9, work spread over threads 2.5, a copy's refresh 2.4, long list calls 2.3.
+The render thread now waits for the relay's landing of the frame before last (its wait is ended
+by `victory-relay`): what it waits for is the landing after the card, which the owned memory work
+removes (`re_notes/queues.md` section 6). **Derived**: the poll's late wake-up was not what held
+the frame in this set; its cost is a processor spinning, about 11,600 system calls a frame, which
+the switch frees.
+
+## 7. Merging into `fast/combined`
+
+Files of this branch: `crates/victory-gpu/src/fence.rs` (a field `set_at` in `Fence`, a list of
+live fences `LIVE` with `set_at_of_word`, the list kept in `create` and `release`, and in `set` the
+stamp before the store and `crate::fencewait::moved()` after the waiters); `fencewait.rs` (new);
+`lib.rs` (`pub mod fencewait`); `queue.rs` (one line in `behind_line`); `victory-hle/src/lib.rs`
+(the re-export); `victory-loader/src/fence_wait.rs` (new, its own sites, in no shared patch table)
+and `lib.rs` (the module); `apps/victory/src/run.rs` (one block before the draw census);
+`tools/bench/fencewait/` (new). `git merge-tree --write-tree fast/combined fast/fencewait`
+(combined at `dec7e362a`) gives a tree without conflicts.
