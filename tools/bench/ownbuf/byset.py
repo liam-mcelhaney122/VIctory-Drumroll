@@ -56,6 +56,22 @@ PATS = [
     ("copies beside B: from B on the card, KB", r"from B on the card, ([\d.]+) KB"),
     ("copies beside B: read whole", r"; ([\d.]+) refreshes READ WHOLE"),
     ("copies beside B: read whole, KB", r"READ WHOLE out of the mapping, ([\d.]+) KB"),
+    # Run 24: placed copies out of the mapping, the sentinel, the forgetting.
+    ("placed out of the mapping: left to the landing", r"REDIRECT_PLACED\): ([\d.]+) left to the landing"),
+    ("placed out of the mapping: left to the landing, KB", r"left to the landing, ([\d.]+) KB"),
+    ("placed out of the mapping: read all the same", r"; ([\d.]+) read on the processor all the same"),
+    ("sentinel: frames (a line)", r"(\d+) sentinel frames"),
+    ("sentinel: records compared (a line)", r"(\d+) records compared"),
+    ("sentinel: agreed (a line)", r"records compared, (\d+) agreed"),
+    ("sentinel: agreed at a second look (a line)", r"agreed, (\d+) more agreed at a second look; differing by kind"),
+    ("sentinel: (1) both device records, not the same", r"\(1\) [^:;]*: (\d+)"),
+    ("sentinel: (2) mapping a device record, side none", r"\(2\) [^:;]*: (\d+)"),
+    ("sentinel: (3) mapping other data, side an old record", r"\(3\) [^:;]*: (\d+)"),
+    ("sentinel: (4) neither a device record", r"\(4\) [^:;]*: (\d+)"),
+    ("forget: blocks", r"per frame: ([\d.]+) blocks,"),
+    ("forget: MB", r"blocks, ([\d.]+) MB,"),
+    ("forget: ms", r"blocks, [\d.]+ MB, ([\d.]+) ms"),
+    ("forget: takes left alone", r"ms; ([\d.]+) takes left alone"),
 ]
 pats = [(n, re.compile(p)) for n, p in PATS]
 
@@ -96,4 +112,4 @@ for bits in sorted(sets):
     for n, _ in pats:
         v = sets[bits]["got"][n]
         if v:
-            print(f"    {n:42s} median {statistics.median(v):9.2f}  mean {statistics.fmean(v):9.2f}  ({len(v)} lines)")
+            print(f"    {n:52s} median {statistics.median(v):9.2f}  mean {statistics.fmean(v):9.2f}  sum {sum(v):11.1f}  ({len(v)} lines)")

@@ -73,6 +73,8 @@ mod redirect;
 
 #[path = "ownbuf/records.rs"]
 mod records;
+#[path = "ownbuf/account.rs"]
+pub(crate) mod account;
 
 pub(crate) use records::{Run as RecordsRun, copy_source as records_copy_source, run as records_run, run_check as records_run_check, words as record_words};
 pub use redirect::Reserved;
@@ -184,10 +186,46 @@ fn beside_named(copy: &Shadow, from: u64, n: u64, how: &'static str) {
     );
 }
 
+/// Whether a title copy at its place whose source `[src, src + len)` lies
+/// on the mapping leaves the destination's title memory to the landing
+/// (`VICTORY_OWN_BUFFER_REDIRECT_PLACED`, on with the redirect; `0`: off, the
+/// source is read on the processor at the submission as in run 23: 24 reads,
+/// 142 KB, 4.65 ms a frame there). The card has copied `B` into the
+/// destination's host copy at the copy's place in the list; the bytes are
+/// declared a shader's write, so they land in title memory before the title
+/// is told of the submission, as any shader's do.
+pub(crate) fn placed_lands(src: usize, len: usize) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    len > 0
+        && redirect::in_mapping(src)
+        && redirect::in_mapping(src + len - 1)
+        && *ON.get_or_init(|| std::env::var("VICTORY_OWN_BUFFER_REDIRECT_PLACED").ok().is_none_or(|v| v.trim() != "0"))
+}
+
+/// Since the last line: such copies left to the landing and their bytes;
+/// those read on the processor all the same (a step of the submission reads
+/// the destination on the processor) and their bytes.
+static PLACED_LANDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// One such copy of `len` bytes: left to the landing, or not.
+pub(crate) fn placed_counted(len: usize, lands: bool) {
+    let k = if lands { 0 } else { 2 };
+    PLACED_LANDS[k].fetch_add(1, Relaxed);
+    PLACED_LANDS[k + 1].fetch_add(len as u64, Relaxed);
+}
+
 /// For the frame-rate line (with the redirect's).
 fn beside_log(frames: f64) {
     let f = frames.max(1e-9);
     let v: Vec<u64> = BESIDE_B.iter().map(|c| c.swap(0, Relaxed)).collect();
+    let p: Vec<u64> = PLACED_LANDS.iter().map(|c| c.swap(0, Relaxed)).collect();
+    tracing::info!(
+        "own buffer redirect, title copies at their place out of the mapping per frame (VICTORY_OWN_BUFFER_REDIRECT_PLACED): {:.1} left to the landing, {:.1} KB (nothing read on the processor);          {:.1} read on the processor all the same (a step of the submission reads the destination), {:.1} KB",
+        p[0] as f64 / f,
+        p[1] as f64 / 1024.0 / f,
+        p[2] as f64 / f,
+        p[3] as f64 / 1024.0 / f,
+    );
     tracing::info!(
         "own buffer redirect, copies beside B per frame: {:.1} refreshes of the heap pass left out (B itself); {:.1} copies given their bytes from B on the card, {:.1} KB (nothing read on the processor);          {:.1} refreshes READ WHOLE out of the mapping, {:.1} KB (each copy is named once above)",
         v[0] as f64 / f,
@@ -3057,6 +3095,7 @@ pub(crate) fn frame() {
     {
         checking::now(o, true);
     }
+    records::frame();
     look();
 }
 
@@ -3543,6 +3582,7 @@ mod checking {
 /// For the frame-rate line.
 pub(crate) fn log(frames: f64) {
     redirect::log(frames);
+    account::log(frames);
     if !on() {
         return;
     }

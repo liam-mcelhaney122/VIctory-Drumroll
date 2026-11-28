@@ -199,6 +199,17 @@ RUNS = {
         "run 23: the redirect with its two largest readers taken away: the heap pass's refreshes of copies beside B are card copies from B (run 22: six copies, 5.6 MB and 203 ms a frame read whole), and the view heap's records are kept in a side store the readers take or compare with (VICTORY_OWN_BUFFER_REDIRECT_RECORDS, 8 s phases: on = side store read, off = mapping read and each record compared); sampler and allocator counters off",
         {**CANDIDATE, "VICTORY_OWN_BUFFER_REDIRECT": "1", "VICTORY_AB": "8,VICTORY_OWN_BUFFER_REDIRECT_RECORDS", "VICTORY_TIMELINE": "200+208+216+224,8," + str(HERE / "tl23" / "timeline.json")},
     ),
+    "24": (
+        "ownbuf-24-redirect-account",
+        "run 24: the redirect with the side store read for the whole film and a sentinel in the compare's place; the side store forgets taken pool blocks; title copies at their place out of the mapping left to the landing; the account of what unified-memory machinery still runs, with VICTORY_OWN_RESOURCES alternated (8 s phases); timelines",
+        {
+            **CANDIDATE,
+            "VICTORY_OWN_BUFFER_REDIRECT": "1",
+            "VICTORY_OWN_BUFFER_REDIRECT_RECORDS": "1",
+            "VICTORY_AB": "8,VICTORY_OWN_RESOURCES",
+            "VICTORY_TIMELINE": "200+208+216+224,8," + str(HERE / "tl24" / "timeline.json"),
+        },
+    ),
     "22h": (
         "ownbuf-22h-high",
         "run 22h: the address-width question alone: the graphics reservation above 4 GiB as ordinary memory (REDIRECT=high), everything else run 20's set",
