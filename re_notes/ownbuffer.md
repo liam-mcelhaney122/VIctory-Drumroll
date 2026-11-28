@@ -2250,6 +2250,435 @@ the 20 largest wait places, the title functions touching the mapping, the guard 
 instruction and region. The sampler's cost: its own thread's ms a frame, and the frame time
 against run 24's.
 
+### 35. Run 25, as it ran: one title job that reads `B`'s fifth part, our views table's lock, a poll with `Sleep`
+
+`20261128-131656-ownbuf-25-chain-sample`, binary `a6cca7d1c` staged at the same path (run 24's
+beside it as `victory-1832d4df1.exe`), cache `cache-own` (plain warm: 0 to make; `--again`: 3,263
+in the library in 21 s, 0 not saved). The sampler's table, the timelines' summaries and the sums
+below are kept in `bench\ownbuffer-exe\out\tl25` (`chain.tsv`, `timeline.N.txt`,
+`chain25_world.txt`, `chainparts25.txt`, `chainexact25.txt`). **Measured** in that run unless
+marked.
+
+**Self-check: the run's times are not measurements.** `being made`: 0 from the world's first
+frame line on. No device loss, exit code 0, the film whole. But the driver's background threads
+used 51-130 ms of processor a frame through the whole film (run 24: 0-5 in the world; 465 s in all
+against 24 s), and `slow_loads=394` (run 24: 210). That is the case `re_notes/drivercomp.md`
+knows (the driver making again what it has, cause not found; its rule: run the same binary again
+rather than explain the run). **Not determined** whether stopping threads inside driver calls
+adds to it; a run of this binary without `VICTORY_CHAIN_SAMPLE` tells. One frame line of 5,360 ms at 232 s (none in run 24);
+in the ten seconds around it the title's presenting path stood in `title+0x4fb0ad0` (below).
+
+**What the sampler cost, and what it could not do.**
+
+- It asked for 1,000 looks a second at each thread and made about 250-300: a round over the
+  title's threads (24 at the start, 51 from the world on) took 3-4 ms. **Derived:** a thread that
+  waits has to be given a processor to be stopped, so every look at a waiting thread is two
+  switches of that thread; 963 of the 982 samples a frame found a thread waiting.
+- Its own thread used 11.2 ms of processor a frame. The title's threads used 80.5 ms a frame of
+  cycles in intervals that ended in a wait (their short runs between two looks, and the stops'
+  own cost: not separated).
+- 27 % of the threads' time was not counted (more than 20 ms between two looks at a thread: the
+  sampler stood waiting for a thread to stop).
+- The frame: 62.7 ms mean over 80-220 s since the sampler began (2,240 frames), against run 24's
+  53.6 ms over its film. With the driver's threads busy and the capture off this difference is not
+  the sampler's price alone.
+- **Two things the design got wrong.** (1) The cycles of an interval go to what the thread is
+  found at when the interval ends; with runs shorter than the interval that says little, so "on a
+  processor" below is a lower bound of little use, and **time standing ready without a processor
+  was not measured**. (2) The summary credited a chain part with every sample interval that
+  overlaps it, by what the thread was found at afterwards. Corrected after the run
+  (`report.rs`, `Trace::sampled`: the samples taken inside the part alone); the run's files were
+  taken apart both ways offline (`chainparts25.py`: as the summary did; `chainexact25.py`: samples
+  taken inside, parts of 0.15 ms or more).
+- The unwinder held on the title's threads for the whole film (no fault of the sampler's own; the
+  walk reached the thread's first function often enough to name each thread's function).
+
+**The processors.** The process used 592 ms of processor a frame = 9.45 of 12 logical processors
+busy on average (80-220 s), with the driver's threads in it.
+
+**Where the title's threads were, 80-220 s, per frame of 62.7 ms, all 51 added up (wall time by
+where a look found them):**
+
+| ms a frame | where |
+|---|---|
+| 53.5 | title code |
+| 35.6 | our descriptor writes: 8.4 in `descriptor::*` itself, 19.5 waiting for its lock, 7.7 in the system's calls that hand the lock over |
+| 17.4 | our `Present` waiting for the line of submissions (`queue::behind::Lane::wait_presents`; a span) |
+| 3.7 | other code of ours (the card-only check at the present and the write watch 1.2, the audio decoder 1.0, list calls 0.5, owned resources' hooks 0.4) |
+| 4.9 | other system calls (under title code 2.1, `xmem` mapping calls 0.8, present 0.9) |
+| 1.0 | a guard fault being handled |
+| 202 | the title's own `Sleep` calls |
+| 2,020 | the title's own waits (idle workers) |
+
+**Title code by function (the largest of 4,442; ms a frame, of it on a processor):**
+
+| ms | on a processor | function < the frames above |
+|---|---|---|
+| 11.52 | 9.35 | `title+0x3261fd0` < `+0x16ef290` < `+0x93cd30` < `+0x43c4370` |
+| 1.19 | 0.01 | `title+0x55ae100` < `+0x2578290` < `+0x25785c0` |
+| 1.16 | 0.80 | `title+0x4f13a50` < `+0x2677880` < `+0x26777b0` |
+| 0.71 | 0.25 | `title+0x4fb0ad0` < `+0x4fb0a90` < `+0x2474740` |
+| 0.48 | 0.19 | `title+0x4d9efd0` |
+| 0.42 | 0.06 | `title+0x25d8590` < `+0x47e1b0` |
+| 0.40 | 0.15 | `title+0x50ebad0` < `+0x50eb750` |
+| 0.34 | 0.09 | `title+0x4e5eb50` < `+0x4e59960` |
+
+All others are under 0.34 ms each and make 32 ms together: beside the first there is no second
+large function.
+
+**`title+0x3261fd0` reads `B`'s fifth part through the mapping.** The question run 24 left "not
+determined".
+
+- **Read** (disassembly; 16,523 bytes, one caller `title+0x16ef290`, which the job loop
+  `title+0x43c4370` of the threads with the function `title+0x43c4140` reaches through
+  `title+0x93cd30`): a loop from `+0x326488f` to `+0x326589c` over records of 0x40 bytes (`add
+  rbp, 0x40`), their pointer taken from `[object + 0x298]` and their count from `[object + 0x228]`
+  (`+0x32644f4`, `+0x3264555`); of each record it loads `+0x20`, `+0x1c`, `+0x00`, `+0x30`,
+  `+0x38`, `+0x3c` and does vector arithmetic. Its caller runs it for each of the entries of 0x460
+  bytes of a table at `image+0x840a500` (count at `image+0x840a4f4`) that `title+0x4fd8590` says
+  yes to. What the records are is not read.
+- **Measured:** of its 11.52 ms a frame, 10.2 ms are samples with a register pointing into the
+  mapping (inside that loop), and 3.28 ms stand at an instruction that reads `res-p5`: 1.68 ms at
+  `+0x32648e6` and 1.29 ms at `+0x3264967`, each the instruction behind a first load of a record
+  (`vmovaps xmm0, [rbp+0x20]` at `+0x32648e1`, `vmovss xmm1, [rbp+0x30]` at `+0x3264962`). Two
+  instructions of some nine hundred hold a third of the loop's time: the loads from card memory
+  are what is slow (memory note: 0.8-3.4 us a load). **Sure** that at least 3.3 ms a frame is
+  the mapping's read time; **not determined** how much of the other 6.9 ms in the loop is the same
+  stall seen later and how much is the loop's own arithmetic.
+- Other title code that reads the mapping is small: `title+0x50ebad0` 0.10, `title+0x4eea4xx`
+  (several instructions) 0.4 together, `title+0x4d9d73x` 0.16, `title+0x4e9b480` (the block take)
+  0.05 ms a frame.
+
+**In the present's chain** (ten windows of 24 frames; frames of 40.6-93.3 ms). Outside our spans
+on the title's threads: 9.3 / 14.7 / 16.4 / 18.8 / 23.6 / 18.6 / 20.5 / 31.5 / 19.9 / 14.5 ms a
+frame, mean 18.8 (run 24: 20-48). Window 224's 31.5 holds 357 ms (14.9 ms a frame) that is no
+work. 238 ms at its beginning: an idle worker whose wait began before the recording and so was
+never recorded (the wrappers record nothing while the timeline is off); the same flaw can stand at
+the beginning of any window, run 24's included (its windows 216 and 224 begin with parts of 34.6
+and 24.8 ms). And 119 ms in which thread 2808 stood at `title+0x1484dd0`, an instruction that
+reads the image's own data, without a processor (0.006 of it on one): **derived, not shown:** a
+page of the image fetched from the disk.
+
+- The long parts are single jobs: 15-52 ms on one of the five workers with the function
+  `title+0x43c4140` (run 24: 36-52 ms parts in window 200 on its workers; run 25: 15-47 ms on
+  3156, 23460, 24992, 15824, 11360).
+- By the samples taken inside the parts (4.0 of 14.8 ms a frame covered): title code 67 %,
+  `title+0x3261fd0` alone 38 % of all; the idle wait of window 224 27 %; our code 4 %; system
+  calls 3 %.
+- As the summary credited them (13.7 of 18.8 ms covered; biased towards what follows a part):
+  waits 7.6 ms (the title's own 4.3, its `Sleep` 2.2, our descriptor lock 1.1), title code 4.1
+  (`title+0x3261fd0` 1.67), our code 1.1 (descriptor writes 0.98), system calls 0.75 (under
+  descriptor writes 0.54).
+- Beside "outside our spans" the chains hold "a wait nobody seen here ended (Sleep)": 6.7-20.5 ms
+  a frame in run 25, 0.4-8.8 in run 24. It is one thread (14800, function `title+0x23cefe0`) that calls
+  `Sleep` 47-97 times a frame from `title+0x4fb0c27` (in `title+0x4fb0ad0`, called from
+  `+0x4fb0a90` < `+0x2474740` < `+0x24846d0`), 4.7-13.4 ms a frame slept: a poll. **Read:** our
+  `Sleep` passes it to the host's unless it is 0 and the quick yield applies. **Not read:** what
+  the poll waits for and with which argument.
+
+**Our descriptor writes on the title's threads.** `descriptor::record` under
+`descriptor::create_placed_srv`, called from `title+0x4d9f200` (< `+0x4d9efd0`) and
+`title+0x4d9dce0` (< `+0x4ebd630`, `+0x35a4d50`, `+0x50cee60`, `+0x4efbd20`, `+0x4e51a90`).
+**Read:** `record` makes the record's words in `words_for`, which reads the views table under
+`VIEWS: RwLock<Views>` and, for a view not in it, takes the same lock for writing and inserts
+into two ordered maps. **Measured:** 35.6 ms a frame of the title's threads' wall time: 8.4 in
+our code (`record` 3.6, the lock's slow paths 2.1, `mirror` 0.6, the maps' inserts 0.5), 19.5
+waiting for the lock (`NtWaitForAlertByThreadId` under `record` 15.4, under `mirror`'s queue and
+`view_at` 4.0), 7.7 in the calls that hand it over. None of it is a span, so in a chain it is the
+title's time. The lock's waits are wrapped, so a chain goes through the thread that holds the
+lock.
+
+**Guard faults.** 114.4 a frame: 108.8 on the tiled heap's processor side, 5.6 on the
+reservation's first two parts. In the handler until it is done with one: 7.41 ms a frame, 64.8 us
+a fault (this build's diagnostics in the handler included); the kernel's way in and out of a
+fault nothing is done about: 1,966 ns (measured once at the start), so 66.7 us from fault to
+resume. The samples found the title's threads in a fault's dispatch 1.0 ms a frame (most of it
+waiting for the guards' lock): the two figures do not agree and the difference is not explained.
+By faulting instruction (faults a frame, us a fault in the handler): `title+0x4e9d2ae` 30.5 / 81;
+`title+0x4dd1d87` 13.4 / 85; `title+0x4e9d821` 9.1 / 169; `title+0x4da6341` 5.8 / 24;
+`title+0x4e4e3d4` 4.4 / 23; `title+0x17dc6a` 4.3 / 16; our own `descriptor::record` 3.0 / 20 (on
+`res-low`); `title+0x5537db7` 2.8 / 39; `title+0x993e52` 2.8 / 20; the video module
+(`victory-image-cb71456919aada87`, 53 instructions) 14.6 together, the largest of them at 44-167;
+171 instructions of the title's image in all, the rest in `chain25_world_all.txt`.
+
+**The answer, and how sure.**
+
+1. **The title's own job `title+0x16ef290` -> `title+0x3261fd0`, slowed by reading `B`'s fifth
+   part through the mapping**: 11.5 ms a frame of one worker, the chain's long parts; at least 3.3
+   ms of it is the mapping's read time (sure), up to 10.2 (not determined). The title's own work,
+   not at native speed: on the console and without the redirect those records are ordinary
+   memory.
+2. **Our descriptor writes**: 35.6 ms a frame of thread time on the title's threads, 19.5 of it a
+   wait we cause (the views table's lock). Sure of the size on the threads; in the chain it showed
+   as 4-19 % of the sampled time (not sure: the sampling was too coarse for parts under a
+   millisecond).
+3. **The title's poll with `Sleep`** in `title+0x4fb0ad0`: 6.7-20.5 ms a frame of the chain as a
+   named wait of its own. The title's own design; what it costs here depends on how long a
+   `Sleep` takes with 9-11 of 12 processors busy. Not determined what it waits for.
+
+Not measured: how much of the chain is a thread standing ready without a processor.
+
+### 36. The record arrays `title+0x3261fd0` reads: the parts' protections, who makes the arrays, the twin; run 26 before it runs
+
+The task (orchestrator, after run 25): end the title's reads of card-mapped memory in
+`title+0x3261fd0` (11.5 ms a frame on one worker, 3.3 of it at loads from the mapping). Step 1 was
+reading only (decompiled C, disassembly by `tools/title/dis.py`; nothing ran). Each statement is
+marked.
+
+**The parts' protections: what the title itself says of each part (read, `title+0x1e86440`; the
+constants from the console kit's `xmemvirtualalloc.md:80-137` and `xmem.h:60-61,100-106`).**
+`XMemVirtualAlloc` has five parameters; the fifth, the page protection, lies at `[rsp+0x20]`.
+
+- The reservation (`+0x1e8649a`): `(0, the five sizes added, 0x42000, 7, 1)`: `MEM_RESERVE |
+  MEM_RESERVE_PLACEHOLDER`, `XMEM_GRAPHICS_32BIT_ADDRESS`, `PAGE_NOACCESS` (`mov dword ptr
+  [rsp+0x20], 1` at `+0x1e8648f`).
+- The five parts, each `(part, size, 0x20406000, 0x27, protection)`: `MEM_RESERVE |
+  MEM_REPLACE_PLACEHOLDER | MEM_64K_PAGES`, `XMEM_GRAPHICS_32BIT_ADDRESS | XMEM_MAPPABLE`:
+
+| part | call | protection | the processor | the card |
+|---|---|---|---|---|
+| first | `+0x1e8659e` | `0x1004` | cached (`PAGE_READWRITE`) | reads (`PAGE_GRAPHICS_READONLY`) |
+| second | `+0x1e865d0` | `0x1404` | **write-combined** | reads |
+| pool (third) | `+0x1e86600` | `0x8404` | **write-combined** | executes and reads (`0x8000`) |
+| fourth | `+0x1e86630` | `0x2404` | **write-combined** | reads and writes (`PAGE_GRAPHICS_READWRITE`) |
+| fifth | `+0x1e8666c` | `0x2004` | **cached** | reads and writes; **not** coherent (no `0x20000`) |
+
+  The fifth call's address is `[rbp+8]`, the value stored to `[image+0x75df150]` at `+0x1e86578`,
+  its size `[rbp+0x80]`; the fourth's is `rbx`, stored to `[image+0x75df148]`.
+- **Derived:** the fifth part is the kit's cached, noncoherent kind (`graphics-memory-overview.md`
+  80-99: supported on this console; "special care" for the two caches). That is why the title
+  writes it back with `clwb` before the card may read it (`writers-buffer.md`: `+0x4e4b670`, the
+  bulk write-back `+0x2678250`), and it is the title's own word that its processor reads the fifth
+  part freely. By the rule "card-mapped only where the title asked for write-combined" the pool,
+  the fourth and the second part belong on a mapping, the fifth and the first do not.
+- **Why the fifth part is on the mapping all the same (read, section 3):** the title turns a
+  pointer into a card address by a 32-bit difference from one base, and `B` is one resource whose
+  mapping is one range; the fifth part's addresses are that range's tail. Ordinary memory cannot
+  lie there while `B` is mapped whole. So the fifth part off the mapping means either what is
+  built here (the processor's readers answered beside it, allocation by allocation), or `B`'s tail
+  not written by the title at all (ordinary memory there, the title's write-backs copied to the
+  card, the card's writes fetched: the mirror's work for that part again).
+
+**Who makes the array (read).** The reader's object (`[rsp+0xa0]` in `title+0x3261fd0`; a class
+with a vtable, count `[object+0x228]`, array `[object+0x298]`, last frame's array `[object+0x2a0]`,
+flags `[object+0x33c]`, `[object+0x33d]`) takes the array **anew every frame from an arena**,
+through the bottom door `+0x4e333d0(count << 6, kind 4, align 1, arena)`:
+
+| place | routine | arena | when | the count |
+|---|---|---|---|---|
+| `+0x4f140a7` (stored at `+0x4f140af`) | `+0x4f13a50`, a part added to the object, kind `0xc` | 1 | the object's frame stamp `[object+0x10]` is not this frame's (`+0x4ee1290`) | `[object+0x364]` |
+| `+0x4f14390` (stored at `+0x4f14395`) | `+0x4f13a50`, the other kinds | 1 | the same | `[object+0x358]` |
+| `+0x793be` (stored at `+0x793c7`) | `+0x792d0` (caller `+0x4eea9a0`) | **2** | flags say so (`[param+0xb4] & 0x3e == 8`, `[object+0x33c] & 2`) | `[[param+0x110]+0x98]` (a word) |
+
+Arena 1 is two slices of 18 MiB, arena 2 three of 2.5 MiB, both in the fifth part
+(`writers-buffer.md` 2.2); the reset `+0x26784b0` moves each to its next slice every frame. So an
+array lives one frame as the current one; `+0x792d0` keeps the pointer one more frame as
+`[object+0x2a0]` (`mov rax,[rsi+0x298]; mov [rsi+0x2a0],rax` at `+0x79378`).
+
+**Who writes it (read).** The processor only, in the frame it was taken: `+0x4f13a50` copies a
+part's records from the part's own data (`memcpy(array + first*0x40, [[part+0x110]+0x90],
+[[part+0x110]+0x98] << 6)`) or stores a record built on the stack (two 32-byte halves at
+`record+0x00` and `record+0x20`, from a box the part's method at vtable `+0x238` gives, through
+`+0x4f14830`); `+0x792d0` copies all `count` records from `[[param+0x110]+0x90]`. With flag
+`[object+0x33d] & 0x10` clear the reader does not use the array at all but the part's own data at
+`[[object+0x220]+0x90]` (`+0x326370a`): memory that is no arena's.
+
+**Who reads it, and whether the card does (read, then derived).**
+- The processor: `title+0x3261fd0` (the loop `+0x326488f`..`+0x326589c` and the loop at
+  `+0x32632b7`; it hands a record to `+0x4d9d730` at `+0x3265001`), `title+0x16ef290` (through
+  `+0x4d9d730`, text_0016 line 217570), `title+0x536d5f0` (through `+0x4d9d730`), `+0x4f13a50` and
+  `+0x792d0` themselves (the copies into `[object+0x2a0]`). `+0x4d9d730` turns a record's first
+  0x30 bytes into four rows of 16 on the caller's stack.
+- What the card gets are those four rows: `title+0x16ef290` writes them to the buffer at
+  `[image+0x840dc78]` and writes that back (`+0x4e4b670([image+0x840dc78], n << 6)` at its end).
+- **Derived: the card does not read the array where the arena put it.** No routine that uses the
+  object's fields (`+0x298` with `+0x228` or `+0x33d`: `+0x792d0`, `+0x4f13a50`, `+0x3261fd0`,
+  `+0x16ef290`, `+0x536d5f0`) turns the array's address into a buffer offset or a slot number
+  (their uses of `+0x4da8e10` and of `[image+0xa943aa0]` take other pointers), and the reader works
+  the same on data that lies in no arena. Not shown: that no other code reaches the array through
+  a pointer of its own, or that no view over the whole buffer is indexed into an arena's bottom at
+  an array. **No past run's account can say** (asked for by the orchestrator): the accounts name
+  views and copies by region, not by address inside the fifth part, and the block map of
+  `pools-174-ab` shows nearly every block read through whole-buffer views. **What will say is the
+  picture** of a run with the switch on: an array the card reads would be missing where the arena
+  put it.
+
+**What else the title's processor reads in the fifth part (measured, run 25, 80-220 s, ms a frame
+at instructions whose operand lay in the fifth part; all title threads).** 3.95 ms in all:
+
+| what | ms a frame | where |
+|---|---|---|
+| the record arrays | 3.06 + part of 0.155 | `+0x32648e6` 1.68, `+0x3264967` 1.29, `+0x3263332` 0.08; `+0x4d9d730` 0.155 (its callers not told apart) |
+| transforms at `[object+0x58]` (arena 1's bottom, `gfxalloc.md`) | 0.38 | `+0x4eea460` (callers `+0x4eea140`, `+0x558e1b0`) |
+| the 48-byte matrices (arena 3; the card reads them by index) | 0.17 | `+0x3263aef`..`+0x3263b58` in `title+0x3261fd0` |
+| not read further | 0.10, 0.05, 0.03 | `+0x50ebafa`/`+0x50ebb01`; `+0x3264343`..`+0x32643be`; the rest |
+
+So the processor does not read much more of the fifth part than this array: the arrays are
+three quarters of it. The second choice of the task (a processor-side copy by patching the loop's
+loads) and the third (other sub-allocations first) are not taken.
+
+**What is built (`fast/ownbuffer`, off by default).**
+
+1. **`VICTORY_OWN_BUFFER_TWIN=1`** (needs `VICTORY_OWN_BUFFER_REDIRECT=1`; with `VICTORY_AB`
+   naming it, on and off in a run). `crates/victory-gpu/src/ownbuf/twin.rs`: ordinary memory as
+   long as the fifth part, made when first needed; an address of the fifth part has its twin at
+   the same offset. `victory_loader::own_buffer::RECORDS_MADE`: the three stores `mov
+   [rsi+0x298], rax` behind the door's call are taken to a stub (`48 89 86 98 02 00 00`, seven
+   bytes that name no address; the stack is even at all three; no jump lands on them; each stands
+   behind a call). The hook finds the arena's address in the kept `rax` and the object in `rsi`,
+   reads the count the title has just stored at `[rsi+0x228]`, and leaves the twin's address in
+   the kept `rax`: the title stores that and fills and reads ordinary memory. All three or none:
+   every byte of the three places and of what stands ahead of each (the count's store, the
+   shift, the arguments, the door's call) is compared first; a place that cannot be patched after
+   another was gives that one its bytes back.
+   - The arena hands the range out as before and it stays unused, so the twin range is the
+     caller's alone for as long as the arena's would be, whichever slice; that is why the switch
+     may change while the title runs (**derived** from the arenas' own rule; an array taken before
+     a change stays where it was taken until the next frame's).
+   - Not moved: `[object+0x2a0]` where it is a fresh copy in arena 1 (`+0x4f143c0`, `+0x4f147d4`,
+     `+0x79c57`): `title+0x3261fd0` does not read it. Where it is last frame's pointer it is the
+     twin's by itself.
+   - Nothing of ours watches or tells the twin.
+2. **The timeline's flaw of run 25** (`timeline/hooks.rs`): the wrappers of the waits that may be
+   long (the two waits for an object, the two sleeps, the wait on an address, the two sleeps at a
+   condition variable, the wait for several objects) note when they began while nothing is
+   recorded too, and a wait is recorded if a recording is under way **when it ends**. An idle
+   worker's wait that began before a recording is then the chain's part, not "outside our spans".
+   The trace file's time begins at the first event that is not a wait (`report.rs`). The locks'
+   wrappers stay as they were.
+3. **The sampler** (`chainsample.rs`): `VICTORY_CHAIN_SAMPLE_THREADS=<offset>+<offset>` (only the
+   title's threads that run one of these functions; a thread whose function is not seen yet is
+   looked at every sixteenth time until it is, then let go if it is not one of them),
+   `VICTORY_CHAIN_SAMPLE_AFTER=<seconds>` (no thread is stopped before); before each stop the
+   scheduler is asked what it has the thread at (`NtQueryInformationThread`, class 40: on a
+   processor, ready for one, waiting; context switches), counted per thread as `R` rows: **point
+   samples, so their shares are time shares**, which is the ready time run 25 could not give; a
+   table is written at each phase of `VICTORY_AB` with the switches' bits in its `S` row.
+   `chain.py --ab <bits>` adds up the stretches of one phase kind, `--function` prints one line.
+
+**Run 26, before it runs.** `ownbuf-26-twin-records`, `go.py 26`. **What it is for:** whether the
+twin ends the reads of the mapping in `title+0x3261fd0`, and what that does to the chain. **Which
+change it carries:** the three items above, on run 25's settings (`CANDIDATE`, the redirect, its
+records, `VICTORY_OWN_RESOURCES=1`), `VICTORY_AB=10,VICTORY_OWN_BUFFER_TWIN` (phases of 10 s, off
+first), no frames saved.
+- 0-166 s after the first present: **no sampler** (the world begins at about 66 s: run 25's log).
+  Timelines at 104, 114, 124, 134, 144, 154 s (off, on, off, on, off, on). **The driver's
+  background figure per frame line before 166 s against after** answers whether run 25's busy
+  driver threads came from the sampler.
+- From 166 s: the sampler on the five workers (`title+0x43c4140`) and the presenting thread
+  (`title+0x2481e90`), 2,000 times a second. Timelines at 174, 184, 194, 204, 214, 224, 244, 254 s
+  (on, off, on, off, on, off, off, on).
+- **Read first:** the driver's background per frame line, `slow_loads`, `being made` in the
+  world; then the twin's line (arrays a frame by place, KB; "outside the fifth part" must be 0);
+  then `chain.py --ab 0` against `--ab 1`: `title+0x3261fd0` ms a frame against run 25's 11.5 (and
+  3.3 at the mapping), the samples a thread gets a second (2,000 asked), the `R` rows; then the
+  chains of the timelines by phase.
+- **What it cannot say:** the picture. No frame is saved, and a missing array would show there
+  only. Until a run with frames, "the card does not read the array" stays derived.
+
+### 37. Run 26, as it ran: the twin halves `title+0x3261fd0`; the frame does not follow; the workers stand ready as long as they run
+
+`20261128-152951-ownbuf-26-twin-records`, binary `c420ff0c7` staged at the same path (run 25's
+beside it as `victory-a6cca7d1c.exe`), cache `cache-own` (plain warm: 0 to make; `--again`: 3,263 in
+the library in 22 s, 0 not saved). Tables kept in `bench\ownbuffer-exe\out\tl26` (`chain.tsv`,
+`timeline.N.txt`, `chain26_ab0.txt`, `chain26_ab1.txt`). **Measured** in that run unless marked.
+Seconds are since the first present; the world begins at about 66 s; the sampler began at 166 s.
+
+**Self-check: the times are measurements.** `being made`: 0 in every frame line of the world.
+`slow_loads=31` (run 25: 394). The driver's background threads: 21, 86, 22 ms of processor a frame
+in the first three lines of the menus, 13 and 35 in the world's first ten seconds, then **0-1
+through the world before the sampler** (18 lines) and **0-2 with it** but for two lines of 4 and
+10 (29 lines).
+- **The check asked for (did run 25's busy driver threads come from the sampler):** this sampler
+  (6 threads, 910-925 looks a second each) does not make them busy. Run 25's (51 threads from the
+  first present) is not shown either way by this run; the two runs differ in nothing else I know
+  of (same folder, a newly staged binary and a library warmed `--again` both times), so the wide
+  sampler is the likeliest cause (**derived**, not shown).
+
+**The twin's own line.** With the switch on, in the world: 347 arrays a frame on average (127-809),
+496 KB a frame (103-1,576); by place `+0x4f140af` 87, `+0x4f14395` 83, `+0x793c7` 178 a frame; the
+longest array 5,398 records (345 KB). **0 arrays outside the fifth part** in all 303 lines. The
+twin: 100.0 MiB at `0x237c17b0000` beside the fifth part `0x23559b30000..0x2355ff30000`. All
+three places patched at the start (the log names each).
+
+**`title+0x3261fd0`, by phase (the sampler's tables at each phase, 170-310 s; 9 stretches off,
+7 on; 70 s each).**
+
+| | off | on | run 25 |
+|---|---|---|---|
+| frames, ms a frame | 1,397, 50.19 | 1,385, 50.45 | 2,240, 62.7 |
+| `title+0x3261fd0`, ms a frame found there | **8.54** | **4.05** | 11.52 |
+| of it on a processor | 6.94 | 2.90 | 9.35 |
+| of it at instructions that touched the mapping | 2.60 | 0.50 | 3.28 |
+| `+0x32648e6` / `+0x3264967` / `+0x3263332` | 1.125 / 1.034 / 0.023 | **none found** | 1.68 / 1.29 / 0.08 |
+| all title code of the six threads | 29.09 | 24.34 | |
+| of it reading the fifth part | 3.16 | 0.94 | 3.95 (51 threads) |
+| of it "writes the stack" | 1.60 | 0.60 | |
+| the process, processors busy | 8.10 | 8.41 | 9.45 |
+
+- The record loop's loads from the mapping are gone, and the function is 4.5 ms a frame shorter,
+  more than the 2.1 ms that stood at those loads (**derived:** a slow load's time was also found
+  at the instructions behind it; the stack stores fell by 1.0 ms with it).
+- What the function still reads through the mapping with the switch on: arena 3's matrices
+  (`+0x3263aef`..`+0x3263b58`, 0.48 ms a frame; the card reads those by index), `+0x4eea460`
+  called from it (0.3).
+- The sampler: 2,000 looks a second asked, **910-925 a thread a second got** (the timer does not wake
+  it sooner; its own thread used 5.2 ms of processor a frame; 12-17 ms a frame of the six threads'
+  time not counted).
+
+**The frame does not follow (the phases' own frame times).** The world's phases: off 47.2, 46.5,
+50.1, 52.6, 64.8, 64.9, 57.3, 60.4, 50.5, 38.8, 38.5, 54.2 ms a frame (mean 52.2); on 58.9, 52.1,
+53.4, 64.5, 74.6, 54.0, 61.6, 66.6, 38.9, 35.5, 50.4 (mean 55.5). The phases see different places
+of the film (926-4,097 draws a frame), so 10 s phases do not resolve a few ms either way: **no
+gain in the frame is shown, and none is ruled out.** A time needs the switch fixed on in one run
+and off in another, compared over the same film stretches.
+
+**The chain (14 timelines of 24 frames, 7 off and 7 on; ms a frame, by what the present waited
+on).**
+
+| | off (7) | on (7) |
+|---|---|---|
+| the frame in the windows | 55.4 | 57.3 |
+| the five workers, outside our spans | 21.0 (3.1-46.7) | 16.1 (9.2-22.2) |
+| thread 18488 (`title+0x23cefe0`, the one that polls with `Sleep`), outside our spans | 9.3 | 13.7 |
+| waits nobody seen here ended (`Sleep` mostly) | 6.8 | 2.7 |
+| woken, not running yet | 2.6 | 3.6 |
+| our spans | 9.6 | 14.6 |
+
+- In the windows with the sampler, `title+0x3261fd0` inside the chain's worker parts: off 33.0,
+  6.5, 6.3, 0.2 ms a frame (184, 204, 224, 244 s); on 2.5, 2.5, 0.8, 0.2 (174, 194, 214, 254 s).
+  Different places of the film, seven or four windows a side: a direction, not a size.
+- **Thread 18488 is in the chain's largest parts in 10 of 14 windows (6.5-20.5 ms a frame) and
+  was not sampled**: it runs `title+0x23cefe0`, not one of the two functions the sampler was
+  given. The presenting thread (12000, `title+0x2481e90`, priority 15) is hardly in the chain.
+- The timeline's fix works: a recording holds waits that began before it (104 s: 92 of them, the
+  longest since 9.6 s; 224 s: one since 43 s).
+
+**Ready time (the scheduler's word just before each look; point samples).**
+
+| thread | on a processor | ready for one | waiting | ready, ms a frame | context switches a frame |
+|---|---|---|---|---|---|
+| five workers (off phases) | 16.3-21.5 % | 8.8-16.8 % | 67-70 % | 4.4-8.4 | 193-228 |
+| five workers (on phases) | 15.1-20.4 % | 9.5-18.2 % | 67-70 % | 4.8-9.2 | 199-234 |
+| the presenting thread | 4.0 % | 0.3-0.4 % | 96 % | 0.16-0.18 | 123-126 |
+
+- **A worker stands ready without a processor half as long to as long as it runs**: 31-33 ms a
+  frame added up over the five, with 8.1-8.4 of 12 logical processors busy on average.
+- Not the title's affinity: it asks `0x1f00` for the five workers (the log), a mask that names a
+  processor this PC does not have, and **Windows refuses such a mask** (tried here on a thread of
+  a test's own: `SetThreadGroupAffinity` with `0x1f00`, `0x3f00`, `0x3fff`, `0x2000` returns 0,
+  error 87, the mask stays `0xfff`; `0xf00` is taken). So the workers may run anywhere. Their
+  priority is 0 (asked 0, given 0); the presenting thread's 15.
+- What this figure includes that is the sampler's own: each look stops the thread (45 a frame a
+  thread), which adds switches and may add ready time behind the stop. Not separated.
+
+**What stays open.** The picture (no frame saved: "the card does not read the arrays" stays
+derived). The frame time with the switch (two runs over fixed stretches). What thread 18488 does
+in its 6-20 ms a frame of the chain (the queues agent's item; it needs sampling). Why the workers
+do not get a processor at once. A small flaw seen: a run of list calls that began before a
+recording puts the trace file's time zero seconds before its first frame (the summaries count
+from the frames and are not touched).
+
 ### What the fault looks like (measured: saved frames against a run without the switch)
 
 Reference without the switch: `C:\Users\Liam\AppData\Local\Temp\claude\0a4fa67e713e57f0\

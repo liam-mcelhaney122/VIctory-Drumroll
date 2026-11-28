@@ -1,7 +1,10 @@
 //! The wrappers around what threads wait and wake each other with. The
 //! title's imports are bound to them ([`import`]), and the entries of our
 //! own import table point at them, if a timeline was asked for; else nothing
-//! is wrapped. While nothing is recorded a wrapper is a load and a jump.
+//! is wrapped. While nothing is recorded a wrapper is a load and a jump,
+//! but for the waits that may be long ([`LONG`]): those note when they began
+//! either way, so that a wait which began before a recording and ends in it
+//! is recorded whole.
 
 use std::ffi::{CStr, c_void};
 use std::sync::Once;
@@ -34,7 +37,7 @@ macro_rules! wrapped {
                     // (or the module the title imports it from).
                     let real: unsafe extern "system" fn($($type),*) $(-> $result)? =
                         unsafe { std::mem::transmute(TABLE[$index].1.load(Ordering::Relaxed)) };
-                    if !on() {
+                    if !on() && LONG >> $index & 1 == 0 {
                         // SAFETY: the caller's own call.
                         return unsafe { real($($arg),*) };
                     }
@@ -45,8 +48,20 @@ macro_rules! wrapped {
     };
 }
 
+/// The wrappers (by their number in the table) of the waits a thread may
+/// stand in for long, idle: the two waits for an object, the two sleeps,
+/// the wait on an address, the two sleeps at a condition variable, the wait
+/// for several objects. They go through [`wait`] while nothing is recorded
+/// too (a clock read and two counts beside a call of the kernel's). Run 25:
+/// an idle worker's wait began before a recording, was not recorded, and
+/// the chain through that thread read "outside our spans" for 238 ms from
+/// the recording's start. The locks' wrappers are not among them: a lock is
+/// waited for briefly.
+const LONG: u64 = 1 << 0 | 1 << 1 | 1 << 2 | 1 << 3 | 1 << 13 | 1 << 16 | 1 << 17 | 1 << 20;
+
 /// Runs `call`, a wait on `object` that may be long; what the caller may
-/// ask [`GetLastError`] about stays.
+/// ask [`GetLastError`] about stays. The wait is recorded if a recording is
+/// under way when it ends, whenever it began.
 ///
 /// [`GetLastError`]: windows_sys::Win32::Foundation::GetLastError
 fn wait<T>(name: &'static str, object: u64, call: impl FnOnce() -> T) -> T {
@@ -56,11 +71,13 @@ fn wait<T>(name: &'static str, object: u64, call: impl FnOnce() -> T) -> T {
         let _standing = standing(object);
         call()
     };
-    // SAFETY: plain queries of this thread's own.
-    unsafe {
-        let error = GetLastError();
-        waited(name, object, t0);
-        SetLastError(error);
+    if on() {
+        // SAFETY: plain queries of this thread's own.
+        unsafe {
+            let error = GetLastError();
+            waited(name, object, t0);
+            SetLastError(error);
+        }
     }
     result
 }
