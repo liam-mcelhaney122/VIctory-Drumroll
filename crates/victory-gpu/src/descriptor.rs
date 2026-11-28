@@ -1533,14 +1533,20 @@ fn record(handle: u64, view: View) {
     }
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::bindholders::device_wrote(handle, crate::bindholders::Writer::Made);
+    // (A view made in a slot of a table of the title's second filler: the
+    // table's run is told what the slot shows now.)
     #[cfg(windows)]
-    let kept = crate::bindholders::wanted().then(|| view.clone());
+    let kept = crate::bindholders::outside_slot(handle).then(|| view.clone());
     let [i, generation] = words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     #[cfg(windows)]
-    if let Some(kept) = kept {
-        crate::bindholders::record_written(handle, &kept, [VIEW_TAG, i, generation]);
+    {
+        // (After the write: answers kept by this record's address end here.)
+        crate::bindholders::record_made(handle, [VIEW_TAG, i, generation]);
+        if let Some(kept) = kept {
+            crate::bindholders::made_into(handle, &kept, [VIEW_TAG, i, generation]);
+        }
     }
     #[cfg(windows)]
     mirror(handle);
@@ -1556,6 +1562,43 @@ pub(crate) fn forgets() -> u64 {
     FORGETS.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// The resources of the latest [`FORGETS`] (the count's low bits name the
+/// cell): an answer kept for a view's record stands across a release unless
+/// the resource released is one of the view's own.
+static FORGOTTEN: [std::sync::atomic::AtomicUsize; 64] = [const { std::sync::atomic::AtomicUsize::new(0) }; 64];
+
+/// Whether one of `resources` (zeros: none) was released since [`forgets`]
+/// read `then`: `None` if more releases went by than are remembered.
+pub(crate) fn forgotten_since(then: u64, resources: [usize; 2]) -> Option<bool> {
+    use std::sync::atomic::Ordering::Acquire;
+    let now = forgets();
+    if now.wrapping_sub(then) > FORGOTTEN.len() as u64 {
+        return None;
+    }
+    let hit = (then..now).any(|n| {
+        let gone = FORGOTTEN[n as usize % FORGOTTEN.len()].load(Acquire);
+        gone != 0 && resources.contains(&gone)
+    });
+    // (Cells written over while they were read: not known.)
+    (forgets().wrapping_sub(then) <= FORGOTTEN.len() as u64).then_some(hit)
+}
+
+/// The resource objects `view` is of (zeros: none; a view of placed memory
+/// or a constant buffer has none, and no release touches it).
+pub(crate) fn resources_of(view: &View) -> [usize; 2] {
+    view.resources()
+}
+
+/// The view the record words `words` name now, as [`view`] finds it for a
+/// record read at a handle: for a caller that has the words already (no
+/// memory of the title's is read).
+pub(crate) fn view_of(words: [u32; 3]) -> Option<View> {
+    if words[0] != VIEW_TAG {
+        return None;
+    }
+    view_at(words[1], words[2])
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
@@ -1567,7 +1610,11 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
-    FORGETS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    // (Under the views' write lock: one release at a time. The resource is
+    // named before the count moves, so a reader of the new count finds it.)
+    let n = FORGETS.load(std::sync::atomic::Ordering::Acquire);
+    FORGOTTEN[n as usize % FORGOTTEN.len()].store(resource, std::sync::atomic::Ordering::Release);
+    FORGETS.store(n + 1, std::sync::atomic::Ordering::Release);
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1758,7 +1805,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         for i in 0..u64::from(count) {
             #[cfg(feature = "diagnostics")]
             crate::bindholders::device_wrote(dst + i * step, crate::bindholders::Writer::Copied);
-            crate::bindholders::copied_record(dst + i * step);
+            crate::bindholders::record_changed(dst + i * step);
             crate::bindholders::copied_into(dst + i * step, src + i * step);
             mirror(dst + i * step);
         }

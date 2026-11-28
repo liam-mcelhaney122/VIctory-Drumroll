@@ -666,3 +666,190 @@ the check, if this one is clean.
   against 96301, `view` 76373 against 60459, `sync_heaps` 13163 against 15160; the bind's reads (check
   only) 643334. Fill 58.1 ms of the title's threads a frame (12.3 making, 33.0 lookups, 11.2 keeping runs)
   against 64.2 off; the run binds 134.3 ms of the list threads (111.8 off).
+
+### 10.15 Handover turn (Fable, 2026-11-28): the second filler's tables by our device's writes, the record cells, what still reads the heap (built; no title run yet)
+
+Words as in the header. Nothing in this section is measured in the title unless it names run `bh-s3`.
+
+**1. What `bh-s3` says about the stale binds (measured, read again in its `run.log`, line by line).**
+
+- `VICTORY_BIND_OUTSIDE` on, a frame: 38-43 fills of the second filler, 35-39 runs kept, 4-5 "too long"
+  (a slot index of 256 or more, or an implausible layout or table: no run, the old way); **16-46 slots
+  whose holder record was not the table's 32 bytes at the fill's own hook**; 400-430 slots "made anew
+  where our device copied a record into one"; 1,000-3,300 binds with records changed since the fill.
+- **Derived:** the 400-430 are nearly all the second filler's own slot copies, not the second writer.
+  Every slot copy of `+0x4fd29e0` is our device's `CopyDescriptorsSimple` (read, below), so
+  `copied_into` ran for each: it patched the run the table had from two frames before (the tables are
+  double-buffered and a run lives 8 frames) slot by slot, and the hook then replaced that run with the
+  one made from the layout's holders. So that count never showed the second writer being caught.
+- **Derived:** the 16-46 differences arise at the hook, that is before `+0x4e310f0` runs (its call is
+  behind the filler's in all three callers, read), so the second writer does not explain them either
+  (10.13 said it did).
+- The three lines with check differences (11:43:25 off, 9 slots; 11:45:57 off, 210; 11:45:58 on, 99):
+  all "outside holders, bytes" (the same view, another descriptor), in the run's seconds with the
+  most host copies let go (64.5 and 436.5 a frame against a median near 2). Card-only copies were made
+  in one of the three seconds only (11:43:25: 13 "card-only in the transient row"), so they are not the
+  common cause. **Derived:** a run's bind looked at buffer copies gone to the card since its fill
+  (`cards`) but not at host copies let go since (`crate::host::copies_gone`); the store makes such an
+  entry again at its next fill, and a run kept before went on naming the copy let go. Draws are
+  translated by threads of ours behind the title's recording (`VICTORY_THIN`), so a copy can go
+  between a fill and its bind. Not proven: 11:43:27 had 425 let go a frame and no difference (it takes
+  a copy that a kept run names).
+
+**2. The second filler's tables, read (decompiled C, `C:\Users\Liam\tools\ghidra-projects\decomp`).**
+
+- `+0x4d5880(x, id)`, `+0x102830(x, id)`: `if (byte [image+0x7651190+id] & 1) == 0`: the object
+  `+0x4fd29c0(id)` = `[image+0x7650d90 + 8*(2*id + dword [image+0x7651188])]`; the id's own function
+  `[image+0x6202af0 + 8*id]()` sets holders in the thread's context (`[tls+0x12a8]`); if it returns
+  true: `+0x4e31500(context)` (sets up to two run-0 holders), **`+0x4fd29e0(context, object)`**, then,
+  if the id's bit in `[image+0x7651178]` is set, `+0x4e310f0(context, object, 0)` and `+0x4fd2cf0()`;
+  the byte is set to 1. Then the table is bound (`+0x4fa8620` / `+0x4fa9380`). `+0x123950()` does the
+  same for id 0x10 after flipping the buffer index, with `+0x4e310f0(context, object, [image+0x76511d0])`.
+- `+0x25e0ac0` (called from `+0x2246990`) clears the 62 bytes at `image+0x7651190` and flips the
+  index `[image+0x7651188]`: **derived:** a table is filled once a frame, by the first thread that
+  binds its id, and bound by every thread for the rest of the frame; the flag is tested and set
+  without a lock (two threads arriving together both fill, each from its own context).
+- Writers of an object's table found by reading, all of them our device's `CopyDescriptorsSimple(1,
+  slot, record, 0)` (`[device]+0xc0`, taken because the device object's byte at `+0x18` is set):
+  1. the filler's three copiers `+0x4fd2b50` (run 0), `+0x4fd2c60` (run 1), `+0x4fd2bf0` (run 2): the
+     holder's record `[holder+0x18]` / `[holder+0x38]` or a default record's;
+  2. `+0x4e310f0` with a null third argument, if bit 3 of the thread's flag word is set:
+     `+0x4e31b30(object, word [image+0x8fcf924])` finds the run-0 entry with bit 15 set whose holder
+     slot is that word `>> 2`, `+0x4e31bb0` makes a view of a 0x7fc-byte block in the thread's scratch
+     record `[image+0x75e75a0 + 8*i]` (`[device]+0x230`) and copies it into the entry's slot;
+  3. `+0x4e310f0` with a third argument: `+0x317a0(object, word [image+0x8fcf924], holder)` finds
+     the run-0 entry whose holder slot is that word `>> 2` (any bit 15) and calls `+0x4fd2b50`: the
+     record `[holder+0x18]` copied into the entry's slot. **This one was not named before.** It writes
+     another holder's record than the context has for that entry, which a run made from the layout's
+     holders cannot know; a run kept from the device's copies has it.
+- Not found by reading: any store into an object's table that does not go through our device. Not
+  searched: code that reaches `[object+0x10]` by another way than these functions (a text search of
+  the decompiled C cannot find a field offset).
+
+**3. What was not placed by reading, and what was ruled out.**
+
+- Which slots the 1,000-3,300 stale binds a frame differ in, and why 16-46 records a frame differ at
+  the hook: **not placed without a run.** `bh-s3`'s line has only sums.
+- Ruled out by reading: the hook's order (the stub calls the filler, then the layer, with the
+  context and the object as the title passed them); the entry's slot `(e >> 16) & 0x3ff` and the
+  three default record pointers (the same in the copiers and in `record_of`); `+0x4fd2cf0` (flag
+  bits only); `titlewrite::put` (copies all 32 bytes); our device's increment (32).
+- Candidates left, each told apart by the check as built now: (a) the hook's compare was of 32
+  bytes, and our device writes 12 (a run-2 record is a 16-byte description beside the next one's:
+  the bytes past the words can differ with no change of what is shown); (b) slots no entry names
+  that hold bytes which are no view's record (the run has zeros there: the same null descriptor);
+  (c) writer 3 above; (d) two threads filling one table together; (e) a writer that does not go
+  through our device.
+
+**4. Built (commit of this turn; unit-tested, see 6).**
+
+- **A table of the second filler is kept from our device's writes** (`OutsideTable`, `Last`): each
+  `CopyDescriptorsSimple` into a slot of a known table notes the 32 bytes copied and their source
+  (`copied_into`; read at the copy, which reads them anyway), each view made in a slot itself the view
+  (`made_into`, from `descriptor::record`: no read). Kept in every phase of an A/B. The fill's hook
+  takes each slot from that; a slot our device has not written since the table is known comes from
+  the layout's holder as before (the first fill). A write after the hook brings the run up to date
+  (`patch_run`). Tables are found by address in a sorted list behind a read lock, after two loads
+  that turn away a write outside the span the tables lie in.
+- **A run is not bound across a host copy let go** (`Run.gone`, `Run::current`: counted, the table
+  goes the old way); a run of the second filler's tables is made up again from the device's writes
+  instead (`refreshed`, on the binding thread), since such a run is bound all through its frame.
+- **The check names the cause of every changed record** (`stale_causes`, the line's "records changed
+  since the fill by cause" and one more line by the title's caller of our device, the twelve
+  largest, each with a sample slot): neither a view; a device write the run has not, before or
+  after the hook; not what our device last wrote there (a writer outside our device); never
+  written by our device; no table of the second filler. Records that are no view's on both sides no
+  longer count as changed (both make the null descriptor). The hook's compare is of the words; bytes
+  past them are counted apart; the first 96 differences are logged whole (table, slot, run, entry,
+  holder, record address, what the table holds, what the run has).
+- **`VICTORY_BIND_AT_RECORD` is a different thing now** (the eager store by address is removed: it
+  made a descriptor at every device write, 7,100 a frame against the 3,900 the fills took, and its
+  37 wrong descriptors were not placed). A slot's answer is kept by the record's address in a table
+  of the filling thread's own (8,192 cells), valid while a counter of device writes for that address
+  (2^18 counters, bumped in `descriptor::record` and `copy_simple` after the write) has not moved: a
+  slot costs the holder's record pointer, one cell, one counter, no lock, and the record is not read.
+  A miss reads the record once and asks the store as before (so nothing is made that a fill does
+  not take). A cell's view stands across the release of a resource that is not its own
+  (`descriptor::forgotten_since`: the last 64 released resources by name), where a thread's front
+  answer is asked again after every release. A record made by this thread's own device call (the
+  context's own constants, made anew right before their fill) is taken from what that call wrote,
+  not read (`record_made`).
+- **The store never reads a record twice** (`slot_with`): the view comes from the words already read
+  (`descriptor::view_of`), not from a second read of the record or the table. Read: the old code read
+  the words, then the view again from the same address (`descriptor::view(handle)`); a device write
+  between the two gave an entry whose words and view were not of one record. **Derived:** this is a
+  way the 37 wrong descriptors of 10.11 could arise (not proven), and it was 256-1,092 reads of the
+  view heap a frame (`view bindholders.rs:504` in `bh-s3`).
+- **A draw's constant buffers come from the table's run** (`State::constant_from_run`, with
+  `VICTORY_BIND_NO_COMPARE`): the record's words the run kept, not a read of the table
+  (`view draw.rs:2381`, 16,900-17,800 reads a frame in `bh-s3`). The check compares with the table.
+- The fill's reads of holders' records that lie in the view heap are counted now (site "fill");
+  they were not (only the table's slots were), so "fill 0" of 10.11 was 0 reads of tables, not
+  of the heap.
+
+**5. What still reads the view heap, by calling line (`bh-s3`, outside runs on, medians a frame;
+the check's own reads left out), and what removes each.**
+
+| reads a frame | where (line numbers of `ea1acc7fa`) | what | removed by |
+|---|---|---|---|
+| 16,900-17,800 | `view` `draw.rs:2381` `table_constant_at` | a draw's constant buffers' records | **built**: from the run (4) |
+| 16,300-23,700 | `own_table` `draw.rs:4393` | tables bound the old way, each entry's record | runs for the second filler's tables without stale binds (1); left then: the 4-5 too-long tables a frame, tables of shaders that pick by index |
+| 8,700-10,650 | `record_at` `draw.rs:752` `heap_look` | the heap pass's line of counts | diagnostics builds only: not in a release build |
+| 4,300-9,500 | `record_at` `draw.rs:4177` | readiness of old-way tables' entries | as `own_table` |
+| 0-18,700 (not every frame) | `sync_heaps` | marked slots read and compared | below |
+| 1,150-1,200 | `view` `host.rs:2558` `mirror_after` | a table's texture slots shown after an upload | the run's slot view (not built) |
+| 256-1,092 | `view` `bindholders.rs:504` | the store's second read of a record | **built**: `view_of` (4) |
+| 200-610 | `view` `function.rs:250` (the reader passed as a function: `draw.rs:2928`, `3194`, `3213`, `3243`, `3983`, `3998`) | heap slots of textures picked by index | the index path, not tables: the record handed over where our device writes the slot (as for `sync_heaps`) |
+| 123-128 | `view` `draw.rs:1824` `view_address` | a view's address for a root view | the run's slot (not built) |
+| 8-100, 4 | `view` `draw.rs:3269`, `3668` | textures picked by index | the index path, not tables |
+| not counted before | fill, holders' records in the heap | from-holders reads of records that lie in the heap | **built**: counted; cells and `record_made` leave the misses |
+
+**`sync_heaps` and the ring at port 2's six stores: judged not the way.** Read: the six patched
+stores are the first fillers' record stores, and with `VICTORY_BIND_UNMARK` every table they fill is
+taken out of the marks at its fill (108,000 slots a second in `bh-s3`); a ring fed by them would
+hold records nobody drains. What sync still reads is marked by **our own device calls** (`mirror`
+from `record` and `copy_simple`: "5004 marked by our calls" of 1,516 told a frame) and by the
+fallback's page compares. For those our device has the record in hand when it marks: the hand-over
+that removes the read is `mirror` passing (slot, words) to the sync, which then compares against
+its last-seen copy without touching the heap. Not built: `sync_heaps` reads marked runs through
+`host::Copied::changes_in_place` (pages, parts, a compare in place), and changing what it compares
+needs a run to prove; proposed as the next step with a check of its own.
+
+**6. Tests (measured, 2026-11-28, `diag` profile, `--features diagnostics`, through `cargo_slot.py`).**
+
+- `victory-gpu`: 729 passed, 0 failed, 45 ignored (twice; the count is the merged `fast/next`'s).
+  `victory-loader`: not run again (nothing of it changed; 77 passed at 10.8).
+- `draw::in_place_tests::a_table_bound_by_its_run_is_the_table_made_from_its_records` (host device;
+  it says "ran whole" under `--nocapture`, and did), new in it: by record cells the first fill asks
+  the store and makes nothing, the second is answered by the cells; a record our device writes again
+  at the same address is made once and the other slots answered; the second filler's table filled
+  again with nothing copied meanwhile keeps what our device last wrote (slot 6 the scratch record's
+  view, not holder 6's); a view made in a slot of the table itself is in the run with no read, and
+  in the next fill's; every slot's words in the run are the table's.
+- Not covered by a test: `Run.gone` and `refreshed` (the tests share one process, and another
+  test's host copies let go would send this one's run the old way: the test of `gone` is left out
+  under `cfg(test)`); `State::constant_from_run` (it needs `VICTORY_BIND_HOLDERS` and
+  `VICTORY_BIND_NO_COMPARE` on); the check's causes (`stale_causes`); two threads at one table.
+
+**7. The one run this build needs (`bh-s4`, a check run; script `benchindholders-exe\s4chain.sh`).**
+
+Binary of this commit staged at `benchindholders-exeictory.exe` (the one of `ea1acc7fa` kept
+beside it as `victory-ea1acc7fa.exe` / `.pdb`), a warm step with `--again` into `cache-own`, then:
+`--console series-s`, 240 s, `VICTORY_CACHE_DIR=benchindholders-exe\cache-own`,
+`VICTORY_BIND_HOLDERS=1`, `VICTORY_BIND_HOLDERS_CHECK=1`, `VICTORY_TABLE_READS=1`,
+`VICTORY_BIND_FROM_HOLDERS=1`, `VICTORY_BIND_NO_COMPARE=1`, `VICTORY_BIND_UNMARK=1`,
+`VICTORY_AB=8,VICTORY_BIND_OUTSIDE,VICTORY_BIND_AT_RECORD` (four sets, 8 s each, 7 times),
+frames to `frames-s4`. Read with `benchindholders-exeh4lines.py <run.log>`:
+
+- outside on: records changed since the fill by cause and by caller (the writers, if any are
+  left: this is item 1's answer), the check's differences (0 needed), slots taken from the device's
+  writes against copied from another record than the layout's, binds without a run, host copies let
+  go between fill and bind (old way / made up again);
+- at record on against off, in the same run: the fill's ms by parts (naming, finding with making,
+  keeping), cells answered / asked / not their record's words (0 needed), the "fill" reads of the
+  view heap (holders' records that lie there), records taken as this thread wrote them;
+- every set: constant buffers taken from the run and those not the table's (0 needed); the reads
+  of the view heap by site and caller.
+
+Then, only if the check is 0 with both on, the timing run without the check (binding by holder
+with its working parts against the old path, `VICTORY_AB=8,VICTORY_BIND_HOLDERS`, frames saved).
