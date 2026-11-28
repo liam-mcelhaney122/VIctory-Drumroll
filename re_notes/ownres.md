@@ -1167,3 +1167,50 @@ own warmed cache, frames saved:
   refreshes 108 a frame, 12.1 MB, 13.3 ms; guard faults 132, 113.5 on the tiled heap's processor
   side).
 - On screen: every 8 s the title's flag stores test before they write; nothing should differ.
+
+### 16. From frames and logs already taken (while `ownres-units` waits)
+
+**16.1 Tone steps in `ownres-copies`** (library warmed from empty in `bench\ownres-exe\cache-own`
+under run 23's redirect set): `fast/picture`'s `tools/bench/levels.py` (hollow levels), over the
+32 saved frames of world seconds 120-138 (`ownres-scripts\closeup_levels.py`: the every-8th-frame
+captures placed by their save time from the first frame of 500 draws, and the four full captures
+at 121, 126, 131, 136 s):
+- 31 frames 0 hollow levels;
+- 1 frame with 30: frame 3732 at 125.1 s; its neighbours 3724 and 3740 have 0;
+- **1 of 32 with 10 or more: the stray-frame rate of clean caches** (`picture.md` 15: 1 in
+  41-43). **Not banded.** A second data point against "warmed from empty under the redirect bands";
+  the difference from the root layout's run is not known here (its library, settings and frames
+  are not read).
+
+**16.2 The 1,525 card-only refusals of `ownres-copies`: not second addresses.** Read in the lines
+themselves (`why=`): the earlier reading took the line's title, not its reason.
+
+| reason | refusals | copies |
+|---|---|---|
+| no whole 64 KiB block of title memory | 1,508 | 1,302 under 4 KiB and 187 under 64 KiB in the general heaps `0x9...`; 2 on the tiled heap |
+| pages not all committed read-write | 13 | tiled heap |
+| another title buffer's copy holds some of its memory | 3 | |
+| not the copy of one whole title buffer | 1 | tiled heap |
+
+Only 23 name another view at all.
+
+- **Named cause of the landing's remaining 1.3 MB a frame:** small buffers in the general heaps that
+  shaders write. Card-only makes title memory inaccessible in whole 64 KiB blocks, and a buffer of
+  a few hundred bytes shares its block, and mostly its 4 KiB page, with other allocations of the
+  general allocator, so it cannot be closed. Its copy stays ordinary, and what shaders write is
+  landed every time.
+- Run 24's `[land]` account agrees by class: heaps-9 unknown 964 KB, read back 342 KB, card-only
+  68 KB, written once 1.2 KB a frame.
+- **Who makes them:** buffers with unordered access (`usage & 0x80`, `+0x6ebaa0` ORs it in, read)
+  from the general allocator through `+0x6dc20` > `+0x6dce2` > `+0x2474690` (read, 11.5). Their
+  places of creation are not in this log (the classes census names them).
+- **What the title does with them on the processor:** for the read-back class, it reads them at its
+  lock two frames later (`readers.md`, read). For the unknown class, no reader is known; one must
+  be looked for, not assumed absent: `readsites` on those buffers, run with the census.
+- **The form that ends it** is item 5 of 11.5, narrowed: unordered-access buffers that are not read
+  back are allocated in memory of ours on the card (card-mapped, as the reservation), by the patch
+  at `+0x6dce2`. A card write is then the title's memory, and there is nothing to land.
+  - The read-back ones stay in the title's memory and are copied from the card at the title's lock
+    (the landing ahead of the lock, as now).
+  - Which buffers are read back is decided at creation by usage alone only for `0x80` with a later
+    lock; the lock census by creation place names them.
