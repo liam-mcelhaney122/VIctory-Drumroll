@@ -4122,6 +4122,7 @@ impl State {
         let at = heap.start + u64::from(first) * 32;
         group.entries.iter().all(|u| {
             let index = first + u.table_offset_dwords / 8;
+            crate::tablereads::read(crate::tablereads::Site::StillShown, at + u64::from(u.table_offset_dwords) * 4, 12);
             // SAFETY: a slot of a table of the bound heap, in title memory.
             let words = unsafe { ((at + u64::from(u.table_offset_dwords) * 4) as *const [u32; 3]).read_unaligned() };
             if words[0] == crate::descriptor::VIEW_TAG {
@@ -4389,6 +4390,7 @@ impl State {
         for u in &group.entries {
             let handle = table + u64::from(u.table_offset_dwords) * 4;
             let index = heap.index(handle)?;
+            crate::tablereads::read(crate::tablereads::Site::OwnTable, handle, 12);
             // SAFETY: a descriptor slot of a bound heap, in title memory.
             let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
             hash.add(words);
@@ -4871,6 +4873,7 @@ impl State {
                 let mut h = RecordHash::default();
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
+                    crate::tablereads::read(crate::tablereads::Site::MadeAfresh, at, 12);
                     // SAFETY: a descriptor slot in title memory.
                     let words = unsafe { (at as *const [u32; 3]).read_unaligned() };
                     if rooted && crate::descriptor::constant_record(words).is_some() {
@@ -5036,6 +5039,7 @@ impl State {
                 batched_room = [None; crate::descriptor::host::BATCH_SLOTS];
                 let mut records = [[0u32; 3]; crate::descriptor::host::BATCH_SLOTS];
                 for (k, record) in records.iter_mut().enumerate().take(n as usize) {
+                    crate::tablereads::read(crate::tablereads::Site::MadeAfresh, table + k as u64 * 32, 12);
                     // SAFETY: a descriptor slot in title memory.
                     *record = unsafe { ((table + k as u64 * 32) as *const [u32; 3]).read_unaligned() };
                     // (Bound as a root view: the slot reads nothing.)
@@ -6104,6 +6108,7 @@ pub(crate) fn table_line(frames: f64) {
     crate::viewstore::line(frames);
     crate::tablefill::line(frames);
     crate::bindholders::line(frames);
+    crate::tablereads::line(frames);
     crate::drawcensus::line(frames);
     crate::tablecosts::places_line(frames);
     crate::listcost::line(frames);
@@ -7325,6 +7330,40 @@ mod in_place_tests {
             for k in 0..SLOTS {
                 assert_eq!(views.slot_bytes(first + k), Some(null), "slot {k}");
             }
+            // Stage 2: the same table filled with its records taken from where
+            // its holders have them (each holder's record pointer at its +0x18
+            // names the record our device wrote), never from the table: the
+            // run shows the same descriptors, by holder and record (nothing
+            // made again) and by the record's address (made once more, then
+            // found).
+            let mut holder_memory = vec![[0u64; 12]; SLOTS as usize];
+            for k in 0..SLOTS as usize {
+                holder_memory[k][3] = table + k as u64 * 32;
+                if k != 3 {
+                    context[0x40 / 8 + k] = holder_memory[k].as_ptr() as u64;
+                }
+            }
+            let fill = || crate::bindholders::filled_for_test(table, layout.as_ptr() as u64, context.as_ptr() as u64);
+            let places = |run: &crate::bindholders::Run| -> Vec<Option<crate::descriptor::View>> { run.slots.iter().map(|s| s.side.as_ref().map(|v| v.view.clone())).collect() };
+            crate::bindholders::TEST_FROM_HOLDERS.set(true);
+            let made_before = crate::bindholders::made_count();
+            fill();
+            let by_holder = crate::bindholders::run(table).expect("a run from the holders");
+            assert_eq!(crate::bindholders::made_count() - made_before, 5, "other holders: made by holder and record");
+            fill();
+            assert_eq!(crate::bindholders::made_count() - made_before, 5, "then found by them");
+            assert_eq!(places(&by_holder), places(&run));
+            let made_before = crate::bindholders::made_count();
+            crate::bindholders::TEST_AT_RECORD.set(true);
+            fill();
+            let by_record = crate::bindholders::run(table).expect("a run by the record's address");
+            assert_eq!(crate::bindholders::made_count() - made_before, 5, "made once by their records' addresses");
+            fill();
+            assert_eq!(crate::bindholders::made_count() - made_before, 5, "then found by them");
+            assert_eq!(places(&by_record), places(&run));
+            assert_eq!(by_record.slots[3].side.is_none(), true, "a slot without a holder or default: nothing");
+            crate::bindholders::TEST_AT_RECORD.set(false);
+            crate::bindholders::TEST_FROM_HOLDERS.set(false);
             // A record rewritten after the fill: not bound by the run.
             buffer(6, 20);
             let mut state = State::default();

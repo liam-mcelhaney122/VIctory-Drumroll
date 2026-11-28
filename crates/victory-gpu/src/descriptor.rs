@@ -515,6 +515,7 @@ pub(crate) fn sync_heaps() {
                         out.views += u64::from(crate::watch::guarded(from, to));
                     }
                     out.bytes += (to - from) as u64;
+                    crate::tablereads::read(crate::tablereads::Site::SyncHeaps, lead as u64, count * step);
                     out.looked += count;
                     out.short += u64::from(!whole);
                     // What was read of the changed records is in the records
@@ -535,6 +536,7 @@ pub(crate) fn sync_heaps() {
                     out.pages += 1;
                     out.views += u64::from(crate::watch::guarded(from, to));
                     out.bytes += (to - from) as u64;
+                    crate::tablereads::read(crate::tablereads::Site::SyncHeaps, from as u64, (to - from) as u64);
                     let Some(records) = page_bytes.get(lead.wrapping_sub(from)..) else {
                         continue;
                     };
@@ -1531,9 +1533,15 @@ fn record(handle: u64, view: View) {
     }
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::bindholders::device_wrote(handle, crate::bindholders::Writer::Made);
+    #[cfg(windows)]
+    let kept = crate::bindholders::wanted().then(|| view.clone());
     let [i, generation] = words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    #[cfg(windows)]
+    if let Some(kept) = kept {
+        crate::bindholders::record_written(handle, &kept, [VIEW_TAG, i, generation]);
+    }
     #[cfg(windows)]
     mirror(handle);
 }
@@ -1630,6 +1638,8 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {
         return None;
     }
+    #[cfg(windows)]
+    crate::tablereads::read(crate::tablereads::Site::RecordAt, handle, 12);
     // SAFETY: the handle is a descriptor slot the title passes back.
     let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
     (words[0] == VIEW_TAG).then_some(words)
@@ -1640,6 +1650,8 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
     }
+    #[cfg(windows)]
+    crate::tablereads::read(crate::tablereads::Site::View, handle, 12);
     // SAFETY: the handle is a descriptor slot the title passes back.
     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
     if tag != VIEW_TAG {
@@ -1744,6 +1756,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         for i in 0..u64::from(count) {
             #[cfg(feature = "diagnostics")]
             crate::bindholders::device_wrote(dst + i * step, crate::bindholders::Writer::Copied);
+            crate::bindholders::copied_record(dst + i * step);
             mirror(dst + i * step);
         }
     }

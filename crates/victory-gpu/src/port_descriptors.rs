@@ -178,6 +178,26 @@ pub(crate) fn mark(handle: u64) {
     MARKED_BY_US.fetch_add(1, Relaxed);
 }
 
+/// The `n` slots from `handle` on are not to be looked at by the heaps' sync:
+/// their marks are cleared (`crate::bindholders`: a table kept as a run).
+/// A store that marks one of them later marks it again.
+pub(crate) fn unmark(handle: u64, n: u32) {
+    let len = MARKS.len.load(Acquire);
+    let at = handle.wrapping_sub(MARKS.start.load(Relaxed));
+    if len == 0 || at >= len || at % 32 != 0 {
+        return;
+    }
+    let first = (at / 32) as usize;
+    let last = (first + n as usize).min((len / 32) as usize);
+    // SAFETY: the maps are leaked, as long as the length says.
+    unsafe {
+        let slots = MARKS.slots.load(Relaxed);
+        for slot in first..last {
+            (*slots.add(slot)).store(0, Release);
+        }
+    }
+}
+
 /// Whether slot `index`'s mark is set (told, not yet taken).
 fn marked(a: &Adopted, index: u32) -> bool {
     a.slots.get(index as usize).is_some_and(|s| s.load(Acquire) != 0)

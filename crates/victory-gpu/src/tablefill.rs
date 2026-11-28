@@ -83,6 +83,23 @@ pub fn hooked(base: usize, patched: usize, of: usize) {
     }
 }
 
+/// The title's image base (0 until hooked).
+pub(crate) fn image() -> usize {
+    IMAGE.load(Relaxed)
+}
+
+/// Whether the second filler's calls are to be patched too (at start): for
+/// `crate::bindholders`' runs of the tables given from outside.
+pub fn outside_wanted() -> bool {
+    crate::bindholders::wanted()
+}
+
+/// Told by the launcher: whether all calls of the second filler tell
+/// [`filled`] (kind 2), all or none.
+pub fn outside_hooked(all: bool) {
+    crate::bindholders::outside_hooked(all);
+}
+
 /// Where the hook is, for `victory_loader::table_fill::apply`.
 pub fn hook() -> usize {
     filled as *const () as usize
@@ -241,6 +258,12 @@ pub(crate) fn descriptor_size_ok() -> bool {
 /// (graphics: `kind` 0, compute: 1). Called on the title's thread, right
 /// after the filler returned.
 extern "system" fn filled(table: u64, layout: u64, context: u64, kind: u32) {
+    // The second filler (`victory_loader::table_fill::OUTSIDE_SITES`): its
+    // call passes the context and the object (`layout` here).
+    if kind == 2 {
+        crate::bindholders::filled_outside(layout, context);
+        return;
+    }
     let began = census().then(cycles);
     if own_wanted() {
         note_now(table, layout, kind);
@@ -286,6 +309,7 @@ unsafe fn note_into(notes: &Notes, table: u64, slots: u32) -> bool {
     let mut views = Views::default();
     let mut check = 0;
     for k in 0..slots {
+        crate::tablereads::read(crate::tablereads::Site::TableFill, table + u64::from(k) * 32, 12);
         // SAFETY: a slot of the table the title has just filled, in its heap.
         let words = unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() };
         if k == 0 {
@@ -325,6 +349,7 @@ unsafe fn note_from(notes: &Notes, start: u64, index: u32, table: u64) -> Option
         return None;
     }
     let views = cell[0].load(Relaxed);
+    crate::tablereads::read(crate::tablereads::Site::TableFill, table, 12);
     // SAFETY: a slot of a bound heap, in title memory.
     let first = unsafe { (table as *const [u32; 3]).read_unaligned() };
     if check_of(first) != check {

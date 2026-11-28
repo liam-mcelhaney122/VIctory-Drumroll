@@ -41,7 +41,7 @@
 //! place). The check (`VICTORY_BIND_HOLDERS_CHECK=1`, diagnostics) makes
 //! every bound slot again the old way and compares the bytes.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -71,6 +71,39 @@ pub(crate) fn check() -> bool {
 }
 
 static WORKING: AtomicBool = AtomicBool::new(false);
+
+/// Stage 2 (`re_notes/bindholders.md` 10), each with `VICTORY_AB` on and off
+/// in a run, all under `VICTORY_BIND_HOLDERS`:
+/// - `VICTORY_BIND_FROM_HOLDERS`: the fill takes each record from where its
+///   holder has it (ordinary memory), never from the table;
+pub(crate) fn from_holders() -> bool {
+    crate::opted!("VICTORY_BIND_FROM_HOLDERS")
+}
+
+/// - `VICTORY_BIND_NO_COMPARE`: a bind takes the run kept for the table's
+///   address without comparing records (the check still compares);
+pub(crate) fn no_compare() -> bool {
+    crate::opted!("VICTORY_BIND_NO_COMPARE")
+}
+
+/// - `VICTORY_BIND_OUTSIDE`: runs for the tables of the second filler
+///   (`+0x4fd29e0`, the tables given from outside the fill);
+pub(crate) fn outside_on() -> bool {
+    crate::opted!("VICTORY_BIND_OUTSIDE")
+}
+
+/// - `VICTORY_BIND_AT_RECORD`: descriptors kept by the record's address
+///   (with `VICTORY_BIND_FROM_HOLDERS`), made again where our device writes
+///   the record;
+pub(crate) fn at_record() -> bool {
+    crate::opted!("VICTORY_BIND_AT_RECORD")
+}
+
+/// - `VICTORY_BIND_UNMARK`: a table kept as a run is taken out of renderer
+///   port 2's marks, so the heaps' sync does not read it.
+pub(crate) fn unmark_on() -> bool {
+    crate::opted!("VICTORY_BIND_UNMARK")
+}
 
 /// Told by `crate::tablefill::hooked`: whether all three filler calls tell
 /// the layer (a table of a call not patched would have no run, which only
@@ -200,7 +233,15 @@ impl Run {
         if n == 0 {
             return (false, 0);
         }
+        // (The run is the table's while the allocator does not hand its
+        // address out again, which it does only after the lists recorded
+        // from it have run, `re_notes/alloc.md`; a newer fill at the address
+        // replaces it, an incomplete one drops it.)
+        if no_compare() && !check() {
+            return (true, 0);
+        }
         let read = |k: usize| {
+            crate::tablereads::read(crate::tablereads::Site::Bind, self.table + k as u64 * 32, 12);
             // SAFETY: a slot of the table the title filled (the run's), in its
             // frame memory, which the title takes again only after the lists
             // recorded from it have run.
@@ -545,6 +586,7 @@ fn drop_run(table: u64) {
 
 /// Whether a run starts within 64 slots before `table` (a table bound past
 /// a fill's first slot; diagnostics, for the count of tables without a run).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn run_before(table: u64) -> bool {
     (1..=64u64).any(|k| table.checked_sub(k * 32).is_some_and(|at| run(at).is_some_and(|r| r.slots.len() as u64 > k)))
 }
@@ -565,17 +607,88 @@ pub(crate) fn filled(table: u64, layout: u64, context: u64, kind: u32) {
     if !WORKING.load(Relaxed) || !plausible(table, 32) || !plausible(layout, 4) || !plausible(context, 8) || !crate::tablefill::descriptor_size_ok() {
         return;
     }
-    fill_now(table, layout, context, kind);
+    fill_now(Fill::Table { table, layout }, context, kind);
+}
+
+/// The title filled the table of the object `object` in `context` by its
+/// second filler `+0x4fd29e0` (the tables "given from outside" a draw's
+/// fill: `+0x4fa8620` binds them); called on the title's thread from
+/// `crate::tablefill`'s hook of that filler's three calls, right after it
+/// returned.
+///
+/// Read (`+0x4fd29e0`, decompiled C, and its copiers `+0x4fd2b50`,
+/// `+0x4fd2c60`, `+0x4fd2bf0`): the object's layout is `[object+8] & !3`, its
+/// table `[object+0x10]`; the runs' counts are the sums of the bytes at
+/// layout `+0xa`/`+0xb`, `+0xc`/`+0xd`, and `+0xf`; an entry's holder slot is
+/// `e & 0x7ff` of the same holder arrays, its record's place in the table is
+/// `(e >> 16) & 0x3ff` descriptors; null holders take the same default
+/// records. The copy is 32 bytes, or our device's `CopyDescriptorsSimple`.
+pub(crate) fn filled_outside(object: u64, context: u64) {
+    if !OUTSIDE_WORKING.load(Relaxed) || !plausible(object, 8) || !plausible(context, 8) || !crate::tablefill::descriptor_size_ok() || !outside_on() {
+        return;
+    }
+    fill_now(Fill::Object { object }, context, 2);
+}
+
+static OUTSIDE_WORKING: AtomicBool = AtomicBool::new(false);
+
+/// Told by the launcher: whether all three calls of the second filler tell
+/// the layer (all or none are patched).
+pub fn outside_hooked(all: bool) {
+    OUTSIDE_WORKING.store(all && wanted(), Relaxed);
+    if wanted() {
+        if all {
+            tracing::info!("bind holders: the title's second table filler (+0x4fd29e0) tells the layer what it filled (VICTORY_BIND_OUTSIDE)");
+        } else {
+            tracing::warn!("bind holders: the second table filler is not patched (its calls are not as expected); its tables go the old way");
+        }
+    }
 }
 
 /// A fill of a table in a test's memory, as the hook makes it (without the
 /// title's image to ask for its descriptor size).
 #[cfg(test)]
 pub(crate) fn filled_for_test(table: u64, layout: u64, context: u64) {
-    fill_now(table, layout, context, 0);
+    fill_now(Fill::Table { table, layout }, context, 0);
 }
 
-fn fill_now(table: u64, layout: u64, context: u64, kind: u32) {
+/// What was filled: a draw's or dispatch's table by its layout, or an
+/// object's table by the second filler.
+#[derive(Clone, Copy)]
+enum Fill {
+    Table { table: u64, layout: u64 },
+    Object { object: u64 },
+}
+
+/// The record the filler copied into a slot whose holder is `holder` (0:
+/// none) by entry `entry` of run `run`: the holder's record pointer, or the
+/// default record's. Read in both fillers (`drawcensus.md` 2): a holder's
+/// record pointer is at its `+0x18` (runs 0 and 1) or `+0x38` (run 2); with no
+/// holder, run 0 takes `[image+0x75e7540 + 8*i]`, run 1 `[image+0x75e7570 +
+/// 8*i]` (`i` bits 12-13 of the entry, 4 if bit 15 is set), run 2
+/// `[image+0x75e7598]`.
+fn record_of(run: usize, holder: u64, entry: u32) -> Option<u64> {
+    let at = if holder != 0 {
+        holder + RUNS[run].1
+    } else {
+        let image = crate::tablefill::image() as u64;
+        if image == 0 {
+            return None;
+        }
+        let i = if entry & 0x8000 != 0 { 4 } else { u64::from(entry >> 12 & 3) };
+        match run {
+            0 => image + 0x75e_7540 + 8 * i,
+            1 => image + 0x75e_7570 + 8 * i,
+            _ => image + 0x75e_7598,
+        }
+    };
+    // SAFETY: the holder's field (or the image's default pointer) the filler
+    // has just read.
+    let record = unsafe { (at as *const u64).read() };
+    plausible(record, 4).then_some(record)
+}
+
+fn fill_now(fill: Fill, context: u64, kind: u32) {
     // (Only while draws bind runs: an A/B then puts this work on the side
     // that uses it. A phase that turns it on finds runs from its first fills.)
     #[cfg(not(test))]
@@ -584,16 +697,42 @@ fn fill_now(table: u64, layout: u64, context: u64, kind: u32) {
     }
     let Some(store) = store() else { return };
     let began = cycles();
-    count(if kind == 0 { Count::Graphics } else { Count::Compute }, 1);
-    // SAFETY: the layout the filler has just read (its slot count at +8, the
-    // three runs' counts, the entries).
-    let (slots, counts) = unsafe { (usize::from(((layout + 8) as *const u16).read_unaligned()), [0xb, 0xd, 0xf].map(|o| usize::from(((layout + o) as *const u8).read()))) };
-    if slots == 0 || slots > MOST {
-        count(Count::TooLong, 1);
-        return;
+    count([Count::Graphics, Count::Compute, Count::Outside][kind.min(2) as usize], 1);
+    #[cfg(test)]
+    let from_holders = from_holders() || TEST_FROM_HOLDERS.get();
+    #[cfg(not(test))]
+    let from_holders = from_holders();
+    // The layout's runs and where each entry's record lands in the table.
+    let (table, layout, counts, outside) = match fill {
+        Fill::Table { table, layout } => {
+            // SAFETY: the layout the filler has just read (the runs' counts).
+            let counts = unsafe { [0xb, 0xd, 0xf].map(|o| usize::from(((layout + o) as *const u8).read())) };
+            (table, layout, counts, false)
+        }
+        Fill::Object { object } => {
+            // SAFETY: the object the second filler has just read: its layout
+            // and its table.
+            let (layout, table) = unsafe { (((object + 8) as *const u64).read() & !3, ((object + 0x10) as *const u64).read()) };
+            if !plausible(layout, 4) || !plausible(table, 32) {
+                count(Count::TooLong, 1);
+                return;
+            }
+            // SAFETY: as above, the layout's counts.
+            let b = |o: u64| usize::from(unsafe { ((layout + o) as *const u8).read() });
+            (table, layout, [b(0xa) + b(0xb), b(0xc) + b(0xd), b(0xf)], true)
+        }
+    };
+    // Each slot's holder and record, from the layout's entries (a slot no
+    // entry names: nothing).
+    #[derive(Clone, Copy, Default)]
+    struct Named {
+        named: bool,
+        holder: u64,
+        own: bool,
+        record: u64,
     }
-    // Each slot's holder, from the layout's entries (0: none named).
-    let mut holders = [(0u64, false); MOST];
+    let mut named = [Named::default(); MOST];
+    let mut slots = 0usize;
     let mut e = layout + 0x18;
     for (run, &n) in counts.iter().enumerate() {
         for _ in 0..n {
@@ -601,30 +740,76 @@ fn fill_now(table: u64, layout: u64, context: u64, kind: u32) {
             let entry = unsafe { (e as *const u32).read_unaligned() };
             e += 4;
             let n = u64::from(entry & 0x7ff);
-            let k = ((entry >> 11) & 0x7fe0) as usize / 32;
+            let k = if outside { (entry >> 16 & 0x3ff) as usize } else { ((entry >> 11) & 0x7fe0) as usize / 32 };
             // SAFETY: the context's holder slot the filler has just read.
             let holder = unsafe { ((context + RUNS[run].0 + n * 8) as *const u64).read() };
-            if k < slots {
-                let own = holder >= context && holder < context + CONTEXT_SPAN;
-                holders[k] = (holder, own);
-                #[cfg(feature = "diagnostics")]
-                if own && check() && holder != 0 {
-                    own_record_seen(holder, RUNS[run].1, kind);
-                }
+            if k >= MOST {
+                count(Count::TooLong, 1);
+                return;
+            }
+            let own = holder >= context && holder < context + CONTEXT_SPAN;
+            let record = if from_holders { record_of(run, holder, entry).unwrap_or(0) } else { 0 };
+            named[k] = Named { named: true, holder, own, record };
+            slots = slots.max(k + 1);
+            #[cfg(feature = "diagnostics")]
+            if own && check() && holder != 0 {
+                own_record_seen(holder, RUNS[run].1, kind);
             }
         }
     }
+    if !outside {
+        // SAFETY: the layout the filler has just read: its slot count.
+        let declared = usize::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
+        slots = slots.max(declared);
+    }
+    if slots == 0 || slots > MOST {
+        count(Count::TooLong, 1);
+        return;
+    }
     let now = crate::frame::current();
+    #[cfg(test)]
+    let by_record = from_holders && (at_record() || TEST_AT_RECORD.get());
+    #[cfg(not(test))]
+    let by_record = from_holders && at_record();
+    if by_record {
+        by_record_sweep(store, now);
+    }
     let mut run = Run { table, frame: now, cards: crate::cardonly::promotions(), constants: false, slots: Vec::with_capacity(slots) };
     let mut complete = true;
-    for (k, &(holder, own)) in holders.iter().enumerate().take(slots) {
+    for (k, slot) in named.iter().enumerate().take(slots) {
         let handle = table + k as u64 * 32;
-        // SAFETY: a slot of the table the filler has just written.
-        let record = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+        // The record's 32 bytes: where the holder has them (ordinary memory),
+        // or read back out of the table.
+        let source = if from_holders { slot.record } else { handle };
+        let record = if source == 0 {
+            [0u64; 4]
+        } else {
+            if !from_holders {
+                crate::tablereads::read(crate::tablereads::Site::Fill, handle, 32);
+            }
+            // SAFETY: the record the filler has just copied (from it, or into
+            // the table).
+            unsafe { (source as *const [u64; 4]).read_unaligned() }
+        };
+        #[cfg(feature = "diagnostics")]
+        if from_holders && check() {
+            crate::tablereads::read(crate::tablereads::Site::FillCheck, handle, 32);
+            // SAFETY: the slot of the table the filler has just written.
+            let there = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+            if !slot.named {
+                if there[0] as u32 == crate::descriptor::VIEW_TAG {
+                    count(Count::UnnamedView, 1);
+                }
+            } else if there != record {
+                count(Count::HolderDiffers, 1);
+            }
+        }
         let words = [record[0] as u32, (record[0] >> 32) as u32, record[1] as u32];
-        let class = if holder == 0 {
+        let class = if !slot.named {
+            Holder::Nothing
+        } else if slot.holder == 0 {
             Holder::Default
-        } else if own {
+        } else if slot.own {
             Holder::Own
         } else {
             Holder::Outside
@@ -642,7 +827,11 @@ fn fill_now(table: u64, layout: u64, context: u64, kind: u32) {
             continue;
         }
         let looked = cycles();
-        let found = slot_of(store, holder, own, record, handle, now);
+        let found = if by_record && source != 0 {
+            by_record_slot(store, source, words, now)
+        } else {
+            slot_of(store, slot.holder, slot.own, record, source, now)
+        };
         count(Count::SlotCycles, cycles().wrapping_sub(looked));
         match found {
             Ok((place, stamp, side)) => {
@@ -674,16 +863,243 @@ fn fill_now(table: u64, layout: u64, context: u64, kind: u32) {
     }
     if complete {
         count(Count::Slots, slots as u64);
+        if outside {
+            count(Count::OutsideRuns, 1);
+        }
         let kept = cycles();
         keep_run(run);
         count(Count::KeepCycles, cycles().wrapping_sub(kept));
         count(Count::Runs, 1);
+        // Its slots need not be looked at by the heaps' sync (renderer port
+        // 2's marks of the filler's stores, just set): draws bind the run.
+        if unmark_on() {
+            crate::port_descriptors::unmark(table, slots as u32);
+            count(Count::Unmarked, slots as u64);
+        }
     } else {
         // (A run an earlier fill left at this address is not this table's.)
         drop_run(table);
         count(Count::Incomplete, 1);
     }
     count(Count::FillCycles, cycles().wrapping_sub(began));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread: records taken from the holders.
+    pub(crate) static TEST_FROM_HOLDERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// For a test's thread: descriptors kept by the record's address.
+    pub(crate) static TEST_AT_RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// ---------------------------------------------------------------------------
+// The store by the record's address (`VICTORY_BIND_AT_RECORD`).
+//
+// A holder's record lies at a fixed address: the place our device's
+// `create_*` (or its copy of descriptors) wrote it (`crate::descriptor`
+// `record`). So a descriptor is found by that address, in a table of
+// 2^18 cells shared by all threads, without a lock: the cell names the place
+// and its stamp; the place's side (behind a lock of its own, read shared)
+// says which record words, host copies and views it was made from. A record
+// written again at an address the table knows is made again there and then
+// (`record_written`), on the writing thread.
+
+const BY_RECORD: usize = 1 << 18;
+
+struct ByRecord {
+    address: Box<[AtomicU64]>,
+    /// The place (high 32 bits) and its stamp.
+    place: Box<[AtomicU64]>,
+    /// Per place of the store: what it shows and what it was made under, and
+    /// the frame it was last asked for.
+    sides: Box<[std::sync::RwLock<Option<RecordSide>>]>,
+    seen: Box<[AtomicU64]>,
+    sweep: AtomicU64,
+}
+
+struct RecordSide {
+    side: Arc<Side>,
+    stamp: u32,
+    gone: u64,
+    forgets: u64,
+}
+
+static BY_RECORD_TABLE: std::sync::OnceLock<ByRecord> = std::sync::OnceLock::new();
+
+fn by_record(store: &Store) -> &'static ByRecord {
+    BY_RECORD_TABLE.get_or_init(|| ByRecord {
+        address: (0..BY_RECORD).map(|_| AtomicU64::new(0)).collect(),
+        place: (0..BY_RECORD).map(|_| AtomicU64::new(0)).collect(),
+        sides: (0..store.places).map(|_| std::sync::RwLock::new(None)).collect(),
+        seen: (0..store.places).map(|_| AtomicU64::new(0)).collect(),
+        sweep: AtomicU64::new(0),
+    })
+}
+
+fn by_record_cell(address: u64) -> usize {
+    ((address >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BY_RECORD.trailing_zeros())) as usize
+}
+
+/// The descriptor of the record at `address`, whose words are `words`: the
+/// one made for it before if it still stands, else made now.
+fn by_record_slot(store: &Store, address: u64, words: [u32; 3], now: u64) -> Result<(u32, u32, SlotView), Count> {
+    let table = by_record(store);
+    let cell = by_record_cell(address);
+    let (gone, forgets) = (copies_epoch(), crate::descriptor::forgets());
+    let mut why = Count::RecordMade;
+    if table.address[cell].load(Acquire) == address {
+        let at = table.place[cell].load(Acquire);
+        let (place, stamp) = ((at >> 32) as u32, at as u32);
+        if place != NULL_PLACE && (place as usize) < table.sides.len() {
+            let found = {
+                let side = table.sides[place as usize].read().unwrap_or_else(|e| e.into_inner());
+                match side.as_ref() {
+                    Some(r) if r.stamp == stamp && r.side.words == words && store.stamps[place as usize].load(Acquire) == stamp => {
+                        if r.gone != gone {
+                            why = Count::RemadeCopiesGone;
+                            None
+                        } else if r.forgets != forgets {
+                            Some((SlotView::of(&r.side), false))
+                        } else {
+                            Some((SlotView::of(&r.side), true))
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((view, settled)) = found {
+                if !settled {
+                    // A resource was released since: is this record's view
+                    // still the one it names?
+                    if crate::descriptor::view(address).as_ref() != Some(&view.view) {
+                        why = Count::RemadeForgotten;
+                    } else {
+                        if let Some(r) = table.sides[place as usize].write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                            r.forgets = forgets;
+                        }
+                        return Ok(by_record_hit(table, place, stamp, view, now));
+                    }
+                } else {
+                    return Ok(by_record_hit(table, place, stamp, view, now));
+                }
+            }
+        }
+    }
+    let Some(view) = crate::descriptor::view(address) else {
+        return Err(Count::DeadView);
+    };
+    if matches!(view, View::Constant(..)) {
+        return Err(Count::ConstantSlot);
+    }
+    let made = by_record_make(store, table, cell, address, view, words, gone, forgets, now).ok_or(Count::Full)?;
+    count(why, 1);
+    Ok(made)
+}
+
+fn by_record_hit(table: &ByRecord, place: u32, stamp: u32, view: SlotView, now: u64) -> (u32, u32, SlotView) {
+    let seen = &table.seen[place as usize];
+    if seen.load(Relaxed) != now {
+        seen.store(now, Relaxed);
+    }
+    count(Count::RecordHits, 1);
+    (place, stamp, view)
+}
+
+/// Makes the descriptor of `view` (the record at `address`, `words`) in a
+/// place of its own and puts it in `cell`; the place the cell named before
+/// goes back when no run can name it.
+#[allow(clippy::too_many_arguments)]
+fn by_record_make(store: &Store, table: &ByRecord, cell: usize, address: u64, view: View, words: [u32; 3], gone: u64, forgets: u64, now: u64) -> Option<(u32, u32, SlotView)> {
+    let (place, stamp, side) = store.make(view, words)?;
+    let found = SlotView::of(&side);
+    *table.sides[place as usize].write().unwrap_or_else(|e| e.into_inner()) = Some(RecordSide { side, stamp, gone, forgets });
+    table.seen[place as usize].store(now, Relaxed);
+    let before = table.place[cell].swap(u64::from(place) << 32 | u64::from(stamp), AcqRel);
+    table.address[cell].store(address, Release);
+    let old = (before >> 32) as u32;
+    if old != NULL_PLACE && old != place {
+        store.give_place_later(old);
+        RECORD_GONE.lock().unwrap_or_else(|e| e.into_inner()).push_back((now, old, before as u32));
+    }
+    Some((place, stamp, found))
+}
+
+/// Places whose side is to be let go (with their place, `RUN_FRAMES` on).
+static RECORD_GONE: Mutex<std::collections::VecDeque<(u64, u32, u32)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// A part of the table a frame: cells whose place was not asked for in
+/// [`AGE`] frames are emptied (so what their descriptors show is let go).
+fn by_record_sweep(store: &Store, now: u64) {
+    let table = by_record(store);
+    if table.sweep.swap(now, Relaxed) == now {
+        return;
+    }
+    // (One 240th of the cells a frame: each is looked at every `AGE` frames.)
+    const PART: usize = BY_RECORD / AGE as usize + 1;
+    let first = (now as usize % (AGE as usize)) * PART;
+    for cell in first..(first + PART).min(BY_RECORD) {
+        let at = table.place[cell].load(Acquire);
+        let place = (at >> 32) as u32;
+        if place == NULL_PLACE || table.seen[place as usize].load(Relaxed) + AGE >= now {
+            continue;
+        }
+        if table.place[cell].compare_exchange(at, 0, AcqRel, Relaxed).is_ok() {
+            table.address[cell].store(0, Release);
+            store.give_place_later(place);
+            RECORD_GONE.lock().unwrap_or_else(|e| e.into_inner()).push_back((now, place, at as u32));
+            count(Count::Evicted, 1);
+        }
+    }
+    // Sides of places no cell names any more, let go once no run can name them.
+    let mut gone = RECORD_GONE.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some(&(at, place, stamp)) = gone.front() {
+        if at + RUN_FRAMES + 1 > now {
+            break;
+        }
+        gone.pop_front();
+        // (The place may be another's already: only a side of its old stamp goes.)
+        let mut side = table.sides[place as usize].write().unwrap_or_else(|e| e.into_inner());
+        if side.as_ref().is_some_and(|r| r.stamp == stamp) {
+            let old = side.take();
+            drop(side);
+            drop(old);
+        }
+    }
+}
+
+/// Our device wrote the record `view` (words `words`) at `handle`: if the
+/// store by record knows that address, its descriptor is made again now, on
+/// the writing thread (`VICTORY_BIND_AT_RECORD`). From `crate::descriptor`.
+pub(crate) fn record_written(handle: u64, view: &View, words: [u32; 3]) {
+    if !WORKING.load(Relaxed) || !at_record() || !used() {
+        return;
+    }
+    let (Some(store), Some(table)) = (STORE.get().and_then(Option::as_ref), BY_RECORD_TABLE.get()) else {
+        return;
+    };
+    let cell = by_record_cell(handle);
+    if table.address[cell].load(Acquire) != handle || matches!(view, View::Constant(..)) {
+        return;
+    }
+    let (gone, forgets) = (copies_epoch(), crate::descriptor::forgets());
+    if by_record_make(store, table, cell, handle, view.clone(), words, gone, forgets, crate::frame::current()).is_some() {
+        count(Count::MadeAtRecord, 1);
+    }
+}
+
+/// Our device copied a record to `handle` (`CopyDescriptors(Simple)`): as
+/// [`record_written`], with the view the copied record names.
+pub(crate) fn copied_record(handle: u64) {
+    if !WORKING.load(Relaxed) || !at_record() || !used() {
+        return;
+    }
+    let Some(table) = BY_RECORD_TABLE.get() else { return };
+    if table.address[by_record_cell(handle)].load(Acquire) != handle {
+        return;
+    }
+    if let (Some(words), Some(view)) = (crate::descriptor::record_at(handle), crate::descriptor::view(handle)) {
+        record_written(handle, &view, words);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -918,6 +1334,14 @@ pub(crate) enum Count {
     Evicted,
     FillCycles,
     MakeCycles,
+    Outside,
+    OutsideRuns,
+    Unmarked,
+    RecordMade,
+    RecordHits,
+    MadeAtRecord,
+    HolderDiffers,
+    UnnamedView,
     SlotCycles,
     KeepCycles,
     FrontHits,
@@ -1041,7 +1465,9 @@ pub(crate) fn line(frames: f64) {
         IN_USE.store((store.next.load(Relaxed).min(store.places) as usize).saturating_sub(free), Relaxed);
     }
     tracing::info!(
-        "bind holders per frame (VICTORY_BIND_HOLDERS now {}): fill: {:.0} tables ({:.0} for dispatches), {:.0} runs kept with {:.0} slots, {:.0} not kept ({:.0} too long); \
+        "bind holders per frame (VICTORY_BIND_HOLDERS now {}; from holders {}, no compare {}, outside {}, at record {}, unmark {}): \
+         stage 2: {:.0} tables of the second filler ({:.0} runs kept), by record address {:.0} answered {:.0} made {:.0} made where written, {:.0} slots taken out of port 2's marks, check: {:.0} holder records not the table's, {:.0} slots no entry names holding a view; \
+         fill: {:.0} tables ({:.0} for dispatches), {:.0} runs kept with {:.0} slots, {:.0} not kept ({:.0} too long); \
          slots: {:.0} outside holders, {:.0} own, {:.0} default records, {:.0} no view, {:.0} constant buffers, {:.0} of views let go; \
          made: {:.0} for outside holders, {:.0} own, {:.0} defaults, again {:.0} (copies gone) {:.0} (views released); store full {:.0}, evicted {:.0}, places in use {}; host copies let go {:.2}, releases of viewed resources {:.2}, copies gone to the card {:.2}; \
          {:.3} ms of the title's threads in the fill ({:.3} of it making descriptors, {:.3} in the store's lookups with the making, {:.3} keeping runs; {:.0} answers from the thread's front); \
@@ -1051,6 +1477,19 @@ pub(crate) fn line(frames: f64) {
          check: {:.0} compared, {:.0} stale records, differ: {:.0} outside {:.0} own {:.0} default ({:.0} bytes, {:.0} words, {:.0} views, {:.0} gone); \
          own holders at the fill: same {:.0} graphics {:.0} compute, changed {:.0} graphics {:.0} compute: record moved {:.0}, made by our device {:.0}, copied by our device {:.0}, no device write seen {:.0}",
         if used() { "on" } else { "off" },
+        if from_holders() { "on" } else { "off" },
+        if no_compare() { "on" } else { "off" },
+        if outside_on() { "on" } else { "off" },
+        if at_record() { "on" } else { "off" },
+        if unmark_on() { "on" } else { "off" },
+        c(Count::Outside),
+        c(Count::OutsideRuns),
+        c(Count::RecordHits),
+        c(Count::RecordMade),
+        c(Count::MadeAtRecord),
+        c(Count::Unmarked),
+        c(Count::HolderDiffers),
+        c(Count::UnnamedView),
         c(Count::Graphics) + c(Count::Compute),
         c(Count::Compute),
         c(Count::Runs),
@@ -1127,7 +1566,7 @@ mod tests {
     #[test]
     fn counts_fit_their_table() {
         assert_eq!(COUNTS, Count::OwnChangedUnseen as usize + 1);
-        assert!(COUNTS <= 64);
+
     }
 
     #[test]

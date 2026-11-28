@@ -226,6 +226,14 @@ pub fn run(
             .count();
         println!("table fill: {patched} of {} calls of the title's table filler patched", SITES.len());
         victory_hle::tablefill::hooked(image.base(), patched, SITES.len());
+        // The second filler's calls (VICTORY_BIND_HOLDERS: runs of the tables
+        // given from outside): all or none.
+        if victory_hle::tablefill::outside_wanted() {
+            // SAFETY: as above.
+            let all = unsafe { victory_loader::table_fill::apply_all(image.base(), size, victory_hle::tablefill::hook(), &victory_loader::table_fill::OUTSIDE_SITES) };
+            println!("table fill: the second filler's calls {}", if all { "patched" } else { "left alone" });
+            victory_hle::tablefill::outside_hooked(all);
+        }
     }
     // The draw census (VICTORY_DRAW_CENSUS=1, diagnostics): counts only.
     #[cfg(windows)]
