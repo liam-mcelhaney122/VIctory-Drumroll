@@ -1680,8 +1680,12 @@ pub(crate) fn changed_runs(now: &[u8], mirror: &mut [u8], base: usize, unit: usi
     if force {
         let same: usize = now.chunks(LINE).zip(mirror.chunks(LINE)).filter(|(a, b)| a == b).map(|(a, _)| a.len()).sum();
         mirror.copy_from_slice(now);
+        // (Joined only to a run that begins at or before this one: the
+        // ranges of one telling need not come in the order of their
+        // addresses, and a run behind this one would get a length below
+        // zero. Run `ownbuf-12-cost-stray` ended on that.)
         match out.last_mut() {
-            Some(last) if last.0 + last.1 >= base => last.1 = base + now.len() - last.0,
+            Some(last) if last.0 <= base && last.0 + last.1 >= base => last.1 = last.1.max(base + now.len() - last.0),
             _ => out.push((base, now.len())),
         }
         return same;
@@ -1699,7 +1703,7 @@ pub(crate) fn changed_runs(now: &[u8], mirror: &mut [u8], base: usize, unit: usi
                 if now[a..b] != mirror[a..b] {
                     mirror[a..b].copy_from_slice(&now[a..b]);
                     match out.last_mut() {
-                        Some(last) if last.0 + last.1 + gap >= base + a => last.1 = base + b - last.0,
+                        Some(last) if last.0 <= base + a && last.0 + last.1 + gap >= base + a => last.1 = last.1.max(base + b - last.0),
                         _ => out.push((base + a, m)),
                     }
                 }
@@ -1805,7 +1809,9 @@ pub(crate) fn tell_all(ranges: &[(u64, u64)], kind: Kind, force: bool) -> (u64, 
             copies += 1;
             continue;
         }
-        if !st.put(off, n) {
+        // (A run is the mirror's by how it is made; one that is not would be
+        // read past its end.)
+        if off.checked_add(n).is_none_or(|end| end > st.mirror.len()) || !st.put(off, n) {
             NO_MEMORY.fetch_add(n as u64, Relaxed);
             continue;
         }
@@ -3354,6 +3360,31 @@ mod tests {
         assert_eq!(bad, 1, "the block outside the heap");
         // A material that cannot be read: nothing, counted.
         assert_eq!(material_blocks(&read, 0x7000, heap), (vec![], 1));
+    }
+
+    /// Ranges of one telling out of the order of their addresses (the
+    /// arenas' fresh parts in a forced telling): each run stands by itself,
+    /// none is joined to one behind it, forced or compared.
+    #[test]
+    fn runs_out_of_address_order_are_not_joined_backwards() {
+        let now = vec![1u8; 2 * LINE];
+        let mut mirror = vec![0u8; 2 * LINE];
+        let mut out = vec![(100 * LINE, 4 * LINE)];
+        assert_eq!(changed_runs(&now, &mut mirror, 10 * LINE, LINE, 256, true, &mut out), 0);
+        assert_eq!(out, vec![(100 * LINE, 4 * LINE), (10 * LINE, 2 * LINE)]);
+        let mut mirror = vec![0u8; 2 * LINE];
+        let mut out = vec![(100 * LINE, 4 * LINE)];
+        changed_runs(&now, &mut mirror, 10 * LINE, LINE, 256, false, &mut out);
+        assert_eq!(out, vec![(100 * LINE, 4 * LINE), (10 * LINE, 2 * LINE)]);
+        // In order and touching: joined, and never made shorter.
+        let mut mirror = vec![0u8; 2 * LINE];
+        let mut out = vec![(8 * LINE, 6 * LINE)];
+        changed_runs(&now, &mut mirror, 10 * LINE, LINE, 0, true, &mut out);
+        assert_eq!(out, vec![(8 * LINE, 6 * LINE)]);
+        let mut mirror = vec![0u8; 2 * LINE];
+        let mut out = vec![(8 * LINE, 2 * LINE)];
+        changed_runs(&now, &mut mirror, 10 * LINE, LINE, 0, true, &mut out);
+        assert_eq!(out, vec![(8 * LINE, 4 * LINE)]);
     }
 
     /// The bus probe's window: seconds, from before to, as milliseconds.

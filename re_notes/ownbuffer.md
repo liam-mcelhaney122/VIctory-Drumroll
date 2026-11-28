@@ -677,6 +677,35 @@ rows 4 and 5, not the fills, are what forbids a mapped pool first.
   written here; `after.py <run folder> --skip 250-262` gives frame time by set over the world's
   phases, whether the run is a measurement, and the last verify, tripwire, fills and probe lines.
 
+### 6. Run 12, first try (`20261128-002811-ownbuf-12-cost-stray`, `0ade337a1`): no result
+
+The title exited 61 s after the start, before the world (code 0xC0000005). Two things, both placed:
+
+- **The pipeline library was rejected at the start** (`The blob provided was created for a
+  different version of the driver`, 0x887E0002), an empty one was started and saved. The harness
+  points a run at the installed cache unless `VICTORY_CACHE_DIR` says otherwise, so **this run wrote
+  into the installed `cache\pipelines`**: `host-pipelines.bin` (580 MB before, 22 MB now),
+  `early-pipelines.txt`, `slow-pipelines.txt`, all at 00:29:00. Reported to the orchestrator at
+  once. **Measured** afterwards (`scratchpad\libcheck.py`, `CreatePipelineLibrary` on a file's
+  bytes, writes nothing): the libraries of `cache-cbv` and `cache-rootcb` (26 Nov) are rejected with
+  the same code, the one `bindholders-exe\cache-own` made after the restart of 20:42 is accepted.
+  So libraries from before that restart are dead on this device; the installed one was not tested
+  itself before it was replaced. **From here on every run of mine names a cache of its own.**
+- **The crash** (`VCRUNTIME140.dll+0x1b0ea`, a copy of 4 MiB reading past mapped memory, 0.15 s
+  after the first phase with `VICTORY_OWN_BUFFER_FORCE` alone began): a forced telling at the
+  submission names the arenas' fresh parts, which do not come in the order of their addresses
+  (**read**, `at_submission`); `changed_runs` joined a run to one that lay behind it and gave it a
+  length below zero, and `put` copied past the mirror's end (the fault address fits the end of a
+  182,452,224-byte block). **Fixed in source**: a run is joined only to one that begins at or
+  before it (the compared path too, which had the same condition), and a run past the mirror is
+  refused and counted; test `runs_out_of_address_order_are_not_joined_backwards`. Not yet shown
+  fixed by a run.
+- Tests after the fix: a first pass had two failures outside this work
+  (`timeline::report::tests::real_waits_are_recorded_with_who_ended_them`,
+  `watch::tests::what_the_kernel_writes_through_is_not_guarded_for_another_view`, both timing tests,
+  other agents' compilers running); the second pass had none (`victory-gpu` 688, `victory-loader`
+  77).
+
 ## HAND-OVER of the first agent (2026-11-27, 18:20)
 
 **State in one paragraph.** Branch `fast/ownbuffer` (worktree `.worktrees\ownbuffer`, off `fast/next`
