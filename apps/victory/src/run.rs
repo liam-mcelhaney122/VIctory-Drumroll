@@ -266,7 +266,7 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, nothing of it has run yet, and the
         // cell is a static.
-        let done = unsafe { apply(image.base(), size, victory_hle::port_writes::cell_address(), &SITES) };
+        let done = unsafe { apply(image.base(), size, victory_hle::port_writes::cell_address(), victory_hle::port_writes::counts_address(), &SITES) };
         let patched = done.iter().filter(|d| **d == Hooked::Done).count();
         println!("renderer port for writes: {patched} of {} flag stores of the title patched", SITES.len());
         victory_hle::port_writes::hooked(patched);

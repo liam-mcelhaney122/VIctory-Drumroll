@@ -1225,6 +1225,28 @@ pub(crate) fn locked(at: usize, len: usize) {
     });
 }
 
+/// Whether a buffer object the title ever locked (its own lock, which its
+/// read-back lock `+0x524dab0` goes through), or one classed read back or
+/// dynamic, lies in `[at, at + len)` (the card's address) (`crate::cardonly`,
+/// `VICTORY_LAND_AT_LOCK`). False without the table.
+pub(crate) fn locked_over(at: u64, len: u64) -> bool {
+    if !ANY.load(Relaxed) {
+        return false;
+    }
+    with(|table| table.locked_over(at, len)).unwrap_or(false)
+}
+
+impl Table {
+    /// [`locked_over`] of this table.
+    fn locked_over(&self, at: u64, len: u64) -> bool {
+        self.over(at, at.saturating_add(len)).iter().any(|start| {
+            self.by_start
+                .get(start)
+                .is_some_and(|e| e.seen.load(Relaxed) & SEEN_LOCKED != 0 || matches!(e.class(), Class::ReadBack | Class::Dynamic))
+        })
+    }
+}
+
 /// The class of the buffer that holds `at`, if the table has one there.
 #[allow(dead_code)]
 pub(crate) fn class_at(at: u64) -> Option<Class> {
@@ -1894,6 +1916,22 @@ mod tests {
         assert_eq!(pieces[1], (from + CHECK_PIECE, from + 2 * CHECK_PIECE));
         assert_eq!(pieces[2], (from + 2 * CHECK_PIECE, to), "the last piece ends with the range");
         assert_eq!(pieces[3..], pieces[..3], "round and round");
+    }
+
+    /// A buffer the title locked, or one classed read back, keeps a copy over
+    /// it off card-only (`VICTORY_LAND_AT_LOCK`); others do not.
+    #[test]
+    fn locked_buffers_are_found_over_a_range() {
+        let mut t = Table::default();
+        let made = Made { path: 0x1234, place: 0x5678, usage: 0x8, flags: 0, init: 0, table: 0 };
+        t.insert(0x10_0000, 0x1000, 1, made, None, 0);
+        t.insert(0x10_2000, 0x1000, 2, Made { place: 0x9999, ..made }, None, 0);
+        assert!(!t.locked_over(0x10_0000, 0x4000));
+        t.by_start[&0x10_2000].seen.fetch_or(SEEN_LOCKED, Relaxed);
+        assert!(t.locked_over(0x10_0000, 0x4000));
+        assert!(!t.locked_over(0x10_0000, 0x1000), "the other buffer only");
+        t.by_start[&0x10_0000].class.store(Class::ReadBack as u8, Relaxed);
+        assert!(t.locked_over(0x10_0800, 0x10));
     }
 
     /// Off (the default): nothing is kept and nothing is answered.

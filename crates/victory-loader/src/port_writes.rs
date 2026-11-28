@@ -152,9 +152,33 @@ pub unsafe fn apply_copy(base: usize, size: usize, copier: usize, copy: &TableCo
     done
 }
 
+/// What counts the look of a store (`counts` not 0): `[counts]` += 1 (reached), and
+/// `[counts + 8]` += 1 when every bit it sets is set already (the store is left out). The flags
+/// and every register come out as they went in (`pushfq` ... `popfq`).
+fn count_look(store: &[u8], counts: usize) -> Option<Vec<u8>> {
+    let (_, rex, modrm, rest, constant) = crate::write_sites::or_byte(store)?;
+    let mut out = vec![0x9c, 0x50, 0x51]; // pushfq ; push rax ; push rcx
+    // movzx eax, byte [m] (the store's own address: its base register is not the stack)
+    if rex & 0x43 != 0 {
+        out.push(rex & 0x43);
+    }
+    out.extend([0x0f, 0xb6, modrm & 0xc7]);
+    out.extend(rest);
+    out.extend([0x48, 0xb9]); // mov rcx, counts
+    out.extend((counts as u64).to_le_bytes());
+    out.extend([0xf0, 0x48, 0xff, 0x01]); // lock inc qword [rcx]
+    out.extend([0x24, constant]); // and al, constant
+    out.extend([0x3c, constant]); // cmp al, constant
+    out.extend([0x75, 0x05]); // jne past the next
+    out.extend([0xf0, 0x48, 0xff, 0x41, 0x08]); // lock inc qword [rcx+8]
+    out.extend([0x59, 0x58, 0x9d]); // pop rcx ; pop rax ; popfq
+    Some(out)
+}
+
 /// The code at `to` for the store `store` at `at`: the store as it was while the byte at
-/// `enabled` is 0, else the store only if it would change its byte; then back behind it.
-fn stub(store: &[u8], at: usize, to: usize, enabled: usize) -> Option<Vec<u8>> {
+/// `enabled` is 0, else the store only if it would change its byte; then back behind it. With
+/// `counts` (not 0), the look counts itself ([`count_look`]).
+fn stub(store: &[u8], at: usize, to: usize, enabled: usize, counts: usize) -> Option<Vec<u8>> {
     let mut out = vec![0x50]; // push rax
     out.extend([0x48, 0xb8]); // mov rax, enabled
     out.extend((enabled as u64).to_le_bytes());
@@ -163,6 +187,9 @@ fn stub(store: &[u8], at: usize, to: usize, enabled: usize) -> Option<Vec<u8>> {
     out.extend([0x75, u8::try_from(store.len() + 5).ok()?]); // jne the look
     out.extend(store);
     out.extend(crate::console_insn::jump(to + out.len(), at + store.len())?);
+    if counts != 0 {
+        out.extend(count_look(store, counts)?);
+    }
     let (len, look) = crate::write_sites::or_stub(store, at, to + out.len())?;
     if len != store.len() {
         return None;
@@ -172,18 +199,20 @@ fn stub(store: &[u8], at: usize, to: usize, enabled: usize) -> Option<Vec<u8>> {
 }
 
 /// Changes `sites` in the image of `size` bytes at `base`; their code reads the byte at
-/// `enabled`. What became of each, said in the log too.
+/// `enabled`. With `counts` (not 0: two `u64` a site, in the sites' order), each look counts
+/// itself and the stores it leaves out. What became of each, said in the log too.
 ///
 /// # Safety
-/// The image stays mapped and no thread runs its code yet; `enabled` stays valid for as long as
-/// the image runs.
-pub unsafe fn apply(base: usize, size: usize, enabled: usize, sites: &[Site]) -> Vec<Hooked> {
+/// The image stays mapped and no thread runs its code yet; `enabled` and `counts` stay valid
+/// for as long as the image runs.
+pub unsafe fn apply(base: usize, size: usize, enabled: usize, counts: usize, sites: &[Site]) -> Vec<Hooked> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut room: Option<(usize, usize)> = None;
     let mut out = Vec::new();
-    for site in sites {
+    for (i, site) in sites.iter().enumerate() {
+        let counts = if counts == 0 { 0 } else { counts + 16 * i };
         let done = (|| {
             if site.bytes.len() < 5 || site.offset.checked_add(site.bytes.len()).is_none_or(|end| end > size) {
                 return Hooked::Failed("outside the image");
@@ -201,7 +230,7 @@ pub unsafe fn apply(base: usize, size: usize, enabled: usize, sites: &[Site]) ->
                 return Hooked::Failed("no room for code near the title's");
             };
             let to = *place + *used;
-            let (Some(body), Some(jump)) = (stub(site.bytes, at, to, enabled), crate::console_insn::jump(at, to)) else {
+            let (Some(body), Some(jump)) = (stub(site.bytes, at, to, enabled, counts), crate::console_insn::jump(at, to)) else {
                 return Hooked::Failed("not a store of the expected form, or out of reach");
             };
             if *used + body.len() > crate::console_insn::STUBS_LEN {
@@ -287,7 +316,8 @@ mod tests {
                 std::ptr::copy_nonoverlapping(code.as_ptr(), changed as *mut u8, code.len());
                 let enabled = Box::leak(Box::new(0u8)) as *mut u8;
                 let mine = [Site { offset: 0x1000 + at, bytes: site.bytes }];
-                assert_eq!(apply(place, 0x10000, enabled as usize, &mine), [Hooked::Done]);
+                let counts = Box::leak(Box::new([0u64; 2]));
+                assert_eq!(apply(place, 0x10000, enabled as usize, counts.as_mut_ptr() as usize, &mine), [Hooked::Done]);
                 assert_eq!(std::ptr::read((changed + at) as *const u8), 0xe9);
                 let (plain, changed): (F, F) = (std::mem::transmute::<usize, F>(plain), std::mem::transmute::<usize, F>(changed));
                 for on in [0u8, 1] {
@@ -311,6 +341,11 @@ mod tests {
                         assert_eq!(out[0], out[1], "{was:x} | {bits:x}, switch {on}");
                     }
                 }
+                // The looks counted: 256 values with the switch on, and those of them with
+                // every bit set already left out.
+                let set = (0..=255u8).filter(|v| v & bits == bits).count() as u64;
+                assert_eq!(counts[0], 256, "{:#x}", site.offset);
+                assert_eq!(counts[1], set);
                 // An object on a page of its own, its flag set, the page read-only: with the
                 // switch on the changed code writes nothing (a write would end the test).
                 let data = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
@@ -418,10 +453,10 @@ mod tests {
             let bytes = [0x41u8, 0x80, 0x89, 0x9f, 0x00, 0x00, 0x00, 0x01];
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), place.add(0x100), bytes.len());
             let mine = [Site { offset: 0x100, bytes: SITES[0].bytes }];
-            assert_eq!(apply(place as usize, 0x10000, 0x1000, &mine), [Hooked::Differs]);
+            assert_eq!(apply(place as usize, 0x10000, 0x1000, 0, &mine), [Hooked::Differs]);
             assert_eq!(std::slice::from_raw_parts(place.add(0x100), bytes.len()), &bytes[..]);
             let outside = [Site { offset: 0xfffc, bytes: SITES[0].bytes }];
-            assert!(matches!(apply(place as usize, 0x10000, 0x1000, &outside)[..], [Hooked::Failed(_)]));
+            assert!(matches!(apply(place as usize, 0x10000, 0x1000, 0, &outside)[..], [Hooked::Failed(_)]));
         }
     }
 }

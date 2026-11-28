@@ -18,7 +18,7 @@ use std::path::Path;
 
 /// An `or byte [m], constant` at the start of `code`: its length, the bytes that name its address
 /// (prefix or 0, ModRM without its register field, what follows up to the constant), the constant.
-fn or_byte(code: &[u8]) -> Option<(usize, u8, u8, &[u8], u8)> {
+pub(crate) fn or_byte(code: &[u8]) -> Option<(usize, u8, u8, &[u8], u8)> {
     let mut at = 0;
     let mut rex = 0;
     if code.first()? & 0xf0 == 0x40 {

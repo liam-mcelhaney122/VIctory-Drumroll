@@ -157,6 +157,20 @@ pub extern "system" fn copy_changed(to: *mut u8, from: *const u8, n: usize) -> u
 }
 
 /// Where the patched stores' cell is, for `victory_loader::port_writes::apply`.
+/// The flag stores' looks, two `u64` a site (reached; left out, the bits set already), written
+/// by the stubs (`victory_loader::port_writes::apply`).
+pub static FLAG_COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// Where [`FLAG_COUNTS`] is, for the launcher.
+pub fn counts_address() -> usize {
+    FLAG_COUNTS.as_ptr() as usize
+}
+
+/// The flag stores' looks since the last asking: (reached, left out) a site.
+pub(crate) fn flag_counts() -> [(u64, u64); 5] {
+    std::array::from_fn(|i| (FLAG_COUNTS[2 * i].swap(0, Relaxed), FLAG_COUNTS[2 * i + 1].swap(0, Relaxed)))
+}
+
 pub fn cell_address() -> usize {
     std::ptr::from_ref(&LOOK) as usize
 }
