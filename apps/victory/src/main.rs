@@ -145,6 +145,16 @@ enum Command {
         /// (With --these: store them in the pipeline library and save it.)
         #[arg(long, hide = true)]
         library: bool,
+        /// (With --these: keep what was compiled as a part in this file, VICTORY_WARM_ONCE=1.)
+        #[arg(long, hide = true)]
+        part: Option<PathBuf>,
+        /// (With --these --library: load from the parts in this folder before compiling.)
+        #[arg(long, hide = true)]
+        parts: Option<PathBuf>,
+        /// (With --these: only load them from the library and say which were found,
+        /// VICTORY_WARM_VERIFY=1.)
+        #[arg(long, hide = true)]
+        probe: bool,
     },
     /// Condition the store of unpacked streamed data ahead of a run, as a PC
     /// port's install step would: every piece earlier runs asked for
@@ -253,8 +263,8 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, plan, these, library } => {
-            warm::run(jobs, limit, again, used, plan, these, library)
+        Command::Warm { jobs, limit, again, used, plan, these, library, part, parts, probe } => {
+            warm::run(warm::Args { jobs, limit, again, used, plan, these, library, part, parts, probe })
         }
         #[cfg(windows)]
         Command::Condition { store, game, jobs } => condition(&store, game, jobs),
