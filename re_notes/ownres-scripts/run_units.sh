@@ -5,12 +5,16 @@ cd /c/Users/Liam/Desktop/dexnom-victory/.worktrees/ownres
 B="$LOCALAPPDATA/DexNom Runtime/bench/ownres-exe"
 D="$LOCALAPPDATA/DexNom Runtime/bench/ownres-data"
 mkdir -p "$D/cap-units" "$D/tl-units"
-python -I re_notes/ownres-scripts/warm_ownres.py --again > "$D/warm-units.txt" 2>&1
+# A plain pass first: it must have nothing to make (the library is whole). Then --again,
+# which makes every pipeline once more on purpose (the driver's own cache warm before the run).
+python -I re_notes/ownres-scripts/warm_ownres.py > "$D/warm-units.txt" 2>&1
 grep -E "pipelines known|to make|in the library|made in" "$D/warm-units.txt"
-if ! grep -qE " 0 to make" "$D/warm-units.txt"; then
+if ! grep -qE "; 0 to make" "$D/warm-units.txt"; then
   echo "WARM: something left to make: no run"
   exit 3
 fi
+python -I re_notes/ownres-scripts/warm_ownres.py --again > "$D/warm-units-again.txt" 2>&1
+grep -E "made in|in the library" "$D/warm-units-again.txt"
 python tools/bench/bench.py run --label ownres-units --console series-s --exe "$B/victory.exe" --sample 150 \
   --env "VICTORY_CACHE_DIR=$B/cache-own" \
   --env VICTORY_OWN_BUFFER=1 --env VICTORY_OWN_BUFFER_REDIRECT=1 --env VICTORY_OWN_BUFFER_REDIRECT_RECORDS=1 \
