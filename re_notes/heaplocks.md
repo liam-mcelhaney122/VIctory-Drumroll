@@ -214,3 +214,54 @@ What each outcome means:
 - Frame lower in most pairs: keep it on by default after a picture check.
 - Textures late or missing in on phases (captures; the `textures shown` line): the drain misses
   something; turn it off and report.
+
+## 5. For whoever stages the combined run (`VICTORY_HEAP_NOTES` among the `VICTORY_AB` switches)
+
+**(1) The frame line.** It begins `host heap locks per frame (VICTORY_HEAP_NOTES now <0|1>)` and is
+printed with the heaps' records' lines (`descriptor::sync_line`), per frame over the line's frames,
+and only when some count is not 0. Its fields, in order:
+`waited for the queue of textures at slot writes <ms> in <n>` (title threads and ours writing slots),
+`at table reads <ms> in <n>` (draws), `at the pass and the rest <ms> in <n>`,
+`for slots' stripe locks in mirror <ms> in <n>`, then `notes <new> new, <merged> merged,
+<nothing> removals that were nothing, <applied> applied; <locked> writes under the queue's lock`.
+A wait counts only when the lock was found held (`try_lock` first). Take each line to the phase
+it lies wholly inside (the `now` flag says which side) and compare medians by side.
+Expected if the form works: on phases have `at slot writes` and `at table reads` near 0 and
+`writes under the queue's lock` 0; off phases have `notes ... new` 0 and `applied` small (only
+the first pass after a switch carries notes over).
+
+**(2) The timeline sums (the method of the tables in 1.2 and 1.4).** Per window JSON
+(`timeline.<s>.json`): keep only events whose `ts` lies between the first and the last instant
+named `a frame ends` (that is the window's frames; the file holds more before and after), and
+divide by the number of those instants minus one. Title threads: `thread_name` metadata
+containing `victory-image-<hash>+0x2215ea1` (the title's thread start; the render thread is one of
+them, told apart by its stacks, `bindholders.md` 10.29). For waits (`cat` `wait`), take the first
+part of `args.at` before ` < `:
+- `descriptor::host::HostHeap::mirror` with `copy_simple` anywhere in `args.at`, title threads:
+  the stripe lock under the device's copies;
+- `descriptor::host::HostHeap::queue_texture`, title threads, and all threads;
+- `descriptor::host::HostHeap::` followed by `queue_texture`, `texture_slot*`, `texture_slots*`,
+  `tabled_in`, `texture_news`, on threads named `victory-list-*`: the list threads at the queue;
+- (`descriptor::view_at` is the views table's lock, not one of these two: keep it apart.)
+Spans (`cat` `Span`): `descriptors copied by the device, one range` on title threads, and
+`the heap pass: textures` on all threads. The render thread's waits for its workers: waits at
+`title+0x43c3d5d < title+0x23cf4f2` (the window's `.txt` lists them under the render thread's waits).
+A sixth of a 2-3 ms difference is within one window's noise here; compare on against off windows
+in pairs, not one window alone. (The lock-taking macro keeps the callers' names as the wait's
+first frame, so these leaves are the same in both forms.)
+
+**(3) Signs that the drain misses something, in counters.**
+- Over a whole on phase, `applied` should equal `new` within one frame's worth (each new note is
+  applied once; merged notes add nothing). `new` clearly above `applied` phase after phase means
+  notes are left in their words: missed drains.
+- The frame line's `textures picked by index: <n> uploaded so far (<mb> MB), <w> waiting, <a> passed
+  over unmapped`: the uploads per frame (difference of `uploaded so far` between lines) and
+  `waiting` (the queue's size) should be alike in on and off phases with the same
+  `texture slots written so far` growth. Uploads per frame falling in on phases, or `waiting`
+  draining towards 0 while slots are written as before, means writes do not reach the queue.
+- The queue's census at the end (`textures picked by index, the queue: <n> slots, <due> of them due
+  (the oldest written <f> frames ago)`): an oldest due slot of many frames in a film that had none
+  off means notes applied late, beyond the bound of one pass.
+- The `textures shown` line (`crate::texlate`): later showing in on phases.
+Any of these: set `VICTORY_HEAP_NOTES=0` and report to the descriptor heap's owner; the form of
+before is whole with it off.
