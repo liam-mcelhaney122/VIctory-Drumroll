@@ -652,6 +652,31 @@ rows 4 and 5, not the fills, are what forbids a mapped pool first.
    verify against, and the read census must be made before, on ordinary memory); (h) the mirror,
    the tellings, the compare and the hooks removed.
 
+### 5. Before the turn: the user's direction, and what is prepared (2026-11-27, 23:00)
+
+- **The user, relayed**: "lets def keep investiagtign that, even iif 12 and 13 are slow, keep
+  optimzing". So a slow run 12 or 13 is the start of the next step, not a verdict: say where the
+  time goes (by thread and by kind), remove the largest item, measure again. The turn goes on past
+  run 13 while a run still answers a question. **Stop**: when no run is needed, or when what is
+  left is another branch's work (the table records of `fast/bindholders`, P4's raw constant views,
+  M13's allocators) and nothing of mine; then name which one the next gain waits for and how large
+  it was measured. "An hour without progress" holds for a fault I cannot place only.
+- **Run 13 also records four timelines** (`VICTORY_TIMELINE=168+176+184+192,8,<file>`, 8 frames
+  each, aimed at the middle of four phases in a row, one of each set): threads' work and waits per
+  frame by set. The timeline binds the title's wait imports for the whole run, so run 13's times
+  compare within the run; run 12 stays without it, as agreed.
+- **Side request (plan item V7, the picture "looks low resolution ... skin mainly")**: the frames
+  `VICTORY_CAPTURE` saves are every other pixel of every other row (**read**, `capture.rs`
+  `save_as`: half size, not averaged), too small for skin. New, small, in `capture.rs` (shared):
+  `VICTORY_CAPTURE_FULL=<seconds of the world>,..` saves the first frame saved at or after each
+  second once more at full size (`full-<frame>-<second>s.png`), its file made by a thread of its
+  own. Runs 12 to 14 carry `15,20,40,45,70,75,98,121,126,131,136,151,196,206` (shots with skin near
+  the camera in `cap11` by its contact sheet, and 98 s, the shot of `cap11`'s frame 3937). My runs
+  have no phase with the owned buffer off, so these frames are with it on.
+- **Tools beside the repository** (scratchpad): `go.py <run>` starts a run with the settings
+  written here; `after.py <run folder> --skip 250-262` gives frame time by set over the world's
+  phases, whether the run is a measurement, and the last verify, tripwire, fills and probe lines.
+
 ## HAND-OVER of the first agent (2026-11-27, 18:20)
 
 **State in one paragraph.** Branch `fast/ownbuffer` (worktree `.worktrees\ownbuffer`, off `fast/next`
