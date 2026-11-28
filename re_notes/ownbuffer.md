@@ -54,11 +54,183 @@ Words: **read** (the image with capstone, or the decompiled C in
 | # | run folder | commit | switches | for (written before the run) | result |
 |---|---|---|---|---|---|
 | 8 | `20261127-183516-ownbuf-8-heap` | `03de6efe9` | `VICTORY_OWN_BUFFER=1`, `VICTORY_OWN_BUFFER_LOOK=4`, frames `cap8` | **Is the lighting fault the material heap never reaching `B`?** One change of behaviour: the heap `[image+0x77ae380]` of `[image+0x77ae388]` bytes is compared whole and sent up at each submission (`heap` in `VICTORY_OWN_BUFFER_AT_SUBMIT`, on by default). Passive beside it: counters of the paths of point 4 (`own buffer: beside B per frame`) and, every 4 s, the title's memory of the whole buffer compared with the mirror by MiB (`own buffer look`), to see what else the processor writes that nothing tells of. | **Yes: the picture is right** (section "Run 8" below) |
-| 9 | (below) | (below) | `VICTORY_OWN_BUFFER_CHECK=1`, `VICTORY_OWN_BUFFER_LOOK=4`, frames `cap9` | **With the heap compared only over the units its bitmap says are taken, and `B`'s span set before its first telling: is the picture still right, what do the tripwire and the census count now (the fourth placeholder above all), and what does the heap's telling cost?** Two changes against run 8: (a) the heap's compare walks the title's bitmap (`[image+0x760e170]`: a set bit is a free unit, read in `+0x4fb0330` and `+0x1d2c900`) and compares the 512-byte groups that hold a taken unit, whole heap if the bitmap is not as read; (b) `SPAN` is stored before the whole-buffer telling at `B`'s making, so a write-back that comes during that compare is not counted "outside the buffer" and lost (run 8's look: 2.9 KB of set-up data at `+0x9380000..+0x9400000`, static through the run). | Picture right; heap 13 ms a frame; tripwire 3.2 KB a frame (section "Run 9" below) |
-| 10 | (below) | (below) | `VICTORY_OWN_BUFFER_CHECK=1`, `VICTORY_OWN_BUFFER_LOOK=4`, `VICTORY_AB=8,VICTORY_OWN_BUFFER_READS,VICTORY_OWN_BUFFER_ARENAS_WHOLE`, `VICTORY_CAPTURE_DENSE=all`, frames `cap10` | **The user saw "random triangles for one frame" in a run of mine (8 or 9, relayed 18:50). Are there one-frame faults with the owned buffer, and do they go away when (a) every stretch of `B` a submitted list reads is told at that list's submission, (b) arenas 1-3 are compared over all they have handed out at each submission?** Both are new, each a switch that changes while the title runs (8 s phases, all four combinations in turn), so one run compares on against off in the same film. Every presented frame is captured small (`dense.vfr`) for `tools/bench/flashes.py`, which counts flashes per switch. The tripwire's count is taken before the reads' own telling, so it still says what the title's tellings missed, phase by phase. Also in this build, changing nothing: the tripwire compares the sources of the fills done on the card (they were outside it: that is why it was silent about the heap), and the look names the static bytes nothing tells of (2.9 KB at `+0x9380000..`, still there in run 9, so not the window I closed). | (below) |
+| 9 | `20261127-184511-ownbuf-9-check` | `f414aac8b` | `VICTORY_OWN_BUFFER_CHECK=1`, `VICTORY_OWN_BUFFER_LOOK=4`, frames `cap9` | **With the heap compared only over the units its bitmap says are taken, and `B`'s span set before its first telling: is the picture still right, what do the tripwire and the census count now (the fourth placeholder above all), and what does the heap's telling cost?** Two changes against run 8: (a) the heap's compare walks the title's bitmap (`[image+0x760e170]`: a set bit is a free unit, read in `+0x4fb0330` and `+0x1d2c900`) and compares the 512-byte groups that hold a taken unit, whole heap if the bitmap is not as read; (b) `SPAN` is stored before the whole-buffer telling at `B`'s making, so a write-back that comes during that compare is not counted "outside the buffer" and lost (run 8's look: 2.9 KB of set-up data at `+0x9380000..+0x9400000`, static through the run). | Picture right; heap 13 ms a frame; tripwire 3.2 KB a frame (section "Run 9" below) |
+| 10 | `20261127-185434-ownbuf-10-reads-ab` | `63b4ba1e2` | `VICTORY_OWN_BUFFER_CHECK=1`, `VICTORY_OWN_BUFFER_LOOK=4`, `VICTORY_AB=8,VICTORY_OWN_BUFFER_READS,VICTORY_OWN_BUFFER_ARENAS_WHOLE`, `VICTORY_CAPTURE_DENSE=all`, frames `cap10` | **The user saw "random triangles for one frame" in a run of mine (8 or 9, relayed 18:50). Are there one-frame faults with the owned buffer, and do they go away when (a) every stretch of `B` a submitted list reads is told at that list's submission, (b) arenas 1-3 are compared over all they have handed out at each submission?** Both are new, each a switch that changes while the title runs (8 s phases, all four combinations in turn), so one run compares on against off in the same film. Every presented frame is captured small (`dense.vfr`) for `tools/bench/flashes.py`, which counts flashes per switch. The tripwire's count is taken before the reads' own telling, so it still says what the title's tellings missed, phase by phase. Also in this build, changing nothing: the tripwire compares the sources of the fills done on the card (they were outside it: that is why it was silent about the heap), and the look names the static bytes nothing tells of (2.9 KB at `+0x9380000..`, still there in run 9, so not the window I closed). | Stray triangles with both tellings on too; the same kind in a capture without the owned buffer (section "The one-frame triangles" below) |
+| 11 | `20261127-190544-ownbuf-11-off-dense` | `63b4ba1e2` (the same staged binary) | **no** `VICTORY_OWN_BUFFER`; `VICTORY_CAPTURE_DENSE=all`, frames `cap11` | **Do the one-frame stray triangles appear with this same binary when the buffer is not owned, and how often, counted the way run 10 was counted?** No change of code. It is also the reference without the switch from the same build for the lighting. | **None in 4,653 frames** (6 in run 10's 2,053): the owned buffer's fault. Lighting on and off alike. Frame 54 ms against 109-160 with the switch. |
 
 
-## HAND-OVER (2026-11-27, 18:20): read this first
+### The cause of the lighting fault (measured, runs 8 and 9)
+
+**The material heap never reached `B`.** It is 18 MiB at `+0x2d00000` of the buffer (measured, run
+8's log: `base=0x236e0000 bytes=18874368 offset=0x2d00000`), in the fourth placeholder behind arenas
+4 (16 MiB at `+0x1b00000`) and 5 (2 x 1 MiB at `+0x2b00000`). The processor writes materials'
+constant blocks and texture slot numbers into it; it is write-combined, so the title writes nothing
+back, and none of the hooks names it. With port 1 the card read the title's pages and saw it; with
+`B` the card read zeros for every material made after `B` (constants zero, every texture slot 0):
+skin, walls and seats black, speculars and hair left.
+
+Evidence: (1) read, section above; (2) measured before the fix, run 4's census: 10-42 KB a frame
+written there and never told; (3) measured, run 8: with the heap compared and sent up at each
+submission, and nothing else changed, **the lighting is right through the whole cutscene**:
+`cap8\frame-1934.png` (the two with raised hands: skin lit, where `cap7` has black skin),
+`cap8\frame-2134.png` (the man's arm and the woman at the car, lit), `cap8\frame-2390.png` (the man
+in the car, face lit red, the shot of the reference's `frame-3968.png` that was dark in runs 1-7),
+`cap8\frame-2598.png` (the woman in the car). Sheets: `ref-vs-7.png` (before), `ref-vs-8.png`,
+`ref-vs-9.png` in my scratchpad
+`C:\Users\Liam\AppData\Local\Temp\claude\0a4fa67e713e57f0\be5d99b2-cf10-4962-bfba-8ecb7fa383b4\scratchpad`
+(left the reference `...a055fb1c...\cap1`, right the run; `pairs.py` pairs by seconds after the
+first world frame). The film runs at another pace when frames are slow, so the pairs are the same
+scenes, not the same frames: **shots were compared by eye, not frame against frame.**
+
+Why the tripwire was silent about it: the heap's `+0x2d00000..+0x3400000` are the "root-constant
+sources" of `writers-buffer.md` (materials' constant blocks bound as root constant buffers). The
+layer copies those as fills (`Step::Fill`, on the card from `B` since run 4), not through a refresh,
+and the tripwire noted refreshes only. (**Derived**; from run 10's build on it compares the fills'
+sources too.) They are **processor-written, not shader-written**, as `writers-buffer.md` 4 had
+derived from a block map: run 8's look finds the title's memory and what the heap's telling took
+equal there, and run 9's census names their writers.
+
+### Run 8 (`20261127-183516-ownbuf-8-heap`, `03de6efe9`, no `being made` drops, driver threads low)
+
+- Picture: right (above). Frame 160 ms (run 7: 109): the whole-heap compare cost **48 ms a frame**
+  (19.9 tellings of 18 MiB, 358 MB looked at, median; it sent 0-61 KB a frame).
+- The paths of point 4, counted over the whole run (`own buffer: beside B per frame`): title copies
+  at their place out of the buffer up to 45.6 a frame (314 KB), title copies out of it on the CPU
+  up to 14 a frame (104 KB), **every one with its source in the pool** (0 past the pool, in every
+  line): processor bytes, which the title's memory has. **No** shader writes declared on another
+  copy over the buffer's memory, **no** landing into its title memory, **no** `CopyMemory` into it
+  (those kinds never appear). So none of them is a fault in the cutscene (measured); they stay
+  wrong by reading for a source past the pool.
+- The look (`own buffer look`, every 4 s, 74 lines): in the world nothing of the fourth placeholder
+  differs from what was told any more (arena 5 0.0-0.1 KB, lagging). What stays for the whole run:
+  **2.3 KB in `+0x9300000..+0x9400000` and 0.6 KB in `+0x9400000..+0x9500000`**, there from the
+  menus on (behind arena 3's slices, where the identity matrices and the set-up's 48-byte ranges
+  lie), and 0.4 KB in arena 1 near `+0x5a00000`. The rest lags (held pool blocks, arena 1).
+
+### Run 9 (`20261127-184511-ownbuf-9-check`, `f414aac8b`, check run, no `being made` drops)
+
+- Picture: right (`ref-vs-9.png`: nine pairs, every shot lit as the reference's).
+- The heap by its bitmap: 80 MB looked at a frame (about 4 MB of taken groups, 20 submissions),
+  **13 ms a frame** (median; most 24), never compared whole (the bitmap read as expected).
+- Census, "the fourth placeholder, outside arenas 4-5", at the submissions: **0.8 KB a frame**
+  (mean; run 4: 10-42), first written by the C runtime's copy, `title+0x4f96798` (in `+0x4f966a0`)
+  and `title+0x4f66a2d`: stores that fell between a submission's compare and the census's, taken
+  by the next submission (derived).
+- **Tripwire** (reads the layer resolves, compared at each list's submission), world lines: mean
+  **3.2 KB a frame**, median 1.4, most 29.6: pool blocks still held 1.9 (most 19.4), **arena 3 1.1
+  (most 13.8)**, the slab tail 0.06, the fourth placeholder 0.06 (the second slab at `+0x3f00000`),
+  arena 5 0.001. That is what run 4 had (0.4-2.3 KB): the heap never showed there.
+- The static 2.9 KB of the look are still there: the window at `B`'s making that I closed was not
+  their cause (or not their only one). **Open**; run 10's build names the bytes.
+
+### Run 10 (`20261127-185434-ownbuf-10-reads-ab`, `63b4ba1e2`, check run, 8 s phases)
+
+- By phase (world phases only; `own buffer check, the tripwire` and the frame line, sorted by the
+  `victory_gpu::ab` lines):
+
+  | switches on | phases | untold bytes the lists read, KB a frame (pool held / arena 3 / rest) | arenas at submission | the reads' telling |
+  |---|---|---|---|---|
+  | none | 8 | 2.73 (1.57 / 1.05 / 0.11) | 30 MB looked at, 6.6 ms | - |
+  | `READS` | 7 | 2.79 (1.20 / 1.44 / 0.15) | 27 MB, 6.0 ms | 5.7 MB looked at, 1.6 KB sent, 1.6 ms |
+  | `ARENAS_WHOLE` | 7 | 4.78 (3.03 / 1.63 / 0.12) | 72 MB, 11.9 ms | - |
+  | both | 8 | 2.60 (1.30 / 1.23 / 0.06) | 74 MB, 12.8 ms | 5.8 MB, 1.3 KB sent, 1.6 ms |
+
+  (The tripwire counts before the reads' own telling, so it does not fall with `READS`: it says
+  what the title's tellings and the compares at submission missed. With `READS` those bytes then
+  go up ahead of the list: 1.3-1.6 KB a frame sent.)
+- **`VICTORY_OWN_BUFFER_ARENAS_WHOLE` gains nothing** (arena 3 untold with it as without) and costs
+  6 ms a frame: made opt-in after the run. Derived: the bytes a list finds untold lie in a slice
+  that is no longer current at the list's submission.
+- **`VICTORY_OWN_BUFFER_READS` (on by default)**: every stretch of `B` a submitted list read through
+  a refresh the layer left out is told at that submission, 1.6 ms a frame. Limits (read): a read
+  without a length or longer than 64 KiB is told over its first 64 KiB only (225 a frame); a table
+  a draw binds without going through its views again (`VICTORY_READS_ONCE`, `VICTORY_TABLE_FILL`)
+  notes no read.
+- The fills' sources (new in the tripwire): 1,700-1,900 fills a frame from `B`, **0.000 KB untold**.
+- The look's static 2.9 KB are named: dwords `0x33160270`, `0x33160450`, ... at `+0x9390090`,
+  `+0x9390270`, ... (0x1e0 apart, each the address of the next): **the free links of a pool of
+  480-byte elements**, the processor's own; where told the mirror has zeros there. Not card data.
+  Closed.
+
+### The one-frame triangles (the user, relayed 18:50: "random triangles for one frame", minor)
+
+- **Which run**: 8 or 9 was on screen (18:35-18:40, 18:45-18:50); both carry the heap's telling.
+  My saved PNG frames are every 8th world frame: too coarse for a one-frame fault, so I did not look
+  for it there. Run 10 and run 11 saved **every** frame small (`dense.vfr`, 480x270).
+- **Seen** (measured, run 10, `cap10\dense.vfr`; strips in my scratchpad `iso10-*.png`,
+  `big10-*.png`, sheet `thumbs10.png`): a large dark or green translucent wedge or fan, or a black
+  quad, for exactly one frame, at frames 1696, 1860, 2085, 2181, 2253, 2375, 2484, 2486 (the man in
+  the car at 2085 and 2484/2486, the car door at 2253, the two with raised hands at 1860).
+- **How counted** (the same for every capture; `oneframe.py`, `thumbs.py` in my scratchpad): a frame
+  with 2 % or more of the picture apart from both neighbours where those two agree, not brightening
+  (the film's own flashes brighten), then judged by eye on one sheet. By that rule:
+
+  | capture | build, switch | frames | candidates | clear stray geometry |
+  |---|---|---|---|---|
+  | run 10 `cap10` | `63b4ba1e2`, owned buffer on (check, A/B) | 2,053 | 69 | **6** (1696, 1860, 2085, 2253, 2484, 2486) |
+  | run 11 `cap11` | **the same binary, switch off** | 4,653 | 47 | **0** |
+  | `bench\flash-capture\ab1` (run `flash-ab-s-1`, 2026-11-26) | the installed build of that day, no owned buffer | 4,152 | 85 | 3 (2743, 2763, 2780: one shot) |
+
+- **So it is the owned buffer's fault on today's build** (0 in 4,653 frames off against 6 in 2,053
+  on; a like fault existed in one shot of the build of the day before, cause not known).
+- **It is not what I tested**: by phase the six fall 2 with both switches off (1860, 2085), 1 with
+  `ARENAS_WHOLE` alone (1696; also 2181 and 2375 outside the rule), 3 with both on (2253, 2484,
+  2486), none with `READS` alone. Telling the reads the layer resolves at their submission does
+  not remove it, and neither does comparing arenas 1-3 whole.
+- **Not known: the cause.** What is left, by reading, none tested:
+  1. Reads the reads' telling does not see: tables bound without their views being gone through
+     again (no read noted), views longer than 64 KiB and root views (first 64 KiB only: the arenas'
+     matrices are read by index through one view over all three slices of arena 3, 30 MiB).
+  2. Pool bytes written after their block's give-back (census, run 9: 28 KB a frame, the C
+     runtime's copy among the writers): told only if a resolved read names them.
+  3. The compare itself: a telling sends only what differs from the mirror (the processor's side
+     as last told). Where a shader wrote `B` since and the processor now stores the value the
+     mirror already holds, nothing goes up and `B` keeps the shader's bytes (arena 1's top ends are
+     written by both: `writers-buffer.md` 4).
+  The next run I would make: one switch, in-run, that compares the **whole pool** at each submission
+  (slow, a test only): if the triangles are gone in its on-phases the stale bytes are pool bytes
+  (1 or 2), and the fix is the held blocks' handed-out ranges at each submission; if not, look at 3
+  and at the arenas' slices that are not current.
+
+### Run 11 (`20261127-190544-ownbuf-11-off-dense`, the same staged binary `63b4ba1e2`, switch off)
+
+- No stray geometry (above). **Lighting, switch on against switch off on one binary**: for nine
+  frames of run 10 spread over the film the nearest frame of run 11 (by a 30x30 picture) lies
+  0.7-3.8 of 255 away on average, the mean brightness within 2 (`off11-vs-on10.png`: left off,
+  right on; looked at: the same shots, lit alike, skin, walls and the car's inside).
+- **Frame time: 54 ms with the switch off against 109 ms (run 7), 160 ms (run 8), 132-135 ms (runs
+  9 and 10, check runs) with it on.** The owned buffer as built costs about twice the frame. Where
+  (run 9's frame line, per frame, summed over threads): give-backs 75 ms on the title's submitting
+  threads (23 MB compared, 89,000 pieces: one piece a dword), other write-backs 171 ms (3,100
+  tellings, one lock for all), the batch 100 ms on the submitting thread (100,000 copies recorded
+  a frame), arenas at submission 7 ms, the heap 13 ms. Not tuned by me; the lighting came first.
+
+### State at hand-back (2026-11-27, about 19:20)
+
+- Code: `fast/ownbuffer`, commits `03de6efe9` (the heap, whole), `f414aac8b` (the heap by its
+  bitmap, span before the first telling), `63b4ba1e2` (reads told, arenas whole, tripwire over
+  fills, the look's names), then the last one (arenas whole opt-in, these notes). Nothing changes
+  with the switch off. The staged binary is built from the last commit.
+- Defaults with `VICTORY_OWN_BUFFER=1`: `VICTORY_OWN_BUFFER_AT_SUBMIT` = `1,2,3,4,5,slabs,heap`;
+  `VICTORY_OWN_BUFFER_READS` on; `VICTORY_OWN_BUFFER_ARENAS_WHOLE` off. That set ran as the
+  `READS`-alone phases of run 10 (7 phases of 8 s), not as a whole run.
+- **Fixed, shown by runs 8, 9, 10 against 11**: the lighting.
+- **Not fixed**: the one-frame stray triangles (the owned buffer's, cause not known); the cost
+  (about twice the frame).
+- **Still a compare, not a moment the title names**: the heap at each submission (13 ms a frame).
+  The title's stores into it are in four functions that all take the material in `rcx`
+  (`+0x4f966a0`, `+0x4f96890`, `+0x4f669b0`, `+0x249a790`; read). An entry hook on each could note
+  the material and its blocks be told at the next submissions (`[material+0x30]`: 16 bytes a
+  block, the pointer first; sizes `word [[[material]]+0x18 + 2*i]` and `byte [[material]+0xcfd]
+  * 4`; read in the decompiled C, **not checked in the disassembly**). Whether those four are every
+  store into a block is **not proven** (a holder of a block's pointer can store by itself).
+- Shared files I touched (small, separate places): `shadow.rs` (one line in `gpu_writes`),
+  `host.rs` (one line in `run_deferred`), `host/place.rs` (two counts in `place_copy`), `watch.rs`
+  (one line in `landing`), `list.rs` (one line in `copy_memory`), `apps\victory\src\run.rs` (five
+  fields). Not `draw.rs`, `tablefill.rs`.
+- Tests at the last commit (`diag`, `--features diagnostics`, through `cargo_slot.py`): `victory-gpu` 679 passed, 0 failed, 44 ignored; `victory-loader` 77 passed, 0 failed (the new ones: `ownbuf::tests::the_heap_is_compared_where_units_are_taken`, and the heap's sites in `own_buffer::tests::the_globals_are_the_ones_the_instructions_name`).
+
+## HAND-OVER of the first agent (2026-11-27, 18:20)
 
 **State in one paragraph.** Branch `fast/ownbuffer` (worktree `.worktrees\ownbuffer`, off `fast/next`
 `fbdee31e6`), last commit `ec0b7a04a` (plus this note). Everything compiles; the tests of `victory-gpu`

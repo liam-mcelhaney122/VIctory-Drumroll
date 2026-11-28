@@ -660,13 +660,17 @@ fn reads_told() -> bool {
 
 /// Whether arenas 1-3 are compared over everything their current slice has
 /// handed out at each submission, not only over what was handed out since
-/// the submission before the last (`VICTORY_OWN_BUFFER_ARENAS_WHOLE`, on;
-/// `0`: off). A range handed out early in a frame and written by a job later
-/// was left to the bulk write-back, which comes after some of the frame's
-/// submissions (measured, run `ownbuf-9-check`: lists read up to 8.4 KB a
-/// frame of arena 3, the 48-byte matrices, that no telling had brought up).
+/// the submission before the last (`VICTORY_OWN_BUFFER_ARENAS_WHOLE=1`; off).
+///
+/// Off, as it gains nothing: in run `ownbuf-10-reads-ab` (the switch on and
+/// off in turn) the lists read as many untold bytes of arena 3 with it as
+/// without (1.2-1.6 against 1.0-1.4 KB a frame) and it cost 6 ms a frame
+/// (72 MB looked at against 30). Derived: the bytes a list finds untold lie
+/// in a slice that is no longer the current one when the list is submitted
+/// (the title's processor is a frame ahead of its submissions), which this
+/// does not look at; the reads' own telling ([`reads_told`]) brings them up.
 fn arenas_whole() -> bool {
-    crate::toggled!("VICTORY_OWN_BUFFER_ARENAS_WHOLE")
+    crate::opted!("VICTORY_OWN_BUFFER_ARENAS_WHOLE")
 }
 
 /// The reads the lists of `runs` noted, taken; joined where they touch.
