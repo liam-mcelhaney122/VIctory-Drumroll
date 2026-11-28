@@ -605,3 +605,47 @@ the check, if this one is clean.
   (they count our processor reads only). Read in the code: a run's descriptors in dynamic slots name
   the host copies the store found, not the pool; tables left on the old path are made from their
   records into the host heap the same way. Nothing here has the card read the pool through a table.
+
+### 10.13 Building after the turn (commit `ea1acc7fa`, staged; no run)
+
+- **The second writer of the outside tables** (**read**, decompiled C): `+0x4fd2cf0` writes no table
+  (it clears flag bits of `DAT_148fcf880[tls 0x1294 + tls 0x1110]`). The writer is `+0x4e310f0`
+  (callers `+0x102830`, `+0x123950`, `+0x25f07c0`, `+0x4d5880`, `+0x4e308e0`) > `+0x4e31b30`
+  (finds the run-0 entry with bit 15 set whose holder slot is asked) > `+0x4e31bb0`: a placed view of
+  a buffer made by our device's `0x230` into the thread's scratch record
+  `[image+0x75e75a0 + 8*(tls 0x1294 + flag)]`, then copied into the object's table at that entry's
+  slot `(e >> 16) & 0x3ff`, by our device's `CopyDescriptorsSimple` (the device object's byte set,
+  ours is). That is the stale binds (records changed after the fill) and the holder records not the
+  table's (the run had the default record, the table the copied view).
+- Built: `copy_simple` tells `bindholders::copied_into(dst, src)`; a `dst` in a table of the second
+  filler that has a run (kept by its range) whose slot holds other words has that slot made anew
+  from the source record (read: the scratch record, never the table), the run replaced. No title
+  patch. Test: the device test fills an object's table as the second filler does, then copies a
+  new view into slot 6 from a scratch record: the run shows the copied view, the other slots as
+  before.
+- **Item 4's fault** (37 wrong descriptors with `OUTSIDE`, `AT_RECORD`, `FROM_HOLDERS`): **not placed**.
+  What was ruled out by reading: the scratch records of the second writer are not the defaults'
+  pointers (`+0x75e75a0..` against `+0x75e7540..+0x75e7598`); a cell's two words read apart are
+  guarded by the side's words (a mismatch is a miss; equal words name the same view); a place given
+  back is reused only after every run that names it is too old, and a run's copy checks its stamps.
+  Not ruled out: a record our device's `0x230` writes at a known address while a fill reads it (the
+  words read before the making, the view at the making). Why 7,100 makings where written against the
+  fill's 3,900: every device write at an address the record table knows makes again (own holders'
+  records are written at each making anew: 7,100 a frame measured, `own changed ... made by our
+  device`); the fill made only the records a table then took. Not by caller here. So
+  `AT_RECORD` makes more than it saves, and is not to be used before its fault is found.
+- **The fill's lookups** (37.6 ms of the title's threads a frame in `bh-s2t`): per slot now one read of
+  the holder's record pointer, 32 bytes at the record, the thread's front (a hash, a compare of 40
+  bytes, the place's stamp, two epochs), or the stripe's lock and map. The front answered only
+  within a frame: each thread asked each stripe again every frame (about 12,000 lookups under a lock
+  a frame). Built: a front answer stands 64 frames (stamp and epochs checked at each use, the stripe
+  asked again after, well within the 240-frame aging). The floor is the holder's pointer, the record's
+  words and one front cell: two to three cache lines a slot, no lock.
+- **`record_at` and `view` by caller**: `#[track_caller]`; the line prints the twelve callers with the
+  most reads of the view heap a frame.
+- **The one run this build needs** (`bh-s3`): `VICTORY_BIND_HOLDERS=1`, `VICTORY_BIND_HOLDERS_CHECK=1`,
+  `VICTORY_TABLE_READS=1`, `VICTORY_BIND_FROM_HOLDERS=1`, `VICTORY_BIND_NO_COMPARE=1`,
+  `VICTORY_BIND_UNMARK=1`, `VICTORY_AB=8,VICTORY_BIND_OUTSIDE` (`AT_RECORD` off), cache `cache-own`,
+  240 s, frames: the check 0 everywhere with the outside tables' runs, their stale binds near 0, binds
+  without a run near 0, `own_table` / `record_at` / `view` with the switch on against off, the callers
+  of what is left, the fill's cost with the longer front.
