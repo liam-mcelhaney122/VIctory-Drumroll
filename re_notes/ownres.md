@@ -1214,3 +1214,69 @@ Only 23 name another view at all.
     (the landing ahead of the lock, as now).
   - Which buffers are read back is decided at creation by usage alone only for `0x80` with a later
     lock; the lock census by creation place names them.
+
+## 17. The run `ownres-units` (`20261128-130423-ownres-units`, binary `f49acb203`, 2026-11-28)
+
+Settings: run 24's redirect, `VICTORY_OWN_RESOURCES=1`, `_COPIES=1`, `_SMALL=1` fixed,
+`VICTORY_AB=8,VICTORY_PORT_WRITES_FLAGS` (set 0 flags off, set 1 flags on), own cache
+`cache-own` (warmed from empty, plain warm pass 0 to make, then `--again`), frames saved, timeline.
+
+**Gates: not clean.** Driver background 130.5 ms a frame (median 131, 20-194): counts only, not
+re-run. 0 "being made" in 32 world lines; no device loss; slow_loads 100 (65.6 s).
+
+### 17.1 Window refreshes over the tiled heap's card side (`account_by_set.py`, same averaging as run 24)
+
+| | run 24 (owned on) | ownres-units | flags off | flags on |
+|---|---|---|---|---|
+| refreshes a frame | 79.7 | 14.7 | | |
+| MB copied a frame | 8.87 | 1.70 | | |
+| ms a frame | 10.0 | 3.64 | 5.40 | 2.07 |
+
+Units' own copies cut the refreshes about 5x (measured). The ms are counts of our copy time, not
+frame time (the run is not clean).
+
+### 17.2 Guard faults
+
+- `[guard]` account, tiled processor side: run 24 103.3 a frame; this run 73.8 (flags off 82.2,
+  flags on 66.8); res-low 4.5; other regions 0.
+- Fault books (`tiled_fault_sites.py`, image base 0x7ffb42260000; books at 120/128/136/144 s):
+  - flags on (books 0, 2): 70.8 a frame, 3.95 ms a frame of the faulting threads in the handler,
+    55.7 us a fault. `+0x4dd1d87` (reference-count `lock dec`) 12.0 a frame at 114 us a fault;
+    `bink2scarlett.dll` (base 0x7ffbd3ed0000) writes at `+0x1c235..` about 28 a frame (video in
+    those film moments).
+  - flags off (books 1, 3): 68.2 a frame, 4.47 ms, 65.6 us a fault; the flag stores' own faults
+    appear at the stub addresses 0x7ffb420f0011 (21.6 a frame) and 0x7ffb420f0091 (3.2).
+  - The book times are of single 8 s phases each; the per-set difference is within phase-to-phase
+    spread (two books a set).
+
+### 17.3 Flag stores (`VICTORY_PORT_WRITES_FLAGS`, flags-on phases)
+
+`+0x4e9d2ae` and `+0x4e9d821`: each about 40-126 looked a frame, more than 99% left out (every bit
+already set). `+0x4e9d84f`: about 1-6 looked. `+0x4e9d87d`, `+0x4e9d8aa`: 0.
+
+### 17.4 Answers and refusals (line `own resources answers a frame`)
+
+- From units' own copies: held about 2,450-3,640, taken about 9-48 a frame. From other copies: 0.
+- Refused: no unit about 4,190-4,820; kind not answered about 184-301; unit not final about 1;
+  leaves its unit 0; meets a processor part 0.
+
+### 17.5 Frame ms (not a time: driver background over the gate)
+
+Set 0 (flags off) 51.7 ms, set 1 (flags on) 56.4 ms.
+
+### 17.6 The picture
+
+- Sheet of the full captures: title cards, credits and film scenes whole; no black, torn or wrong
+  frames; night scenes dark as the film is.
+- Close-up 120-138 s, hollow levels (`closeup_levels.py` with fast/picture's `levels.py`): 39 frames,
+  0 with 10 or more (banded). `ownres-copies` in the same stretch: 1 of 32 (16).
+
+### 17.7 What is left
+
+- Guard faults about 67-82 a frame on the tiled processor side: the title's bookkeeping writes in
+  piece pages shared with card parts (reference counts `+0x4dd1d87`, `+0x17dc6a`), and video.
+  The separating patch of 14.3 (stubs at `+0x52384d0`, `+0x5238566` and a kind-0 walk) is the
+  form that ends them; not built.
+- The flag patch removes the flag stores' faults (about 25 a frame) but not the others.
+- Landing 1.3 MB a frame: small UA general-heap buffers (16), the allocation patch at `+0x6dce2`.
+- Refusals "no unit" about 4,500 a frame: reads of memory outside every unit.
