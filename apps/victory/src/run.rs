@@ -274,8 +274,9 @@ pub fn run(
     }
     // The buffer classes (VICTORY_PORT_CLASSES): the title's buffer creation
     // and destructor tell the layer of every buffer object.
+    // (The owned resources hear of buffers through them too.)
     #[cfg(windows)]
-    if execute && victory_hle::port_classes::wanted() {
+    if execute && (victory_hle::port_classes::wanted() || victory_hle::ownres::wanted()) {
         use victory_hle::port_classes::{Class, Row, Told, adopt, gone_hook, hooked, made_hook, making_hook};
         use victory_loader::buffer_hook::{GONE, Hooked, MADE, MAKING, apply};
         let size = image.info().size_of_image as usize;
@@ -309,7 +310,7 @@ pub fn run(
     // buffer lock and unlock tell the layer first. The buffer classes want
     // the lock too: a buffer the title locks is one it writes.
     #[cfg(windows)]
-    if execute && (victory_hle::port_locks::wanted() || victory_hle::port_classes::wanted()) {
+    if execute && (victory_hle::port_locks::wanted() || victory_hle::port_classes::wanted() || victory_hle::ownres::wanted()) {
         use victory_loader::port_locks::{Hooked, LOCK, UNLOCK, apply};
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, nothing of it has run yet, and the
@@ -322,6 +323,50 @@ pub fn run(
         };
         println!("lock census: the title's lock {}, its unlock {}", if lock { "patched" } else { "not patched" }, if unlock { "patched" } else { "not patched" });
         victory_hle::port_locks::hooked(lock, unlock);
+    }
+    // The owned resources (VICTORY_OWN_RESOURCES=census or 1): the title's
+    // texture creation and release, its loaded resources' chunks and their
+    // write-back, and its streamed pages tell the layer; all of them or none.
+    #[cfg(windows)]
+    if execute && victory_hle::ownres::wanted() {
+        use victory_loader::own_resources::{Hooks, TABLE, apply};
+        let size = image.info().size_of_image as usize;
+        let [texture_making, texture_made, texture_given, texture_gone, chunks, chunks_free, pages, video, done] = victory_hle::ownres::hook_addresses();
+        let hooks = Hooks { texture_making, texture_made, texture_given, texture_gone, chunks, chunks_free, pages, video, done };
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // hooks are the layer's.
+        let applied = unsafe { apply(image.base(), size, &hooks, &TABLE) };
+        match &applied {
+            Ok(a) => println!("own resources: the title's resource places patched ({} calls of its write-back)", a.done_calls),
+            Err(why) => println!("own resources: nothing patched: {why}"),
+        }
+        victory_hle::ownres::hooked(applied.is_ok(), victory_hle::ownres::TILED_HEAP);
+        // R5's writers tell the layer at the write (VICTORY_OWN_RESOURCES_TOLD=1).
+        if applied.is_ok() && victory_hle::ownres::told_wanted() {
+            use victory_loader::own_resources::{SIZE_OF_IMAGE, STAMP, TOLD, apply_entries};
+            // SAFETY: as above.
+            let told = unsafe { apply_entries(image.base(), size, (STAMP, SIZE_OF_IMAGE), &TOLD, &victory_hle::ownres::told_hook_addresses()) };
+            println!("own resources: R5's writers {}", if told.is_ok() { "patched" } else { "not patched" });
+            victory_hle::ownres::told_hooked(told.is_ok());
+        }
+    }
+    // The title's allocator bookkeeping in the graphics buffer
+    // (VICTORY_GFX_ALLOC=count, check or 1): its slab links, pool-block
+    // nodes, fixed-pool links and slot-block moves go through the layer; all
+    // of the rows or none.
+    #[cfg(windows)]
+    if execute && victory_hle::gfxalloc::wanted() {
+        use victory_loader::gfx_alloc::{TABLE, apply};
+        use victory_loader::own_resources::{SIZE_OF_IMAGE, STAMP};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // hooks are the layer's.
+        let applied = unsafe { apply(image.base(), size, &victory_hle::gfxalloc::hook_addresses(), &TABLE, STAMP, SIZE_OF_IMAGE) };
+        match &applied {
+            Ok(rows) => println!("gfx alloc: {rows} rows of the title's allocator bookkeeping patched"),
+            Err(why) => println!("gfx alloc: nothing patched: {why}"),
+        }
+        victory_hle::gfxalloc::hooked(applied.is_ok());
     }
     // The allocator census (VICTORY_ALLOC_CENSUS=1, diagnostics): where the
     // title's pool of frame blocks is described. Nothing is patched.
@@ -342,6 +387,67 @@ pub fn run(
                 });
             }
             Err(what) => println!("allocator census: not read, the title's bytes differ at {what} (another build?)"),
+        }
+    }
+    // The owned graphics buffer (VICTORY_OWN_BUFFER=1): the title's
+    // give-backs and write-back tell the layer, and where its buffer lies is
+    // read from its globals. Needs the pool's description just above.
+    #[cfg(windows)]
+    if execute && victory_hle::ownbuf::wanted() {
+        use victory_loader::own_buffer::{GIVE_BACK, GIVE_BACK_2, Hooked, WRITE_BACK, apply, find};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped.
+        match unsafe { find(image.base(), size) } {
+            Ok(g) => {
+                let at = |offset: usize| image.base() + offset;
+                victory_hle::ownbuf::found(victory_hle::ownbuf::Globals {
+                    pool_base: at(g.pool_base),
+                    pool_size: at(g.pool_size),
+                    p4_base: at(g.p4_base),
+                    p4_size: at(g.p4_size),
+                    p5_base: at(g.p5_base),
+                    p5_size: at(g.p5_size),
+                    slices: at(g.slices),
+                    slice_bytes: at(g.slice_bytes),
+                    slice_counts: at(g.slice_counts),
+                    current: at(g.current),
+                    packed: at(g.packed),
+                    tail: at(g.tail),
+                    tail_bytes: at(g.tail_bytes),
+                    slab_count: at(g.slab_count),
+                    slab_table: at(g.slab_table),
+                    slab_2: at(g.slab_2),
+                    heap_base: at(g.heap_base),
+                    heap_bytes: at(g.heap_bytes),
+                    heap_range: at(g.heap_range),
+                    heap_range_bytes: at(g.heap_range_bytes),
+                    heap_bitmap: at(g.heap_bitmap),
+                });
+                // SAFETY: the image stays mapped, nothing of it has run yet,
+                // and the hooks are the layer's.
+                let (give, give_2, back) = unsafe {
+                    (
+                        apply(image.base(), size, victory_hle::ownbuf::give_back_hook(), &GIVE_BACK) == Hooked::Done,
+                        apply(image.base(), size, victory_hle::ownbuf::give_back_2_hook(), &GIVE_BACK_2) == Hooked::Done,
+                        apply(image.base(), size, victory_hle::ownbuf::write_back_hook(), &WRITE_BACK) == Hooked::Done,
+                    )
+                };
+                let said = |done: bool| if done { "patched" } else { "not patched" };
+                println!("own buffer: the give-backs {} and {}, the write-back {}", said(give), said(give_2), said(back));
+                victory_hle::ownbuf::hooked(give, give_2, back);
+                // The material heap told by its four writers
+                // (VICTORY_OWN_BUFFER_HEAP_HOOKS, off unless asked for).
+                if victory_hle::ownbuf::heap_hooks_wanted() {
+                    // SAFETY: as above.
+                    let placed = victory_loader::own_buffer::HEAP_WRITERS
+                        .iter()
+                        .filter(|entry| unsafe { apply(image.base(), size, victory_hle::ownbuf::heap_writer_hook(), entry) } == Hooked::Done)
+                        .count();
+                    println!("own buffer: {placed} of the material heap's 4 writers patched");
+                    victory_hle::ownbuf::heap_hooked(placed);
+                }
+            }
+            Err(what) => println!("own buffer: not owned, the title's bytes differ at {what} (another build?)"),
         }
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame

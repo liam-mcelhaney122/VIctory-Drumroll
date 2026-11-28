@@ -378,7 +378,7 @@ const DEPTH: usize = 2;
 /// # Safety
 /// `stack` is the calling thread's stack pointer at that instruction and
 /// `kept` its registers there.
-unsafe fn callers<const N: usize>(stack: usize, kept: &[usize; 15]) -> [u32; N] {
+pub(crate) unsafe fn callers<const N: usize>(stack: usize, kept: &[usize; 15]) -> [u32; N] {
     use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER};
     /// The unwind writes the context with aligned stores.
     #[repr(C, align(16))]
@@ -565,6 +565,8 @@ pub extern "system" fn made(kept: *const [usize; 15], _stack: usize) {
     let (init, stack) = began.map_or((INIT_UNKNOWN, [0; DEPTH]), |b| (b.init, b.stack));
     let made = Made { path: stack[0], place: stack[1], usage: o.usage, flags: o.flags & FLAGS_KEPT, init, table: o.table };
     let start = card_address(o.memory, translation());
+    // The owned resources count it and own those made with bytes (`crate::ownres`).
+    crate::ownres::buffer_made(object as u64, start, o.bytes(), &made);
     let frame = crate::frame::current();
     table_mut().insert(start, o.bytes() as u32, object as u64, made, TOLD.get(), frame);
     ANY.store(true, Relaxed);
@@ -572,7 +574,7 @@ pub extern "system" fn made(kept: *const [usize; 15], _stack: usize) {
 
 /// The title's buffer destructor begins: `rcx` is the object.
 pub extern "system" fn gone(kept: *const [usize; 15], _stack: usize) {
-    if !ANY.load(Relaxed) || kept.is_null() {
+    if (!ANY.load(Relaxed) && !crate::ownres::wanted()) || kept.is_null() {
         return;
     }
     // SAFETY: the stub's kept registers, on this thread's stack.
@@ -584,6 +586,7 @@ pub extern "system" fn gone(kept: *const [usize; 15], _stack: usize) {
         return;
     }
     let start = card_address(o.memory, translation());
+    crate::ownres::buffer_gone(object as u64, start);
     table_mut().end(start, object as u64);
 }
 

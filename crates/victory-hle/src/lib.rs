@@ -48,12 +48,20 @@ pub use victory_gpu::port_buffers;
 /// The buffer classes' switch, hooks and table, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_classes;
+#[cfg(windows)]
+pub use victory_gpu::ownres;
+/// The title's allocator bookkeeping in the graphics buffer (VICTORY_GFX_ALLOC), for the launcher.
+#[cfg(windows)]
+pub use victory_gpu::gfxalloc;
 /// The renderer port for writes: its switch and cell, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_locks;
 /// The census of the title's frame allocator, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_alloc;
+/// The owned graphics buffer (`VICTORY_OWN_BUFFER`), for the launcher.
+#[cfg(windows)]
+pub use victory_gpu::ownbuf;
 pub use victory_gpu::port_writes;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};

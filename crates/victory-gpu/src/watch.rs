@@ -1348,6 +1348,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    crate::ownbuf::watch_asked(start, end);
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
@@ -2838,6 +2839,7 @@ impl std::hash::Hasher for PageHash {
 
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
+    crate::ownbuf::beside(crate::ownbuf::Beside::Landing, at as u64, 0, len as u64);
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
@@ -3585,6 +3587,8 @@ pub fn writing(at: usize, len: usize) {
 /// written, as by [`writing`], and nothing is mapped for it (the addresses
 /// may be pages shown without a view, `crate::tiletable`, and stay so).
 pub fn filled(at: usize, len: usize) {
+    // Resources the title said final there are new (`crate::ownres`).
+    crate::ownres::ours_wrote(at, len);
     // A card-only copy there gives the rest of its bytes back first, these
     // left to the writer (`crate::cardonly`; nothing more after
     // [`writing`]'s).
@@ -3620,6 +3624,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    crate::ownres::ours_wrote(at, len);
     // As in [`writing`].
     crate::cardonly::kernel_write(at, len);
     crate::tiletable::map_all(at, len);
@@ -3711,6 +3716,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    crate::ownres::ours_wrote(at, len);
     // Written through another view (or by the kernel): a card-only copy
     // there gives the rest of its bytes back (`crate::cardonly`).
     crate::cardonly::kernel_write(at, len);
@@ -4018,6 +4024,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::ownres::remapped(at, len, crate::ownres::side_of(at));
     crate::cardonly::touch(at, len, "the runtime maps title memory");
     #[cfg(feature = "diagnostics")]
     crate::bufmap::remapped(at, len);
@@ -4031,6 +4038,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::ownres::remapped(at, len, 3);
     // A card-only copy there gives its bytes back first (`crate::cardonly`):
     // its pages may be mapped again elsewhere.
     crate::cardonly::runtime(at, len, "the runtime unmaps title memory");
@@ -4240,6 +4248,12 @@ pub(crate) fn install() {
         if crate::writers::fault(at, r.ExceptionAddress as usize) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        // A page of a resource the title said final, made read-only by the
+        // proof (`crate::ownres`, VICTORY_OWN_RESOURCES_CHECK).
+        #[cfg(feature = "diagnostics")]
+        if crate::ownres::fault(at, r.ExceptionAddress as usize) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.
@@ -4276,6 +4290,7 @@ pub(crate) fn install() {
                     crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
                     crate::writers::guarded(at, r.ExceptionAddress as usize);
                     crate::port_alloc::faulted(at, r.ExceptionAddress as usize);
+                    crate::ownbuf::faulted(at, r.ExceptionAddress as usize);
                     crate::bufmap::faulted(r.ExceptionAddress as usize, at);
                     crate::port_classes::census_fault(at);
                 }
