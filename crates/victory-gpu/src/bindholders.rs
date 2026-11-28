@@ -1167,6 +1167,8 @@ fn fill_now(fill: Fill, context: u64, kind: u32) {
     }
     let Some(store) = store() else { return };
     let began = cycles();
+    #[cfg(feature = "diagnostics")]
+    let _in_fill = InFill::enter(began);
     count([Count::Graphics, Count::Compute, Count::Outside][kind.min(2) as usize], 1);
     #[cfg(test)]
     let from_holders = from_holders() || TEST_FROM_HOLDERS.get();
@@ -1490,6 +1492,95 @@ fn fill_now(fill: Fill, context: u64, kind: u32) {
         count(Count::Incomplete, 1);
     }
     count(Count::FillCycles, cycles().wrapping_sub(began));
+}
+
+/// The fill by thread (diagnostics, for the line): which of the title's
+/// threads fill tables, how long each is in the fill a frame, and how many
+/// are in a fill at once. The fill runs on the thread that called the
+/// title's filler; its time is that thread's.
+#[cfg(feature = "diagnostics")]
+const FILL_THREADS: usize = 16;
+/// The system's ids of the threads seen in a fill, in the order they came
+/// (those past [`FILL_THREADS`] share the last cell).
+#[cfg(feature = "diagnostics")]
+static FILL_THREAD_IDS: [AtomicU32; FILL_THREADS] = [const { AtomicU32::new(0) }; FILL_THREADS];
+/// Since the last line, by thread: counter cycles in the fill, fills.
+#[cfg(feature = "diagnostics")]
+static FILL_THREAD_SUMS: [[AtomicU64; 2]; FILL_THREADS] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; FILL_THREADS];
+#[cfg(feature = "diagnostics")]
+static FILL_THREADS_SEEN: AtomicUsize = AtomicUsize::new(0);
+/// Threads in a fill now.
+#[cfg(feature = "diagnostics")]
+static IN_FILL: AtomicU32 = AtomicU32::new(0);
+/// Since the last line: fills begun with 0, 1, 2, 3, 4 or more other threads
+/// in a fill.
+#[cfg(feature = "diagnostics")]
+static FILLS_BESIDE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// This thread's cell of [`FILL_THREAD_SUMS`] (`usize::MAX`: none yet).
+    static FILL_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// A thread is in the fill from `enter` to the drop.
+#[cfg(feature = "diagnostics")]
+struct InFill(u64, usize);
+
+#[cfg(feature = "diagnostics")]
+impl InFill {
+    fn enter(began: u64) -> InFill {
+        let cell = FILL_THREAD.with(|c| {
+            if c.get() == usize::MAX {
+                let i = FILL_THREADS_SEEN.fetch_add(1, Relaxed).min(FILL_THREADS - 1);
+                // SAFETY: a plain query.
+                FILL_THREAD_IDS[i].store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Relaxed);
+                c.set(i);
+            }
+            c.get()
+        });
+        let others = IN_FILL.fetch_add(1, Relaxed) as usize;
+        FILLS_BESIDE[others.min(FILLS_BESIDE.len() - 1)].fetch_add(1, Relaxed);
+        InFill(began, cell)
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for InFill {
+    fn drop(&mut self) {
+        IN_FILL.fetch_sub(1, Relaxed);
+        FILL_THREAD_SUMS[self.1][0].fetch_add(cycles().wrapping_sub(self.0), Relaxed);
+        FILL_THREAD_SUMS[self.1][1].fetch_add(1, Relaxed);
+    }
+}
+
+/// With the line: the fill by thread over `frames` (nothing while no thread
+/// filled).
+#[cfg(feature = "diagnostics")]
+fn fill_threads_line(frames: f64) {
+    let seen = FILL_THREADS_SEEN.load(Relaxed).min(FILL_THREADS);
+    let beside: Vec<u64> = FILLS_BESIDE.iter().map(|n| n.swap(0, Relaxed)).collect();
+    let mut threads = Vec::new();
+    for i in 0..seen {
+        let (cycles, fills) = (FILL_THREAD_SUMS[i][0].swap(0, Relaxed), FILL_THREAD_SUMS[i][1].swap(0, Relaxed));
+        if fills != 0 {
+            threads.push(format!("thread {} {:.3} ms in {:.0} fills", FILL_THREAD_IDS[i].load(Relaxed), cycles as f64 / per_ms() / frames, fills as f64 / frames));
+        }
+    }
+    if threads.is_empty() {
+        return;
+    }
+    tracing::info!(
+        "bind holders, the fill by thread, per frame: {} threads; {}; fills begun with 0 / 1 / 2 / 3 / 4 or more other threads in a fill: {:.0} / {:.0} / {:.0} / {:.0} / {:.0} (threads seen in a fill since the start: {})",
+        threads.len(),
+        threads.join(", "),
+        beside[0] as f64 / frames,
+        beside[1] as f64 / frames,
+        beside[2] as f64 / frames,
+        beside[3] as f64 / frames,
+        beside[4] as f64 / frames,
+        FILL_THREADS_SEEN.load(Relaxed)
+    );
 }
 
 /// The check's samples: the first of them are said in the log, one line
@@ -2475,6 +2566,8 @@ pub(crate) fn line(frames: f64) {
     );
     #[cfg(feature = "diagnostics")]
     stale_line(frames);
+    #[cfg(feature = "diagnostics")]
+    fill_threads_line(frames);
 }
 
 #[cfg(test)]

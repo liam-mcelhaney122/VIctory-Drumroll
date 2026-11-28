@@ -7081,31 +7081,49 @@ pub(crate) fn answers_moved() -> u64 {
 
 /// Of `map`, an entry other than `(start, resource)` that holds some of
 /// `[start, end)` (`with_copy`: and has its copy), among the 64 that start
-/// below `end`, from the nearest, as [`lookup`] walks them.
-fn shares<T>(map: &BTreeMap<(u64, usize), Entry<T>>, start: u64, end: u64, resource: usize, with_copy: bool) -> Option<(u64, usize)> {
+/// below `end`, from the nearest, as [`lookup`] walks them: its key and its
+/// end.
+fn shares<T>(map: &BTreeMap<(u64, usize), Entry<T>>, start: u64, end: u64, resource: usize, with_copy: bool) -> Option<((u64, usize), u64)> {
     map.range(..(end, 0))
         .rev()
         .take(64)
         .find(|(key, e)| **key != (start, resource) && e.end > start && (!with_copy || e.shadow.is_some()))
-        .map(|(key, _)| *key)
+        .map(|(key, e)| (*key, e.end))
 }
 
-/// [`ANSWERS_MOVED`] moves (under the write lock of [`BUFFERS`]); the first
-/// 64 are logged whole.
-fn answer_moved(came: bool, (start, resource): (u64, usize), len: u64, other: (u64, usize)) {
-    ANSWERS_MOVED.fetch_add(1, Ordering::AcqRel);
+/// A move of [`ANSWERS_MOVED`], said (outside the lock of [`BUFFERS`]; the
+/// first 96): both objects, and in builds with diagnostics the title's
+/// callers of the creation or release that moved it and what
+/// `crate::bufsites` has of the buffer at each of the two ranges
+/// (`VICTORY_BUFFER_SITES=1`; in `register` the new object is not in that
+/// record yet, so a range of the same bytes names the object of before).
+fn answer_said(came: bool, (start, resource): (u64, usize), len: u64, (other, other_end): ((u64, usize), u64)) {
     static SAID: AtomicU64 = AtomicU64::new(0);
-    if SAID.fetch_add(1, Ordering::Relaxed) < 64 {
-        tracing::info!(
-            start = format_args!("{start:#x}"),
-            len,
-            object = format_args!("{resource:#x}"),
-            other_start = format_args!("{:#x}", other.0),
-            other_object = format_args!("{:#x}", other.1),
-            "a title buffer {} memory another buffer object holds: views of that memory are made on another copy from here on",
-            if came { "came over" } else { "that had its copy went from" }
-        );
+    if SAID.fetch_add(1, Ordering::Relaxed) >= 96 {
+        return;
     }
+    #[cfg(feature = "diagnostics")]
+    let (callers, own, others) = (
+        crate::callers::names(&crate::callers::outside::<8>()),
+        crate::bufsites::of((start, len)),
+        crate::bufsites::of((other.0, other_end - other.0)),
+    );
+    #[cfg(not(feature = "diagnostics"))]
+    let (callers, own, others) = ("", "", "");
+    tracing::info!(
+        start = format_args!("{start:#x}"),
+        len,
+        object = format_args!("{resource:#x}"),
+        other_start = format_args!("{:#x}", other.0),
+        other_len = other_end - other.0,
+        other_object = format_args!("{:#x}", other.1),
+        frame = crate::frame::current(),
+        callers = %callers,
+        record_here = %own,
+        record_other = %others,
+        "a title buffer {} memory another buffer object holds: views of that memory are made on another copy from here on",
+        if came { "came over" } else { "that had its copy went from" }
+    );
 }
 
 /// A title buffer exists at `start` (`len` bytes).
@@ -7120,25 +7138,30 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
             shadow: None,
         },
     );
+    if other.is_some() {
+        ANSWERS_MOVED.fetch_add(1, Ordering::AcqRel);
+    }
+    drop(map);
     if let Some(other) = other {
-        answer_moved(true, (start, resource), len, other);
+        answer_said(true, (start, resource), len, other);
     }
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    let gone = {
+    let (gone, other) = {
         let mut map = buffers();
         buffer_changed(start);
         let gone = map.remove(&(start, resource));
-        if let Some(e) = &gone
-            && e.shadow.is_some()
-            && let Some(other) = shares(&map, start, e.end, resource, false)
-        {
-            answer_moved(false, (start, resource), e.end - start, other);
+        let other = gone.as_ref().filter(|e| e.shadow.is_some()).and_then(|e| Some((e.end, shares(&map, start, e.end, resource, false)?)));
+        if other.is_some() {
+            ANSWERS_MOVED.fetch_add(1, Ordering::AcqRel);
         }
-        gone
+        (gone, other)
     };
+    if let Some((end, other)) = other {
+        answer_said(false, (start, resource), end - start, other);
+    }
     // A card-only copy (`crate::cardonly`) gives its bytes back to title
     // memory first, and opens it: the title may read it as another buffer.
     if let Some(copy) = gone.and_then(|e| e.shadow) {
@@ -7156,18 +7179,18 @@ mod shares_tests {
         let mut map: BTreeMap<(u64, usize), Entry<()>> = BTreeMap::new();
         map.insert((0x1000, 1), entry(0x2000, true));
         // The same memory as another object: found. Not itself.
-        assert_eq!(shares(&map, 0x1000, 0x2000, 2, true), Some((0x1000, 1)));
+        assert_eq!(shares(&map, 0x1000, 0x2000, 2, true), Some(((0x1000, 1), 0x2000)));
         assert_eq!(shares(&map, 0x1000, 0x2000, 1, true), None);
         // Memory beside it, below and above: none.
         assert_eq!(shares(&map, 0x2000, 0x3000, 2, true), None);
         assert_eq!(shares(&map, 0x800, 0x1000, 2, true), None);
         // A part of it, and memory that holds it.
-        assert_eq!(shares(&map, 0x1800, 0x1900, 2, true), Some((0x1000, 1)));
-        assert_eq!(shares(&map, 0x800, 0x4000, 2, true), Some((0x1000, 1)));
+        assert_eq!(shares(&map, 0x1800, 0x1900, 2, true), Some(((0x1000, 1), 0x2000)));
+        assert_eq!(shares(&map, 0x800, 0x4000, 2, true), Some(((0x1000, 1), 0x2000)));
         // One without its copy: only where no copy is asked for.
         map.insert((0x3000, 3), entry(0x4000, false));
         assert_eq!(shares(&map, 0x3000, 0x4000, 4, true), None);
-        assert_eq!(shares(&map, 0x3000, 0x4000, 4, false), Some((0x3000, 3)));
+        assert_eq!(shares(&map, 0x3000, 0x4000, 4, false), Some(((0x3000, 3), 0x4000)));
     }
 }
 
