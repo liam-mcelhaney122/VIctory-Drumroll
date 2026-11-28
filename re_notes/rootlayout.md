@@ -347,3 +347,61 @@ host word calls counted apart).
 - **`rl-dred1`** (run 2 of 5), next: `VICTORY_TITLE_ROOTS=1` alone (no A/B: reaches the hang
   sooner), `VICTORY_D3D12_DRED=1` (markers: the report names the command and pipeline the card
   stopped in). For: which draw hangs, so its shaders' two translations can be compared.
+- **`rl-dred1`** (`20261127-213105-rl-dred1`, run 2 of 5): switch on, full DRED. **Ran to its end
+  (243 s) without a hang**, frames at 115 ms (twice `rl-ab1`'s): the first switch-on run of five
+  that did not hang. The fault depends on timing (or was missed by chance in one run).
+- **Root calls, on against off, from `rl-ab1`** (medians of the per-second lines in the world,
+  labelled by the phase when printed): title sets 16,940 / 17,232; host constants calls 13,940
+  (836 of them host words) / 8,187; views and one-view tables 2,370 / 4,839; root signatures 564 /
+  1,299; left out as unchanged 12,512 / 0; **total 17,363 / 14,906**. With the switch the host gets
+  about one call per root argument the title sets (17,363 against 16,940): a direct forward.
+  Today's layout packs the constants into one block per stage per bind but sends views, tables and
+  root signatures at every bind. The rise is all constants; whether the smaller calls cost more
+  time is not measured yet (no clean run).
+
+## 10. Hand-over (2026-11-27 ~22:00, Opus; one hour on the hang without its cause)
+
+**Works** (by runs): every title root signature (64) gets a fixed layout, no pipeline falls
+back; the picture with the switch on is right since `e7070b637` (faces, credits text: `rl-ab1`
+sheets); `VICTORY_AB` alternates the switch in one run; counters as above.
+
+**Does not work**: the card hangs (TDR, 0x887A0005/0006) with the switch on: `rl-bookB` (198 s),
+`rl-runB` (183 s), `rl-runB-resend` (74 s), `rl-ab1` (150 s, in an on phase) — before and after the
+table fix; not in `rl-dred1` (full DRED, frames twice as long). Never with the switch off
+(`rl-bookA`, `rl-runA`, the off phases of `rl-ab1`).
+
+**Ruled out**: the sent-filter (`rl-runB-resend` hangs with every argument sent every bind); the
+shared table offset (fixed; picture right, hang stays); root SRV views shared between stages (biased
+only for root UAVs, the title has none); a heap-sampler index past the heap (clamped to 2,047 in
+`shader.rs` `heap_handle_at`); the sampler block taken by a title heap (no warning in any run); the
+three compute pipelines the host refuses (refused in every run of every binary).
+
+**Left to look at**, in my order of likelihood:
+1. Heap samplers (immediate samplers moved from static samplers into slots 1,919-2,046 of every
+   host sampler heap, written from pipeline workers by `rootlayout::sampler_slot` with
+   `CreateSampler` into heaps the card may be reading, and the descriptors built from
+   `StaticSampler` in `rootlayout::write_sampler`). Test: register every sampler before the
+   world (e.g. at library load) or build the block once into a heap of ours; or a build with the
+   fixed layout but static samplers per pipeline (root signature then per (title signature,
+   sampler set)) to see whether the hang goes.
+2. Something the fixed layout leaves different per draw that a slower frame hides: compare one
+   hung list's draws between the layouts with `VICTORY_D3D12_DRED=1` and a capture of the frame
+   (`replay` tooling), or GPU-based validation (`VICTORY_D3D12_DEBUG=1 VICTORY_D3D12_GBV=1`) on a
+   switch-on run, slow but it names out-of-range descriptors.
+3. The library does not load some fixed-layout pipelines (`the library did not load it: The
+   parameter is incorrect`, 9 in `rl-ab1`, 6 of them mesh): they are made in the run, which is
+   why runs still log "being made" after the warm step. Not the hang's cause as far as seen, but
+   it keeps every switch-on run from being a time result.
+
+**Not answered**: (3) times by phase (no clean run: `rl-ab1` has "being made" lines, driver
+background 97-106 ms and the hang). (4) P4 by reading: the fixed layout does not settle it;
+root CBVs stay root CBVs (256-byte rule) or raw root SRVs with `VICTORY_PORT_CBV`; table constant
+buffers go through the heap (`VICTORY_ROOT_CONSTANTS` is off under the switch because its
+registers are per program). The title's tables' CBV ranges are in the blob; a fixed root view per
+CBV range would put them in the layout, room permitting (title signatures use at most 10 of 64
+dwords).
+
+**Artefacts**: section 8's list, plus run folders `20261127-212531-rl-ab1` (with `clean.log`),
+`20261127-213105-rl-dred1`; `rootlayout-exe\frames-ab1\`, `sheets-ab1\`, `warmAB2.txt`, `ab1.txt`,
+`dred1.txt`. Binary `a2056ba82` staged; `cache-b` warmed for both layouts (fingerprint after the
+restart). Runs of this turn used: 2 of 5 (plus the warm step).
