@@ -687,7 +687,7 @@ Words as in the header. Nothing in this section is measured in the title unless 
   (10.13 said it did).
 - The three lines with check differences (11:43:25 off, 9 slots; 11:45:57 off, 210; 11:45:58 on, 99):
   all "outside holders, bytes" (the same view, another descriptor), in the run's seconds with the
-  most host copies let go (64.5 and 436.5 a frame against a median near 2). Card-only copies were made
+  most host copies let go (64.5 and 436.5 a frame against a median of 7-8 over the run's lines). Card-only copies were made
   in one of the three seconds only (11:43:25: 13 "card-only in the transient row"), so they are not the
   common cause. **Derived:** a run's bind looked at buffer copies gone to the card since its fill
   (`cards`) but not at host copies let go since (`crate::host::copies_gone`); the store makes such an
@@ -751,9 +751,14 @@ Words as in the header. Nothing in this section is measured in the title unless 
   the layout's holder as before (the first fill). A write after the hook brings the run up to date
   (`patch_run`). Tables are found by address in a sorted list behind a read lock, after two loads
   that turn away a write outside the span the tables lie in.
-- **A run is not bound across a host copy let go** (`Run.gone`, `Run::current`: counted, the table
-  goes the old way); a run of the second filler's tables is made up again from the device's writes
-  instead (`refreshed`, on the binding thread), since such a run is bound all through its frame.
+- **A run is not bound across a host copy let go** (`VICTORY_BIND_GONE`, off unless set; `Run.gone`,
+  `Run::current`: counted, the table goes the old way); a run of the second filler's tables is made
+  up again from the device's writes instead (`refreshed`, on the binding thread), since such a run
+  is bound all through its frame. A switch of its own: `copies_gone` says that some copy went, not
+  whose, and it moves a median of 7-8 times a frame in `bh-s3` (measured with `bh4lines.py`), so the
+  test may send many tables the old way to catch a few slots; the run prices it. The exact test
+  (which of a run's descriptors names the copy that went) needs the copy's resource told where it
+  is let go (`host::retire` takes any object): not built.
 - **The check names the cause of every changed record** (`stale_causes`, the line's "records changed
   since the fill by cause" and one more line by the title's caller of our device, the twelve
   largest, each with a sample slot): neither a view; a device write the run has not, before or
@@ -817,7 +822,8 @@ needs a run to prove; proposed as the next step with a check of its own.
 
 **6. Tests (measured, 2026-11-28, `diag` profile, `--features diagnostics`, through `cargo_slot.py`).**
 
-- `victory-gpu`: 729 passed, 0 failed, 45 ignored (twice; the count is the merged `fast/next`'s).
+- `victory-gpu`: 729 passed, 0 failed, 45 ignored (three times, the third after the
+  `VICTORY_BIND_GONE` switch went in; the count is the merged `fast/next`'s).
   `victory-loader`: not run again (nothing of it changed; 77 passed at 10.8).
 - `draw::in_place_tests::a_table_bound_by_its_run_is_the_table_made_from_its_records` (host device;
   it says "ran whole" under `--nocapture`, and did), new in it: by record cells the first fill asks
@@ -838,13 +844,15 @@ beside it as `victory-ea1acc7fa.exe` / `.pdb`), a warm step with `--again` into 
 `--console series-s`, 240 s, `VICTORY_CACHE_DIR=bench\bindholders-exe\cache-own`,
 `VICTORY_BIND_HOLDERS=1`, `VICTORY_BIND_HOLDERS_CHECK=1`, `VICTORY_TABLE_READS=1`,
 `VICTORY_BIND_FROM_HOLDERS=1`, `VICTORY_BIND_NO_COMPARE=1`, `VICTORY_BIND_UNMARK=1`,
-`VICTORY_AB=8,VICTORY_BIND_OUTSIDE,VICTORY_BIND_AT_RECORD` (four sets, 8 s each, 7 times),
-frames to `frames-s4`. Read with `bench\bindholders-exe\bh4lines.py <run.log>`:
+`VICTORY_BIND_GONE=1`, `VICTORY_AB=8,VICTORY_BIND_OUTSIDE,VICTORY_BIND_AT_RECORD` (four sets, 8 s each, 7 times),
+frames to `frames-s4`. Read with `bench\bindholders-exe\bh4lines.py <run.log>` (its sums of the
+cause line by caller were tried on a made-up line of the format only: no log has that line yet):
 
 - outside on: records changed since the fill by cause and by caller (the writers, if any are
   left: this is item 1's answer), the check's differences (0 needed), slots taken from the device's
   writes against copied from another record than the layout's, binds without a run, host copies let
-  go between fill and bind (old way / made up again);
+  go between fill and bind (old way / made up again: what `VICTORY_BIND_GONE` costs), and no line
+  with a "bytes" difference at the film seconds where `bh-s3` had them (its support, or not);
 - at record on against off, in the same run: the fill's ms by parts (naming, finding with making,
   keeping), cells answered / asked / not their record's words (0 needed), the "fill" reads of the
   view heap (holders' records that lie there), records taken as this thread wrote them;

@@ -108,6 +108,17 @@ pub(crate) fn unmark_on() -> bool {
     crate::opted!("VICTORY_BIND_UNMARK")
 }
 
+/// - `VICTORY_BIND_GONE`: a run is not bound as it is once a host copy was
+///   let go since its fill (`Run.gone`): a table of the second filler has its
+///   run made up again from our device's writes, any other goes the old way.
+///   A switch of its own because `crate::host::copies_gone` says only that
+///   some copy went, not whose (a median of 7-8 times a frame in run `bh-s3`,
+///   where a kept run named such a copy in three seconds of 240): what it
+///   costs in tables sent the old way is to be measured before it is the rule.
+pub(crate) fn gone_on() -> bool {
+    crate::opted!("VICTORY_BIND_GONE")
+}
+
 /// Told by `crate::tablefill::hooked`: whether all three filler calls tell
 /// the layer (a table of a call not patched would have no run, which only
 /// sends it the old way, but a run left at its address by an earlier fill
@@ -243,7 +254,7 @@ impl Run {
         // (Not in the tests: they share one process, and another's host
         // copies let go would send this one's run the old way.)
         #[cfg(not(test))]
-        if self.gone != crate::host::copies_gone() {
+        if gone_on() && self.gone != crate::host::copies_gone() {
             count(Count::CopiesMoved, 1);
             return (false, 0);
         }
@@ -899,7 +910,8 @@ pub(crate) fn run(table: u64) -> Option<Arc<Run>> {
     // A host copy was let go since the fill: a table of the second filler
     // (bound all through its frame) is made up again from what our device
     // wrote in it; any other goes the old way (`Run::current`).
-    if run.gone != crate::host::copies_gone()
+    if gone_on()
+        && run.gone != crate::host::copies_gone()
         && let Some(fresh) = refreshed(&run)
     {
         return Some(fresh);
@@ -2066,7 +2078,7 @@ pub(crate) fn line(frames: f64) {
          check: {:.0} compared, {:.0} stale records, differ: {:.0} outside {:.0} own {:.0} default ({:.0} bytes, {:.0} words, {:.0} views, {:.0} gone); \
          own holders at the fill: same {:.0} graphics {:.0} compute, changed {:.0} graphics {:.0} compute: record moved {:.0}, made by our device {:.0}, copied by our device {:.0}, no device write seen {:.0}; \
          our device's writes: {:.0} slots of the second filler's tables taken from them ({:.0} copied from another record than the layout's holder has, {:.0} views made in a slot itself), check: {:.0} records differing only past their words; {:.3} ms of the fill naming slots, {:.0} records asked of the store taken as this thread's device call wrote them (not read); \
-         records changed since the fill by cause (check), slots: {:.0} neither a view, {:.0} a device write before the fill's hook the run has not, {:.0} one after it, {:.0} not what our device last wrote there, {:.0} never written by our device, {:.0} in no table of the second filler; {:.0} constant buffers of draws taken from the table's run (not read in the table), {:.0} of them not the table's now (check; taken from the table); host copies let go between a run's fill and its bind: {:.0} tables gone the old way for it, {:.0} runs of the second filler's tables made up again from our device's writes",
+         records changed since the fill by cause (check), slots: {:.0} neither a view, {:.0} a device write before the fill's hook the run has not, {:.0} one after it, {:.0} not what our device last wrote there, {:.0} never written by our device, {:.0} in no table of the second filler; {:.0} constant buffers of draws taken from the table's run (not read in the table), {:.0} of them not the table's now (check; taken from the table); host copies let go between a run's fill and its bind (VICTORY_BIND_GONE now {}): {:.0} tables gone the old way for it, {:.0} runs of the second filler's tables made up again from our device's writes",
         if used() { "on" } else { "off" },
         if from_holders() { "on" } else { "off" },
         if no_compare() { "on" } else { "off" },
@@ -2163,6 +2175,7 @@ pub(crate) fn line(frames: f64) {
         c(Count::StaleElsewhere),
         c(Count::ConstantFromRun),
         c(Count::ConstantDiffers),
+        if gone_on() { "on" } else { "off" },
         c(Count::CopiesMoved),
         c(Count::OutsideRefreshed),
     );
