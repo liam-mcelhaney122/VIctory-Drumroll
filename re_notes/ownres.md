@@ -1513,3 +1513,109 @@ with both on, against `ownres-units` by counts:
   `[title+0x71bfaa8]` is 0, and the faults come from sharing a 64 KiB block, not from the card's
   mapping. If a later run shows processor pages still guarded through the card's side, operation
   1 at title+0x5238569 is the title's own way to say it, once that global is read.
+
+## 19. The run `ownres-check-ua-split` (`20261128-144742-ownres-check-ua-split`, binary `aab6c50e7`, 2026-11-28)
+
+Settings 18.0 plus `VICTORY_CARD_UA=check` and `VICTORY_PIECE_SPLIT=1`, run 24's redirect, own cache
+(plain warm pass 0 to make, then `--again`), frames saved, fault books at 120, 128, 136, 144 s, no
+alternation. Scripts: `region_map.py` (new), `tiled_fault_sites.py`, `account_by_set.py`,
+`closeup_levels.py`.
+
+**Gates.**
+- Driver background 98.2 ms a frame (median 100, at the gate): counts only.
+- 0 "being made" in the world lines; the two non-zero lines are before the world, while loading.
+- Device kept: no removal.
+
+**Patch 1 misbehaved: processor touches above 0.** Stopped here as told, not re-run.
+- The title locks one pool buffer 0.67-0.93 times a frame through the film:
+  - buffer `0x184af2f0100+0x3598`, way `title+0x6ebb35 < title+0x226c559`, usage `0x88`, memory
+    flags `0x1c8d`, made empty, object class `title+0x61e0360`;
+  - 8 warnings, all this buffer.
+- It was made by the write-combined rule. That rule takes a way in write-combined memory whether
+  or not the title locks it, so a lock was always possible there. A lock of pool memory is a read
+  through the bus, as the console's write-combined read is.
+- The check could not protect the mapping: `VirtualProtect` on the GPU-upload mapping fails with
+  error 87. Only locks were counted, so raw reads without a lock are not known.
+- Pool buffers made: about 4.15 MB, all at load, all by the write-combined rule, 0 by the lock
+  rule. In the film the creation is asked almost only for buffers without unordered access; every
+  ask there was refused for that reason.
+- Shader writes declared on pool buffers: 35-55 a frame, 4.6-9.5 MB a frame.
+- Landings into the general heaps' "unknown" class: 720 KB a frame, against 851 in `ownres-units`
+  (same averaging, world lines). The buffers that land are made at load and kept, so the lock rule
+  (three ended first) never takes them. **Derived**: the remaining landers lie in memory that is not
+  write-combined (else the second rule would have taken them).
+
+**Patch 2: no failure seen.**
+- Pieces placed by kind: processor 0.7-56 a frame, card 0.5-38, by phase of loading.
+- New pages by kind: up to 12.7 and 12.1 a frame while streaming, 3,910 processor pages since the
+  start.
+- Picks that found nothing: as many as new pages.
+- The tiled heap in use: at most 3,328 MB against the title's limit of 3,977 MB.
+- Allocation failures: the new page path never met the limit. The chunk allocator's own failure
+  flag (title+0x98d26d0) is not counted by any line.
+- Guard faults on the tiled processor side (fault books, 160 frames each run):
+
+  | | ownres-units | this run |
+  |---|---|---|
+  | all, a frame | 69.5 | 39.6 |
+  | the title's code | 41.2 | 5.35 |
+  | of them title+0x4dd1d87 | 13.6 (114 us each) | 0.96 (53 us) |
+  | flag stubs (flags patch on half the time there) | 12.5 | 0.03 |
+  | video (`bink2scarlett.dll` +0x1c235.., not ours) | 15.8 | 34.2 |
+  | handler ms a frame | 4.21 | 2.46 |
+
+  The video's writes depend on which film moments the books fall on.
+
+**Window refreshes over the tiled heap's card side**: 8.6 a frame, 0.98 MB copied, 1.06 ms (14.7,
+1.70, 3.64 in `ownres-units`).
+
+**"No unit" refusals by the new split**: 5,087 a frame, all elsewhere; 0 on the tiled heap's
+processor side and 0 on its card side. **Derived**: the tiled windows that still refresh are all
+"kind not answered" (482 a frame: streamed pages, R5, video units).
+
+**The picture**: the film sheet is whole (title card, film, credits; nothing black, torn or wrong);
+the close-up (120-138 s) has 0 of 35 frames with 10 or more hollow levels.
+
+**Frame ms** (not a time): 77.1 mean, 66.3 median, against 74.4 and 62.7 for `ownres-units`
+(whole-run headline lines).
+
+### 19.1 The title's memory by its own declaration, and what the layer still does there
+
+From the run's log: xmem's lines say the title's calls at the 1st, 2nd, 4th... call of each (P, K,
+F), so calls in between are not listed (small ones). The flags and protection are the title's
+`XMemFlags` and `PageProtection`, named with the kit (`xmem.h:59-89`, `xmemvirtualalloc.md:55-137`).
+The kind is the host's (page size taken off; placeholder and `MEM_WRITE_WATCH` added by xmem). Guard
+faults are split exactly by region from the fault books.
+
+| base | size | XMemFlags | protection | guard faults a frame |
+|---|---|---|---|---|
+| `0x100000000` | 16 GB, reserved | CPU, MAPPABLE | READWRITE | 39.6 (video 34.2, title 5.35) |
+| `0x500000000` | 16 GB, reserved | GRAPHICS | NOACCESS, GRAPHICS_NOACCESS | 0 |
+| `0x900000000` | 1,162 MB | GRAPHICS, STD_BW_PREF | READWRITE, GRAPHICS_READWRITE, GRAPHICS_COHERENT | 0 |
+| `0x948a00000` | 1,277 MB | GRAPHICS, GPU_OPTBW_REQ | READWRITE, WRITECOMBINE, GRAPHICS_READWRITE | 0 |
+| `0x998700000` | 64 KB | GRAPHICS, GPU_OPTBW_REQ | READWRITE, WRITECOMBINE, GRAPHICS_READWRITE, GRAPHICS_NOCACHE | 0 |
+| `0x998800000` | 194 MB | GRAPHICS, STD_BW_PREF | READWRITE, GRAPHICS_READWRITE, GRAPHICS_COHERENT | 0 |
+| `0x9b4c00000` | 20 MB | CPU, STD_BW_PREF | READWRITE | 0 |
+| `0x9b6000000` | 3,977 MB, reserved | GRAPHICS, MAPPABLE | READWRITE, GRAPHICS_READWRITE | 0 |
+| `0xaaea00000` | 4.7 MB | GRAPHICS, GPU_OPTBW_REQ | READWRITE, GRAPHICS_READWRITE | 0 |
+| `0xabce50000` | 13 MB | CPU, STD_BW_PREF | READWRITE | 0 |
+| `0xac2420000` | 1,796 MB, reserved | GRAPHICS, MAPPABLE | READWRITE, WRITECOMBINE, GRAPHICS_READWRITE | 0 |
+| small CPU, MAPPABLE reservations (`0x998710000`, `0xaaf2d0000`, `0xab0520000`...) | 0.1-7 MB each | CPU, MAPPABLE | READWRITE | 0 |
+| `0x183433f0000` (the graphics reservation, moved by the redirect) | 185 MB | GRAPHICS_32BIT_ADDRESS | NOACCESS (committed later) | 5.3 |
+
+What the layer does per frame, by the owned buffer's account regions (`ownbuf/account.rs`). heaps-9
+is all of `0x9_0000_0000`-`0x9_ffff_ffff`: the coherent, write-combined and CPU regions above and
+the first 1.2 GB of `0x9b6000000`. pool-a is `0xa_...`: the rest of `0x9b6000000`, `0xaaea00000`,
+`0xac2420000` and the small ones.
+
+| account region | write watch: askings, MB asked, kernel askings, MB walked | refreshes: count, MB asked, KB copied, ms | guards: blocks, MB, faults | landings: count, KB |
+|---|---|---|---|---|
+| heaps-9 | 669, 93, 174, 498 | 718, 572, 5,220, 2.95 | 6.5, 0.41, 0 | 127, 1,130 (unknown 720, read-back 342, card-only 63, written-once 5) |
+| pool-a | 0 | 315, 946, 0, 0.07 | 15.7, 0.98, 0 | 0 |
+| tiled-card | 71, 31, 0, 0 | 52, 22.6, 4,260, 3.99 | 7.1, 1.52, 0 | 0 |
+| tiled-cpu | 0 | 0 | 64.5, 4.03, 35.7 | 0 |
+| res-low | 0.1, 1.4, 0, 0 | 0 | 0.8, 0.35, 5.7 | 0 |
+| other | 0.4, 27, 5.3, 213 | 3.8, 38.9, 2.3, 0.02 | 0 | 0 |
+
+**Not split**: refreshes, write watch and landings inside heaps-9 by declared region (the
+account's regions are coarser). It needs the account to take the declared regions as its rows.
