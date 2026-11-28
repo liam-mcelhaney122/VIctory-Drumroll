@@ -9,7 +9,7 @@
 //!
 //! - title code, by function, with what the instruction it stood at reads
 //!   or writes (the moved reservation's parts, the tiled heap's sides, the
-//!   general heaps: [`crate::ownbuf::account::region`]);
+//!   general heaps: [`region`]);
 //! - our code, by function and the frames above it;
 //! - the system, by the exported function nearest below the instruction
 //!   (a wait or another call) and the first frames of ours or the title's
@@ -192,6 +192,44 @@ pub(crate) fn log(frames: f64) {
 }
 
 // ---------------------------------------------------------------------------
+// Where title memory lies, for the sampler.
+
+/// The sampler's regions of title memory: the ten the account had before
+/// its rows followed the title's declared regions (`crate::declared`). A
+/// fault cell's key and a sample's word hold a region in four bits, and
+/// [`PLACES`] names them, so the sampler keeps the ten; it also asks no
+/// lock, which the declared regions' table would.
+const REGIONS: usize = 10;
+
+/// The region of `at`: a part of the moved graphics reservation (0 to 3:
+/// its first two parts, the pool, the fourth and the fifth placeholder),
+/// below 4 GiB (4), the tiled heap's processor or card side (5, 6), the
+/// general heaps (`0x9........`, 7), the transient pool (`0xa........`, 8),
+/// other (9).
+#[inline]
+fn region(at: usize) -> usize {
+    match crate::ownbuf::redirect_part(at) {
+        Some(part) => part,
+        None => region_outside(at, crate::ownres::side_of(at)),
+    }
+}
+
+/// [`region`] outside the reservation: `tiled` is 1 for the tiled heap's
+/// processor side, 2 for its card side. Pure.
+fn region_outside(at: usize, tiled: u8) -> usize {
+    match tiled {
+        1 => 5,
+        2 => 6,
+        _ if (at as u64) < 1 << 32 => 4,
+        _ => match (at as u64) >> 32 {
+            9 => 7,
+            0xa => 8,
+            _ => 9,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Guard faults, by the faulting instruction and the region.
 
 struct FaultCell {
@@ -220,7 +258,7 @@ pub(crate) fn fault(at: usize, ip: usize, entered: u64) {
         return;
     }
     let took = ticks().saturating_sub(entered);
-    let key = ((ip as u64) << 4 | crate::ownbuf::account::region(at) as u64) + 1;
+    let key = ((ip as u64) << 4 | region(at) as u64) + 1;
     let first = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize;
     for i in 0..32 {
         let cell = &FAULT[(first + i) % FAULT_CELLS];
@@ -544,8 +582,7 @@ const POINTS: u64 = 1 << 10;
 const DISPATCH: u64 = 1 << 11;
 
 /// What an instruction's memory operand lies in: nothing, the regions of
-/// [`crate::ownbuf::account::region`] (in its order), and what is no title
-/// memory.
+/// [`region`] (in its order), and what is no title memory.
 const PLACES: [&str; 15] = [
     "",
     "res-low",
@@ -585,7 +622,7 @@ fn touched(code: &[u8], regs: &[u64; 16], stack: (u64, u64)) -> (u8, u8) {
         } else if crate::callers::in_title(at as usize).is_some() {
             IMAGE
         } else {
-            crate::ownbuf::account::region(at as usize) as u8 + 1
+            region(at as usize) as u8 + 1
         }
     };
     match operand::operand(code, regs) {
@@ -1148,7 +1185,7 @@ impl Sampler {
                     let (place, how) = touched(code, &regs, (rsp.saturating_sub(0x1_0000), base.max(rsp)));
                     what |= u64::from(place) << 4 | u64::from(how) << 8;
                 }
-                let points = regs.iter().enumerate().any(|(r, v)| r != 4 && matches!(crate::ownbuf::account::region(*v as usize), 1..=3));
+                let points = regs.iter().enumerate().any(|(r, v)| r != 4 && matches!(region(*v as usize), 1..=3));
                 if points {
                     what |= POINTS;
                 }
@@ -1627,12 +1664,26 @@ mod tests {
         assert!(mapped(2) && mapped(4) && !mapped(1) && !mapped(5));
     }
 
+    /// The places follow the sampler's own ten regions, one behind (place 0
+    /// is "nothing"), and a region fits the four bits a fault cell's key and
+    /// a sample's word give it.
     #[test]
-    fn the_places_are_the_accounts_regions() {
-        for (i, place) in PLACES[1..=crate::ownbuf::account::REGIONS].iter().enumerate() {
-            assert_eq!(*place, crate::ownbuf::account::region_name(i));
+    fn the_places_are_the_samplers_regions() {
+        assert_eq!(usize::from(IMAGE), REGIONS + 1);
+        assert!(REGIONS <= 16 && PLACES.len() <= 16);
+        let name = |at: usize, tiled: u8| PLACES[region_outside(at, tiled) + 1];
+        assert_eq!(name(0x2000_0000, 0), "below-4g");
+        assert_eq!(name(0x9_1234_0000, 1), "tiled-cpu");
+        assert_eq!(name(0x2000_0000, 2), "tiled-card");
+        assert_eq!(name(0x9_1234_0000, 0), "heaps-9");
+        assert_eq!(name(0xa_0000_1000, 0), "pool-a");
+        assert_eq!(name(0x169_ce54_0000, 0), "other");
+        assert_eq!(&PLACES[1..5], ["res-low", "res-pool", "res-p4", "res-p5"], "the reservation's parts, 0 to 3");
+        for at in [0usize, 0x2000_0000, 0x9_0000_0000, 0xa_0000_0000, 0x169_ce54_0000] {
+            for tiled in 0..3 {
+                assert!(region_outside(at, tiled) < REGIONS);
+            }
         }
-        assert_eq!(usize::from(IMAGE), crate::ownbuf::account::REGIONS + 1);
     }
 
     #[test]

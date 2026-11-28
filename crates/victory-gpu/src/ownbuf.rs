@@ -308,6 +308,14 @@ pub(crate) fn redirect_moved() -> (usize, usize) {
     redirect::moved()
 }
 
+/// For `crate::chainsample`: the part of the moved reservation holding `at`
+/// (0 to 3; atomics only, no lock).
+#[cfg(feature = "diagnostics")]
+#[inline]
+pub(crate) fn redirect_part(at: usize) -> Option<usize> {
+    redirect::part(at)
+}
+
 /// For `xmem`: whether `at` lies in the mapping the title's buffer is.
 pub fn redirect_in_mapping(at: usize) -> bool {
     redirect::in_mapping(at)

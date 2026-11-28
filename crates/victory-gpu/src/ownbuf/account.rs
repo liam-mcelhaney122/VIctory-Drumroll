@@ -65,12 +65,6 @@ fn region_name(r: usize) -> String {
     if r < FIXED { REGION[r].to_owned() } else { crate::declared::name(r - FIXED) }
 }
 
-/// The name of the region numbered `region`.
-#[cfg(test)]
-pub(crate) fn region_name(region: usize) -> &'static str {
-    REGION[region.min(REGIONS - 1)]
-}
-
 /// The region of `at`: a part of the moved graphics reservation (its first
 /// two parts, ordinary memory; the pool, the fourth and the fifth
 /// placeholder, on the mapping), the tiled heap's processor or card side
