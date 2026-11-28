@@ -285,3 +285,48 @@ host word calls counted apart).
    world frame. For: (1) no hang and the right picture with the fixed layout, frames of the on
    phases against the off phases; (2) host root calls a frame, on against off, with host words
    apart; (3) frame time, list threads and submitting thread by phase.
+
+## 8. Where it stands (parked for a restart of the PC, 2026-11-27 ~20:40)
+
+- **Branch** `fast/rootlayout`, head after this note's commit. Code is complete and tested by
+  unit/device tests (`victory-shader` 309, `victory-gpu` 681 at `5552f53b5`; the later changes
+  re-ran their own tests: rootlayout, known, pipeline, title_roots). Not yet proven on the title:
+  the table fix `e7070b637` and the in-run A/B `a2056ba82`.
+- **Run budget of this turn: 5; used 0 title runs.** One warm step ran to its end before the
+  restart (`warmAB.txt`: 2,243 pipelines of both layouts made, 6 without a host pipeline, all
+  put in the library); the restart may empty the driver's cache, so it is run again first. Runs of the first turn (6, all used): `rl-bookB` (hung), `rl-bookA`, `rl-runA`,
+  `rl-runB` (hung, black faces), `rl-runB-resend` (hung): section 6.
+- **Artefacts** (all under `%LOCALAPPDATA%\DexNom Runtime\bench\`): run folders
+  `20261127-145534-rl-bookB`, `20261127-151418-rl-bookA`, `20261127-164311-rl-runA`,
+  `20261127-170001-rl-runB`, `20261127-170515-rl-runB-resend`; staged binary, caches, frames and
+  scripts in `rootlayout-exe\`: `victory.exe` (built 20:06 from `a2056ba82`), `cache-a\`,
+  `cache-b\` (the A book merged in: 83,561 pipelines and 2,206 early keys added), `frames-a\`,
+  `frames-b\` (first turn's A and B frames; B's show the black faces), `frames-b2\` (empty in the
+  world), `sheet-runs.png` (A row over B row), `warm.py` (the warm step with exactly the
+  environment `bench.py` gives a run: `python warm.py <cache dir> KEY=VALUE...`), the console
+  outputs `bookA/B.txt`, `runA/B/B2.txt`, `warmA/B/AB.txt`.
+- **Next, in order** (the restart empties the driver's caches, so the warm step first):
+  1. Warm step for both layouts (it goes on where it stopped):
+     `python tools/bench/cargo_slot.py --all -- python "<bench>\rootlayout-exe\warm.py" "<bench>\rootlayout-exe\cache-b" "VICTORY_AB=8,VICTORY_TITLE_ROOTS" VICTORY_ROOT_CONSTANTS=0`
+     (from the worktree; `<bench>` = `%LOCALAPPDATA%\DexNom Runtime\bench`).
+  2. `rl-ab1`: `python tools/bench/cargo_slot.py --all -- python tools/bench/bench.py run --label rl-ab1 --console series-s --exe "<bench>\rootlayout-exe\victory.exe" --env "VICTORY_CACHE_DIR=<bench>\rootlayout-exe\cache-b" --env VICTORY_ROOT_CONSTANTS=0 --env "VICTORY_AB=8,VICTORY_TITLE_ROOTS" --env "VICTORY_CAPTURE=<bench>\rootlayout-exe\frames-ab1" --env VICTORY_CAPTURE_WORLD=1 --note "rootlayout in-run A/B (a2056ba82)"`.
+     Read: a hang (time, last lines, the DRED list); `grep "being made"` (must be none in the
+     world); `driver background threads` in `summary.txt` (< ~100 for times);
+     `python tools/bench/picdiff.py --run <run> --frames <frames-ab1> --sheets <folder>` and look
+     at the sheets (faces, credit text); the `root arguments per frame` lines split by the
+     `VICTORY_AB` phase lines (on: odd phases); `tools/bench/abphases.py` for frame, list-thread
+     and submitting-thread times by phase.
+  3. If it hangs or faces are black again: the parent's lead, that material constants point into
+     the title's write-combined material heap (`+0x2d00000` of the graphics buffer) and must be
+     read where the old path read them; compare a black-face draw's root views and table
+     offsets between the layouts (`VICTORY_D3D12_DRED=1` for one run names the commands).
+- **Open questions to answer from `rl-ab1`** (from the parent): (2) host root calls on against off,
+  and the rise. Known reason for the rise (`rl-runA`/`rl-runB`): one host call per title
+  parameter and per stage's host words, where today's layout writes one block per stage; the
+  new counter splits host words out. The fix if it is the words: one block per stage holding
+  the title's parameters packed (offsets from the title signature, so a translation per
+  signature) and the host words after them: one call per stage when anything changed.
+  (4) P4: the fixed layout does not settle it; root CBVs stay root CBVs (256-byte rule) or raw
+  root SRVs with `VICTORY_PORT_CBV`, and table constant buffers go through the heap because
+  `VICTORY_ROOT_CONSTANTS` is off under the switch; a fixed root view per CBV range of the title's
+  tables (ranges are in the blob) is the way to have both.
