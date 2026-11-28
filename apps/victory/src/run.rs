@@ -370,6 +370,17 @@ pub fn run(
                 let said = |done: bool| if done { "patched" } else { "not patched" };
                 println!("own buffer: the give-backs {} and {}, the write-back {}", said(give), said(give_2), said(back));
                 victory_hle::ownbuf::hooked(give, give_2, back);
+                // The material heap told by its four writers
+                // (VICTORY_OWN_BUFFER_HEAP_HOOKS, off unless asked for).
+                if victory_hle::ownbuf::heap_hooks_wanted() {
+                    // SAFETY: as above.
+                    let placed = victory_loader::own_buffer::HEAP_WRITERS
+                        .iter()
+                        .filter(|entry| unsafe { apply(image.base(), size, victory_hle::ownbuf::heap_writer_hook(), entry) } == Hooked::Done)
+                        .count();
+                    println!("own buffer: {placed} of the material heap's 4 writers patched");
+                    victory_hle::ownbuf::heap_hooked(placed);
+                }
             }
             Err(what) => println!("own buffer: not owned, the title's bytes differ at {what} (another build?)"),
         }

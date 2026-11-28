@@ -93,6 +93,56 @@ pub const WRITE_BACK: Entry = Entry {
     even: false,
 };
 
+/// The material heap's four writers (each takes the material in `rcx`; read:
+/// `mov rax, [rcx+0x30]` and `mov rax, [rcx]` in each): the pushes they begin
+/// with go to the stub.
+///
+/// title+0x4f966a0 gives a material its blocks: `push r15` / `push r14` /
+/// `push r13` (taken) / `push r12` / `push rsi` / `push rdi` / `push rbp` /
+/// `push rbx` / `sub rsp, 0x38`.
+pub const HEAP_MAKE: Entry = Entry {
+    at: 0x4f966a0,
+    bytes: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x38],
+    taken: 6,
+    what: "a material gets its blocks in the heap",
+    even: false,
+};
+
+/// title+0x4f96890 sets a material's parameter: `push r15` / `push r14` /
+/// `push r13` (taken) / `push r12` / `push rsi` / `push rdi` / `push rbx` /
+/// `sub rsp, 0x40`.
+pub const HEAP_SET: Entry = Entry {
+    at: 0x4f96890,
+    bytes: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40],
+    taken: 6,
+    what: "a material's parameter is set",
+    even: false,
+};
+
+/// title+0x4f669b0 sets a material's texture: `push r15` / `push r14` /
+/// `push r12` (taken) / `push rsi` / `push rdi` / `push rbx` / `sub rsp,
+/// 0x48`.
+pub const HEAP_TEXTURE: Entry = Entry {
+    at: 0x4f669b0,
+    bytes: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x48],
+    taken: 6,
+    what: "a material's texture is set",
+    even: false,
+};
+
+/// title+0x249a790 builds a material's slot numbers anew: `push rbp` / `push
+/// r15` / `push r14` (taken) / `push r13` / `push r12` / `push rsi` / `push
+/// rdi` / `push rbx` / `sub rsp, 0x68`.
+pub const HEAP_SLOTS: Entry = Entry {
+    at: 0x249a790,
+    bytes: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x68],
+    taken: 5,
+    what: "a material's slot numbers are built anew",
+    even: false,
+};
+
+pub const HEAP_WRITERS: [Entry; 4] = [HEAP_MAKE, HEAP_SET, HEAP_TEXTURE, HEAP_SLOTS];
+
 /// The routine that queues nothing but is queued once a frame: the bulk
 /// write-back (its return addresses tell a bulk telling from another).
 pub const BULK: std::ops::Range<usize> = 0x2678250..0x26782a9;
@@ -449,6 +499,23 @@ mod tests {
         // clwb [rcx].
         assert_eq!(&WRITE_BACK.bytes[16..20], &[0x66, 0x0f, 0xae, 0x31]);
         assert!([GIVE_BACK, GIVE_BACK_2, WRITE_BACK].iter().all(|e| !e.even));
+        // The heap's writers: pushes only (0x41 0x5x for r8-r15, 0x5x), the
+        // next instruction a push too, and no two at one place.
+        for e in &HEAP_WRITERS {
+            let taken = &e.bytes[..e.taken];
+            let mut at = 0;
+            while at < taken.len() {
+                let rex = taken[at] == 0x41;
+                assert!((0x50..=0x57).contains(&taken[at + usize::from(rex)]), "{}: a push", e.what);
+                at += 1 + usize::from(rex);
+            }
+            assert_eq!(at, e.taken, "{}: whole instructions", e.what);
+            assert!(e.taken >= 5 && !e.even);
+            assert!(matches!(e.bytes[e.taken], 0x41 | 0x50..=0x57), "{}: a push follows", e.what);
+        }
+        let mut places: Vec<usize> = HEAP_WRITERS.iter().map(|e| e.at).collect();
+        places.dedup();
+        assert_eq!(places.len(), 4);
     }
 
     /// An image that holds the bytes is found; one byte off, and it is not.

@@ -105,12 +105,22 @@ pub(crate) fn check() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         // Read once, here.
-        let asked = std::env::var("VICTORY_OWN_BUFFER_CHECK").is_ok_and(|v| v.trim() == "1");
+        let asked = std::env::var("VICTORY_OWN_BUFFER_CHECK").is_ok_and(|v| matches!(v.trim(), "1" | "reads"));
         if asked && !cfg!(feature = "diagnostics") {
             tracing::warn!("own buffer: VICTORY_OWN_BUFFER_CHECK needs a build with diagnostics; not checked");
         }
         asked && cfg!(feature = "diagnostics")
     })
+}
+
+/// Whether the check's census runs too (`VICTORY_OWN_BUFFER_CHECK=1`): the
+/// write watch over the whole buffer, asked at each submission and present.
+/// `VICTORY_OWN_BUFFER_CHECK=reads` is the tripwire alone (what the submitted
+/// lists read against the mirror): no watch, no guard on the title's writes,
+/// so the frame is not slowed by faults.
+fn census() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| check() && std::env::var("VICTORY_OWN_BUFFER_CHECK").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// What is compared at each submission (`VICTORY_OWN_BUFFER_AT_SUBMIT`: a
@@ -222,6 +232,25 @@ pub fn give_back_2_hook() -> usize {
 pub fn write_back_hook() -> usize {
     write_back as *const () as usize
 }
+pub fn heap_writer_hook() -> usize {
+    heap_writer as *const () as usize
+}
+
+/// Whether the material heap's four writers are to be patched: the switch is
+/// set, or named among those that change while the title runs.
+pub fn heap_hooks_wanted() -> bool {
+    const NAME: &str = "VICTORY_OWN_BUFFER_HEAP_HOOKS";
+    on() && (crate::switch::on(NAME) || std::env::var("VICTORY_AB").is_ok_and(|v| v.contains(NAME)))
+}
+
+/// Told by the launcher: how many of the heap's four writers tell the layer.
+pub fn heap_hooked(placed: usize) {
+    HEAP_HOOKED.store(placed == 4, Relaxed);
+    tracing::info!(placed, "own buffer: the material heap's writers tell the layer (all four are needed)");
+}
+
+/// All four writers of the material heap are patched.
+static HEAP_HOOKED: AtomicBool = AtomicBool::new(false);
 
 /// The title's buffer as its globals say: where it starts, where its parts
 /// begin, where it ends.
@@ -434,6 +463,11 @@ static OWNED: OnceLock<Owned> = OnceLock::new();
 static SPAN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Where the pool ends in it (the fourth placeholder's start).
 static POOL_END: AtomicU64 = AtomicU64::new(0);
+/// Where the fifth placeholder starts in it.
+static P5_START: AtomicU64 = AtomicU64::new(0);
+/// Since the last line: asks with a length that lie across the pool's end or
+/// the fifth placeholder's start; the longest such ask since the start.
+static ACROSS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static OWNED_ID: AtomicU64 = AtomicU64::new(0);
 /// Not to be tried again: the host refused.
 static REFUSED: AtomicBool = AtomicBool::new(false);
@@ -488,6 +522,7 @@ fn owned() -> Option<&'static Owned> {
     // matrices and the set-up's other ranges, 2.9 KB that never went up
     // (measured, run `ownbuf-8-heap`, the look).
     POOL_END.store(extent.p4, Relaxed);
+    P5_START.store(extent.p5, Relaxed);
     SPAN[0].store(extent.start, Relaxed);
     SPAN[1].store(extent.end, Relaxed);
     // Everything the title wrote so far goes up with the first submission:
@@ -584,6 +619,15 @@ pub(crate) fn lookup(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let last = address.saturating_add(len.max(1));
     if address >= start && last <= end {
         LOOKUPS[part()].0.fetch_add(1, Relaxed);
+        // An ask with a length (a view) that lies across the pool's end or
+        // the fifth placeholder's start: one resource has to hold both sides.
+        if len > 1 {
+            let (p4, p5) = (POOL_END.load(Relaxed), P5_START.load(Relaxed));
+            if (address < p4 && last > p4) || (address < p5 && last > p5) {
+                ACROSS[0].fetch_add(1, Relaxed);
+                ACROSS[1].fetch_max(len, Relaxed);
+            }
+        }
         return OWNED.get().map(|o| o.shadow.clone());
     }
     if address < end && last > start {
@@ -616,9 +660,12 @@ pub(crate) fn read_by(list: &crate::host::HostList, address: u64, len: u64) {
     if !(reads_told() || check()) {
         return;
     }
-    let len = if len > MOST_READ {
+    // (An ask without a length, a root view's, runs to the buffer's end:
+    // its first 64 KiB whatever the switch says.)
+    let most = if len > 1 && reads_full() { MOST_READ_FULL } else { MOST_READ };
+    let len = if len > most {
         READS_CUT.fetch_add(1, Relaxed);
-        MOST_READ
+        most
     } else {
         len.max(1)
     };
@@ -673,6 +720,188 @@ fn arenas_whole() -> bool {
     crate::opted!("VICTORY_OWN_BUFFER_ARENAS_WHOLE")
 }
 
+/// The most bytes of one read with a length told with
+/// `VICTORY_OWN_BUFFER_READS_FULL` (a pool block is 128 KiB).
+const MOST_READ_FULL: u64 = 1 << 20;
+
+/// Whether a read with a length is told over its first 1 MiB, not its first
+/// 64 KiB (`VICTORY_OWN_BUFFER_READS_FULL=1`; off: a test for the one-frame
+/// stray geometry, what a list reads past 64 KiB of a view).
+fn reads_full() -> bool {
+    crate::opted!("VICTORY_OWN_BUFFER_READS_FULL")
+}
+
+/// Whether a telling of the title's is only noted where it is made and done
+/// at the next submission, on the thread that submits, as one telling of
+/// everything noted, joined (`VICTORY_OWN_BUFFER_MARKS=1`; off until a run
+/// has shown its picture: each telling compares and copies where it is made,
+/// as in runs `ownbuf-8-heap` to `ownbuf-10-reads-ab`).
+///
+/// Why: 3,300 tellings a frame each took the one lock, compared and copied
+/// on the title's threads: 75 ms a frame in give-backs on its submitting
+/// threads and 171 ms summed over its job threads in write-backs, most of it
+/// waiting for one another (measured, run `ownbuf-9-check`). A note is a
+/// push into a list of the thread's own part; the bytes are read once, when
+/// a submission is about to need them, which is the title's own contract
+/// (what a list reads is written when it is submitted) and never earlier
+/// than the telling.
+fn marks() -> bool {
+    crate::opted!("VICTORY_OWN_BUFFER_MARKS")
+}
+
+/// Whether the pool is compared and sent by 64-byte lines, changed runs
+/// nearer than [`pool_gap`] joined (`VICTORY_OWN_BUFFER_POOL_LINES=1`; off
+/// until a run has shown its picture: by dwords, never joined, as since run
+/// `ownbuf-6-dwords`).
+///
+/// Dwords were a test (do whole lines overwrite a shader's bytes beside a
+/// processor's store?) that changed nothing in the picture, and no shader
+/// writes the pool (measured, run `pools-map-2`: 0 of its blocks in 60
+/// frames, `crate::pool_cpu`). They made 89,000 copies a frame of 17 bytes
+/// each out of 1.5 MB (measured, run `ownbuf-9-check`), 100 ms a frame of
+/// recording on the submitting thread.
+fn pool_lines() -> bool {
+    crate::opted!("VICTORY_OWN_BUFFER_POOL_LINES")
+}
+
+/// With [`pool_lines`]: changed runs of the pool nearer than this many bytes
+/// go up as one copy (`VICTORY_OWN_BUFFER_POOL_GAP`, 256 unless set). The
+/// bytes between are the processor's own, equal on both sides.
+fn pool_gap() -> usize {
+    static GAP: OnceLock<usize> = OnceLock::new();
+    *GAP.get_or_init(|| std::env::var("VICTORY_OWN_BUFFER_POOL_GAP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256))
+}
+
+/// Whether the whole pool is compared at each submission, behind every other
+/// telling (`VICTORY_OWN_BUFFER_POOL_WHOLE=1`; off: a test, 27 MB a
+/// submission). What it sends is what the give-backs and the reads' telling
+/// had not brought up by then.
+fn pool_whole() -> bool {
+    crate::opted!("VICTORY_OWN_BUFFER_POOL_WHOLE")
+}
+
+/// Whether a range the processor is known to have just written goes up
+/// whatever the mirror holds (`VICTORY_OWN_BUFFER_FORCE=1`; off: a test):
+/// the ranges the title writes back one by one right after writing them
+/// (every write-back but the bulk one), and what an arena has handed out
+/// since the last submission.
+///
+/// What it is for: a telling sends what differs from the mirror, the
+/// processor's side as last told. Where a shader wrote `B` since and the
+/// processor now stores the very bytes the mirror holds, the title's memory
+/// does not change, nothing goes up and `B` keeps the shader's bytes; on the
+/// console the store lands over them. That can happen only where both write
+/// the same addresses over time: not in the pool (no shader writes it), not
+/// in the material heap; in the arenas' top ends it can (arena 1's are
+/// written by both, `re_notes/writers-buffer.md` 4), a slice coming round
+/// again every second or third frame with much the same bytes.
+fn forced() -> bool {
+    crate::opted!("VICTORY_OWN_BUFFER_FORCE")
+}
+
+/// Whether the slice an arena has just left is compared whole at the first
+/// submission behind the change (`VICTORY_OWN_BUFFER_ARENAS_LEFT=1`; off: a
+/// test). The title's processor moves on to the next slice while lists that
+/// read the one it left are still to be submitted; what it handed out of
+/// that slice after the last submission that looked is told only by the bulk
+/// write-back, a job nothing waits for (the tripwire's arena 3: 1.0-1.6 KB a
+/// frame read untold, run `ownbuf-10-reads-ab`).
+fn arenas_left() -> bool {
+    crate::opted!("VICTORY_OWN_BUFFER_ARENAS_LEFT")
+}
+
+/// Whether the material heap is told by its four writers
+/// (`VICTORY_OWN_BUFFER_HEAP_HOOKS=1`; off: compared over its taken units at
+/// each submission): each writer (title+0x4f966a0, +0x4f96890, +0x4f669b0,
+/// +0x249a790) notes its material at its entry, and the blocks of the
+/// materials noted since the submission before the last are compared at a
+/// submission; a sixteenth of the heap's taken units, another one each
+/// submission, is compared besides ([`Kind::HeapNet`]): what that net sends
+/// is a store none of the four made.
+fn heap_hooks() -> bool {
+    HEAP_HOOKED.load(Relaxed) && crate::opted!("VICTORY_OWN_BUFFER_HEAP_HOOKS")
+}
+
+/// A range noted for the next submission's telling ([`marks`]); `force`: it
+/// goes up whatever the mirror holds ([`forced`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Mark {
+    pub(crate) from: u64,
+    pub(crate) to: u64,
+    pub(crate) force: bool,
+}
+
+/// The notes, in parts by thread (the title's job threads write back 3,000
+/// ranges a frame: no shared lock).
+static MARKS: [Mutex<Vec<Mark>>; 16] = [const { Mutex::new(Vec::new()) }; 16];
+
+/// A telling of the title's: noted for the next submission ([`marks`]), or
+/// done here.
+fn told(at: u64, len: u64, kind: Kind, force: bool) {
+    let to = at.saturating_add(len);
+    if marks() {
+        let mut noted = MARKS[part()].lock().unwrap_or_else(|e| e.into_inner());
+        // (No submission for a long while: told here, the list stays short.)
+        if noted.len() < 1 << 18 {
+            noted.push(Mark { from: at, to, force });
+            drop(noted);
+            named(kind, len);
+            return;
+        }
+    }
+    tell_all(&[(at, to)], kind, force);
+}
+
+/// A telling of `kind` named `len` bytes (its compare is part of a joined
+/// telling, [`Kind::Joined`]).
+fn named(kind: Kind, len: u64) {
+    let t = &TOLD[kind as usize];
+    t[0].fetch_add(1, Relaxed);
+    t[1].fetch_add(len, Relaxed);
+}
+
+/// `ranges` sorted, those that touch or overlap made one.
+pub(crate) fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.retain(|r| r.0 < r.1);
+    ranges.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        match out.last_mut() {
+            Some(last) if r.0 <= last.1 => last.1 = last.1.max(r.1),
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+/// `ranges` without what `cut` covers (both as [`joined`] gives them).
+pub(crate) fn without(ranges: &[(u64, u64)], cut: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut k = 0;
+    for &(mut from, to) in ranges {
+        while k < cut.len() && cut[k].1 <= from {
+            k += 1;
+        }
+        let mut j = k;
+        while from < to {
+            match cut.get(j) {
+                Some(&(a, b)) if a < to => {
+                    if a > from {
+                        out.push((from, a));
+                    }
+                    from = from.max(b);
+                    j += 1;
+                }
+                _ => {
+                    out.push((from, to));
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The reads the lists of `runs` noted, taken; joined where they touch.
 fn reads_of(runs: &[&crate::host::HostList], e: &Extent) -> Vec<(u64, u64)> {
     let taken: Vec<(u64, u64)> = {
@@ -680,16 +909,60 @@ fn reads_of(runs: &[&crate::host::HostList], e: &Extent) -> Vec<(u64, u64)> {
         let Some(reads) = reads.as_mut() else { return Vec::new() };
         runs.iter().filter_map(|l| reads.remove(&l.key())).flatten().collect()
     };
-    let mut ranges: Vec<(u64, u64)> = taken.into_iter().map(|(a, n)| (a.max(e.start), a.saturating_add(n).min(e.end))).filter(|r| r.0 < r.1).collect();
-    ranges.sort_unstable();
-    let mut joined: Vec<(u64, u64)> = Vec::new();
-    for r in ranges {
-        match joined.last_mut() {
-            Some(last) if r.0 <= last.1 => last.1 = last.1.max(r.1),
-            _ => joined.push(r),
+    let read = joined(taken.into_iter().map(|(a, n)| (a.max(e.start), a.saturating_add(n).min(e.end))).collect());
+    // By the part of the buffer each stretch begins in: what the card reads.
+    if !read.is_empty() {
+        let parts = Parts::now(e);
+        for &(from, to) in &read {
+            let p = parts.of(from);
+            READ_PARTS[p][0].fetch_add(1, Relaxed);
+            READ_PARTS[p][1].fetch_add(to - from, Relaxed);
         }
     }
-    joined
+    read
+}
+
+/// The parts of the buffer, for counts by part.
+const PARTS: usize = 12;
+const PART_NAMES: [&str; PARTS] =
+    ["pool", "arena 0", "arena 1", "arena 2", "arena 3", "arena 4", "arena 5", "material heap", "slab tail", "second slab", "rest of the fourth placeholder", "rest of the fifth"];
+/// Since the last line, by part: stretches the submitted lists read, their
+/// bytes.
+static READ_PARTS: [[AtomicU64; 2]; PARTS] = [const { [const { AtomicU64::new(0) }; 2] }; PARTS];
+
+/// Where the buffer's parts lie now.
+struct Parts {
+    extent: Extent,
+    arenas: [Arena; 6],
+    heap: (u64, u64),
+    tail: (u64, u64),
+    slabs: Vec<(u64, u64)>,
+}
+
+impl Parts {
+    fn now(e: &Extent) -> Parts {
+        Parts { extent: *e, arenas: arenas_now().unwrap_or_default(), heap: heap_now().unwrap_or((0, 0)), tail: tail_now().unwrap_or((0, 0)), slabs: slabs_now() }
+    }
+
+    /// The part `at` lies in (an index into [`PART_NAMES`]).
+    fn of(&self, at: u64) -> usize {
+        if at < self.extent.p4 {
+            return 0;
+        }
+        if let Some(i) = self.arenas.iter().position(|a| a.holds(at)) {
+            return 1 + i;
+        }
+        if self.heap.0 != 0 && at >= self.heap.0 && at - self.heap.0 < self.heap.1 {
+            return 7;
+        }
+        if self.tail.0 != 0 && at >= self.tail.0 && at - self.tail.0 < self.tail.1 {
+            return 8;
+        }
+        if self.slabs.iter().any(|&(from, to)| at >= from && at < to) {
+            return 9;
+        }
+        if at < self.extent.p5 { 10 } else { 11 }
+    }
 }
 
 /// A copy other than `B` over memory of the buffer (an exact copy of a view's
@@ -965,9 +1238,19 @@ pub(crate) enum Kind {
     Heap = 6,
     /// What the submitted lists read, at their submission.
     Read = 7,
+    /// Everything noted and everything compared at a submission, joined, as
+    /// one telling ([`marks`]).
+    Joined = 8,
+    /// The net under the heap's writers ([`heap_hooks`]): a sixteenth of its
+    /// taken units.
+    HeapNet = 9,
+    /// The whole pool ([`pool_whole`]).
+    PoolWhole = 10,
+    /// The slice an arena has left ([`arenas_left`]).
+    Left = 11,
 }
 
-const KINDS: usize = 8;
+const KINDS: usize = 12;
 const KIND_NAMES: [&str; KINDS] = [
     "give-backs",
     "bulk write-back",
@@ -977,6 +1260,10 @@ const KIND_NAMES: [&str; KINDS] = [
     "B made",
     "the material heap at submission",
     "what the submitted lists read",
+    "everything noted, joined, at submission",
+    "the net under the heap's writers",
+    "the whole pool at submission",
+    "the slices the arenas left",
 ];
 
 /// Since the last line, by kind: tellings, bytes looked at, bytes sent,
@@ -1018,6 +1305,96 @@ struct Flying {
     list: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
     #[allow(dead_code)]
     kept: Vec<ID3D12Resource>,
+    verify: Option<Verify>,
+}
+
+/// Whether `B` is read back and compared (`VICTORY_OWN_BUFFER_VERIFY=1`; off:
+/// a check, for the one-frame stray geometry). Behind each batch's uploads
+/// and ahead of the submission's lists the card copies the stretches those
+/// lists read (up to [`VERIFY_MOST`] a submission, [`VERIFY_STRETCH`] a
+/// stretch) out of `B` into a buffer of ours; when the card has run the
+/// batch they are compared with what the mirror held when the batch was
+/// recorded. Bytes that differ are bytes of `B` that are not the processor's
+/// side as told: a shader's (expected where shaders write: arenas 4 and 5,
+/// the arenas' top ends), or an upload that did not arrive or arrived out of
+/// order (never expected, and in the pool and the material heap, which no
+/// shader writes, the only reading). Counted by part; the first runs named.
+fn verify_on() -> bool {
+    crate::opted!("VICTORY_OWN_BUFFER_VERIFY")
+}
+
+/// The most bytes read back for a submission, and of one stretch.
+const VERIFY_MOST: usize = 4 << 20;
+const VERIFY_STRETCH: usize = 256 << 10;
+
+/// What a batch reads back of `B`.
+struct Verify {
+    buffer: ID3D12Resource,
+    data: usize,
+    /// The stretches: where in `B`, where in the buffer, bytes.
+    stretches: Vec<(u64, usize, usize)>,
+    /// What the mirror held of them, one behind the other.
+    expect: Vec<u8>,
+    frame: u64,
+}
+
+/// Since the last line, by part: bytes read back and compared, bytes that
+/// differed from the mirror; the first runs that differed since the start
+/// (how many were named).
+static VERIFIED: [[AtomicU64; 2]; PARTS] = [const { [const { AtomicU64::new(0) }; 2] }; PARTS];
+static VERIFY_NAMED: AtomicU64 = AtomicU64::new(0);
+
+/// The stretches of `read` (title addresses, joined) to read back, within the
+/// limits: (offset in `B`, offset in the read-back buffer, bytes).
+pub(crate) fn verify_plan(read: &[(u64, u64)], start: u64, most: usize, stretch: usize) -> Vec<(u64, usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for &(from, to) in read {
+        let n = ((to - from) as usize).min(stretch).min(most - at);
+        if n == 0 {
+            break;
+        }
+        out.push((from - start, at, n));
+        at += n;
+    }
+    out
+}
+
+/// The card has run the batch: what it read back against what was expected.
+fn verified(v: &Verify, e: &Extent) {
+    let parts = Parts::now(e);
+    // SAFETY: the read-back buffer's mapping, `VERIFY_MOST` bytes; the card
+    // has passed the batch that wrote it.
+    let got = unsafe { std::slice::from_raw_parts(v.data as *const u8, VERIFY_MOST) };
+    let mut at = 0;
+    for &(off, place, n) in &v.stretches {
+        let (b, m) = (&got[place..place + n], &v.expect[at..at + n]);
+        at += n;
+        let part = parts.of(e.start + off);
+        VERIFIED[part][0].fetch_add(n as u64, Relaxed);
+        if b == m {
+            continue;
+        }
+        let differ = b.iter().zip(m).filter(|(x, y)| x != y).count();
+        VERIFIED[part][1].fetch_add(differ as u64, Relaxed);
+        // Where shaders write, a difference is theirs: not named.
+        let processors = matches!(part, 0 | 7);
+        if processors && VERIFY_NAMED.fetch_add(1, Relaxed) < 48 {
+            let first = b.iter().zip(m).position(|(x, y)| x != y).unwrap_or(0);
+            let end = (first + 16).min(n);
+            tracing::warn!(
+                part = PART_NAMES[part],
+                offset = format_args!("{:#x}", off + first as u64),
+                stretch = n,
+                differ,
+                card = format_args!("{:02x?}", &b[first..end]),
+                told = format_args!("{:02x?}", &m[first..end]),
+                recorded_in_frame = v.frame,
+                now_frame = crate::frame::current(),
+                "own buffer verify: B on the card differs from what was told, where only the processor writes"
+            );
+        }
+    }
 }
 
 struct State {
@@ -1039,6 +1416,9 @@ struct State {
     /// A buffer of ours in the card's memory for copies from `B` to `B`, and
     /// its bytes.
     between: Option<(ID3D12Resource, u64)>,
+    /// Read-back buffers of [`VERIFY_MOST`] bytes not in the air, and where
+    /// each is mapped.
+    verify_free: Vec<(ID3D12Resource, usize)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the chunks' memory is ours and
@@ -1057,6 +1437,7 @@ impl State {
             made: 0,
             fills: Vec::new(),
             between: None,
+            verify_free: Vec::new(),
         }
     }
 
@@ -1102,8 +1483,20 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// The runs of lines of `now` that differ from `mirror` (the same length,
 /// whole lines but perhaps the last), as `(offset from base, bytes)`, runs
 /// nearer than `gap` bytes joined; the mirror takes the lines that differ.
-pub(crate) fn changed_runs(now: &[u8], mirror: &mut [u8], base: usize, unit: usize, gap: usize, out: &mut Vec<(usize, usize)>) {
+///
+/// `force`: all of it goes up whatever the mirror holds; the bytes of the
+/// lines that were equal (which a compare would have left) are returned.
+pub(crate) fn changed_runs(now: &[u8], mirror: &mut [u8], base: usize, unit: usize, gap: usize, force: bool, out: &mut Vec<(usize, usize)>) -> usize {
     debug_assert_eq!(now.len(), mirror.len());
+    if force {
+        let same: usize = now.chunks(LINE).zip(mirror.chunks(LINE)).filter(|(a, b)| a == b).map(|(a, _)| a.len()).sum();
+        mirror.copy_from_slice(now);
+        match out.last_mut() {
+            Some(last) if last.0 + last.1 >= base => last.1 = base + now.len() - last.0,
+            _ => out.push((base, now.len())),
+        }
+        return same;
+    }
     let unit = unit.clamp(1, LINE);
     let mut at = 0;
     while at < now.len() {
@@ -1126,28 +1519,41 @@ pub(crate) fn changed_runs(now: &[u8], mirror: &mut [u8], base: usize, unit: usi
         }
         at += n;
     }
+    0
 }
 
-/// The unit a telling sends at `off` of the buffer: in its write-combined
-/// parts (the pool and the fourth placeholder: protection 0x8404 and 0x2404,
-/// read in title+0x1e86440) the processor's stores reach memory as they are,
-/// so only the dwords that differ go up, and a shader's bytes beside them in
-/// the same line stay; in the fifth (cached, written back by `clwb` a whole
-/// line at a time) the line.
-fn unit_at(off: u64, e: &Extent) -> usize {
-    if off < e.p5 - e.start { 4 } else { LINE }
+/// The unit a telling sends at `off` of the buffer, and how near two changed
+/// runs are joined. In the fourth placeholder (write-combined, protection
+/// 0x2404, read in title+0x1e86440; shaders write most of it) the
+/// processor's stores reach memory as they are, so only the dwords that
+/// differ go up, and a shader's bytes beside them in the same line stay; in
+/// the fifth (cached, written back by `clwb` a whole line at a time) the
+/// line; in the pool (write-combined too, but no shader writes it) the line,
+/// near runs joined ([`pool_lines`]), or the dword.
+fn unit_at(off: u64, e: &Extent) -> (usize, usize) {
+    if off < e.p4 - e.start {
+        if pool_lines() { (LINE, pool_gap()) } else { (4, gap()) }
+    } else if off < e.p5 - e.start {
+        (4, gap())
+    } else {
+        (LINE, gap())
+    }
 }
 
 /// The title's bytes `[at, at + len)` are the card's now: what of them
 /// differs from what was last told goes up ahead of the next submission.
 /// The bytes looked at, the bytes sent.
 pub(crate) fn tell(at: u64, len: u64, kind: Kind) -> (u64, u64) {
-    tell_all(&[(at, at.saturating_add(len))], kind)
+    tell_all(&[(at, at.saturating_add(len))], kind, false)
 }
 
+/// Since the last line: bytes sent by forced tellings ([`forced`]) in lines
+/// the mirror held already (a compare would have left them).
+static FORCED_SAME: AtomicU64 = AtomicU64::new(0);
+
 /// [`tell`] of several ranges (from, to) as one telling: one taking of the
-/// lock for all of them.
-pub(crate) fn tell_all(ranges: &[(u64, u64)], kind: Kind) -> (u64, u64) {
+/// lock for all of them. `force`: they go up whatever the mirror holds.
+pub(crate) fn tell_all(ranges: &[(u64, u64)], kind: Kind, force: bool) -> (u64, u64) {
     let Some(o) = OWNED.get() else {
         if on() {
             DROPPED.fetch_add(1, Relaxed);
@@ -1181,7 +1587,11 @@ pub(crate) fn tell_all(ranges: &[(u64, u64)], kind: Kind) -> (u64, u64) {
             // that holds `n`; a page that is not there fails the copy.
             let read = crate::safecopy::on() && unsafe { crate::safecopy::copy(scratch.as_mut_ptr(), (e.start as usize + off) as *const u8, n) };
             if read {
-                changed_runs(&scratch[..n], &mut mirror[off..off + n], off, unit_at(off as u64, &e), gap(), &mut runs);
+                let (unit, gap) = unit_at(off as u64, &e);
+                let same = changed_runs(&scratch[..n], &mut mirror[off..off + n], off, unit, gap, force, &mut runs);
+                if same != 0 {
+                    FORCED_SAME.fetch_add(same as u64, Relaxed);
+                }
             } else {
                 UNREAD.fetch_add(n as u64, Relaxed);
             }
@@ -1258,19 +1668,157 @@ pub(crate) fn since(a: &Arena, kept: (u64, [(u64, u64); 2])) -> ([(u64, u64); 2]
     (ranges, (a.current, [last, (bottom, top_now)]))
 }
 
-/// The arenas and the slab tail compared at a submission ([`at_submit`]).
-fn at_submission() {
-    let which = at_submit();
-    if which == 0 {
+/// What an arena has handed out since the last submission looked (all of
+/// what its slice has handed out when the slice is another one): ranges
+/// nothing has told of yet.
+pub(crate) fn fresh(a: &Arena, kept: (u64, [(u64, u64); 2])) -> [(u64, u64); 2] {
+    let [(from, to), (top, end)] = a.handed_out();
+    if from == 0 && to == 0 && top == 0 && end == 0 {
+        return [(0, 0); 2];
+    }
+    let (base, [_, last]) = kept;
+    let (was_bottom, was_top) = if base == a.current && last.0 <= a.bottom && last.1 >= a.top { last } else { (0, a.bytes) };
+    [(a.current + was_bottom, a.current + a.bottom), (a.current + a.top, a.current + was_top)]
+}
+
+/// The slice each arena had at the last submission.
+static CURRENT: Mutex<[u64; 6]> = Mutex::new([0; 6]);
+/// The materials the heap's writers noted, in parts by thread, and those
+/// noted before the last submission (told once more: a writer notes at its
+/// entry, its stores come behind).
+static HEAP_NOTED: [Mutex<Vec<u64>>; 16] = [const { Mutex::new(Vec::new()) }; 16];
+static HEAP_CARRY: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Submissions so far: which sixteenth the net under the heap's writers
+/// looks at.
+static NET_TURN: AtomicU64 = AtomicU64::new(0);
+/// Since the last line: materials told by the heap's writers, blocks of
+/// theirs named, and blocks or materials that did not read as such.
+static HEAP_TOLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A writer of the material heap begins (title+0x4f966a0, +0x4f96890,
+/// +0x4f669b0, +0x249a790: `rcx` the material): noted.
+extern "system" fn heap_writer(kept: *const [usize; 15], _stack: usize) {
+    if SPAN[1].load(Relaxed) == 0 {
         return;
     }
+    // SAFETY: the stub's kept registers.
+    let material = unsafe { (*kept)[13] } as u64;
+    if material != 0 {
+        let mut noted = HEAP_NOTED[part()].lock().unwrap_or_else(|e| e.into_inner());
+        if noted.len() < 1 << 16 {
+            noted.push(material);
+        }
+    }
+}
+
+/// The blocks of the material at `material` that lie in the heap, as the
+/// title's records say (read in title+0x4f966a0 and +0x4f669b0): the
+/// material's first word is its kind's record, whose first word is the
+/// shader's; `byte [shader]` constant buffers, their sizes words at
+/// `[shader+0x18]`; `byte [kind+0xcfd]` texture slots of 4 bytes in one
+/// block more; the blocks 16 bytes each (the pointer first) at
+/// `[material+0x30]`. `read` copies title memory and says whether it could.
+/// The blocks as (from, to), and how many did not read as blocks.
+pub(crate) fn material_blocks(read: &impl Fn(u64, &mut [u8]) -> bool, material: u64, heap: (u64, u64)) -> (Vec<(u64, u64)>, u64) {
+    let word = |at: u64| {
+        let mut b = [0u8; 8];
+        read(at, &mut b).then(|| u64::from_le_bytes(b))
+    };
+    let small = |at: u64, n: usize| {
+        let mut b = [0u8; 2];
+        read(at, &mut b[..n]).then(|| u64::from(u16::from_le_bytes(b)))
+    };
+    let mut out = Vec::new();
+    let mut bad = 0;
+    let found = (|| {
+        let kind = word(material)?;
+        let shader = word(kind)?;
+        let buffers = small(shader, 1)?;
+        let slots = small(kind + 0xcfd, 1)?;
+        let blocks = word(material + 0x30)?;
+        if blocks == 0 {
+            return Some(());
+        }
+        let sizes = word(shader + 0x18)?;
+        let inside = |p: u64, n: u64| n != 0 && p >= heap.0 && p.checked_add(n).is_some_and(|end| end <= heap.0 + heap.1);
+        for i in 0..buffers {
+            let (p, n) = (word(blocks + i * 16)?, small(sizes + i * 2, 2)?);
+            if inside(p, n) {
+                out.push((p, p + n));
+            } else {
+                bad += 1;
+            }
+        }
+        if slots != 0 {
+            let p = word(blocks + buffers * 16)?;
+            if inside(p, slots * 4) {
+                out.push((p, p + slots * 4));
+            } else {
+                bad += 1;
+            }
+        }
+        Some(())
+    })();
+    if found.is_none() {
+        bad += 1;
+    }
+    (out, bad)
+}
+
+/// Title memory into `to`; false if a page of it is not there.
+fn read_title(at: u64, to: &mut [u8]) -> bool {
+    // SAFETY: title memory into a slice of ours; a page that is not there
+    // fails the copy.
+    crate::safecopy::on() && unsafe { crate::safecopy::copy(to.as_mut_ptr(), at as *const u8, to.len()) }
+}
+
+/// The part of `ranges` (as [`joined`] gives them) in the sixteenth of
+/// `heap` that `turn` names.
+pub(crate) fn sixteenth(ranges: &[(u64, u64)], heap: (u64, u64), turn: u64) -> Vec<(u64, u64)> {
+    let stripe = heap.1.div_ceil(16).max(1);
+    let (from, to) = (heap.0 + (turn % 16) * stripe, (heap.0 + (turn % 16 + 1) * stripe).min(heap.0 + heap.1));
+    ranges.iter().map(|&(a, b)| (a.max(from), b.min(to))).filter(|r| r.0 < r.1).collect()
+}
+
+/// Everything that is told at a submission: what the title's tellings noted
+/// since the last one ([`marks`]), the arenas, the slabs and the material
+/// heap as compared at each submission ([`at_submit`]); joined into one
+/// telling with the notes, or each by itself without them.
+fn at_submission() {
+    let which = at_submit();
+    // (from, to, who names it, whether it goes up whatever the mirror holds)
+    let mut items: Vec<(u64, u64, Kind, bool)> = Vec::new();
+    // What was noted is told whatever the switch is now: it may have changed
+    // since the note.
+    let mut noted = Vec::new();
+    for part in &MARKS {
+        noted.append(&mut part.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    // Told apart, behind the rest (what each sends is what the rest missed).
+    let mut left: Vec<(u64, u64)> = Vec::new();
+    let mut net: Vec<(u64, u64)> = Vec::new();
     if which & 0x3f != 0
         && let Some(all) = arenas_now()
     {
         let mut handed = HANDED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
         for (i, a) in all.iter().enumerate() {
             if which >> i & 1 == 0 {
                 continue;
+            }
+            // The slice it has left, whole, once ([`arenas_left`]).
+            if current[i] != a.current {
+                if current[i] != 0 && a.count > 1 && a.bytes != 0 && a.bytes <= 1 << 30 && arenas_left() {
+                    left.push((current[i], current[i] + a.bytes));
+                }
+                current[i] = a.current;
+            }
+            if forced() {
+                for (from, to) in fresh(a, handed[i]) {
+                    if from < to {
+                        items.push((from, to, Kind::AtSubmit, true));
+                    }
+                }
             }
             let (ranges, keep) = since(a, handed[i]);
             handed[i] = keep;
@@ -1279,7 +1827,7 @@ fn at_submission() {
             let ranges = if (1..=3).contains(&i) && arenas_whole() { a.handed_out() } else { ranges };
             for (from, to) in ranges {
                 if from < to {
-                    tell(from, to - from, Kind::AtSubmit);
+                    items.push((from, to, Kind::AtSubmit, false));
                 }
             }
         }
@@ -1289,7 +1837,7 @@ fn at_submission() {
         && tail != 0
         && bytes <= 1 << 30
     {
-        tell(tail, bytes, Kind::AtSubmit);
+        items.push((tail, tail + bytes, Kind::AtSubmit, false));
     }
     // Slabs outside the tail (the second one lies in the fourth
     // placeholder: read by the card, written back by nobody).
@@ -1300,9 +1848,17 @@ fn at_submission() {
             if tail.0 != 0 && from >= tail.0 && to <= tail.0 + tail.1 {
                 continue;
             }
-            tell(from, to - from, Kind::AtSubmit);
+            items.push((from, to, Kind::AtSubmit, false));
         }
     }
+    // The materials the heap's writers noted (taken whatever the switch is
+    // now, so that the lists stay short).
+    let mut materials = Vec::new();
+    for part in &HEAP_NOTED {
+        materials.append(&mut part.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    materials.sort_unstable();
+    materials.dedup();
     // The material heap: the processor stores into its blocks at any time and
     // nothing of the title's says so (write-combined memory).
     if which & 1 << 8 != 0 {
@@ -1315,25 +1871,74 @@ fn at_submission() {
                         base = format_args!("{base:#x}"),
                         bytes,
                         offset = format_args!("{:#x}", base.wrapping_sub(start)),
-                        "own buffer: the material heap (constant blocks and texture slot numbers of materials, written by the processor, written back by nobody) is compared at each submission"
+                        "own buffer: the material heap (constant blocks and texture slot numbers of materials, written by the processor, written back by nobody) is told at each submission"
                     );
                 });
                 // Over the units its bitmap says are taken; whole, if the
                 // bitmap is not as read.
-                match heap_taken((base, bytes)) {
-                    Some(taken) => {
-                        tell_all(&taken, Kind::Heap);
+                let taken = heap_taken((base, bytes));
+                if taken.is_none() {
+                    NO_HEAP.fetch_add(1 << 32, Relaxed);
+                }
+                let taken = taken.unwrap_or_else(|| vec![(base, base + bytes)]);
+                if heap_hooks() {
+                    // The blocks of the materials noted since the submission
+                    // before the last, and the net.
+                    let mut carry = HEAP_CARRY.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut all = std::mem::replace(&mut *carry, materials.clone());
+                    all.extend_from_slice(&materials);
+                    all.sort_unstable();
+                    all.dedup();
+                    HEAP_TOLD[0].fetch_add(all.len() as u64, Relaxed);
+                    for material in all {
+                        let (blocks, bad) = material_blocks(&read_title, material, (base, bytes));
+                        HEAP_TOLD[1].fetch_add(blocks.len() as u64, Relaxed);
+                        HEAP_TOLD[2].fetch_add(bad, Relaxed);
+                        items.extend(blocks.into_iter().map(|(from, to)| (from, to, Kind::Heap, false)));
                     }
-                    None => {
-                        NO_HEAP.fetch_add(1 << 32, Relaxed);
-                        tell(base, bytes, Kind::Heap);
-                    }
+                    net = sixteenth(&taken, (base, bytes), NET_TURN.fetch_add(1, Relaxed));
+                } else {
+                    items.extend(taken.into_iter().map(|(from, to)| (from, to, Kind::Heap, false)));
                 }
             }
             None => {
                 NO_HEAP.fetch_add(1, Relaxed);
             }
         }
+    }
+    if marks() || !noted.is_empty() {
+        // One telling of all of it: what is forced first, the rest without it.
+        let mut force: Vec<(u64, u64)> = noted.iter().filter(|m| m.force).map(|m| (m.from, m.to)).collect();
+        let mut plain: Vec<(u64, u64)> = noted.iter().filter(|m| !m.force).map(|m| (m.from, m.to)).collect();
+        for (from, to, kind, f) in items {
+            named(kind, to - from);
+            if f { force.push((from, to)) } else { plain.push((from, to)) }
+        }
+        let force = joined(force);
+        let plain = without(&joined(plain), &force);
+        if !force.is_empty() {
+            tell_all(&force, Kind::Joined, true);
+        }
+        if !plain.is_empty() {
+            tell_all(&plain, Kind::Joined, false);
+        }
+    } else {
+        // Each kind by itself, as before the notes: one telling a kind (the
+        // heap's taken runs are thousands), what is forced first.
+        for f in [true, false] {
+            for kind in [Kind::AtSubmit, Kind::Heap] {
+                let ranges: Vec<(u64, u64)> = items.iter().filter(|i| i.2 == kind && i.3 == f).map(|i| (i.0, i.1)).collect();
+                if !ranges.is_empty() {
+                    tell_all(&ranges, kind, f);
+                }
+            }
+        }
+    }
+    if !net.is_empty() {
+        tell_all(&net, Kind::HeapNet, false);
+    }
+    if !left.is_empty() {
+        tell_all(&left, Kind::Left, false);
     }
 }
 
@@ -1349,6 +1954,7 @@ pub(crate) struct Batch {
     chunks: Vec<Chunk>,
     /// The fills' destinations, alive until the card has run the batch.
     kept: Vec<ID3D12Resource>,
+    verify: Option<Verify>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the chunks are ours.
@@ -1386,10 +1992,15 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
         let fills: Vec<(u64, u64)> =
             state().as_ref().map(|st| st.fills.iter().map(|f| (o.extent.start + f.2, f.3)).collect()).unwrap_or_default();
         checking::compare(o, fills, true);
-        checking::now(o, false);
+        if census() {
+            checking::now(o, false);
+        }
     }
     if reads_told() && !read.is_empty() {
-        tell_all(&read, Kind::Read);
+        tell_all(&read, Kind::Read, false);
+    }
+    if pool_whole() {
+        tell_all(&[(o.extent.start, o.extent.p4)], Kind::PoolWhole, false);
     }
     let mut guard = state();
     let st = guard.as_mut()?;
@@ -1401,8 +2012,30 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
                 st.free.push(chunk);
             }
         }
+        if let Some(v) = f.verify {
+            verified(&v, &o.extent);
+            st.verify_free.push((v.buffer, v.data));
+        }
     }
-    if st.pending.pieces.is_empty() && st.fills.is_empty() {
+    // What is read back of `B` behind this batch ([`verify_on`]): the
+    // stretches the lists read, and what the mirror holds of them now, under
+    // the lock the batch's pieces are taken under.
+    let verify = (verify_on() && !read.is_empty())
+        .then(|| {
+            let (buffer, data) = st.verify_free.pop().or_else(|| {
+                let (buffer, data) = crate::host::host()?.shared_buffer(VERIFY_MOST as u64)?;
+                crate::host::name(&buffer, || "the owned buffer read back".to_owned());
+                Some((buffer, data as usize))
+            })?;
+            let stretches = verify_plan(&read, o.extent.start, VERIFY_MOST, VERIFY_STRETCH);
+            let mut expect = Vec::with_capacity(stretches.iter().map(|s| s.2).sum());
+            for &(off, _, n) in &stretches {
+                expect.extend_from_slice(&st.mirror[off as usize..off as usize + n]);
+            }
+            Some(Verify { buffer, data, stretches, expect, frame: crate::frame::current() })
+        })
+        .flatten();
+    if st.pending.pieces.is_empty() && st.fills.is_empty() && verify.is_none() {
         return None;
     }
     let pending = std::mem::take(&mut st.pending);
@@ -1472,6 +2105,12 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
                     }
                 }
             }
+            if let Some(v) = &verify {
+                to(&list, &o.buffer, &mut b, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                for &(off, place, n) in &v.stretches {
+                    list.CopyBufferRegion(&v.buffer, place as u64, &o.buffer, off, n as u64);
+                }
+            }
             list.Close()
         })()
     };
@@ -1483,7 +2122,7 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
     BATCHES[2].fetch_add(pieces.iter().map(|p| p.len as u64).sum(), Relaxed);
     BATCHES[3].fetch_add(pending.bytes.saturating_sub(pieces.iter().map(|p| p.len as u64).sum()), Relaxed);
     BATCHES[4].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
-    Some(Batch { list, allocator, chunks: pending.chunks, kept: fills.into_iter().filter_map(|f| f.0).chain(between.map(|b| b.0)).collect() })
+    Some(Batch { list, allocator, chunks: pending.chunks, kept: fills.into_iter().filter_map(|f| f.0).chain(between.map(|b| b.0)).collect(), verify })
 }
 
 /// The batch went to the host queue; the card has run it when the host
@@ -1491,7 +2130,7 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
 pub(crate) fn sent(batch: Batch, fence: u64) {
     let mut guard = state();
     if let Some(st) = guard.as_mut() {
-        st.flying.push_back(Flying { fence, chunks: batch.chunks, list: (batch.allocator, batch.list), kept: batch.kept });
+        st.flying.push_back(Flying { fence, chunks: batch.chunks, list: (batch.allocator, batch.list), kept: batch.kept, verify: batch.verify });
     }
 }
 
@@ -1553,7 +2192,7 @@ fn given_back(kept: *const [usize; 15], other: bool) {
             if other && is_retired && record.flags & 1 == 0 {
                 GIVEN[4].fetch_add(1, Relaxed);
             }
-            tell(record.memory as u64, pool.block_bytes as u64, Kind::GiveBack);
+            told(record.memory as u64, pool.block_bytes as u64, Kind::GiveBack, false);
             at = record.next[next];
             n += 1;
         }
@@ -1586,7 +2225,10 @@ extern "system" fn write_back(kept: *const [usize; 15], stack: usize) {
         if bulk {
             bulk_now();
         }
-        tell(at, len, if bulk { Kind::Bulk } else { Kind::WriteBack });
+        // One written back by itself was just written by the processor:
+        // with [`forced`] it goes up whatever the mirror holds. The bulk
+        // names whole ends of arenas, lines nobody wrote among them.
+        told(at, len, if bulk { Kind::Bulk } else { Kind::WriteBack }, !bulk && forced());
         return;
     }
     if span == 0 && OWNED.get().is_none() {
@@ -1635,7 +2277,7 @@ pub(crate) fn frame() {
         ORDER[4].fetch_add(submissions, Relaxed);
     }
     #[cfg(feature = "diagnostics")]
-    if check()
+    if census()
         && let Some(o) = OWNED.get()
     {
         checking::now(o, true);
@@ -1797,7 +2439,7 @@ fn look() {
 /// watch's handler): with the check, kept for the 64 KiB block.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn faulted(at: usize, ip: usize) {
-    if check() && inside(at as u64, 1) {
+    if census() && inside(at as u64, 1) {
         checking::faulted(at, ip);
     }
 }
@@ -2140,6 +2782,11 @@ pub(crate) fn log(frames: f64) {
         .enumerate()
         .filter(|(_, t)| t[0] != 0)
         .map(|(i, t)| {
+            // (Noted for a joined telling: named only; the compare and what
+            // it sent are the joined telling's.)
+            if t[2] == 0 && t[4] == 0 {
+                return format!("{}: {:.1} tellings naming {:.2} MB", KIND_NAMES[i], t[0] as f64 / f, mb(t[1]));
+            }
             format!(
                 "{}: {:.1} tellings, {:.2} MB looked at, {:.2} MB sent in {:.0} pieces, {:.2} ms",
                 KIND_NAMES[i],
@@ -2209,6 +2856,53 @@ pub(crate) fn log(frames: f64) {
             "own buffer: beside B (one of the first)"
         );
     }
+    let parts: Vec<[u64; 2]> = READ_PARTS.iter().map(|p| [p[0].swap(0, Relaxed), p[1].swap(0, Relaxed)]).collect();
+    if parts.iter().any(|p| p[0] != 0) {
+        let text = parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[0] != 0)
+            .map(|(i, p)| format!("{}: {:.0} stretches, {:.1} KB", PART_NAMES[i], p[0] as f64 / f, p[1] as f64 / 1024.0 / f))
+            .collect::<Vec<_>>()
+            .join("; ");
+        tracing::info!(
+            "own buffer: what the submitted lists read of B per frame, by the part a stretch begins in: {text}; asks with a length across the pool's end or the fifth placeholder's start: {:.1} a frame, the longest so far {:.1} MB",
+            ACROSS[0].swap(0, Relaxed) as f64 / f,
+            ACROSS[1].load(Relaxed) as f64 / (1 << 20) as f64
+        );
+    }
+    let verified: Vec<[u64; 2]> = VERIFIED.iter().map(|p| [p[0].swap(0, Relaxed), p[1].swap(0, Relaxed)]).collect();
+    if verified.iter().any(|p| p[0] != 0) {
+        let text = verified
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[0] != 0)
+            .map(|(i, p)| format!("{}: {:.1} KB read back, {:.3} KB differ", PART_NAMES[i], p[0] as f64 / 1024.0 / f, p[1] as f64 / 1024.0 / f))
+            .collect::<Vec<_>>()
+            .join("; ");
+        tracing::warn!(
+            "own buffer verify (VICTORY_OWN_BUFFER_VERIFY) per frame, B on the card against what was told, by part (in the pool and the material heap only the processor writes: any difference there is a fault): {text}"
+        );
+    }
+    let heap_told: Vec<u64> = HEAP_TOLD.iter().map(|c| c.swap(0, Relaxed)).collect();
+    let forced_same = FORCED_SAME.swap(0, Relaxed);
+    tracing::info!(
+        "own buffer: switches now: marks {}, pool by lines {} (gap {}), forced {}, heap by its writers {} (patched {}), whole pool {}, reads to 1 MiB {}, left slices {}; \
+         per frame: {:.1} materials told by the heap's writers, {:.1} blocks of theirs, {:.2} that did not read as such; {:.2} KB sent by forced tellings in lines the mirror held already",
+        marks(),
+        pool_lines(),
+        pool_gap(),
+        forced(),
+        heap_hooks(),
+        HEAP_HOOKED.load(Relaxed),
+        pool_whole(),
+        reads_full(),
+        arenas_left(),
+        heap_told[0] as f64 / f,
+        heap_told[1] as f64 / f,
+        heap_told[2] as f64 / f,
+        forced_same as f64 / 1024.0 / f,
+    );
     let no_heap = NO_HEAP.swap(0, Relaxed);
     if no_heap != 0 {
         tracing::info!(
@@ -2338,6 +3032,114 @@ mod tests {
         assert_eq!(arenas_named(Some("4,5,9")), 0b11_0000);
     }
 
+    /// Ranges are joined where they touch, and one set is cut out of another.
+    #[test]
+    fn ranges_are_joined_and_cut() {
+        assert_eq!(joined(vec![(30, 40), (0, 10), (10, 12), (5, 8), (39, 45), (50, 50)]), [(0, 12), (30, 45)]);
+        assert!(joined(vec![]).is_empty());
+        let all = [(0, 100), (200, 300), (400, 500)];
+        assert_eq!(without(&all, &[]), all);
+        assert_eq!(without(&all, &[(10, 20), (90, 210), (290, 450)]), [(0, 10), (20, 90), (210, 290), (450, 500)]);
+        assert_eq!(without(&all, &[(0, 100), (150, 600)]), []);
+        assert_eq!(without(&[(10, 20)], &[(0, 5), (20, 30)]), [(10, 20)]);
+        assert_eq!(without(&[(10, 20), (30, 40)], &[(15, 35)]), [(10, 15), (35, 40)]);
+    }
+
+    /// A forced telling sends every byte and says how many a compare would
+    /// have left; the mirror takes them.
+    #[test]
+    fn a_forced_telling_sends_what_the_mirror_holds_already() {
+        let mut mirror = vec![7u8; 3 * LINE];
+        let mut now = mirror.clone();
+        now[LINE + 1] = 9;
+        let mut runs = vec![(0x100, 0x40)];
+        // Behind the last run: one run with it.
+        assert_eq!(changed_runs(&now, &mut mirror, 0x140, LINE, 0, true, &mut runs), 2 * LINE);
+        assert_eq!(runs, [(0x100, 0x40 + 3 * LINE)]);
+        assert_eq!(mirror, now);
+        // Apart from it: a run of its own.
+        assert_eq!(changed_runs(&now, &mut mirror, 0x1000, LINE, 0, true, &mut runs), 3 * LINE);
+        assert_eq!(runs.last(), Some(&(0x1000, 3 * LINE)));
+    }
+
+    /// What an arena handed out since the last submission is what nothing
+    /// told of yet: all of it in another slice.
+    #[test]
+    fn what_an_arena_handed_out_since_the_last_look_is_fresh() {
+        let a = |current, bottom, top| Arena { slices: [0x100_0000, 0x200_0000, 0], count: 2, bytes: 0x10_0000, current, bottom, top };
+        let kept = (0x100_0000, [(0, 0x10_0000), (0x1000, 0xf_0000)]);
+        assert_eq!(fresh(&a(0x100_0000, 0x3000, 0xe_0000), kept), [(0x100_1000, 0x100_3000), (0x10e_0000, 0x10f_0000)]);
+        // Nothing handed out since: nothing.
+        assert_eq!(fresh(&a(0x100_0000, 0x1000, 0xf_0000), kept), [(0x100_1000, 0x100_1000), (0x10f_0000, 0x10f_0000)]);
+        // Another slice: all it has handed out.
+        assert_eq!(fresh(&a(0x200_0000, 0x800, 0x10_0000), kept), [(0x200_0000, 0x200_0800), (0x210_0000, 0x210_0000)]);
+        // Words not plausible: nothing.
+        assert_eq!(fresh(&a(0x200_0000, 0x20_0000, 0x10_0000), kept), [(0, 0); 2]);
+    }
+
+    /// A material's blocks are read out of the title's records, and only
+    /// those inside the heap are believed.
+    #[test]
+    fn a_materials_blocks_are_the_ones_its_records_name() {
+        use std::collections::HashMap;
+        let heap = (0x2000_0000u64, 0x10_0000u64);
+        let mut memory: HashMap<u64, Vec<u8>> = HashMap::new();
+        let mut put = |at: u64, bytes: &[u8]| {
+            memory.insert(at, bytes.to_vec());
+        };
+        // The material at 0x1000: its kind at 0x2000, the blocks at 0x5000.
+        put(0x1000, &0x2000u64.to_le_bytes());
+        put(0x1030, &0x5000u64.to_le_bytes());
+        // The kind: the shader at 0x3000, 3 texture slots.
+        put(0x2000, &0x3000u64.to_le_bytes());
+        put(0x2000 + 0xcfd, &[3]);
+        // The shader: 2 constant buffers, their sizes at 0x4000 (0x80, 0x30).
+        put(0x3000, &[2]);
+        put(0x3018, &0x4000u64.to_le_bytes());
+        put(0x4000, &0x80u16.to_le_bytes());
+        put(0x4002, &0x30u16.to_le_bytes());
+        // The blocks: two in the heap, the slot numbers' block outside it.
+        put(0x5000, &(heap.0 + 0x100).to_le_bytes());
+        put(0x5010, &(heap.0 + 0x400).to_le_bytes());
+        put(0x5020, &0x9999_0000u64.to_le_bytes());
+        let read = |at: u64, to: &mut [u8]| match memory.get(&at) {
+            Some(bytes) if bytes.len() >= to.len() => {
+                to.copy_from_slice(&bytes[..to.len()]);
+                true
+            }
+            _ => false,
+        };
+        let (blocks, bad) = material_blocks(&read, 0x1000, heap);
+        assert_eq!(blocks, [(heap.0 + 0x100, heap.0 + 0x180), (heap.0 + 0x400, heap.0 + 0x430)]);
+        assert_eq!(bad, 1, "the block outside the heap");
+        // A material that cannot be read: nothing, counted.
+        assert_eq!(material_blocks(&read, 0x7000, heap), (vec![], 1));
+    }
+
+    /// What is read back keeps within its limits, in the order read.
+    #[test]
+    fn what_is_read_back_keeps_within_its_limits() {
+        let read = [(0x1000, 0x1100), (0x2000, 0x9000), (0xa000, 0xa010)];
+        assert_eq!(verify_plan(&read, 0x1000, 0x10000, 0x4000), [(0, 0, 0x100), (0x1000, 0x100, 0x4000), (0x9000, 0x4100, 0x10)]);
+        // The whole is bounded: the last stretch is cut, the rest left out.
+        assert_eq!(verify_plan(&read, 0x1000, 0x180, 0x4000), [(0, 0, 0x100), (0x1000, 0x100, 0x80)]);
+        assert!(verify_plan(&[], 0, 16, 16).is_empty());
+    }
+
+    /// The net looks at one sixteenth of the heap a submission.
+    #[test]
+    fn the_net_takes_a_sixteenth_in_turn() {
+        let heap = (0x1000u64, 0x1600u64);
+        let taken = [(0x1000, 0x1200), (0x1500, 0x2600)];
+        // Stripes of 0x160: the first, one in the middle, the last.
+        assert_eq!(sixteenth(&taken, heap, 0), [(0x1000, 0x1160)]);
+        assert_eq!(sixteenth(&taken, heap, 1), [(0x1160, 0x1200)]);
+        assert_eq!(sixteenth(&taken, heap, 2), []);
+        assert_eq!(sixteenth(&taken, heap, 15 + 16), [(0x1000 + 15 * 0x160, 0x2600)]);
+        let all: u64 = (0..16).flat_map(|t| sixteenth(&taken, heap, t)).map(|(a, b)| b - a).sum();
+        assert_eq!(all, 0x200 + 0x1100, "all of what is taken in sixteen turns");
+    }
+
     /// The material heap is compared where its bitmap has a taken unit (a
     /// clear bit), free dwords between taken ones up to the gap with them.
     #[test]
@@ -2368,18 +3170,18 @@ mod tests {
         now[3 * LINE] = 3; // line 3
         now[4 * LINE + 9] = 4; // the short last line
         let mut runs = Vec::new();
-        changed_runs(&now, &mut mirror, 0x1000, LINE, 0, &mut runs);
+        changed_runs(&now, &mut mirror, 0x1000, LINE, 0, false, &mut runs);
         assert_eq!(runs, [(0x1000, 2 * LINE), (0x1000 + 3 * LINE, LINE + 10)]);
         assert_eq!(mirror, now);
         // Told again with nothing changed: nothing goes up (written back
         // twice in a frame, the second time is free).
         runs.clear();
-        changed_runs(&now, &mut mirror, 0x1000, LINE, 0, &mut runs);
+        changed_runs(&now, &mut mirror, 0x1000, LINE, 0, false, &mut runs);
         assert!(runs.is_empty());
         // With a gap of a line two runs are one.
         now[0] = 9;
         now[2 * LINE] = 9;
-        changed_runs(&now, &mut mirror, 0, LINE, LINE, &mut runs);
+        changed_runs(&now, &mut mirror, 0, LINE, LINE, false, &mut runs);
         assert_eq!(runs, [(0, 3 * LINE)]);
         // By dwords (write-combined memory): only the dwords that differ.
         let mut mirror = vec![0u8; 2 * LINE];
@@ -2389,7 +3191,7 @@ mod tests {
         now[60] = 2;
         now[64] = 3;
         runs.clear();
-        changed_runs(&now, &mut mirror, 0, 4, 0, &mut runs);
+        changed_runs(&now, &mut mirror, 0, 4, 0, false, &mut runs);
         assert_eq!(runs, [(4, 4), (60, 8)]);
         assert_eq!(mirror, now);
     }
@@ -2440,7 +3242,7 @@ mod tests {
         impl Model {
             fn tell(&mut self, at: usize, len: usize) {
                 let mut runs = Vec::new();
-                changed_runs(&self.title[at..at + len], &mut self.mirror[at..at + len], at, LINE, 0, &mut runs);
+                changed_runs(&self.title[at..at + len], &mut self.mirror[at..at + len], at, LINE, 0, false, &mut runs);
                 for (off, n) in runs {
                     self.pending.push((off, self.mirror[off..off + n].to_vec()));
                 }
