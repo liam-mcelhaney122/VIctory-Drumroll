@@ -1573,6 +1573,13 @@ pub(crate) fn buffer_made(object: u64, start: u64, len: u64, made: &crate::port_
     };
     #[cfg(feature = "diagnostics")]
     PLACES.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(object, (made.path, made.place, len));
+    // A constants table the title made over card memory of ours (`VICTORY_CONSTANTS_TABLE`,
+    // `crate::consttable`) is not title memory to answer for: its views are bound in that
+    // buffer and the title's copies into it run on the card, both by that module. The object
+    // stays counted above; its range is not taken.
+    if crate::consttable::holds(start) {
+        return;
+    }
     if plausible(start, len) {
         life_mut().own(start, len, kind, object, crate::frame::current());
         flush();
