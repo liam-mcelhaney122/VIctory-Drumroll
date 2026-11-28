@@ -705,6 +705,220 @@ The title exited 61 s after the start, before the world (code 0xC0000005). Two t
   `watch::tests::what_the_kernel_writes_through_is_not_guarded_for_another_view`, both timing tests,
   other agents' compilers running); the second pass had none (`victory-gpu` 688, `victory-loader`
   77).
+- **Where the harness takes the installed cache** (**read**, `tools/bench/bench.py`, `run()`): line
+  621 `state, cache = install / "state", install / "cache"` and line 637
+  `"VICTORY_CACHE_DIR": str(cache)` in the environment it starts the title with; only an
+  `--env VICTORY_CACHE_DIR=<folder>` given to the run overrides it (the `--env` pairs are applied
+  after). A run of a binary other than the installed one that gives none reads and may write the
+  installed cache.
+- **The runs' own cache** (allowed by the orchestrator, 2026-11-28 00:55):
+  `%LOCALAPPDATA%\DexNom Runtime\bench\ownbuffer-exe\cache-own`, a copy of the installed cache's
+  `images`, `shaders`, `prepared-shaders.txt`, `known-pipelines.bin` and `known-shaders.bin`, and of
+  the library and lists (`host-pipelines.bin`, `warm-*.txt`, `early-pipelines.txt`,
+  `slow-pipelines.txt`) of `bindholders-exe\cache-own`, which were made after the restart; then the
+  warm step (`scratchpad\warm_own.py`, the staged binary's `warm --jobs 4 --used`) through the
+  machine queue. `go.py` gives every run that folder and refuses to start without a library there.
+
+### 7. Run 12, second try (`20261128-012342-ownbuf-12b-cost-stray`, `5db906e6b`): not a measurement
+
+- The warm step before it: `83619 pipelines known, 3255 made before (29052ceff9eaa572), 0 bad; 8 to
+  make`, 8 made in 11 s, 8 in the library (0 not saved): the same set as `bindholders`' library.
+- The run went to its end (no crash in the forced phases: phases 8-15, 24-31 ran; **the fix held
+  in this run**), library `loaded bytes=293547368`, last line `host pipeline library saved bytes=0
+  early=3263 made=0 loaded=3246 started_early=3259 slow_loads=953 slow_loads_ms=375014`.
+- **Not a time or picture result**: 24 lines with `being made` drops in the world (up to 802 draws)
+  and the driver's background threads at 730 ms of processor a frame. No pipeline was made
+  (`made=0`), but 953 loads from the library were slow: the library had been warmed by another
+  binary (`bindholders-exe\victory.exe`), and the driver compiles again for a program it has not
+  seen (**derived** from `bindholders`' own first run after its warm, `bh-check`: `slow_loads=566`,
+  then 14 and 3 in its later runs; `rootlayout.md` section 7: the warm step "fills the staged
+  binary's driver cache").
+- **Run 12, third try, is the same run** (same purpose and settings as written in stage 2 and
+  stage 3), now that this binary has loaded every pipeline once. If it still logs `being made` in
+  the world it is again no result and the warm is run in full for this binary.
+
+### 8. Run 12, third try (`20261128-013007-ownbuf-12c-cost-stray`, `5db906e6b`), and run 13 as it starts
+
+- **12c**: no `being made` line in the world (4 before it); `host pipeline library saved bytes=0
+  early=3263 made=0 loaded=3245 started_early=3252 slow_loads=43 slow_loads_ms=15246`. **But the
+  driver's background threads ran at about three cores to the end** (600 s of processor in a run of
+  234 s; the log's line every minute: 137 s, 340 s, 542 s since the start), so by the rule **its
+  times are not measurements**. `bindholders`' runs after the restart show what to expect: 613, 535,
+  479, 566, 325, 158, 109, 38 s of it a run, quiet after about 2,800 s in all; this binary has had
+  1,270 s in two runs. The picture, the verifier and the counts of stray frames do not depend on
+  it and are read from 12c; the times by set are kept as provisional (a difference of a factor of
+  two between sets in every pair of neighbouring phases is not the driver's).
+- 12c and 12b were also short by my mistake: the launcher left out `--sample 150`, which runs 8-11
+  had (the default is 60 s), so each set had one or two phases in the world. Put right.
+- **Run 13 now, as written in stage 3 and stage 4** (mapped `B`; notes and direct tellings as two
+  switches, 8 s phases; four timelines; read sites with the pool at 225 s; the bus probe at
+  250-262 s; full-size frames), on the runs' own cache. Its picture, verifier, stray frames, probe
+  and read-site counts count whatever the driver does; **its times by set count only if the
+  driver's background work is below about 100 ms a frame**, and otherwise the cost comparison is
+  made again in the run after it, on the configuration this run's verifier and picture allow.
+
+### 9. Runs 12c and 13: what they say (2026-11-28, 02:00)
+
+Both ran to their end; neither logged `being made` in the world. **The driver's background threads
+were busy in both** (12c: 600 s of processor in 234 s; 13
+(`20261128-013533-ownbuf-13-mapped-direct`): 617 s in 322 s, four threads at 63 ms each of an 82 ms
+frame in the timeline), so **all frame times below are provisional**; counts, the verifier, the probe
+and the pictures are not touched by that.
+
+**The mapped `B` works** (**measured**, run 13): `B lies in card memory the processor maps ...
+bytes=182452224 at=0x1eb69ef0000`, no device loss, no fault, in all four sets.
+
+**Frame time by set, run 13** (30 phases of 8 s in the world; median of the phases' medians):
+
+| set | phases | ms a frame | per 1,000 draws |
+|---|---|---|---|
+| neither (tellings where made, copies on the card) | 6 | 200.9 | 61.8 |
+| notes (notes joined at the submission, pool lines, heap hooks) | 8 | 82.6 | 29.9 |
+| direct (tellings where made, written into the mapping) | 8 | 88.8 | 32.0 |
+| both | 6 | 72.8 | 27.2 |
+
+Run 12c (`B` in the card's own memory; one or two phases a set): none 156, notes 86, and every
+set with notes at about half its neighbour without. `POOL_WHOLE` and `FORCE` only add time.
+
+**Where the submitting thread's time goes** (**measured**, run 13's four timelines of 8 frames, one
+in each set; the span `submit: copies into the owned buffer` is `take_batch`):
+
+| set | frame | `submissions joined` | of it `take_batch` |
+|---|---|---|---|
+| neither | 165.7 | 154.1 | 86.0 |
+| notes | 90.4 | 82.3 | 41.3 |
+| direct | 104.0 | 91.1 | 53.6 |
+| both | 82.1 | 72.0 | 40.9 |
+
+The card ran 31-38 ms of each frame and stood idle the rest: the submitting thread binds the frame
+in all four. In the set with both, `take_batch` is 45.7 ms a frame by the module's own line, of
+which the joined telling is 16.1 ms (52 MB compared for 4.5 MB sent), the reads' telling 1.7 and
+the net 1.3: **about 26 ms a frame are the run's own diagnostics** (the tripwire comparing 55 MB a
+frame, the verifier's copies). So the cost of the path itself is not yet seen: the next run
+carries neither.
+
+**The verifier** (pool and heap: any difference is a fault): the pool differed in 4 of about 180
+lines of 12c (7.1, 5.7, 2.6, 1.4 KB; sets 4, 8, 15, 1) and in 5 of 255 lines of run 13 (0.6-3.5 KB;
+three in notes, one in direct, one in both; none in 63 lines of neither). **Not placed.** With
+direct tellings a later write can land between a batch and its read-back, which would be the
+verifier's own race; that does not explain the lines without direct.
+
+**Stray frames** (dense capture, candidates looked at on a sheet): run 13 has 12 in about 2,200
+world frames: 7 in both, 3 in notes, 1 in direct, 1 in the first second after a phase with both.
+**10 of 12 with the notes group on** (1,237 frames on, 985 off): about 8 in 1,000 against 2 in
+1,000. 12c is too short to count by switch (3 in 711 frames, all three with `POOL_WHOLE` on, which
+says the pool's bytes at the submission are not what is missing). The notes group is three
+switches; the one that differs in kind is `HEAP_HOOKS`: with it the material heap is told by its
+four writers' notes and a net over a sixteenth a submission, and **the net did send pieces** (2 in
+one line of run 13), so a write the hooks do not see exists and reaches `B` up to a frame late
+(**derived**; a candidate, not shown).
+
+**The bus probe** (**measured**, run 13, 250-262 s, a light stretch of 1,200-1,600 draws): 670-910
+reads a frame of the layer's (fills and copies out of the pool), 353-424 KB, **10.7-12.2 ms a
+frame** through the mapping (31-36 MB/s, 12-16 us a read); 0.0 KB differed from the title's bytes.
+
+**Fills** (**measured**, 12c): 1,145-1,379 fills out of the pool a frame on the processor, 307-323
+KB; root constants asked out of the pool 1,144-1,389 (305-325 KB): **all of them are root
+constants**; 104-176 of them start on 256 bytes, none off 16.
+
+### 10. Run 14 (as it starts): the path's own cost, and which of the notes' switches strays
+
+- **Question 1**: what the best set costs without the run's diagnostics: `B` mapped, notes, pool
+  lines and direct tellings on for the whole run, **no tripwire and no verifier**.
+- **Question 2**: do the stray frames follow `VICTORY_OWN_BUFFER_HEAP_HOOKS` (bit 0, alone now)?
+  Off: the material heap is compared by its bitmap at each submission, as in stage 1.
+- **Question 3** (stage 4's run 14): fills out of the pool and title copies out of the buffer done
+  on the card from `B` (`FILLS_CARD+COPIES_CARD`, bit 1): frame time and frames.
+- Four sets of 8 s; four timelines, one in each; dense capture and full-size frames as before.
+  Times count only if the driver's background work is below about 100 ms a frame.
+
+### 11. Run 14: what it says (`20261128-014551-ownbuf-14-cost-hooks-fills`, `5db906e6b`, 2026-11-28, 02:20)
+
+Ran to its end; no `being made` in the world; no device loss. **The driver's background threads
+were nearly quiet** (per frame: mean 31 ms, median 1, 90th percentile 191: a few busy stretches),
+so these are the first times of the owned buffer I take as measurements. Fixed on for the whole
+run: `B` mapped, notes joined at the submission, pool lines, direct tellings; no tripwire, no
+verifier.
+
+**Frame time by set** (**measured**; 29 phases of 8 s in the world; mean of the phases' medians):
+
+| set | phases | frames | ms a frame | per 1,000 draws |
+|---|---|---|---|---|
+| neither (heap by its bitmap; pool fills on the processor) | 7 | 613 | 81.6 | 27.4 |
+| heap hooks | 8 | 921 | 58.6 | 21.3 |
+| fills and copies on the card | 7 | 733 | 65.8 | 23.9 |
+| both | 7 | 848 | 53.8 | 21.7 |
+
+For comparison only (another night, the driver's state before the restart): run 11 with the
+switch off had 54.3 mean and 52.1 median. **A switch-off time on tonight's driver is still owed**;
+until then "the owned buffer costs nothing in the set with both" is **not shown**.
+
+**The submitting thread** (**measured**, four timelines of 8 frames, one in each set):
+
+| set | frame | `submissions joined` | of it `take_batch` | card running |
+|---|---|---|---|---|
+| neither | 104.1 | 89.7 | 47.8 | 37.4 |
+| heap hooks | 69.5 | 61.8 | 25.1 | 31.1 |
+| fills on the card | 63.0 | 55.1 | 29.9 | 28.8 |
+| both | 60.3 | 50.8 | 24.8 | 32.3 |
+
+The submitting thread still binds the frame in every set (the card runs 29-37 ms and waits the
+rest). In the set with both, `take_batch` is 24.8 ms of the 50.8; the module's own lines (median
+over the set's lines) say of what:
+
+| per frame | neither | hooks | fills | both |
+|---|---|---|---|---|
+| joined telling: MB compared | 139.0 | 50.0 | 137.5 | 50.7 |
+| joined telling: MB sent | 4.2 | 3.9 | 4.1 | 3.8 |
+| joined telling: ms | 27.5 | 13.6 | 27.2 | 13.0 |
+| of it the material heap named, MB | 87.0 | 0.01 | 88.2 | 0.00 |
+| arenas named, MB | 28.5 | 27.7 | 27.0 | 28.0 |
+| the reads' telling: ms | 1.6 | 1.7 | 1.6 | 1.8 |
+| fills done on the card from `B` | 2,194 | 2,144 | 4,095 | 3,734 |
+| fills out of the pool on the processor | 1,311 | 1,156 | 0 | 0 |
+
+So: **the heap's bitmap compare is 87 MB and about 14 ms a frame** (27.5 against 13.6), and what
+is left of the joined telling is 50 MB compared for 3.8 MB sent in 13 ms (arenas 28 MB, give-backs
+16 MB, the bulk write-back 17 MB). About 10 ms of `take_batch` in the set with both lie outside
+the tellings the lines time (the lists' reads walked, the fills' sources, 3,700 copies recorded);
+the line's "ms on the submitting thread" counts only submissions that had a batch, so it is not
+that number. **The next build puts spans on `take_batch`'s four parts.**
+
+**Stray frames** (dense capture; candidates looked at on the sheet, each frame's set looked up):
+with the heap hooks on 13-15 in 1,756 frames, with them off 3 in 1,503: **about 8 in 1,000 against
+2 in 1,000, the same as run 13 showed for the notes group as a whole**. Fills and copies on the
+card alone: 2 in 774. So the hooks are what strays, and the fills on the card do not (**measured**,
+two runs). The net under the hooks sent pieces in this run too (46 pieces in 27 of the 160 lines
+that carry the net): a writer of the material heap the four hooks do not see exists (**derived** from the net's pieces; which writer is **not read**).
+
+The 2 in 1,000 with the hooks off are **not placed** (run 11 with the switch off: 0 in 4,653). A
+dark patch in the sky of the beach shot over several frames shows on the sheets of runs 13 and 14
+and not on `cap11`'s; not looked at closer yet.
+
+The pipeline library: `loaded bytes=293547368 mapped=true`; this run's log holds no `saved` line.
+
+### 12. Run 15 (as it starts): the material heap told by what is read of it
+
+**The change it carries** (`VICTORY_OWN_BUFFER_HEAP_READS`, off unless set): the heap is neither
+compared by its bitmap at each submission nor told by its writers' notes. What the card reads of
+it is read (a) as the source of a fill done on the card from `B` (a material's constant block bound
+as a root view; 2,100-2,500 fills and about 650 KB a frame past the pool in run 14) or (b) through
+a view a list names. (b) is told already by the reads' telling; (a) is new: the sources of a
+submission's fills past the pool are compared and told in `take_batch`, before the batch's list is
+recorded, like the pool's under `FILLS_CARD`. The net over a sixteenth of the heap a submission
+stays behind both. Also new: spans on `take_batch`'s parts (`own buffer: tellings at the
+submission`, `... what the lists read`, `... the fills' sources`, `... the batch's list`).
+
+**Assumed, to be shown by the frames**: that (a) and (b) are all the card reads of the heap. If a
+third kind exists, the set with reads alone strays more than the bitmap's set.
+
+- **Question 1**: does the heap told by reads stray like the bitmap (2 in 1,000) or like the hooks
+  (8 in 1,000)? Sets: bit 0 `HEAP_HOOKS`, bit 1 `HEAP_READS`; with both, the notes are told too.
+- **Question 2**: its frame time against the hooks' set (53.8 ms in run 14) and the bitmap's (65.8).
+- **Question 3**: where `take_batch`'s remaining time lies, by the new spans, in each set.
+- Fixed on: `B` mapped, notes, pool lines, direct tellings, fills and copies on the card. No
+  tripwire, no verifier. Four sets of 8 s, four timelines (168, 176, 184, 192 s), dense capture and
+  full-size frames as before.
 
 ## HAND-OVER of the first agent (2026-11-27, 18:20)
 

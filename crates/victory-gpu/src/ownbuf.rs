@@ -1109,6 +1109,32 @@ fn fills_card() -> bool {
     crate::opted!("VICTORY_OWN_BUFFER_FILLS_CARD")
 }
 
+/// Whether the material heap is told by what the submitted lists read of it
+/// (`VICTORY_OWN_BUFFER_HEAP_READS=1`; off: all it has handed out is compared
+/// at every submission, or its four writers' notes with
+/// `VICTORY_OWN_BUFFER_HEAP_HOOKS`; with both, the writers' notes are told
+/// as well). With `VICTORY_AB` on and off while the title runs.
+///
+/// What the card reads of the heap, it reads as the source of a fill done on
+/// the card from `B` (a material's constant block bound as a root view) or
+/// through a view a list names; the first is told here at the fill's
+/// submission ([`take_batch`]), the second by the reads' telling
+/// ([`reads_told`]), and a net over a sixteenth of the heap a submission is
+/// behind both for what is read another way.
+///
+/// Why: the compare of everything the heap has handed out was 79 MB and 21 ms
+/// a frame on the submitting thread (run `ownbuf-13-mapped-direct`, the set
+/// with direct tellings), and the writers' hooks, which made it 0.03 MB, miss
+/// writes: stray frames were 8 in 1,000 with them against 2 in 1,000 without
+/// (runs `ownbuf-13-mapped-direct` and `ownbuf-14-cost-hooks-fills`).
+fn heap_reads() -> bool {
+    crate::opted!("VICTORY_OWN_BUFFER_HEAP_READS")
+}
+
+/// Since the last line: fills' sources past the pool told at their
+/// submission ([`heap_reads`]), their bytes.
+static FILL_SOURCES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Whether a title copy whose source lies in the buffer is done on the card
 /// from `B` at its place in the list (`VICTORY_OWN_BUFFER_COPIES_CARD=1`; off:
 /// its source is taken from the title's memory on the processor at the
@@ -2107,6 +2133,10 @@ fn at_submission() {
                         items.extend(blocks.into_iter().map(|(from, to)| (from, to, Kind::Heap, false)));
                     }
                     net = sixteenth(&taken, (base, bytes), NET_TURN.fetch_add(1, Relaxed));
+                } else if heap_reads() {
+                    // What the lists read of it is told at their submission
+                    // (`take_batch`); here the net alone.
+                    net = sixteenth(&taken, (base, bytes), NET_TURN.fetch_add(1, Relaxed));
                 } else {
                     items.extend(taken.into_iter().map(|(from, to)| (from, to, Kind::Heap, false)));
                 }
@@ -2188,9 +2218,12 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
     SUBMISSIONS_IN_FRAME.fetch_add(1, Relaxed);
     let o = owned()?;
     let began = std::time::Instant::now();
+    // The parts of this, for the timeline (they lie in the caller's span).
+    let mut part = crate::timeline::span("own buffer: tellings at the submission");
     at_submission();
     // What the submitted lists read of `B`: with the check counted first
     // (what every telling so far had missed), then told.
+    part.next("own buffer: what the lists read");
     let read = reads_of(runs, &o.extent);
     #[cfg(feature = "diagnostics")]
     if check() {
@@ -2213,19 +2246,35 @@ pub(crate) fn take_batch(device: &ID3D12Device, completed: u64, runs: &[&crate::
     // ([`fills_card`]) are read by the card just below: told like the
     // lists' reads (a fill's bytes may lie in a block another context still
     // holds; the processor's fill read them in the title's memory).
-    if fills_card() {
+    // And those of the fills past the pool ([`heap_reads`]: the material
+    // heap's blocks, which nothing else tells of then).
+    part.next("own buffer: the fills' sources");
+    let (pool_fills, heap_fills) = (fills_card(), heap_reads());
+    if pool_fills || heap_fills {
         let p4 = o.extent.p4 - o.extent.start;
         let sources: Vec<(u64, u64)> = state()
             .as_ref()
-            .map(|st| st.fills.iter().filter(|f| f.0.is_some() && f.2 < p4).map(|f| (o.extent.start + f.2, o.extent.start + f.2 + f.3)).collect())
+            .map(|st| {
+                st.fills
+                    .iter()
+                    .filter(|f| f.0.is_some() && if f.2 < p4 { pool_fills } else { heap_fills })
+                    .map(|f| (o.extent.start + f.2, o.extent.start + f.2 + f.3))
+                    .collect()
+            })
             .unwrap_or_default();
         if !sources.is_empty() {
+            if heap_fills {
+                let past: Vec<&(u64, u64)> = sources.iter().filter(|r| r.0 >= o.extent.p4).collect();
+                FILL_SOURCES[0].fetch_add(past.len() as u64, Relaxed);
+                FILL_SOURCES[1].fetch_add(past.iter().map(|r| r.1 - r.0).sum(), Relaxed);
+            }
             tell_all(&joined(sources), Kind::Read, false);
         }
     }
     if pool_whole() {
         tell_all(&[(o.extent.start, o.extent.p4)], Kind::PoolWhole, false);
     }
+    part.next("own buffer: the batch's list");
     let mut guard = state();
     let st = guard.as_mut()?;
     while st.flying.front().is_some_and(|f| f.fence <= completed) {
@@ -3165,6 +3214,14 @@ pub(crate) fn log(frames: f64) {
             POOL_ROOT[1].swap(0, Relaxed) as f64 / 1024.0 / f,
             POOL_ROOT[2].swap(0, Relaxed) as f64 / f,
             POOL_ROOT[3].swap(0, Relaxed) as f64 / f,
+        );
+    }
+    let sources = [FILL_SOURCES[0].swap(0, Relaxed), FILL_SOURCES[1].swap(0, Relaxed)];
+    if sources[0] != 0 {
+        tracing::info!(
+            "own buffer: the material heap told by what is read of it (VICTORY_OWN_BUFFER_HEAP_READS) per frame: {:.0} fills' sources past the pool told at their submission ({:.1} KB named)",
+            sources[0] as f64 / f,
+            sources[1] as f64 / 1024.0 / f,
         );
     }
     let probe: Vec<u64> = PROBE.iter().map(|c| c.swap(0, Relaxed)).collect();
