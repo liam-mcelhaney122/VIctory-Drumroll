@@ -824,3 +824,23 @@ change), so alternating it would compare a mix. **The run asked for:**
 fixed, on the redirect's run-24 set. Phases 0/1 give the card copies' time, MB and check counts.
 The whole run against run 24 (same set, no landing at lock) gives the landing and copy-back ms and
 the tripwire's demotions, as counts and by phase-0 time.
+
+### 11.8 The run (written before it): `ownres-copies`
+
+- Commit `a66ebd4b8` (`fast/ownres`, contains `fast/ownbuffer` `026607813`), binary staged in
+  `bench\ownres-exe` (settled folder, 7 runs before), cache `bench\ownres-exe\cache-own`: the
+  installed cache without its library and without its warm state lists (`warm-done.txt`,
+  `warm-library.txt` kept aside as `*.copied.txt`); library made from empty here (3,255 made in
+  721 s, 7 with no host pipeline, 3,255 in the library), then `--again` directly before the run.
+  Not of the copied lineage.
+- Settings: run 23's own environment (its `summary.txt`: the installed settings plus
+  `VICTORY_OWN_BUFFER=1`, `_REDIRECT=1`, `_REDIRECT_RECORDS=1` fixed on, `_COPIES_CARD=1`,
+  `_DIRECT=1`, `_FILLS_CARD=1`, `_FORCE=1`, `_HEAP_READS=1`, `_MAPPED=1`, `_MARKS=1`,
+  `_POOL_LINES=1`, `_WIDE=1`, `VICTORY_CAPTURE_DENSE=all`,
+  `VICTORY_CAPTURE_FULL=15,20,40,45,70,75,98,121,126,131,136,151,196,206`, `VICTORY_CAPTURE_WORLD=1`,
+  the timeline at 200+208+216+224 s) with my own cache, capture and timeline folders, and:
+  `VICTORY_AB=8,VICTORY_CARD_COPIES` (on in odd phases), `VICTORY_CARD_COPIES_CHECK=1` (whole run),
+  `VICTORY_LAND_AT_LOCK=1` (whole run: card-only is one way, a phase without it cannot reopen what
+  was closed, so it is reported from counters only), `--console series-s`.
+- On screen: every 8 s the title's copy commands go to the card or stay on the processor; nothing
+  should look different. Card-only copies may stall a thread once when something touches them.
