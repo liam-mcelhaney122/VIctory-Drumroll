@@ -609,3 +609,23 @@ The runs, in order; each later one only if the earlier ones leave its question o
 4. If a removal comes with little memory left: the same run with the per-pipeline layout's
    pipelines not made (`VICTORY_TITLE_ROOTS=1` alone is that already) against the alternation, to
    show the removal follows the memory and not the layout.
+
+### 12.1 A third reading of `rl-ab1`: the PC changed at 20:42 (added before the turn)
+
+- The restart of 20:42 turned Resizable BAR on. Before it every run logged `windows of title memory
+  in the card's memory (GPU upload heap) ... supported=false` (`rl-runA`); since it the line says
+  `supported=true` (**read** in the three title runs made on this PC since the restart: `rl-ab1`,
+  `rl-dred1` and another branch's `20261127-222512-bh-check`). So `Host::window_buffer` now asks
+  for windows in mapped card memory first, a path that never ran on this PC before; in all three
+  runs it placed none (no `put in the card's memory` line, which the first success would print:
+  each attempt was refused or failed, silently, and the shared memory took the window).
+- The card's and the PC's shared memory were far from their budgets at the removal: 7.5 of 11.3 GB
+  and 7.3 of 15.6 GB (**read**, the last `video memory as the system counts it` lines of `rl-ab1`).
+- So "never with the switch off" rests on runs before the restart. Since it there are **three
+  runs and one removal**: `rl-ab1` (alternation, removed), `rl-dred1` (switch on, whole), `bh-check`
+  (no switch, whole). Whether 0x887A0005 belongs to the switch, to the alternation or to the PC
+  since the restart is open, and every further title run of any branch tonight counts toward it:
+  `grep "host GPU device removed"` over the new run folders before each of this turn's runs.
+- `VICTORY_WINDOWS_VRAM=0` keeps the windows out of the card's memory altogether (the behaviour
+  before the restart): the run to make if a removal comes back with the device state "unknown"
+  and memory to spare, before the static-sampler run (it needs no book run or warm step).
