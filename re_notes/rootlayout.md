@@ -330,3 +330,20 @@ host word calls counted apart).
   root SRVs with `VICTORY_PORT_CBV`, and table constant buffers go through the heap because
   `VICTORY_ROOT_CONSTANTS` is off under the switch; a fixed root view per CBV range of the title's
   tables (ranges are in the blob) is the way to have both.
+
+## 9. After the restart
+
+- Warm step `warmAB2.txt`: 4,116 pipelines of both layouts made and put in the library.
+- **`rl-ab1`** (`20261127-212531-rl-ab1`, run 1 of 5): `VICTORY_AB=8,VICTORY_TITLE_ROOTS`.
+  **Picture right**: in the switch-on phases faces are lit and the credits text is whole, as in
+  the off phases (sheets `rootlayout-exe\sheets-ab1\sheet-bits0.png` / `-bits1.png`): the table
+  fix `e7070b637` cured the black faces. **Still hung**: removed (0x887A0005) at 02:27:56 UTC,
+  6 s into phase 17 (switch on), about 92 s after world entry; breadcrumbs empty. Not a time result:
+  15 "being made" lines in the world, driver background 97-106 ms a frame.
+  GPU upload heap line: `windows of title memory in the card's memory (GPU upload heap): 2 first,
+  1 when the shared memory is full wanted=1 supported=true`.
+- Ruled out by reading since: the root SRV views (biased only for root UAVs; no title signature
+  has a UAV parameter), the sent-filter (`rl-runB-resend`).
+- **`rl-dred1`** (run 2 of 5), next: `VICTORY_TITLE_ROOTS=1` alone (no A/B: reaches the hang
+  sooner), `VICTORY_D3D12_DRED=1` (markers: the report names the command and pipeline the card
+  stopped in). For: which draw hangs, so its shaders' two translations can be compared.
