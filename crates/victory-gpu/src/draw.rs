@@ -553,6 +553,10 @@ pub(crate) struct State {
     /// Tables bound by a run in this list: (table, slots) -> the run and the
     /// first dynamic slot it was copied to (bound there again).
     run_slots: std::collections::HashMap<(u64, u32), (usize, u32), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// The run last looked up for a table's constant buffers
+    /// ([`State::constant_from_run`]): the table, the frame and
+    /// `crate::bindholders::runs_replaced` then, the run if it has one.
+    constant_run: std::cell::RefCell<Option<(u64, u64, u64, Option<std::sync::Arc<crate::bindholders::Run>>)>>,
 }
 
 impl Drop for State {
@@ -2593,7 +2597,10 @@ impl State {
         use crate::rootcb::{Count, count};
         count(Count::Bound);
         let view = match self.roots_ref(compute).get(usize::from(c.slot)) {
-            Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(c.descriptor) * 32),
+            Some(&Root::Table(table)) => match self.constant_from_run(table, c.descriptor) {
+                Some(view) => view,
+                None => crate::descriptor::view(table + u64::from(c.descriptor) * 32),
+            },
             _ => None,
         };
         let (address, size) = match view {
@@ -2607,6 +2614,44 @@ impl State {
             count(Count::Short);
         }
         (address, size)
+    }
+
+    /// The view the run of the table at `table` has at slot `k`
+    /// (`crate::bindholders`, with `VICTORY_BIND_NO_COMPARE`: the run kept
+    /// for the table's address is the table): what the fill left there, from
+    /// the record's words the run kept, with no read of the table. `None`: no
+    /// run to take it from (the table is read, as before).
+    ///
+    /// A table's constant buffers are asked one after another, and a table's
+    /// run is the same for them all: it is looked up once (kept while the
+    /// frame is the same and no run was replaced after its fill).
+    fn constant_from_run(&self, table: u64, k: u32) -> Option<Option<View>> {
+        if !(crate::bindholders::used() && crate::bindholders::no_compare()) {
+            return None;
+        }
+        let (frame, replaced) = (crate::frame::current(), crate::bindholders::runs_replaced());
+        let mut kept = self.constant_run.borrow_mut();
+        // (A run of a table our device has written since is taken again.)
+        if !matches!(&*kept, Some((t, f, r, run)) if (*t, *f, *r) == (table, frame, replaced) && !run.as_ref().is_some_and(|run| run.behind())) {
+            *kept = Some((table, frame, replaced, crate::bindholders::run(table)));
+        }
+        let run = kept.as_ref()?.3.as_ref()?;
+        // (Written since, and not made up again: the table's record is read.)
+        if run.behind() {
+            return None;
+        }
+        let view = crate::descriptor::view_of(run.slots.get(k as usize)?.words);
+        // The check: the table's record now names the same view.
+        #[cfg(feature = "diagnostics")]
+        if crate::bindholders::check() {
+            let there = crate::descriptor::view(table + u64::from(k) * 32);
+            if there != view {
+                crate::bindholders::count(crate::bindholders::Count::ConstantDiffers, 1);
+                return Some(there);
+            }
+        }
+        crate::bindholders::count(crate::bindholders::Count::ConstantFromRun, 1);
+        Some(view)
     }
 
     /// The host address a root view of the constant buffer `c` is bound to:
@@ -4454,6 +4499,7 @@ impl State {
         let at = heap.start + u64::from(first) * 32;
         group.entries.iter().all(|u| {
             let index = first + u.table_offset_dwords / 8;
+            crate::tablereads::read(crate::tablereads::Site::StillShown, at + u64::from(u.table_offset_dwords) * 4, 12);
             // SAFETY: a slot of a table of the bound heap, in title memory.
             let words = crate::ownbuf::record_words(at + u64::from(u.table_offset_dwords) * 4);
             if words[0] == crate::descriptor::VIEW_TAG {
@@ -4588,8 +4634,15 @@ impl State {
         if n as usize > run.slots.len() {
             return old(Count::Short);
         }
-        if !run.current(n).0 {
-            return old(Count::Stale);
+        let (same, changed) = run.current(n);
+        if !same {
+            if changed > 0 {
+                return old(Count::Stale);
+            }
+            // (Counted there why: a buffer copy gone to the card, a host
+            // copy let go since the fill.)
+            count(Count::OldSlots, group.entries.len() as u64);
+            return None;
         }
         if !host.batches() {
             return old(Count::NoBatch);
@@ -4721,6 +4774,7 @@ impl State {
         for u in &group.entries {
             let handle = table + u64::from(u.table_offset_dwords) * 4;
             let index = heap.index(handle)?;
+            crate::tablereads::read(crate::tablereads::Site::OwnTable, handle, 12);
             // SAFETY: a descriptor slot of a bound heap, in title memory.
             let words = crate::ownbuf::record_words(handle);
             hash.add(words);
@@ -5203,6 +5257,7 @@ impl State {
                 let mut h = RecordHash::default();
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
+                    crate::tablereads::read(crate::tablereads::Site::MadeAfresh, at, 12);
                     // SAFETY: a descriptor slot in title memory.
                     let words = crate::ownbuf::record_words(at);
                     if rooted && crate::descriptor::constant_record(words).is_some() {
@@ -5368,6 +5423,7 @@ impl State {
                 batched_room = [None; crate::descriptor::host::BATCH_SLOTS];
                 let mut records = [[0u32; 3]; crate::descriptor::host::BATCH_SLOTS];
                 for (k, record) in records.iter_mut().enumerate().take(n as usize) {
+                    crate::tablereads::read(crate::tablereads::Site::MadeAfresh, table + k as u64 * 32, 12);
                     // SAFETY: a descriptor slot in title memory.
                     *record = crate::ownbuf::record_words(table + k as u64 * 32);
                     // (Bound as a root view: the slot reads nothing.)
@@ -6436,6 +6492,9 @@ pub(crate) fn table_line(frames: f64) {
     crate::viewstore::line(frames);
     crate::tablefill::line(frames);
     crate::bindholders::line(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::descriptor::views_line(frames);
+    crate::tablereads::line(frames);
     crate::drawcensus::line(frames);
     crate::tablecosts::places_line(frames);
     crate::listcost::line(frames);
@@ -7559,6 +7618,13 @@ mod in_place_tests {
             let _tidy = Tidy(start);
             // The title's table at its slot 8, written as its filler would.
             let table = heap.start + 8 * 32;
+            let buffer_at = |at: u64, first: u32| {
+                let resource: [u32; 14] = [1, 0, 0, 0, len as u32, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+                let mut desc = [0u32; 16];
+                desc[..10].copy_from_slice(&[39, 1, 5768, 0, first, 0, 64, 0, 1, 0]);
+                (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
+                crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, at);
+            };
             let buffer = |k: u64, first: u32| {
                 let resource: [u32; 14] = [1, 0, 0, 0, len as u32, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
                 let mut desc = [0u32; 16];
@@ -7658,12 +7724,166 @@ mod in_place_tests {
             for k in 0..SLOTS {
                 assert_eq!(views.slot_bytes(first + k), Some(null), "slot {k}");
             }
+            // Stage 2: the same table filled with its records taken from where
+            // its holders have them (each holder's record pointer at its +0x18
+            // names the record our device wrote), never from the table: the
+            // run shows the same descriptors, by holder and record (nothing
+            // made again) and by the record's address (made once more, then
+            // found), and by the record's address (the thread's cell: asked of
+            // the store once, then answered until our device writes the
+            // record again).
+            let mut holder_memory = vec![[0u64; 12]; SLOTS as usize];
+            for k in 0..SLOTS as usize {
+                holder_memory[k][3] = table + k as u64 * 32;
+                if k != 3 {
+                    context[0x40 / 8 + k] = holder_memory[k].as_ptr() as u64;
+                }
+            }
+            let fill = || crate::bindholders::filled_for_test(table, layout.as_ptr() as u64, context.as_ptr() as u64);
+            let places = |run: &crate::bindholders::Run| -> Vec<Option<crate::descriptor::View>> { run.slots.iter().map(|s| s.side.as_ref().map(|v| v.view.clone())).collect() };
+            crate::bindholders::TEST_FROM_HOLDERS.set(true);
+            let made_before = crate::bindholders::made_count();
+            fill();
+            let by_holder = crate::bindholders::run(table).expect("a run from the holders");
+            assert_eq!(crate::bindholders::made_count() - made_before, 5, "other holders: made by holder and record");
+            fill();
+            assert_eq!(crate::bindholders::made_count() - made_before, 5, "then found by them");
+            assert_eq!(places(&by_holder), places(&run));
+            let made_before = crate::bindholders::made_count();
+            crate::bindholders::TEST_AT_RECORD.set(true);
+            fill();
+            let by_record = crate::bindholders::run(table).expect("a run by the record's address");
+            assert_eq!(crate::bindholders::made_count() - made_before, 0, "asked of the store by their records' addresses: nothing made again");
+            fill();
+            assert_eq!(crate::bindholders::made_count() - made_before, 0, "then answered by the thread's cells");
+            assert_eq!(places(&by_record), places(&run));
+            assert_eq!(by_record.slots[3].side.is_none(), true, "a slot without a holder or default: nothing");
+            // A record our device writes again at the same address: its
+            // cell's answer ends there, the fill shows the new view (made
+            // once), the other slots are still answered.
+            buffer(5, 40);
+            fill();
+            let rewritten = crate::bindholders::run(table).expect("a run after the record was written again");
+            assert_eq!(crate::bindholders::made_count() - made_before, 1, "the record written again is made, nothing else");
+            assert_eq!(rewritten.slots[5].side.as_ref().map(|s| s.view.clone()), crate::descriptor::view(table + 5 * 32));
+            assert_ne!(places(&rewritten)[5], places(&run)[5]);
+            assert_eq!(places(&rewritten)[..5], places(&run)[..5]);
+            fill();
+            assert_eq!(crate::bindholders::made_count() - made_before, 1, "and answered by its cell from then on");
+            // (As it was, for what follows: found in the store again.)
+            buffer(5, 16);
+            fill();
+            assert_eq!(crate::bindholders::made_count() - made_before, 1);
+            assert_eq!(places(&crate::bindholders::run(table).expect("a run")), places(&run));
+            crate::bindholders::TEST_AT_RECORD.set(false);
+            // The fill written down (`VICTORY_BIND_LATE`): nothing is made at
+            // the fill; the first ask for the table's run makes it, from the
+            // records as they stood at the fill (slot 5's is written again
+            // after the fill: the run shows the fill's); a second ask makes
+            // nothing and gives the same run.
+            crate::bindholders::TEST_LATE.set(true);
+            let made_before = crate::bindholders::made_count();
+            buffer(5, 44);
+            let at_fill = crate::descriptor::view(table + 5 * 32);
+            fill();
+            assert_eq!(crate::bindholders::made_count() - made_before, 0, "written down: nothing made at the fill");
+            buffer(5, 48);
+            let late = crate::bindholders::run(table).expect("the run of the fill written down");
+            assert_eq!(crate::bindholders::made_count() - made_before, 1, "made by the first ask: the one record not in the store");
+            assert_eq!(late.slots[5].side.as_ref().map(|s| s.view.clone()), at_fill, "the record as the filler copied it");
+            assert_ne!(at_fill, crate::descriptor::view(table + 5 * 32));
+            assert_eq!(places(&late)[..5], places(&run)[..5]);
+            assert_eq!(places(&late)[6], places(&run)[6]);
+            assert!(late.constants);
+            let again = crate::bindholders::run(table).expect("the same run");
+            assert!(std::sync::Arc::ptr_eq(&again, &late));
+            assert_eq!(crate::bindholders::made_count() - made_before, 1);
+            // Handed to the threads that make runs ahead (`VICTORY_BIND_AHEAD`):
+            // the run is made without a bind asking, and an ask finds it.
+            buffer(5, 52);
+            let made_before = crate::bindholders::made_count();
+            crate::bindholders::TEST_AHEAD.set(true);
+            fill();
+            crate::bindholders::TEST_AHEAD.set(false);
+            let waited = std::time::Instant::now();
+            while crate::bindholders::made_count() == made_before && waited.elapsed() < std::time::Duration::from_secs(5) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(crate::bindholders::made_count() - made_before, 1, "made ahead, by a thread of ours");
+            let ahead = crate::bindholders::run(table).expect("the run made ahead");
+            assert_eq!(ahead.slots[5].side.as_ref().map(|s| s.view.clone()), crate::descriptor::view(table + 5 * 32));
+            assert_eq!(crate::bindholders::made_count() - made_before, 1, "the ask made nothing");
+            // Filled again as it was: the run of the fill at the hook's.
+            buffer(5, 16);
+            fill();
+            assert_eq!(places(&crate::bindholders::run(table).expect("a run")), places(&run));
+            crate::bindholders::TEST_LATE.set(false);
+            // The second filler's table (an object's: layout at +8, table at
+            // +0x10; run 0's count at +0xa/+0xb, the record's slot in bits
+            // 16-25 of the entry): the same records, then slot 6 rewritten by
+            // our device's copy from a scratch record, as `+0x4e31bb0` does
+            // after the fill. The run follows the copy, and shows what the old
+            // way makes of the table.
+            let other = heap.start + 32 * 32;
+            let mut layout2 = [0u8; 0x18 + 4 * SLOTS as usize];
+            layout2[0xb] = SLOTS as u8;
+            for k in 0..SLOTS {
+                let entry = k | k << 16;
+                layout2[0x18 + 4 * k as usize..][..4].copy_from_slice(&entry.to_le_bytes());
+            }
+            let object = [0u64, layout2.as_ptr() as u64, other];
+            for k in 0..SLOTS as u64 {
+                crate::descriptor::copy_simple(std::ptr::null(), 1, other + k * 32, table + k * 32, 0);
+            }
+            // The first fill only makes the table known (its copies came
+            // before that: no slot is noted, so no run is kept); the next
+            // fill's copies are noted, and its run is the notes'.
+            crate::bindholders::filled_outside_for_test(object.as_ptr() as u64, context.as_ptr() as u64);
+            assert!(crate::bindholders::run(other).is_none(), "no run of a table whose named slots our device was not seen to write");
+            for k in 0..SLOTS as u64 {
+                crate::descriptor::copy_simple(std::ptr::null(), 1, other + k * 32, table + k * 32, 0);
+            }
+            crate::bindholders::filled_outside_for_test(object.as_ptr() as u64, context.as_ptr() as u64);
+            let outside = crate::bindholders::run(other).expect("a run of the object's table");
+            assert_eq!(places(&outside), places(&run));
+            let scratch = heap.start + 48 * 32;
+            buffer_at(scratch, 24);
+            crate::descriptor::copy_simple(std::ptr::null(), 1, other + 6 * 32, scratch, 0);
+            let patched = crate::bindholders::run(other).expect("the run, brought up to date");
+            assert_eq!(patched.slots[6].side.as_ref().map(|s| s.view.clone()), crate::descriptor::view(other + 6 * 32));
+            assert_ne!(places(&patched)[6], places(&run)[6], "slot 6 shows the copied view");
+            assert_eq!(places(&patched)[..6], places(&run)[..6]);
+            // The fill's hook again with nothing copied meanwhile: the table
+            // holds what our device last wrote at each slot (slot 6 the
+            // scratch record's view, not what holder 6 has), and the run is
+            // kept from that, not from the layout's holders.
+            crate::bindholders::filled_outside_for_test(object.as_ptr() as u64, context.as_ptr() as u64);
+            let again = crate::bindholders::run(other).expect("the run of the second fill");
+            assert_eq!(places(&again), places(&patched), "what our device last wrote, slot by slot");
+            // A view our device makes in a slot of the table itself: the run
+            // follows (nothing is read), and the next fill keeps it.
+            buffer_at(other + 2 * 32, 28);
+            let made_in = crate::bindholders::run(other).expect("the run, brought up to date");
+            assert_eq!(made_in.slots[2].side.as_ref().map(|s| s.view.clone()), crate::descriptor::view(other + 2 * 32));
+            assert_ne!(places(&made_in)[2], places(&patched)[2], "slot 2 shows the view made in it");
+            crate::bindholders::filled_outside_for_test(object.as_ptr() as u64, context.as_ptr() as u64);
+            let kept = crate::bindholders::run(other).expect("the run of the third fill");
+            assert_eq!(places(&kept), places(&made_in));
+            for k in 0..SLOTS as u64 {
+                // SAFETY: a slot of the test's heap.
+                let there = unsafe { ((other + k * 32) as *const [u32; 3]).read_unaligned() };
+                assert_eq!(kept.slots[k as usize].words, there, "slot {k}: the run's words are the table's");
+            }
+            crate::bindholders::TEST_FROM_HOLDERS.set(false);
             // A record rewritten after the fill: not bound by the run.
             buffer(6, 20);
             let mut state = State::default();
             state.set_heaps(&[std::ptr::from_ref(heap).cast()]);
             state.set_table(false, 2, table);
             assert_eq!(state.bind_run(&list, &plan, &plan.groups[0], false), None);
+            // (The test returns early without a host device or a store: said
+            // when it ran whole, for `--nocapture`.)
+            eprintln!("bind holders: the fills, the record cells and the second filler's table ran whole");
         });
     }
 

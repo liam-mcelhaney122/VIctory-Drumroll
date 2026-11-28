@@ -12,6 +12,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+mod views;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -541,6 +542,7 @@ pub(crate) fn sync_heaps() {
                         out.views += u64::from(crate::watch::guarded(from, to));
                     }
                     out.bytes += (to - from) as u64;
+                    crate::tablereads::read(crate::tablereads::Site::SyncHeaps, lead as u64, count * step);
                     out.looked += count;
                     out.short += u64::from(!whole);
                     // What was read of the changed records is in the records
@@ -574,6 +576,7 @@ pub(crate) fn sync_heaps() {
                     out.pages += 1;
                     out.views += u64::from(crate::watch::guarded(from, to));
                     out.bytes += (to - from) as u64;
+                    crate::tablereads::read(crate::tablereads::Site::SyncHeaps, from as u64, (to - from) as u64);
                     let Some(records) = page_bytes.get(lead.wrapping_sub(from)..) else {
                         continue;
                     };
@@ -1115,7 +1118,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -1169,33 +1172,12 @@ impl View {
 /// [`placed_words`]), and the table holds only what is bounded: views of
 /// resource objects (freed with the resource), samplers (as many as there
 /// are sampler states), and the shapes of placed views (their descriptions
-/// without the address: as many as the title has kinds of textures and
-/// buffers, however often it moves them).
+/// without the address).
 /// `VICTORY_VIEW_INLINE=0`: every view is an entry, as before.
-struct Views {
-    /// Each entry's view and generation.
-    list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
-    /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
-    free: Vec<u32>,
-    /// The shapes of views of placed memory, and where each is.
-    shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
-}
-
-/// Read far more often than written: every slot a draw reads through a
-/// table is looked up here, on several recording threads at once in the
-/// world. Readers share it; only a view not seen before (a new table entry
-/// or shape) and a released resource take it alone.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
-    free: Vec::new(),
-    shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
-});
+///
+/// The table itself, its shards and each thread's front of it: [`views`].
+/// (The shapes are not as few as was thought: 695,735 after one film, run
+/// `bh-s6`. What makes them differ is counted there, `VICTORY_VIEWS_SHAPES=1`.)
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -1214,6 +1196,60 @@ const CONSTANT_ADDRESS_BITS: u32 = 47;
 /// Bits of a placed view's address in its record: placed memory is title
 /// memory, which lies below 1 TiB. The 22 bits above them number its shape.
 const PLACED_ADDRESS_BITS: u32 = 40;
+/// The top 64 GiB of what those bits can say stand for the reservation the
+/// owned buffer's redirect moved (`crate::ownbuf::redirect_moved`): it lies
+/// where the system put it, past 1 TiB (measured: `0x182_...`), and an
+/// address in it is named by its offset from the reservation's start
+/// ([`placed_field`]). Before, every placed view of it was a table entry:
+/// 10.6 to 12.2 million entries and 4.2 to 4.6 GB a film, each put in under
+/// the views' lock taken alone on the title's thread (measured in the logs of
+/// the owned buffer's runs 24 and 25 and of `bh-m1`).
+const PLACED_MOVED: u64 = (1 << PLACED_ADDRESS_BITS) - PLACED_MOVED_SPAN;
+const PLACED_MOVED_SPAN: u64 = 1 << 36;
+
+#[cfg(test)]
+thread_local! {
+    /// A test's moved reservation (start, end).
+    static TEST_MOVED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The reservation the redirect moved (start, end; zeros: none).
+fn moved() -> (u64, u64) {
+    #[cfg(test)]
+    if TEST_MOVED.get().1 != 0 {
+        return TEST_MOVED.get();
+    }
+    #[cfg(windows)]
+    {
+        let (start, end) = crate::ownbuf::redirect_moved();
+        (start as u64, end as u64)
+    }
+    #[cfg(not(windows))]
+    {
+        (0, 0)
+    }
+}
+
+/// What a record's address bits say for the placed memory at `address`: the
+/// address itself below [`PLACED_MOVED`], the offset past it for an address
+/// in the moved reservation. `None`: neither (the view is a table entry).
+fn placed_field(address: u64) -> Option<u64> {
+    if address < PLACED_MOVED {
+        return Some(address);
+    }
+    // (`VICTORY_VIEWS_FRONT=0`, the form of before kept for comparison: such
+    // a view is a table entry, as it was.)
+    if views::of_before() {
+        return None;
+    }
+    let (start, end) = moved();
+    (address >= start && address < end && address - start < PLACED_MOVED_SPAN).then(|| PLACED_MOVED + (address - start))
+}
+
+/// The address [`placed_field`] named.
+fn placed_address(field: u64) -> u64 {
+    if field < PLACED_MOVED { field } else { moved().0 + (field - PLACED_MOVED) }
+}
 const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 
 /// A view of placed memory without its address: whether it is unordered
@@ -1228,10 +1264,6 @@ fn inline() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_INLINE").is_none_or(|v| v != "0"))
 }
-
-/// Views named whole in their records since the start: constant buffer
-/// views, views of placed memory (for the memory line).
-static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The two record words of the 62 bits `payload` of kind `kind`.
 fn kind_words(kind: u32, payload: u64) -> [u32; 2] {
@@ -1304,116 +1336,53 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
     )
 }
 
-/// The record words that name the view of placed memory at `address` with
-/// shape number `shape`.
-fn placed_words(shape: u32, address: u64) -> [u32; 2] {
-    kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
+/// The record words that name the view of placed memory whose address bits
+/// are `field` ([`placed_field`]) with shape number `shape`.
+fn placed_words(shape: u32, field: u64) -> [u32; 2] {
+    kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | field)
 }
 
-impl Views {
-    /// The number of `shape`, a new one if it is not there yet; `None` when
-    /// the shapes are full (the view is then a table entry).
-    fn shape(&mut self, shape: Shape) -> Option<u32> {
-        if let Some(&at) = self.shape_index.get(&shape) {
-            return Some(at);
-        }
-        if self.shapes.len() >= SHAPES {
-            return None;
-        }
-        let at = self.shapes.len() as u32;
-        self.shapes.push(shape);
-        self.shape_index.insert(shape, at);
-        Some(at)
-    }
-
-    /// The view of placed memory [`placed_words`] named.
-    fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
-        let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
-    }
-
-    /// The record words of `view` as a table entry, if it has one.
-    fn entry_of(&self, view: &View) -> Option<[u32; 2]> {
-        let &i = self.index.get(view)?;
-        Some([i, self.list[i as usize].1])
-    }
-
-    /// The record words of `view` as a table entry: its entry (a new or a
-    /// freed one if the view is not there yet) and that entry's generation.
-    fn entry(&mut self, view: View) -> [u32; 2] {
-        let i = match self.index.get(&view) {
-            Some(&i) => i,
-            None => {
-                let i = match self.free.pop() {
-                    Some(i) => {
-                        self.list[i as usize].0 = view.clone();
-                        i
-                    }
-                    None => {
-                        self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
-                    }
-                };
-                for r in view.resources().into_iter().filter(|&r| r != 0) {
-                    self.by_resource.entry(r).or_default().push(i);
-                }
-                self.index.insert(view, i);
-                i
-            }
-        };
-        [i, self.list[i as usize].1]
-    }
+/// The view of placed memory [`placed_words`] named.
+fn placed_of(i: u32, generation: u32) -> Option<View> {
+    let payload = payload(i, generation);
+    let address = placed_address(payload & ((1 << PLACED_ADDRESS_BITS) - 1));
+    let (unordered, resource, rest) = views::shape_at((payload >> PLACED_ADDRESS_BITS) as u32)?;
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    Some(View::Placed(unordered, resource, desc))
 }
 
 /// The two words that name `view` in a record: the view itself where its
-/// kind allows ([`Views`]), else its table entry.
+/// kind allows ([`views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
-    use std::sync::atomic::Ordering::Relaxed;
     if inline() {
         match &view {
             View::Constant(address, size) => {
                 if let Some(words) = constant_words(*address, *size) {
-                    NAMED_WHOLE[0].fetch_add(1, Relaxed);
+                    views::constant_named();
                     return words;
                 }
             }
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
-                if address >> PLACED_ADDRESS_BITS == 0 {
-                    // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
-                    if let Some(shape) = shape {
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
-                        return placed_words(shape, address);
-                    }
+                // (Nearly every placed view has a shape this thread has seen:
+                // no lock. One in 44 has not, measured: its shard's lock.)
+                if let Some(field) = placed_field(address)
+                    && let Some(shape) = views::shape_number(&shape)
+                {
+                    return placed_words(shape, field);
                 }
             }
             _ => {}
         }
     }
     // A view written before keeps its entry and generation.
-    if let Some(words) = views_read().entry_of(&view) {
-        return words;
-    }
-    views_write().entry(view)
+    views::entry(view)
 }
 
-fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
-    VIEWS.read().unwrap_or_else(|e| e.into_inner())
-}
-
-fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
-    VIEWS.write().unwrap_or_else(|e| e.into_inner())
-}
-
-/// For the memory line: the distinct views kept ([`Views`]), those of them
+/// For the memory line: the distinct views kept ([`views`]), those of them
 /// free for reuse, and the bytes the table and its index hold for them (an
 /// estimate: an entry of the table, and one of the index with its share of
 /// a tree node; the shapes likewise); then the entries that are constant
@@ -1423,31 +1392,60 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// start: constant buffer views, views of placed memory.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn views_kept() -> [u64; 8] {
+    views::kept()
+}
+
+/// The per-frame line of the views' writes and looks (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn views_line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = views_read();
-    let each = size_of::<(View, u32)>() as u64;
-    let shape = size_of::<Shape>() as u64;
-    let (mut constants, mut placed) = (0, 0);
-    for (view, _) in &views.list {
-        match view {
-            View::Constant(..) => constants += 1,
-            View::Placed(..) => placed += 1,
-            _ => {}
-        }
+    views::line(frames);
+    let [checked, none, other] = [0, 1, 2].map(|k| ROUND_TRIP[k].load(Relaxed));
+    if checked != 0 {
+        tracing::info!(
+            "views table, the round trip (every {ROUND_TRIP_EVERY}th view a thread writes: its record's words turned back into a view at once), since the start: {checked} checked, {none} named no view (a resource released meanwhile, or a fault), {other} named another view than the one written (a fault)"
+        );
     }
-    [
-        views.list.len() as u64,
-        views.free.len() as u64,
-        views.list.capacity() as u64 * each
-            + views.index.len() as u64 * each * 3 / 2
-            + views.shapes.capacity() as u64 * shape
-            + views.shape_index.len() as u64 * shape * 3 / 2,
-        constants,
-        placed,
-        views.shapes.len() as u64,
-        NAMED_WHOLE[0].load(Relaxed),
-        NAMED_WHOLE[1].load(Relaxed),
-    ]
+}
+
+/// The check of the views' naming in the title (diagnostics): every so many
+/// views a thread writes, the words just made for a record are turned back
+/// into a view and compared with the view written.
+#[cfg(feature = "diagnostics")]
+const ROUND_TRIP_EVERY: u32 = 64;
+/// Since the start: views checked so, those whose words named no view, those
+/// whose words named another view.
+#[cfg(feature = "diagnostics")]
+static ROUND_TRIP: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    static ROUND_TRIP_NTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the view this thread writes now is one the round trip looks at.
+#[cfg(feature = "diagnostics")]
+fn round_trip_now() -> bool {
+    ROUND_TRIP_NTH.try_with(|nth| {
+        nth.set(nth.get().wrapping_add(1));
+        nth.get().is_multiple_of(ROUND_TRIP_EVERY)
+    })
+    .unwrap_or(false)
+}
+
+/// The round trip of one view: `words` were made for `written`.
+#[cfg(feature = "diagnostics")]
+fn round_trip(written: &View, words: [u32; 2]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    ROUND_TRIP[0].fetch_add(1, Relaxed);
+    let back = view_at(words[0], words[1]);
+    if back.as_ref() == Some(written) {
+        return;
+    }
+    let other = usize::from(back.is_some());
+    if ROUND_TRIP[1 + other].fetch_add(1, Relaxed) < 16 {
+        tracing::warn!(words = %format_args!("{:08x} {:08x}", words[0], words[1]), written = ?written, back = ?back, "views table, the round trip: a record's words do not name the view written");
+    }
 }
 
 impl View {
@@ -1568,20 +1566,51 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    // (A span of ours: these writes run on the title's threads, where a
+    // timeline counted them as the title's own time: 35.6 ms a frame, 19.5 of
+    // it waiting for the views' lock of before, the owned buffer's run 25.)
+    #[cfg(windows)]
+    let _span = crate::timeline::span("a view written into a descriptor slot");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::bindholders::device_wrote(handle, crate::bindholders::Writer::Made);
-    let [i, generation] = words_for(view);
-    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
-    // (The heap's records beside it, `crate::port_descriptors::side_at`.)
+    // (A view made in a slot of a table of the title's second filler: the
+    // table's run is told what the slot shows now.)
     #[cfg(windows)]
-    {
-        let mut bytes = [0u8; 12];
-        for (to, word) in bytes.chunks_mut(4).zip([VIEW_TAG, i, generation]) {
-            to.copy_from_slice(&word.to_le_bytes());
-        }
-        crate::port_descriptors::side_put(handle, &bytes);
+    let kept = crate::bindholders::outside_slot(handle).then(|| view.clone());
+    #[cfg(feature = "diagnostics")]
+    let looked_at = round_trip_now().then(|| view.clone());
+    let [i, generation] = words_for(view);
+    #[cfg(feature = "diagnostics")]
+    if let Some(written) = &looked_at {
+        round_trip(written, [i, generation]);
     }
+    let words = [VIEW_TAG, i, generation];
+    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+    let write = move || {
+        unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
+        // (The heap's records beside it, `crate::port_descriptors::side_at`:
+        // inside the write, so that for a slot of a table of the second
+        // filler the heap's bytes, the side store's and the note change
+        // under one lock.)
+        #[cfg(windows)]
+        {
+            let mut bytes = [0u8; 12];
+            for (to, word) in bytes.chunks_mut(4).zip(words) {
+                to.copy_from_slice(&word.to_le_bytes());
+            }
+            crate::port_descriptors::side_put(handle, &bytes);
+        }
+    };
+    // (In a slot of such a table: stored and noted under the table's lock.)
+    #[cfg(windows)]
+    if !kept.as_ref().is_some_and(|kept| crate::bindholders::made_noted(handle, kept, words, write)) {
+        write();
+    }
+    #[cfg(not(windows))]
+    write();
+    // (After the write: answers kept by this record's address end here.)
+    #[cfg(windows)]
+    crate::bindholders::record_made(handle, words);
     #[cfg(windows)]
     mirror(handle);
 }
@@ -1596,6 +1625,43 @@ pub(crate) fn forgets() -> u64 {
     FORGETS.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// The resources of the latest [`FORGETS`] (the count's low bits name the
+/// cell): an answer kept for a view's record stands across a release unless
+/// the resource released is one of the view's own.
+static FORGOTTEN: [std::sync::atomic::AtomicUsize; 64] = [const { std::sync::atomic::AtomicUsize::new(0) }; 64];
+
+/// Whether one of `resources` (zeros: none) was released since [`forgets`]
+/// read `then`: `None` if more releases went by than are remembered.
+pub(crate) fn forgotten_since(then: u64, resources: [usize; 2]) -> Option<bool> {
+    use std::sync::atomic::Ordering::Acquire;
+    let now = forgets();
+    if now.wrapping_sub(then) > FORGOTTEN.len() as u64 {
+        return None;
+    }
+    let hit = (then..now).any(|n| {
+        let gone = FORGOTTEN[n as usize % FORGOTTEN.len()].load(Acquire);
+        gone != 0 && resources.contains(&gone)
+    });
+    // (Cells written over while they were read: not known.)
+    (forgets().wrapping_sub(then) <= FORGOTTEN.len() as u64).then_some(hit)
+}
+
+/// The resource objects `view` is of (zeros: none; a view of placed memory
+/// or a constant buffer has none, and no release touches it).
+pub(crate) fn resources_of(view: &View) -> [usize; 2] {
+    view.resources()
+}
+
+/// The view the record words `words` name now, as [`view`] finds it for a
+/// record read at a handle: for a caller that has the words already (no
+/// memory of the title's is read).
+pub(crate) fn view_of(words: [u32; 3]) -> Option<View> {
+    if words[0] != VIEW_TAG {
+        return None;
+    }
+    view_at(words[1], words[2])
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
@@ -1603,58 +1669,46 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = views_write();
-    let Some(entries) = views.by_resource.remove(&resource) else {
-        return;
-    };
-    FORGETS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
-        }
-        views.index.remove(&view);
-        // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
-    }
+    // (One release at a time, and the count moves after the resource's
+    // entries hold no view any more: whoever reads the new count finds them
+    // dead. The resource is named before the count moves, so a reader of the
+    // new count finds it.)
+    views::released(resource, || {
+        let n = FORGETS.load(std::sync::atomic::Ordering::Acquire);
+        FORGOTTEN[n as usize % FORGOTTEN.len()].store(resource, std::sync::atomic::Ordering::Release);
+        FORGETS.store(n + 1, std::sync::atomic::Ordering::Release);
+    });
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
-        0 => {
-            let views = views_read();
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
-        }
+        0 => views::entry_view(i, generation),
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => placed_of(i, generation),
         _ => None,
     }
 }
 
 /// Whether each of the records `keys` (index, and generation above bit 32:
 /// `crate::listcost::key_of`) names a view now, as [`view_at`] would find:
-/// under one read lock for them all.
+/// with no lock (a generation and a shard's count of shapes are each one
+/// load).
 pub(crate) fn records_live(keys: &[u64]) -> Vec<bool> {
-    let mut views = None;
+    // (Where the traffic of the lock of before is kept: under it, shared.)
+    let mut held = None;
     keys.iter()
         .map(|&key| {
             let (i, generation) = (key as u32, (key >> 32) as u32);
             match generation >> KIND_SHIFT {
                 CONSTANT => true,
                 kind @ (0 | PLACED) => {
-                    let views = views.get_or_insert_with(views_read);
+                    held.get_or_insert_with(views::held);
                     if kind == 0 {
-                        views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
+                        views::entry_live(i, generation)
                     } else {
-                        views.shapes.get((payload(i, generation) >> PLACED_ADDRESS_BITS) as usize).is_some()
+                        views::shape_known((payload(i, generation) >> PLACED_ADDRESS_BITS) as u32)
                     }
                 }
                 _ => false,
@@ -1679,6 +1733,8 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {
         return None;
     }
+    #[cfg(windows)]
+    crate::tablereads::read_by(crate::tablereads::Site::RecordAt, handle, 12, std::panic::Location::caller());
     // (A descriptor slot the title passes back. In the owned buffer's
     // mapping: counted by the caller's place, and read as
     // `crate::ownbuf::records` says.)
@@ -1692,6 +1748,8 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
     }
+    #[cfg(windows)]
+    crate::tablereads::read_by(crate::tablereads::Site::View, handle, 12, std::panic::Location::caller());
     // (As in `record_at`.)
     let [tag, i, generation] = crate::ownbuf::record_words(handle);
     if tag != VIEW_TAG {
@@ -1775,21 +1833,65 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
     }
 }
 
+/// The 32 bytes of the record at `at`, a source of our device's copy, read
+/// once: out of the side store where the source lies in the heap's part on
+/// the owned buffer's mapping and the readers take the side store
+/// (`crate::ownbuf::records`: no load through the bus), else where it lies
+/// (counted if that is the mapping).
+#[cfg(windows)]
+fn source_record(at: u64) -> [u64; 4] {
+    if crate::ownbuf::redirect_in_mapping(at as usize)
+        && crate::ownbuf::records_from_side()
+        && let Some(side) = crate::port_descriptors::side_at(at, 32)
+    {
+        // SAFETY: inside the side store.
+        return unsafe { (side as *const [u64; 4]).read_unaligned() };
+    }
+    crate::ownbuf::records_copy_source(at, 32);
+    // SAFETY: a record of the source range, descriptor slots the title owns.
+    unsafe { (at as *const [u64; 4]).read_unaligned() }
+}
+
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let Some(step) = increment(kind).map(u64::from) else {
         return;
     };
     let len = u64::from(count) * step;
+    #[cfg(windows)]
+    let _span = crate::timeline::span("descriptors copied by the device, one range");
     if dst != 0 && src != 0 {
-        // (A source in the owned buffer's mapping is read there: counted.)
-        crate::ownbuf::records_copy_source(src, len);
-        // SAFETY: both ranges are descriptor slots the title owns.
+        // A copy that may reach a table of the title's second filler: each
+        // record is stored and noted under that table's lock
+        // (`crate::bindholders::copy_noted`), from the source as it is now
+        // (all of it read first: the ranges may meet; each record read once,
+        // [`source_record`]).
         #[cfg(windows)]
-        unsafe {
-            crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize);
-            crate::port_descriptors::side_copied(dst, src as *const u8, len as usize);
+        let noted = step == 32 && crate::bindholders::outside_span(dst, len);
+        #[cfg(windows)]
+        let read = |i: u64| source_record(src + i * 32);
+        #[cfg(windows)]
+        let (one, many);
+        #[cfg(windows)]
+        let records: &[[u64; 4]] = if !noted {
+            &[]
+        } else if count == 1 {
+            one = [read(0)];
+            &one
+        } else {
+            many = (0..u64::from(count)).map(read).collect::<Vec<_>>();
+            &many
         };
+        #[cfg(windows)]
+        if !noted {
+            // (A source in the owned buffer's mapping is read there: counted.)
+            crate::ownbuf::records_copy_source(src, len);
+            // SAFETY: both ranges are descriptor slots the title owns.
+            unsafe {
+                crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize);
+                crate::port_descriptors::side_copied(dst, src as *const u8, len as usize);
+            };
+        }
         // SAFETY: as above.
         #[cfg(not(windows))]
         unsafe {
@@ -1797,9 +1899,25 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         };
         #[cfg(windows)]
         for i in 0..u64::from(count) {
+            let (to, from) = (dst + i * step, src + i * step);
+            if let Some(record) = records.get(i as usize) {
+                // (The side store's bytes of the slot with the heap's, from
+                // the same 32 bytes: under the table's lock where the slot is
+                // a known table's, so that the two and the note are in one
+                // order for every thread that copies into the slot.)
+                // SAFETY: a slot of the destination range, and 32 bytes of ours.
+                let put = |record: &[u64; 4]| unsafe {
+                    crate::titlewrite::put(to as *mut u8, record.as_ptr().cast(), 32);
+                    crate::port_descriptors::side_put(to, std::slice::from_raw_parts(record.as_ptr().cast::<u8>(), 32));
+                };
+                if !crate::bindholders::copy_noted(to, from, *record, put) {
+                    put(record);
+                }
+            }
             #[cfg(feature = "diagnostics")]
-            crate::bindholders::device_wrote(dst + i * step, crate::bindholders::Writer::Copied);
-            mirror(dst + i * step);
+            crate::bindholders::device_wrote(to, crate::bindholders::Writer::Copied);
+            crate::bindholders::record_changed(to);
+            mirror(to);
         }
     }
 }
@@ -1838,6 +1956,8 @@ pub(crate) extern "system" fn copy(
     if dst_starts.is_null() || src_starts.is_null() {
         return;
     }
+    #[cfg(windows)]
+    let _span = crate::timeline::span("descriptors copied by the device, ranges");
     let src = ranges(src_ranges, src_starts, src_sizes);
     let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
     let (mut to, mut room) = dst.next().unwrap_or((0, 0));
@@ -2193,8 +2313,8 @@ mod tests {
             View::Placed(_, r, _) => *r == resource,
             _ => false,
         };
-        let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let entries = || views::count_entries(mine);
+        let shapes = || views::count_shapes(|s| s.1 == resource);
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
@@ -2215,6 +2335,49 @@ mod tests {
         create_placed_srv(null, &resource, &desc, at);
         assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
         assert_eq!(entries(), 1);
+        // Unless it lies in the reservation the owned buffer's redirect moved
+        // there: named whole by its offset, at its start, inside and at its
+        // last byte; the byte behind it is an entry again.
+        let (start, end) = (0x182_9000_0000u64, 0x183_9000_0000u64);
+        TEST_MOVED.set((start, end));
+        for placed in [start, start + 0x1234_5600, end - 0x100] {
+            (desc[10], desc[11]) = (placed as u32, (placed >> 32) as u32);
+            create_placed_srv(null, &resource, &desc, at);
+            assert_eq!(view(at), Some(View::Placed(false, resource, desc)), "{placed:#x}");
+            // SAFETY: a slot of 32 bytes above.
+            assert_eq!(unsafe { *(at as *const [u32; 3]) }[2] >> KIND_SHIFT, PLACED, "{placed:#x} is named whole");
+        }
+        assert_eq!(entries(), 1, "no entry for placed views in the moved reservation");
+        assert_eq!(shapes(), 2, "and no shape of their own");
+        (desc[10], desc[11]) = (end as u32, (end >> 32) as u32);
+        create_placed_srv(null, &resource, &desc, at);
+        assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+        assert_eq!(entries(), 2, "past the reservation's end: an entry");
+        // Title memory just below the offsets' part of the address bits is
+        // itself; in that part and outside the reservation it is an entry.
+        for (placed, more) in [(PLACED_MOVED - 0x1000, 0), (PLACED_MOVED + 0x1000, 1)] {
+            (desc[10], desc[11]) = (placed as u32, (placed >> 32) as u32);
+            create_placed_srv(null, &resource, &desc, at);
+            assert_eq!(view(at), Some(View::Placed(false, resource, desc)), "{placed:#x}");
+            assert_eq!(entries(), 2 + more, "{placed:#x}");
+        }
+        TEST_MOVED.set((0, 0));
+        // The round trip (diagnostics): words that name the view written
+        // count as checked only; words of another view as a fault.
+        #[cfg(feature = "diagnostics")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let written = view(at).expect("the view just written");
+            // SAFETY: a slot of 32 bytes above.
+            let words = unsafe { *(at as *const [u32; 3]) };
+            let before = [0, 1, 2].map(|k| ROUND_TRIP[k].load(Relaxed));
+            round_trip(&written, [words[1], words[2]]);
+            // (Other tests' threads write views meanwhile: at least this one.)
+            assert!(ROUND_TRIP[0].load(Relaxed) > before[0]);
+            assert_eq!(ROUND_TRIP[2].load(Relaxed), before[2], "its own words name it");
+            round_trip(&View::Constant(0x1000, 64), [words[1], words[2]]);
+            assert_eq!(ROUND_TRIP[2].load(Relaxed) - before[2], 1, "another view's words");
+        }
         // A record's words are the same for the same view (the host knows
         // a slot's view by them), and differ with the address.
         // SAFETY: both handles are slots of 32 bytes above.

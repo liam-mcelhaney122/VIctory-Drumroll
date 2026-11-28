@@ -80,6 +80,89 @@ pub const SITES: [Site; 3] = [
     },
 ];
 
+/// The calls of the title's second table filler, `+0x4fd29e0(context,
+/// object)`: it fills an object's table (`[object+0x10]`) from the same
+/// holders, and `+0x4fa8620` binds that object's table to a draw (the tables
+/// "given from outside" the fill). Read (`dis.py`, the image's bytes): its only
+/// callers are `+0x102830`, `+0x123950`, `+0x4d5880`, each by `mov rcx,
+/// [r13|r14]` / `mov rdx, rbx|rdi` / `call`; behind each call the title reads
+/// only a register a callee keeps (`ebp`) or its stack. The stub (as for
+/// [`SITES`]) tells the layer `(r8, rdx, rcx, 2)`: the object in the second
+/// argument, the context in the third.
+pub const OUTSIDE_SITES: [Site; 3] = [
+    // mov rcx, [r13] / mov rdx, rbx / call +0x4fd29e0 / test ebp, ebp
+    Site {
+        window: 0x1029cb,
+        bytes: &[0x49, 0x8b, 0x4d, 0x00, 0x48, 0x89, 0xda, 0xe8, 0x09, 0x00, 0xed, 0x04, 0x85, 0xed],
+        call: 7,
+        target: 0x4fd29e0,
+        kind: 2,
+        what: "an object's table filled (+0x102830)",
+    },
+    // mov rcx, [r14] / mov rdx, rdi / call +0x4fd29e0 / bt ebp, 0x10
+    Site {
+        window: 0x123abd,
+        bytes: &[0x49, 0x8b, 0x0e, 0x48, 0x89, 0xfa, 0xe8, 0x18, 0xef, 0xea, 0x04, 0x0f, 0xba],
+        call: 6,
+        target: 0x4fd29e0,
+        kind: 2,
+        what: "an object's table filled (+0x123950)",
+    },
+    // mov rcx, [r13] / mov rdx, rbx / call +0x4fd29e0 / cmp dword [rsp+0x24], 0
+    Site {
+        window: 0x4d5a10,
+        bytes: &[0x49, 0x8b, 0x4d, 0x00, 0x48, 0x89, 0xda, 0xe8, 0xc4, 0xcf, 0xaf, 0x04, 0x83, 0x7c],
+        call: 7,
+        target: 0x4fd29e0,
+        kind: 2,
+        what: "an object's table filled (+0x4d5880)",
+    },
+];
+
+/// Puts the call of `site` back as the title had it (after [`apply`] made it
+/// a call of a stub): for patches applied all or none.
+///
+/// # Safety
+/// As [`apply`]; nothing of the image runs yet.
+pub unsafe fn undo(base: usize, size: usize, site: &Site) {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if site.window.checked_add(site.bytes.len()).is_none_or(|end| end > size) {
+        return;
+    }
+    let at = base + site.window + site.call;
+    let mut old = 0;
+    // SAFETY: the call's five bytes in the mapped image, which nothing runs.
+    unsafe {
+        if VirtualProtect(at as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return;
+        }
+        std::ptr::copy_nonoverlapping(site.bytes[site.call..site.call + 5].as_ptr(), at as *mut u8, 5);
+        VirtualProtect(at as *const _, 5, old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, 5);
+    }
+}
+
+/// Applies every site of `sites` or none: a site that differs puts back the
+/// ones patched before it. Whether all are patched.
+///
+/// # Safety
+/// As [`apply`].
+pub unsafe fn apply_all(base: usize, size: usize, hook: usize, sites: &[Site]) -> bool {
+    for (n, site) in sites.iter().enumerate() {
+        // SAFETY: the caller's.
+        if unsafe { apply(base, size, hook, site) } != Hooked::Done {
+            for done in &sites[..n] {
+                // SAFETY: the caller's; patched just now.
+                unsafe { undo(base, size, done) };
+            }
+            return false;
+        }
+    }
+    !sites.is_empty()
+}
+
 /// Where the `call rel32` at `at` (its five bytes `call`) goes.
 fn call_target(at: usize, call: &[u8]) -> Option<usize> {
     let [0xe8, a, b, c, d] = *call else {
@@ -198,6 +281,50 @@ mod tests {
             assert_eq!(&s.bytes[14..], &[0x4c, 0x03]);
         }
         assert_eq!(SITES.iter().filter(|s| s.kind == 1).count(), 1);
+    }
+
+    #[test]
+    fn the_second_fillers_calls_pass_the_context_and_the_object() {
+        for s in &OUTSIDE_SITES {
+            assert_eq!(s.kind, 2);
+            let at = s.window + s.call;
+            assert_eq!(call_target(at, &s.bytes[s.call..s.call + 5]), Some(0x4fd29e0), "{}", s.what);
+            // mov rcx, [r13] or [r14], then mov rdx, rbx or rdi.
+            assert_eq!(&s.bytes[..2], &[0x49, 0x8b]);
+            assert_eq!(&s.bytes[s.call - 3..s.call - 1], &[0x48, 0x89]);
+            assert!(matches!(s.bytes[s.call - 1], 0xda | 0xfa));
+        }
+    }
+
+    /// All or none: a site of another build puts back the ones patched.
+    #[test]
+    fn sites_applied_all_or_none() {
+        // SAFETY: fresh memory for code, changed before it runs.
+        unsafe {
+            let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(place, 0);
+            let site = |window: usize, target: usize| {
+                let mut bytes = vec![0x49, 0x8b, 0x4d, 0x00, 0x48, 0x89, 0xda];
+                bytes.extend(call_to(place + window + 7, place + 0x800).unwrap());
+                bytes.extend([0x85, 0xed]);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), (place + window) as *mut u8, bytes.len());
+                let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+                Site { window, bytes, call: 7, target, kind: 2, what: "test" }
+            };
+            let read = |at: usize| -> Vec<u8> { (0..14).map(|i| *((place + at + i) as *const u8)).collect() };
+            let a = site(0x100, 0x800);
+            let b = site(0x200, 0x800);
+            // The third's call goes elsewhere than expected (another build).
+            let c = site(0x300, 0x900);
+            assert!(!apply_all(place, 0x10000, told as *const () as usize, &[a, b, c]));
+            assert_eq!(read(0x100), a.bytes, "the first site put back");
+            assert_eq!(read(0x200), b.bytes, "the second site put back");
+            // All as expected: all patched.
+            let c = site(0x300, 0x800);
+            assert!(apply_all(place, 0x10000, told as *const () as usize, &[a, b, c]));
+            assert_ne!(read(0x100), a.bytes);
+            assert_ne!(read(0x300), c.bytes);
+        }
     }
 
     static SEEN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];

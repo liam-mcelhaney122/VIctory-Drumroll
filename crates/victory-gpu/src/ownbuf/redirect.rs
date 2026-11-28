@@ -208,6 +208,15 @@ pub(crate) fn redirected() -> bool {
     PLACE[2].load(Relaxed) != 0
 }
 
+/// The reservation as it was moved: the low placeholder's start and the
+/// mapping's end (zeros: nothing is moved). For `crate::descriptor`: a view
+/// of placed memory in it is named by its offset from the start.
+#[inline]
+pub(crate) fn moved() -> (usize, usize) {
+    let end = PLACE[2].load(Relaxed);
+    if end == 0 { (0, 0) } else { (PLACE[0].load(Relaxed), end) }
+}
+
 /// Whether `at` lies in the mapping the title's buffer is.
 #[inline]
 pub(crate) fn in_mapping(at: usize) -> bool {

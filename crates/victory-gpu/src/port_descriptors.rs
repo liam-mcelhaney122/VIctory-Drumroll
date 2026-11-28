@@ -185,6 +185,9 @@ pub(crate) fn forget(base: u64, size: u64) -> bool {
     let began = std::time::Instant::now();
     // SAFETY: inside the side store (`side_at`), which holds bytes only.
     unsafe { std::ptr::write_bytes(side, 0, size as usize) };
+    // (A table of the second filler in the block: what our device noted of
+    // its slots is gone with the side store's records.)
+    crate::bindholders::forgotten(base, size);
     FORGOT[0].fetch_add(1, Relaxed);
     FORGOT[1].fetch_add(size, Relaxed);
     FORGOT[2].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
@@ -359,6 +362,26 @@ pub(crate) fn mark(handle: u64) {
         (*MARKS.chunks.load(Relaxed).add(slot / CHUNK)).store(1, Release);
     }
     MARKED_BY_US.fetch_add(1, Relaxed);
+}
+
+/// The `n` slots from `handle` on are not to be looked at by the heaps' sync:
+/// their marks are cleared (`crate::bindholders`: a table kept as a run).
+/// A store that marks one of them later marks it again.
+pub(crate) fn unmark(handle: u64, n: u32) {
+    let len = MARKS.len.load(Acquire);
+    let at = handle.wrapping_sub(MARKS.start.load(Relaxed));
+    if len == 0 || at >= len || at % 32 != 0 {
+        return;
+    }
+    let first = (at / 32) as usize;
+    let last = (first + n as usize).min((len / 32) as usize);
+    // SAFETY: the maps are leaked, as long as the length says.
+    unsafe {
+        let slots = MARKS.slots.load(Relaxed);
+        for slot in first..last {
+            (*slots.add(slot)).store(0, Release);
+        }
+    }
 }
 
 /// Whether slot `index`'s mark is set (told, not yet taken).

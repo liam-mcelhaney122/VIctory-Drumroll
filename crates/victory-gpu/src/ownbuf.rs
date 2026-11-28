@@ -78,7 +78,7 @@ mod twin;
 #[path = "ownbuf/account.rs"]
 pub(crate) mod account;
 
-pub(crate) use records::{Run as RecordsRun, copy_source as records_copy_source, run as records_run, run_check as records_run_check, words as record_words};
+pub(crate) use records::{Run as RecordsRun, copy_source as records_copy_source, from_side as records_from_side, run as records_run, run_check as records_run_check, words as record_words};
 pub use redirect::Reserved;
 pub(crate) use redirect::{Bus, bus_begin, bus_end, redirected, watched_len};
 
@@ -299,6 +299,13 @@ pub fn redirect_reservation(size: usize) -> Option<Reserved> {
 /// `base`.
 pub fn redirect_reserved_high(base: usize, size: usize) {
     redirect::reserved_high(base, size);
+}
+
+/// For `crate::descriptor`: the title's graphics reservation where the
+/// redirect moved it (start, end; zeros: nothing is moved).
+#[inline]
+pub(crate) fn redirect_moved() -> (usize, usize) {
+    redirect::moved()
 }
 
 /// For `xmem`: whether `at` lies in the mapping the title's buffer is.

@@ -107,6 +107,8 @@ pub mod port_descriptors;
 pub mod tablefill;
 #[cfg(windows)]
 mod bindholders;
+#[cfg(windows)]
+mod tablereads;
 #[cfg(windows)] pub mod drawcensus;
 #[cfg(windows)]
 pub mod port_alloc;
