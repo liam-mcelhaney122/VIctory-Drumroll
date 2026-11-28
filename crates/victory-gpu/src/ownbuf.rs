@@ -922,6 +922,29 @@ pub(crate) fn extent() -> Option<Extent> {
     OWNED.get().map(|o| o.extent)
 }
 
+/// A buffer of ours in card memory the processor maps, beside `B` and made as `B` is
+/// ([`make_buffer`]: its line in the log speaks of `B`), for title buffers whose memory the
+/// layer answers itself (`crate::consttable`): the buffer, where the processor writes it, and
+/// the card's address of its first byte. `bytes` rounded up to 64 KiB, all zero. It and its
+/// heap stay for the run. `None` without a host, without card memory the processor maps, or
+/// if the host refuses.
+pub(crate) fn mapped_beside(bytes: u64) -> Option<(ID3D12Resource, usize, u64)> {
+    let host = crate::host::host()?;
+    if bytes == 0 || !host.mapped_card_memory() {
+        return None;
+    }
+    let bytes = bytes.next_multiple_of(64 << 10);
+    let made = make_buffer(&host.device, bytes, true)?;
+    // SAFETY: the mapping covers the buffer (`make_buffer` mapped all of it).
+    unsafe { std::ptr::write_bytes(made.mapped as *mut u8, 0, bytes as usize) };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { made.buffer.GetGPUVirtualAddress() };
+    let out = (made.buffer.clone(), made.mapped, gpu);
+    // (The heap is to outlive the buffer placed in it: neither is let go.)
+    std::mem::forget(made);
+    Some(out)
+}
+
 /// Lookups answered by `B`, in parts by thread (thousands a frame from the
 /// list threads: no shared line).
 static LOOKUPS: [crate::ownbuf::Padded; 16] = [const { Padded(AtomicU64::new(0)) }; 16];
