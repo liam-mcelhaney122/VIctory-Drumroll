@@ -1,0 +1,607 @@
+# P3: host descriptors made at the title's table fill, bound as a run. Notes of the `fast/bindholders` agent
+
+Written 2026-11-27 by the implementation agent (Opus), worktree `.worktrees\bindholders`, branch
+`fast/bindholders` off `fast/next` `83e1cf8a5`. Words: **read** (in `game_scarlett_master.exe`
+1.0.2.1 with `dis.py`, in the decompiled C's caller lines, or in our source, with where),
+**measured** (a run or test, named), **derived** (from what), **assumed**. Title addresses are
+image offsets.
+
+## 0. State (end of the run turn, 2026-11-28 ~00:30)
+
+- Branch `fast/bindholders` tip `18d9fcbcc` (8 commits on `fast/next` `83e1cf8a5`); staged binary of
+  it in `bench\bindholders-exe\`; cache of my own `bench\bindholders-exe\cache-own`. 8 title runs
+  used (section 6), plus one warm step. Results in section 8. The text below "parked" is kept as
+  written at the time.
+
+## 0.0 (parked for a restart, 2026-11-27 evening)
+
+- **Built and committed**: `fast/bindholders` tip `c83e35e25` (three commits on `fast/next`
+  `83e1cf8a5`), worktree clean, nothing half done in any file. **Tested**: victory-gpu 675 passed /
+  0 failed / 44 ignored, victory-loader 75 / 0 (diag profile, diagnostics), at `c83e35e25`.
+- **Staged binary** of `c83e35e25` (diag, diagnostics): `%LOCALAPPDATA%\DexNom Runtime\bench\bindholders-exe\victory.exe`
+  (+ `.pdb`); not installed. Reproducible: `python tools/bench/cargo_slot.py build --profile diag
+  -p victory --features diagnostics` in the worktree, copy `target\diag\victory.exe` and `.pdb`
+  there. Nothing else of mine lives only in a temp folder (the scratch patch scripts are applied
+  and committed; `dis.py` is the parent's, at the path the brief names).
+- **No title run yet**: runs are taken one agent at a time; order was owned buffer, owned
+  resources, root layout, then this branch. Sections 6 and 7 are to be filled from the runs.
+
+### 0.1 Next, exactly (when the run turn is given)
+
+1. Rebuild only if the tip changed; else use the staged binary (do not rebuild between measuring
+   runs: a new binary disturbs the driver for two or three runs, `drivercomp.md`).
+2. **Check run** (counts only): `python tools/bench/cargo_slot.py --all -- python tools/bench/bench.py run --label bh-check --console series-s --exe "%LOCALAPPDATA%\DexNom Runtime\bench\bindholders-exe\victory.exe" --sample 150 --env VICTORY_AB=8,VICTORY_BIND_HOLDERS --env VICTORY_BIND_HOLDERS_CHECK=1`
+   (check `cargo_slot.py --help` for the exact `--all --` form). Read the `bind holders per frame`
+   lines of on phases: `differ` must be 0 (outside / own / default; bytes, words, views, gone);
+   note `records changed since the fill` (stale), `store full`, `places in use`, `again (copies
+   gone)` and `host copies let go` (if entries are made again every frame, revisit the
+   `copies_gone` rule in `slot_of`), fill ms of the title's threads, tables / slots bound against
+   gone the old way by reason, and the own-holder gap attribution (made / copied / moved / unseen,
+   graphics against compute) for section 1.1. Any `differ` above 0: find the kind, fix, test,
+   rebuild, check again before timing.
+3. **A/B runs** (2-4, same binary): `--label bh-ab<N> --sample 240 --env VICTORY_AB=8,VICTORY_BIND_HOLDERS --env VICTORY_CAPTURE=<folder outside the repo, e.g. %LOCALAPPDATA%\DexNom Runtime\bench\bindholders-frames\abN> --env VICTORY_CAPTURE_WORLD=1`;
+   one of them with `--env VICTORY_TABLE_COSTS=1` for the parts ("bound by runs" against own
+   entries mirrored / made readable). Read with `tools/bench/abphases.py` (list-thread ms a frame,
+   µs per list call), `rffit.py` / `ab_fit.py` (frame = base + per-1,000-draws + switches); drop
+   phases with `without a host pipeline: being made`; a run whose `summary.txt` driver background
+   is above ~100 ms a frame gives counts, not times. Picture: `tools/bench/picdiff.py --run <run>
+   --frames <capture folder> --sheets <out>`, and look at the sheets.
+4. Fill sections 6 (runs, counters table) and 7 here, report with `[VXNQR]` first.
+
+## 1. What the title does at the fill (read)
+
+- Every table a draw or dispatch takes is filled by one of three calls (`+0x248c413`, `+0x321d3`
+  graphics into `+0x4d9efd0`; `+0x248c7d3` compute into `+0x4eec8e0`); `victory_loader::table_fill`
+  already hooks their return, byte-checked (`tablefill.md` 1, 3). Nothing new is patched in the
+  title for this change.
+- Layout: slot count at `layout+8` (u16), counts of three runs at `+0xb`, `+0xd`, `+0xf`, entries
+  as dwords from `+0x18`: holder slot `e & 0x7ff`, byte offset `(e >> 11) & 0x7fe0`
+  (`drawcensus.md` 2).
+- **The compute filler reads the same holder arrays of the same context** (read, `+0x4eec8e0`
+  listing: `rcx` is the context plus 0x12300; holders at `[rcx-0x122c0+n*8]` = `ctx+0x40`,
+  `[rcx-0xe940]` = `ctx+0x39c0`, `[rcx-0xcdc0]` = `ctx+0x5540`; make-anew words at `[rcx-0xc100]`
+  = `ctx+0x6200` and `[rcx-0xb240]` = `ctx+0x70c0`, the graphics filler's own; defaults
+  `image+0x75e7540`, `+0x75e7570`, `+0x75e7598`).
+- **The own holders' records are rewritten in place** (read, `+0x4d9f200`): the constant made anew
+  is described to our device's `0x230` (`create_placed_srv`) with the record handle
+  `r9 = [ctx+0x321b8+n*32]`, the holder's own fixed record (`r14 = ctx+0x321a0+n*32` is returned
+  and stored in the slot). So an own holder's record pointer stays and its bytes change at each
+  make; its earlier records never come again (a constant made anew lies at a new address in the
+  frame allocator).
+
+### 1.1 The census's gap (own records changed against makes counted), by reading
+
+- The compute filler's makers are `+0x4eecb20` (`add rcx, 0x12300` / `jmp +0x4eecb40`) and
+  `+0x4eecb30` (`jmp +0x4eeccb0`) (read). **Their only caller is the compute filler** (decompiled
+  C's caller lines: `+0x4eecb40` called from `+0x4eecb20` only, which is called from `+0x4eec8e0`
+  only; likewise `+0x4eeccb0`). The census hooked only the graphics makers `+0x4d9f200`,
+  `+0x4d9f510`.
+- `+0x4eecb40` is `+0x4d9f200`'s twin on the compute allocator: same copy, same device `0x230`
+  call, but with `rdi` = `ctx+0x12300`, so its own holders lie at `ctx+0x31d20+n*32`, record at
+  `[ctx+0x31d38+n*32]` (read: `lea r14, [rdi+rsi+0x1fa20]`, `mov r9, [rdi+rsi+0x1fa38]`).
+  **Derived:** the compute own holders lie 0x480 (36 slots) below the graphics ones: compute
+  holder `n+36` is graphics holder `n`, the same 32 bytes and the same record. A compute make
+  therefore changes records that graphics fills then copy, and the census counted those changes
+  with no make it had hooked.
+- `+0x4eeccb0` (compute views from bytes) writes either 16 raw bytes into the record directly
+  (`mov [r8], rdx` / `mov [r8+8], rdx`, `r8 = [holder+0x38]`) or calls our device's `0x88`
+  (`CreateConstantBufferView`) on another branch (read). The census saw every record as one of
+  ours (index, constant, placed: `drawcensus.md` 6.3), so the raw-bytes branch did not run there
+  (**derived**; which branch condition holds is not read).
+- Whether the compute makers account for the **whole** gap is not settled by reading: compute
+  tables are 170-460 a frame (`tablefill.md` 4), and the gap is 3,600-6,400 records a frame. The
+  check mode measures it (section 4.4): every write of a record through our device is counted by
+  the slot's address, and at each fill an own holder's changed record is put down to the writer
+  whose count moved since that holder's last fill (made, copied, none seen), by fill kind.
+
+## 2. The design
+
+### 2.1 Store (`crates\victory-gpu\src\bindholders.rs`)
+
+- A CPU-only descriptor heap of ours (`VICTORY_BIND_HOLDERS_PLACES`, default 65,536 places, 2 MiB
+  at 32 bytes; place 0 a null view). One host descriptor per **(holder pointer, the 32 bytes the
+  filler wrote)** (the census: a holder's address is reused, so never the pointer alone). Null
+  holders key as holder 0 with the default record's bytes.
+- Index: 256 stripes by holder (a mutex and a hash map each), so all records of one holder are in
+  one stripe; the context's own holders keep only their latest record (the earlier one's place is
+  given back `AGE` frames later). Before the stripe, a per-thread direct-mapped front of 4,096
+  answers valid within the frame: a holder bound 6-7 times a frame (census) goes through its stripe
+  once per thread and frame. **Lookup cost: to be measured** (`FillCycles`, the fill's whole time
+  per frame on the title's threads).
+- Validity (all from the code's own rules, `descriptor/host.rs` `ListViews`, `host.rs`
+  `COPIES_GONE`, `descriptor.rs` `forget`):
+  - the record names the same view: index views carry the view table's generation; a released
+    resource moves `descriptor::forgets()` (new counter), and an entry seen after that is compared
+    with what its record names now (`descriptor::view`), else made again;
+  - the host copy behind it is the one a making would find: the entry holds what its descriptor
+    names (so `shadow::let_go_idle` and `texture::let_go_idle`, which take only copies nothing
+    holds, cannot let it go); any copy let go and any placed texture shown at other levels moves
+    `host::copies_gone()`, and an entry seen after that is made again **in a new place** (the old
+    place stays readable for runs made before, given back `AGE` frames on).
+  - Age: an entry not seen for `AGE` = 240 frames gives its place back (a sweep per stripe at most
+    every 32 frames). Runs live 8 frames, so a run never names a place given back.
+- Places are written under a stamp (odd while written, even after); a run keeps the stamp of each
+  place; the bind checks stamps before and after its copy.
+
+### 2.2 At the fill (the title's threads)
+
+`tablefill::filled` (the existing hook) calls `bindholders::filled` when the switch is set at start
+(in both phases of an A/B). For each slot `0..slots` of the table (holders from the layout's
+entries, 0 for a slot no entry names): not a view record: the null place; a constant buffer's
+record (named whole, or a table entry that is a constant buffer view): the null place and the run
+marked "holds constants"; else the store's place (found or made). A run is kept by table address
+only if every slot got one (store full: none, counted). Runs: 64 stripes of maps by table, pruned
+by age.
+
+### 2.3 At the bind (`draw::State::tables`, list threads, with and without `VICTORY_THIN`)
+
+`State::bind_run`, before the own and made-afresh paths, per table group:
+
+- taken only where a run can stand for the table: constants are root views (`plan.rooted`, no
+  constant buffer read through the heap, no `VICTORY_PORT_CBV`, no card constants), the shader
+  picks no slot by index, the table is in a view heap, a run exists, covers the slots the shader
+  reads (`max_dword/8 + 1`), and its first and last records still equal the run's (every record in
+  the check);
+- `n` dynamic slots taken (as tables made in one go: `batched`, made to read nothing when given
+  back), **one `CopyDescriptors`** of the run's places into them (`HostHeap::put_run`), slot words
+  for the table of element strides written after the copies (P6: the word was computed once at
+  the making, `slot_word`), the run held by the list until it gives its slots back (it holds every
+  descriptor's resource); a run the list copied already is bound in the same slots again;
+- the table's offset points at those slots (`made`, as a table made afresh);
+- the title's own slots of the table marked a table's, texture slots out of the queue of textures
+  picked by index once per recording, made where they are when read (`mirror_after`): what a table
+  made afresh does;
+- **what stays per draw**: per entry the shader reads, the readiness in the list: `known_ready`
+  (`VICTORY_READS_ONCE`) else `readable_noted` (buffer copies refreshed, textures uploaded, put in
+  the read state). **Where the P1/P2 test sits**: in `bind_run`'s readiness loop, before
+  `known_ready`: a view whose resource is owned by the host (no refresh, no upload) would be
+  skipped there, and its slot's per-draw work would then be the copy alone.
+
+### 2.4 Root layouts (`fast/rootlayout`)
+
+The run's offset goes out through `made`, as a table made afresh, so it reaches the shader by
+whatever the bind does with `made` (today the user-data dword; under `VICTORY_TITLE_ROOTS=1`
+`b<i> space 3`, `rootlayout.md` 2). Under `VICTORY_TITLE_ROOTS=1` `VICTORY_ROOT_CONSTANTS` is off,
+so `plan.rooted` is false and every table goes the old way (counted `NotRooted`): nothing of this
+change acts there until constant buffers are root views under that layout too.
+
+### 2.5 Tables given from outside the fill (`+0x4fa8620`)
+
+Left on today's path: a table without a run (`NoRun`, table and slots counted). The bind cannot tell
+them from tables bound past a fill's first slot (the same as `tablefill.md` 7).
+
+## 3. Shared files touched (small, separate places)
+
+- `crates\victory-gpu\src\draw.rs`: two `State` fields and a third for slots of runs, their release
+  in `release_dynamic_slots`, the frame line, the run pass at the head of `tables` and its skips in
+  the own and direct loops, `bind_run`, one test.
+- `crates\victory-gpu\src\tablefill.rs`: `wanted()` also for this switch, `hooked()` and `filled()`
+  tell `bindholders`, `descriptor_size_ok` made `pub(crate)`.
+- `crates\victory-gpu\src\descriptor\host.rs`: `HostHeap::put_run`, `make_beside`, `null_beside`.
+- `crates\victory-gpu\src\descriptor.rs`: `forgets()` (bumped in `forget`), device-write counts
+  for the gap (diagnostics, check on only).
+- `crates\victory-gpu\src\tablecosts.rs`: part "bound by runs".
+- `crates\victory-gpu\src\lib.rs`: the module.
+- `crates\victory-loader`: nothing (the existing byte-checked fill hook is used).
+
+## 4. Switches, counters, check
+
+- `VICTORY_BIND_HOLDERS` (set at start, or named in `VICTORY_AB`; `crate::opted!` inside the run).
+  Off: nothing is hooked or made unless `VICTORY_TABLE_FILL`/`VICTORY_DRAW_CENSUS` hook the fill
+  for themselves; the bind path is not entered.
+- `VICTORY_BIND_HOLDERS_CHECK=1` (diagnostics): every record of a run compared at the bind (a
+  change since the fill: `Stale`, the table goes the old way); every slot of a newly bound run made
+  again from the table's record now, as the old way makes it, into a scratch place and compared
+  byte for byte with the store's descriptor and slot word; differences counted by holder kind
+  (outside, own, default) and by what differed (bytes, word, view, gone). Also the gap census
+  (1.1).
+- `VICTORY_BIND_HOLDERS_PLACES`: store size.
+- The frame line `bind holders per frame (...)`: fill (tables, runs kept, slots by holder kind,
+  makes by holder kind, remade by reason, store full, evicted, places in use, ms of the title's
+  threads), bind (tables and slots bound by a run, of them bound again, tables and slots gone the
+  old way by why, readiness asked and skipped, ms of the list threads in the run binds), check, gap.
+- With `VICTORY_TABLE_COSTS=1`, `State::tables` time is split into parts; the run binds are the
+  part "bound by runs".
+
+## 5. Tests (measured, 2026-11-27, diag profile, diagnostics)
+
+- `draw::in_place_tests::a_table_bound_by_its_run_is_the_table_made_from_its_records` (host
+  device): a table written as the filler does (a constant buffer, five placed buffer views, one
+  twice, a slot with nothing) under a test layout and context; the fill makes five descriptors, a
+  second fill of the same records by the same holders makes none; the bind copies the run into
+  dynamic slots whose bytes equal the old making slot by slot, the constant buffer and the empty
+  slot read nothing, a second bind in the same list takes the same slots; given back, the slots read
+  nothing; a record rewritten after the fill keeps the run from being bound.
+- `bindholders::tests` (3: counters, front slots, stripes).
+- `victory-gpu`: 675 passed, 0 failed, 44 ignored. `victory-loader`: 75 passed, 0 failed.
+
+## 6. Runs
+
+(To come: check run first; then `VICTORY_AB=8,VICTORY_BIND_HOLDERS` with saved frames.)
+
+## 7. What is not proven
+
+- Everything about the title's behaviour under the change: no run yet.
+- That a stored descriptor equals a making at the bind in the title (the check measures it; the
+  test shows it for placed buffer views only).
+- That `copies_gone` does not move so often that entries are made again every frame (counted).
+- That the compute makers explain the census's gap (counted in the check run).
+
+## 6. Runs (turn given 2026-11-27 ~21:45, after the restart at 20:42)
+
+Binary `c83e35e25` (diag, diagnostics) at `bench\bindholders-exe\victory.exe`; cache of my own
+`bench\bindholders-exe\cache-own` (a copy of the installed `cache\` taken 21:5x, so the installed one
+is never written); `warm.py` there (the warm step with bench.py's environment).
+
+- **Warm step** (before any run): `victory.exe warm --jobs 4 --used` into `cache-own`, installed
+  settings plus `VICTORY_AB=8,VICTORY_BIND_HOLDERS` (shaders do not change with the switch): fills
+  the binary's driver cache emptied by the restart and the library. Output `bench\bindholders-exe\warm.txt`.
+  Result: 3,255 pipelines made in 725 s (7 without a host pipeline), all 3,255 in the library.
+- **Run 1, `bh-check`**: for the check's counts (all must be 0 before any time counts), the
+  store's behaviour (full, made again, places), what share of slots runs cover, the own-holder gap.
+  `VICTORY_AB=8,VICTORY_BIND_HOLDERS`, `VICTORY_BIND_HOLDERS_CHECK=1`, frames every 8th world
+  frame to `bench\bindholders-exe\frames-check`. Change carried: all of `c83e35e25`.
+  Result (`20261127-222512-bh-check`, **measured**, medians of the 113 on-phase lines): check
+  compared 33,184 slots a frame, **0 differed in every line** (outside, own, default; bytes, words,
+  views, gone); runs bound 5,896 tables / 38,792 slots a frame, 5,576 binds without a run; stale
+  0 median (1,395 summed over lines: runs left at an address whose new fill was not kept, the store
+  being full, fixed in `0dcaff08b`); store full from ~03:28 (65,536 places: 3,600 own views made a
+  frame plus 700 made again after host copies were let go, each place held 10 frames); fill 58 ms of
+  the title's threads a frame (both phases: the fill ran in both); gap: own records changed 6,727
+  graphics + 428 compute a frame, **all with a device write at the record seen since the holder's
+  last fill (made 7,114, copied 0, record moved 0, none unseen 0)**. Pipelines: 7 compute refused
+  (`The parameter is incorrect`), 79-694 draws a frame dropped without a host pipeline in both phases,
+  "being made" only in the first ~2 minutes. Counts only, no times.
+- **Run 2, `bh-check2`**: binary `0dcaff08b` (fill only while used, stale-run drop, 262,144 places,
+  make time apart, no-run-past count): check again (0 differences needed), store no longer full,
+  what share of the slots is covered, where no-run binds come from; also warms the new binary's
+  driver cache. Same switches as run 1, frames to `frames-check2`.
+  Result (`20261127-224239-bh-check2`, measured, on-phase medians): store full 0 (places up to
+  100,475), stale 0, tables without a run 5,437 binds a frame and **none lies past a run's start**
+  (so they are tables no fill wrote: those given from outside), bound 6,555 tables / 47,605 slots a
+  frame; check 39,370 compared a frame, **4 a frame differed in one second (03:46:39, outside
+  holders, bytes)**, 0 in every other line. Cause (read in the log): that second follows a burst of
+  buffer copies put in the card's memory (`cardonly` promotions: a view is then made on another
+  copy, and `copies_gone` does not move). Fixed in `33d7c17fa`. Fill 55 ms of the title's threads a
+  frame, of it 10.5 ms making (check on). Driver background 113 ms a frame: no times.
+- **Run 3, `bh-check3`**: binary with promotions in the entries' and runs' validity: the check
+  again, all differences must be 0. Same switches, frames to `frames-check3`.
+  Result (`20261127-225534-bh-check3`, measured): **check 39,753 compared a frame (median of 120
+  on-phase lines), 0 differences in every line, all kinds**; stale 0; promotions happened (runs
+  sent the old way for it: 1,001 summed over lines); bound 6,759 tables / 47,966 slots a frame; no
+  run 5,586 binds a frame; fill 54.5 ms of the title's threads a frame (11.5 making; check on).
+  Driver background 117 ms a frame: no times.
+- **Run 4, `bh-ab1`**: binary `33d7c17fa`, no check: the timing (frame, list threads, submitting
+  thread, the fill on the title's threads, binds) on against off in one run, and the picture.
+  `VICTORY_AB=8,VICTORY_BIND_HOLDERS`, 240 s, frames every 8th world frame to `frames-ab1`.
+  Result (`20261127-230147-bh-ab1`, measured; driver background median 97 ms a frame; 7 refused
+  compute pipelines and 46-1,537 draws a frame dropped without a host pipeline in both phases;
+  "being made" in the first minutes only): `abphases.py` each on phase against its off
+  neighbours (20): **µs per list call x0.837 (17 lower), list-thread ms x0.828 (15), frame median
+  x0.982 (11)**; pairs (21): frame x0.962 (15), µs a call x0.831 (17). `abmore.py` (23 on phases):
+  frame x0.994 (14), **CPU user x0.959 (15)**, kernel x0.952 (13), submitting thread x1.039 (10).
+  On phases: fill 57.8 ms of the title's threads a frame (13.3 making), run binds 48.9 ms of the
+  list threads; tables made afresh x0.003, own tables read x0.73. Coverage (on medians): fill
+  41,169 slots in runs (16,665 outside holders, 13,992 own, 3,005 default, plus 8,940 constant
+  slots that read nothing); bound 6,693 tables / 47,051 slots, 978 of them a run bound again; no
+  run 5,420 binds. Picture: 568 frames in phases, 285 off / 283 on; strongly green 0.001 / 0.002 %
+  max, flat saturated 0 / 0; sheets `bindholders-exe\sheets-ab1` looked at: whole shots, cards with
+  whole text, figures and cars on both sides; the club's low-detail figures and a washed daylight
+  frame occur on both sides.
+- **Run 5, `bh-ab2`**: binary `c02aff596` (counts added in place: the old count copied a 460-byte
+  array twice a call, several calls a slot): the same A/B again, for the fill's and the binds' cost
+  without that, and a second timing. Frames to `frames-ab2`.
+  Result (`20261127-232639-bh-ab2`, measured; **driver background median 16 ms a frame: a clean
+  run**; 7 refused compute pipelines, 46-1,346 draws a frame dropped in both phases): `abphases.py`
+  (20 on phases against their neighbours): **µs per list call x0.865 (19 lower), list-thread ms
+  x0.847 (17), frame median x0.965 (12)**; pairs (21): x0.838 (18), x0.859 (18), x0.984 (11).
+  `abmore.py` (23): frame x0.981 (13), **CPU user x0.920 (18), kernel x0.889 (17)**, submitting
+  thread x0.994 (12); medians on / off: frame 48.7 / 49.0 ms, submitting 44.8 / 44.5 ms. Fill 53-56
+  ms of the title's threads a frame (12 making): the counts were not its cost. Run binds 45.5 ms
+  of the list threads. Coverage as run 4 (38,757 slots in runs; bound 6,395 tables / 45,711 slots;
+  no run 5,319 binds). Picture: 641 frames, 313 off / 328 on; green 0.003 / 0.003 % max, flat 0 / 0;
+  sheets `sheets-ab2` looked at; the on sheet's empty card (2173) is the title card before its
+  logo draws in (frames 2181 empty, 2197 the logo's outline).
+- **Run 6, `bh-ab3`**: binary `4f92699b1` (the fill's and the binds' time split by part; no
+  behaviour changed): where the 55 ms of the title's threads and the 45 ms of the list threads
+  go (stack samples are ruled out with the fill hook's stubs), and a third timing. Frames to
+  `frames-ab3`.
+  Result (`20261127-234509-bh-ab3`, measured; driver background median 0 ms a frame: clean):
+  `abphases.py` (20): µs a call x0.927 (13 lower), list-thread ms x0.907 (15), frame x0.971 (12);
+  pairs (22): x0.906 (16), x0.905 (17), x0.998 (11). `abmore.py` (23): frame x0.984 (13), CPU user
+  x0.951 (14), kernel x0.941 (15), submitting x1.014 (8). **The fill's 55-60 ms of the title's
+  threads a frame**: making ~10, the store's lookups ~18-22 (29,000 of 41,000 slots answered by
+  the thread's front), **keeping runs ~19-22 ms** (3 µs a table), the rest ~5. **The run binds'
+  ~45 ms of the list threads**: copying ~5, marking the title's slots ~5, **readiness 20-28 ms**
+  (P1/P2, per draw by design), the rest (finding the run, its check of the first and last
+  records, the dynamic slots) ~10.
+- **Run 7, `bh-ab4`**: binary with runs keeping a copy of each slot's view instead of a count on
+  the store's entry (per-slot reference counts were taken on title threads and given back on list
+  threads), and runs dropped outside the map's lock: the fill's cost and the timing again. Frames
+  to `frames-ab4`.
+  Result (`20261128-001155-bh-ab4`, measured; driver background median 0: clean): `abphases.py`
+  (20): **µs a call x0.877 (18 lower), list-thread ms x0.875 (15), frame x0.983 (11)**; pairs (21):
+  x0.887 (17), x0.858 (17), frame x0.958 (13). `abmore.py` (23): frame x0.994 (13), CPU user x0.961
+  (15), **kernel x0.885 (19)**, submitting x1.004 (11). Fill ~53 ms of the title's threads a frame
+  (making ~10, lookups ~20 beyond the making, keeping runs ~13: was ~20), run binds ~42 ms of the
+  list threads. Picture: 680 frames, 333 off / 347 on, green 0.003 / 0.001 % max, flat 0 / 0;
+  sheets `sheets-ab4` looked at (whole shots, cards with whole text; the on sheet's empty card is
+  the title card before its logo, as in run 5).
+- **Run 8, `bh-check4`**: the final binary `18d9fcbcc` with the check: the shipped code's
+  disagreement counts (all kinds must be 0) and coverage. Frames to `frames-check4`.
+  Result (`20261128-002012-bh-check4`, measured; driver background median 0): **check 39,944
+  compared a frame (median of 120 on-phase lines), 0 differences in every one of the run's 241
+  lines, all kinds** (outside, own, default; bytes, words, views, gone); store full 0; runs sent the
+  old way after a buffer copy went to the card: 493 summed over lines; own records changed 6,746
+  graphics + 387 compute a frame, all with a device write seen (unseen 0).
+
+## 8. What it comes to (derived from section 6)
+
+- **Correctness**: the check compared about 40,000 run slots a frame against the old making in
+  four runs; two causes of difference were found and fixed (runs left at an address whose new fill
+  was not kept: `0dcaff08b`; buffer copies put in the card's memory: `33d7c17fa`); on the final
+  binary 0 in every line. Pictures of the five frame-saving runs after the first: no fault on
+  either side.
+- **Coverage** (run 8, medians a frame): the fill leaves a complete run for every table it fills
+  (about 6,400 tables; 42,800 slots: 16,900 of outside holders, 13,900 of the context's own, 3,200
+  default records, 9,800 constant buffers that read nothing because they are root views). Draws
+  bind about 6,800 tables a frame by a run (49,500 slots), about 1,000 of them a run the list had
+  copied already. About 5,700 binds a frame find no run: none lies past a fill's start, so they are
+  tables no fill wrote (the persistent tables given from outside, `+0x4fa8620`: about 170 distinct a
+  frame by the census, bound again and again). Of the entries draws read through tables, about
+  33,000 a frame come through runs and about 57,000-68,000 still go the old way, nearly all of them
+  in those outside tables (whose readiness the old path mostly keeps: `OWN_TABLES_ONCE`).
+- **Time** (clean runs 5-7, each on phase against its off neighbours): list threads x0.85-0.91 a
+  frame, microseconds a list call x0.87-0.93, CPU user x0.92-0.96, kernel x0.89-0.94, frame
+  x0.97-0.99 (11-14 of 20-23 phases lower: **not resolved**), submitting thread x0.99-1.01 (not
+  resolved). On the on side the fill costs the title's threads ~53 ms a frame (final binary:
+  making ~10, store lookups ~20, keeping runs ~13), the run binds ~42 ms of the list threads, of it
+  readiness 20-28 ms (P1/P2, per draw by design), copying ~5, marking the title's slots ~5.
+- **Pipelines in every run** (not this change's): 7 compute pipelines refused by the host (`The
+  parameter is incorrect`, shaders `2da4beb386509b77`, `369cbe906ea72764`, `02384a60fda6f2d0`,
+  `6b82bc7d22016cb5`, `5dc3b25986622949`, `6f225b641c5b0708`, `926c46bab3b86bd6` in run 1), 46-1,537
+  draws a frame dropped without a host pipeline in both phases; "being made" only in the first two
+  minutes of run 1.
+
+### 8.1 What is left at bind time only because of how the console lays memory out
+
+- **Finding the run by the table's address, and comparing its first and last records**: the title
+  binds a table by its card address only; the fill and the bind are not tied together. The title
+  moment that removes it: the fill's own call site already knows which root table it fills
+  (`[ctx+0x479e0+k*8]`, `tablefill.md` 1); a run handed over there (by context and class, or by
+  the address, which the allocator does not reuse while a list that names it can run: `alloc.md`)
+  needs no compare. The compare guards only against an address an earlier fill used; tables given
+  from outside get the same from a hook of `+0x4fa8620` (their own runs, by object).
+- **The store's lookup at the fill (holder, 32 bytes)**: records are bytes the title copies about,
+  without identity. The moment that removes it is where the record is written: our device's
+  `create_*` already runs there (`descriptor::record`); a store entry made there, keyed by the
+  record's address (the holder's record pointer), would make the fill's lookup one read of
+  `[holder+0x18]` (or `+0x38`).
+- **Readiness per draw** (20-28 ms of the list threads): P1/P2, not descriptors; the test that
+  skips it for an owned resource sits at the head of `bind_run`'s readiness loop.
+
+### 8.2 The owned buffer's end state (reads of table memory over the bus)
+
+- **Never read a record back out of the table**: not done yet. The fill reads each slot's 32 bytes
+  from the table right after the filler wrote them (`fill_now`), and a bind reads the first and last
+  records (all of them in the check: `Run::current`). The same bytes are at the holder's record
+  pointer in ordinary memory (outside holders' records, the context's own fixed records, the
+  image's three defaults): reading them there takes changing one line of `fill_now` (the record
+  pointer from `RUNS[run].1`, as `own_record_seen` already does for own holders), and a slot no
+  layout entry names would need its record from the default. The bind's compare goes as in 8.1
+  (the run kept by us is the table of ours keyed by slot).
+- **Port 2's stores handing over the value**: not in this design; `sync_heaps` is untouched. The
+  tables bound by runs no longer need their slots synced, but the old path does.
+- **A per-site count of reads of table memory**: not there; the line counts slots filled and
+  records compared at binds, not the old path's reads (`own_table`, `still_shown`, `record_at`,
+  `view`, `tablefill`).
+
+## 9. What is not proven
+
+- Outside the opening cutscene: nothing run.
+- The frame effect (not resolved in four clean A/B runs) and the submitting thread's.
+- That a resource a run's descriptor names outlives every list that copied it rests on the host's
+  `retire_resource` delay (`bury_lag`, 64 submissions by default) against runs bound within 8
+  frames of their fill (derived, `SlotView`'s comment); not tested under a short `VICTORY_BURY_LAG`.
+- That nothing else gives a buffer view another copy than `copies_gone` and `cardonly` promotions
+  say: the check found none after the fix, in two runs.
+
+## 10. Stage 2: no reads of table memory (built and unit-tested, commit `f54cfc47f`; no title run yet)
+
+Why (from the parent, measured by the owned-buffer agent): the graphics buffer's end state is card
+memory the title writes into through a mapping; a read through it costs 0.8-3.4 µs a load. The
+title's tables lie in that buffer's pool. Every switch below is under `VICTORY_BIND_HOLDERS`, off by
+default, `crate::opted!` (so `VICTORY_AB` alternates each in one run).
+
+### 10.1 Records from the holders (`VICTORY_BIND_FROM_HOLDERS`)
+
+- The fill takes each slot's 32 bytes from where its holder has them: `[holder+0x18]` (runs 0, 1),
+  `[holder+0x38]` (run 2), or with no holder the default record `[image+0x75e7540+8*i]` (run 0),
+  `[image+0x75e7570+8*i]` (run 1), `i` bits 12-13 of the entry or 4 if bit 15 is set,
+  `[image+0x75e7598]` (run 2) (**read**: the `+0x4d9efd0`/`+0x4eec8e0` listings, `+0x4fd2b50`,
+  `+0x4fd2c60`, `+0x4fd2bf0` in the decompiled C). A slot no layout entry names gets nothing (null).
+- The check (`VICTORY_BIND_HOLDERS_CHECK=1`) still reads the table (site "fill (check)") and counts
+  holder records not equal to the table's bytes, and unnamed slots that hold a view.
+- Not read from the table on this path: the record bytes. Still read from the title: the layout,
+  the context's holder arrays, the holder's pointer, the image's default pointers (**assumed** not in
+  the pool: the engine's own memory; the count of 10.5 shows any read inside the view heap).
+
+### 10.2 The run handed over without a compare (`VICTORY_BIND_NO_COMPARE`)
+
+- The bind finds the run by the table's address (a map of ours, no read of the table) and binds it
+  without reading the first and last records. What tells that the kept run is still the one bound:
+  (a) the frame allocator hands a table's address out again only after the lists recorded from it
+  have run (`re_notes/alloc.md` 1.3, read there); (b) a newer fill at the address replaces the run,
+  an incomplete one drops it; (c) runs live 8 frames; (d) buffer copies gone to the card since the
+  fill send the table the old way (`cardonly::promotions`, no read). **Measured** (check runs 3 and
+  8, every record of every bound run compared): records changed between fill and bind beyond those
+  promotions: **maximum 0 in every line** (stale at most 860 and 216 a second, all promotions). The
+  check keeps comparing every record with this switch on.
+- "At the call site" as such: the fill's call site passes only `(context, layout, table)`; the root
+  table's class `k` is a register of `+0x248c2a0` not passed. The address is the hand-over: unique
+  while any list can bind it (a), so the map by address is that hand-over without a compare.
+
+### 10.3 The tables given from outside (`VICTORY_BIND_OUTSIDE`)
+
+- **Read**: they are filled by a second filler, `+0x4fd29e0(context, object)` (decompiled C): layout
+  `[object+8] & !3`, table `[object+0x10]`, run counts the sums of the layout's bytes `+0xa`+`+0xb`,
+  `+0xc`+`+0xd`, `+0xf`, holder slot `e & 0x7ff` of the same holder arrays (make-anew words too),
+  the record's place `(e >> 16) & 0x3ff` descriptors; the copy is 32 bytes, or our device's
+  `CopyDescriptorsSimple` (`0xc0`) when a byte of the device object (`[DAT_148759d00]+0x18`) is set
+  (**read**; ours holds 1 there, so **derived**: through our device). `+0x4fa8620` only binds the
+  object's table to a draw. The filler's only callers: `+0x102830`, `+0x123950`, `+0x4d5880`;
+  `+0x4fd29c0` picks the object from `DAT_147650d90[id*2 + DAT_147651188]` (double-buffered).
+- Hook: the three calls (`+0x1029d2`, `+0x123ac3`, `+0x4d5a17`), windows byte-checked
+  (`victory_loader::table_fill::OUTSIDE_SITES`), applied all or none (`apply_all`: a site that
+  differs puts back those patched before it; test `sites_applied_all_or_none`), the fill's stub with
+  kind 2: the layer gets the object and the context. Runs are kept by `[object+0x10]`.
+- What tells that such a table's records changed: the filler runs again (a new run replaces the
+  old at that address). Whether the title writes them any other way between fills is **not known**;
+  the check compares every record at every bind and will count it.
+
+### 10.4 Descriptors by the record's address (`VICTORY_BIND_AT_RECORD`, with 10.1)
+
+- A table of 2^18 cells (address, place and stamp), shared by all threads without a lock; each
+  place's side (what it shows, the record words, the epochs it was made under) behind its own
+  `RwLock`, read shared. A fill's slot: one read of the holder's record pointer (10.1), one cell, one
+  shared read of the side, the words compared (ordinary memory). Missing or stale: made and put in
+  the cell; the place the cell named before goes back once no run can name it.
+- Made where written: our device's `record` (every `create_*`) and `copy_simple` call
+  `bindholders::record_written` / `copied_record`: a record written at an address the table knows
+  is made again there and then, on the writing thread (counted "made where written").
+- Aging: one 240th of the cells a frame; a place not asked for in 240 frames is let go.
+- **Expected** (not measured): the store's lookups (~20 ms of the title's threads) and the per-thread
+  front's refills go; keeping runs (~13 ms) stays. Measured by the line's fill parts.
+
+### 10.5 Reads of table memory by site (`VICTORY_TABLE_READS=1`, diagnostics)
+
+`crate::tablereads`: per frame, records (32-byte units) and KiB read inside the adopted view heap by:
+fill, fill (check), bind, `own_table`, `still_shown`, `record_at`, `view`, `tablefill`, made
+afresh, `sync_heaps`. Exit for this stage: fill and bind at 0 with 10.1 and 10.2 on (outside the
+check); the rest named.
+
+### 10.6 `sync_heaps` and port 2 (`VICTORY_BIND_UNMARK`, the skip; the rest a proposal)
+
+- **Read**: `sync_heaps` takes port 2's marks (`port_descriptors::take`: a byte a slot, set by the
+  fillers' six patched stores and by our own calls), reads the marked records and compares them with
+  the last seen (`host::Copied::changes` / `changes_in_place`); a changed record in a slot a draw's
+  table holds (`copied_tabled`) is left to the draw; others are made in the host's title slot.
+- The skip (built): a table kept as a run has its slots' marks cleared at the fill
+  (`port_descriptors::unmark`), so sync never reads them. Safe because draws bind those tables'
+  runs (dynamic slots); a draw that still binds such a table the old way makes what it reads itself
+  (`table_entry` / `mirror` from the record); shaders that pick slots by index take no runs, and their
+  tables are made for them (`selected`). The cost: the "last seen" copy of those slots goes stale,
+  so a later mark there is taken as a change (made or left, as any change).
+- The rest (proposal, not built): the six stores hand over the 32 bytes they store, not a byte: a
+  ring per thread of (slot, 32 bytes) written by the patched store sequence beside the mark (stores
+  are free in the end state), drained by `sync_heaps` instead of reading the heap. With 10.1 and 10.3
+  covering every filled table, the ring is needed only for slots no run covers.
+
+### 10.7 Root signatures
+
+Nothing here takes a table's contents from a root signature: what each slot holds and how many slots
+a table has come from the filler's layout entries; how many a bind covers from the program's list of
+what it reads (`group.max_dword`, the translator's).
+
+### 10.8 Tests (measured, 2026-11-28, diag, diagnostics)
+
+victory-gpu 675 passed, 0 failed; victory-loader 77 passed, 0 failed.
+`a_table_bound_by_its_run_is_the_table_made_from_its_records` also fills the table from holders (by
+holder and record, then by record address): the same descriptors, made once, then found.
+
+### 10.9 The pipelines (from `20261128-002012-bh-check4`, read)
+
+Refused by the host (`The parameter is incorrect`, 0x80070057), all compute: `2da4beb386509b77`,
+`369cbe906ea72764`, `6b82bc7d22016cb5`, `02384a60fda6f2d0`, `5dc3b25986622949`, `6f225b641c5b0708`,
+`926c46bab3b86bd6`. The per-reason lines put the dropped draws on a stage of the ray-tracing structure
+builder, which is off (43 a frame in a second of 46), and 1 a frame each on `02384a60...`,
+`2da4beb3...`, `369cbe90...`; the other four refused were seen once each. Most dropped draws are not
+the refused pipelines'.
+
+### 10.10 The one run asked for
+
+`bh-s2`: binary `f54cfc47f` (staged), cache `cache-own`, `--console series-s`, 240 s,
+`VICTORY_BIND_HOLDERS=1`, `VICTORY_BIND_HOLDERS_CHECK=1`, `VICTORY_TABLE_READS=1`,
+`VICTORY_AB=8,VICTORY_BIND_FROM_HOLDERS,VICTORY_BIND_NO_COMPARE,VICTORY_BIND_OUTSIDE,VICTORY_BIND_AT_RECORD,VICTORY_BIND_UNMARK`,
+frames to `frames-s2`. Reads: check differences 0 in every phase; reads by site by switch set (fill
+and bind at 0 with 10.1 and 10.2); runs of the second filler's tables and binds without a run; holder
+records against the table's; the fill's parts with and without 10.4. Times from a second run without
+the check, if this one is clean.
+
+### 10.11 Stage 2 runs (turn given 2026-11-28 morning)
+
+- **Run `bh-s2`**: for the check of stage 2 (0 differences in every phase), the reads of table memory
+  by site under each switch set, the second filler's runs, the fill's parts. Binary `f54cfc47f`,
+  `VICTORY_CACHE_DIR=bench\bindholders-exe\cache-own` (as every run of this branch: passed with
+  `--env`, which `bench.py` applies after its own default; the installed `cache\pipelines` was last
+  written 01:23, after this branch's last run at 00:20, by another run). `VICTORY_BIND_HOLDERS=1`,
+  `VICTORY_BIND_HOLDERS_CHECK=1`, `VICTORY_TABLE_READS=1`,
+  `VICTORY_AB=8,VICTORY_BIND_FROM_HOLDERS,VICTORY_BIND_NO_COMPARE,VICTORY_BIND_OUTSIDE,VICTORY_BIND_AT_RECORD,VICTORY_BIND_UNMARK`,
+  240 s, frames to `frames-s2`.
+  Result (`20261128-031541-bh-s2`, measured; driver background median 0; 312 lines of the bind
+  holders line, 32 sets of switches): **check differences 0 in 310 lines; 2 lines not 0**: 4 a frame
+  (08:19:44, all five on) and 33 a frame (08:22:08, from holders, no compare, outside, at record on),
+  both "outside holders, bytes"; both in sets with `OUTSIDE` and `AT_RECORD` and `FROM_HOLDERS` on
+  together, 0 in every set without that combination. `FROM_HOLDERS` alone: fill reads of the table 0
+  (median), holder records against the table's 0 differing. `OUTSIDE`: binds without a run 2,250-2,900
+  a frame -> 148-480, but 2,000-5,700 binds a frame found stale (records changed between the second
+  filler's fill and the bind) go the old way; with `FROM_HOLDERS` 19-34 holder records a frame are
+  not the table's. `AT_RECORD`: 20,000-40,000 answers a frame from the record table, 7,100 made where
+  written (more than the fill made before, ~3,900). Bind reads cannot show 0 here: the check
+  compares every record at every bind (counted as site "bind").
+- **Run `bh-s2t`** (timing, no check): `VICTORY_AB=8,VICTORY_BIND_HOLDERS`, with
+  `VICTORY_BIND_FROM_HOLDERS=1`, `VICTORY_BIND_NO_COMPARE=1`, `VICTORY_BIND_UNMARK=1` fixed (the three
+  clean in every set), `OUTSIDE` and `AT_RECORD` off, `VICTORY_TABLE_READS=1`: frame, list threads,
+  submitting thread, CPU, the fill's cost, and the reads by site with stage 2 on against the old path.
+  Frames to `frames-s2t`.
+  Result (`20261128-032404-bh-s2t`, measured; driver background median 0: clean; the same seven
+  compute pipelines refused, dropped draws 46-522 a frame in both phases, not this change's):
+  `abphases.py` (20 on phases against their neighbours): **µs a list call x0.884 (18 lower),
+  list-thread ms x0.883 (13), frame x1.009 (9)**; pairs (21): x0.875 (18), x0.853 (13), frame x1.046
+  (9). `abmore.py` (25): frame x1.0 (medians on 44.4 / off 43.8 ms), CPU user x1.019 (11), kernel
+  x1.000 (9), submitting x1.009 (11). The fill: 56.8 ms of the title's threads a frame (making 13.6,
+  store lookups with the making 37.6, keeping runs 10.9). The run binds: 40.2 ms of the list
+  threads (copying 5.6, marking 5.0, readiness 21.3). Picture: 685 frames, 341 off / 344 on, green
+  0.001 % max, flat 0 / 0; sheets `sheets-s2t` looked at: whole shots, cards with whole text.
+
+  **Reads of table memory by site, records (KiB) a frame, medians of the on / off phases**:
+
+  | site | stage 2 on (binding by holder with from holders, no compare, unmark) | off (the old path) |
+  |---|---|---|
+  | fill | 0 (0) | 0 (the old path has no fill) |
+  | bind | 0 (0) | 0 |
+  | `own_table` | 65,731 (770) | 72,287 (847) |
+  | `record_at` | 57,930 (679) | 99,631 (1,168) |
+  | `view` | 19,282 (226) | 19,175 (225) |
+  | made afresh | 0 (0) | 47,039 (551) |
+  | `still_shown`, `tablefill` | 0 | 0 |
+  | `sync_heaps` | 14,690 (459) | 37,466 (1,171) |
+
+### 10.12 What stage 2 comes to (derived from 10.11)
+
+- Items 1, 2, 6 (the skip) work and are clean: with them the fill and the bind read nothing of
+  the view heap, sync reads 61 % less, and the check found 0 differences in every phase that does
+  not have `OUTSIDE` and `AT_RECORD` together. List threads x0.85-0.88, frame not changed
+  (x1.0-1.05, not resolved), CPU and submitting thread not changed.
+- Item 3 (`OUTSIDE`) does not work yet: the second filler's tables get runs (binds without a run
+  2,600 -> 150-480 a frame) but 2,000-5,700 of their binds a frame find records changed since the
+  fill, so they go the old way; and with records taken from the holders, 19-34 of its slots a frame
+  are not the table's bytes. So something else writes those tables between the second filler and
+  the bind. **Candidate, not read**: `+0x4fd2cf0` (520 bytes), called by each of the three callers
+  right after `+0x4fd29e0`.
+- Item 4 (`AT_RECORD`) answers 20,000-40,000 slots a frame from the record table, but makes 7,100
+  descriptors a frame where records are written (more than the ~3,900 the fill made), and with
+  `OUTSIDE` on together the check saw 37 descriptors differ in two seconds (outside holders, bytes):
+  **not safe to use yet**. Cause not found.
+- What still reads the view heap with stage 2 on, and what would remove it:
+  - `own_table` (65,700 a frame), `record_at` (57,900), `view` (19,300): the old path's tables,
+    nearly all those given from outside (5,740 binds a frame without a run): item 3 working (find
+    and hook the second writer of those tables). Part of `record_at` and `view` is other callers
+    (the heaps' sync making slots, the textures picked by index): not split by caller here.
+  - `sync_heaps` (14,700): the marks the unmark does not clear (tables without a run, our own
+    calls' marks); with item 3 working, only those; for the rest, port 2's stores handing over
+    what they store (10.6).
+- The card's reads of the pool that the layer does not note: nothing in these counts tells them
+  (they count our processor reads only). Read in the code: a run's descriptors in dynamic slots name
+  the host copies the store found, not the pool; tables left on the old path are made from their
+  records into the host heap the same way. Nothing here has the card read the pool through a table.
