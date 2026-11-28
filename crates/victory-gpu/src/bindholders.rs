@@ -157,6 +157,9 @@ pub(crate) struct RunSlot {
 pub(crate) struct Run {
     table: u64,
     frame: u64,
+    /// `crate::cardonly::promotions` at the fill: a buffer copy gone to the
+    /// card since, and a view of it shows another copy than the run's.
+    cards: u64,
     /// Whether a slot holds a constant buffer's record (it reads nothing
     /// through the run: such a table is bound so only where constant buffers
     /// are root views, `crate::rootcb`).
@@ -168,6 +171,10 @@ impl Run {
     /// Whether the table's first `n` records are still those of the run: the
     /// first and the last always, every one in the check.
     pub(crate) fn current(&self, n: u32) -> (bool, u32) {
+        if self.cards != crate::cardonly::promotions() {
+            count(Count::Promoted, 1);
+            return (false, 0);
+        }
         let n = (n as usize).min(self.slots.len());
         if n == 0 {
             return (false, 0);
@@ -352,11 +359,20 @@ fn front_slot(key: &Key) -> usize {
     (h >> 40) as usize % FRONT_SLOTS
 }
 
+/// A number that moves whenever a host copy is let go, a placed texture shows
+/// other levels (`crate::host::copies_gone`), or buffer copies go to the
+/// card's memory (`crate::cardonly::promotions`: a view of such a buffer is
+/// made on another copy, which `copies_gone` does not say: measured by the
+/// check, run `bh-check2`). An entry made before it moved is made again.
+fn copies_epoch() -> u64 {
+    crate::host::copies_gone().wrapping_add(crate::cardonly::promotions())
+}
+
 /// What the store gives for a slot whose holder is `holder` (0: none) and
 /// whose 32 record bytes are `record`, read in the table at `handle`.
 fn slot_of(store: &Store, holder: u64, own: bool, record: [u64; 4], handle: u64, now: u64) -> Result<(u32, u32, Arc<Side>), Count> {
     let key: Key = (holder, record);
-    let (forgets, gone) = (crate::descriptor::forgets(), crate::host::copies_gone());
+    let (forgets, gone) = (crate::descriptor::forgets(), copies_epoch());
     let slot = front_slot(&key);
     // This thread's answer, if it still stands.
     let front = FRONT.with(|f| {
@@ -566,7 +582,7 @@ fn fill_now(table: u64, layout: u64, context: u64, kind: u32) {
         }
     }
     let now = crate::frame::current();
-    let mut run = Run { table, frame: now, constants: false, slots: Vec::with_capacity(slots) };
+    let mut run = Run { table, frame: now, cards: crate::cardonly::promotions(), constants: false, slots: Vec::with_capacity(slots) };
     let mut complete = true;
     for (k, &(holder, own)) in holders.iter().enumerate().take(slots) {
         let handle = table + k as u64 * 32;
@@ -879,6 +895,7 @@ pub(crate) enum Count {
     NoHeap,
     OldSlots,
     NoRunPast,
+    Promoted,
     ReadyAsked,
     ReadySkipped,
     BindCycles,
@@ -969,8 +986,8 @@ pub(crate) fn line(frames: f64) {
     let c = |w: Count| n[w as usize];
     // How often every entry had to be looked at again: host copies let go,
     // views of released resources.
-    static LAST: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-    let moved = [crate::host::copies_gone(), crate::descriptor::forgets()];
+    static LAST: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let moved = [crate::host::copies_gone(), crate::descriptor::forgets(), crate::cardonly::promotions()];
     let moves: Vec<f64> = moved.iter().zip(&LAST).map(|(&now, last)| now.saturating_sub(last.swap(now, Relaxed)) as f64 / frames).collect();
     if let Some(store) = store() {
         let free = store.free.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -979,9 +996,9 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "bind holders per frame (VICTORY_BIND_HOLDERS now {}): fill: {:.0} tables ({:.0} for dispatches), {:.0} runs kept with {:.0} slots, {:.0} not kept ({:.0} too long); \
          slots: {:.0} outside holders, {:.0} own, {:.0} default records, {:.0} no view, {:.0} constant buffers, {:.0} of views let go; \
-         made: {:.0} for outside holders, {:.0} own, {:.0} defaults, again {:.0} (copies gone) {:.0} (views released); store full {:.0}, evicted {:.0}, places in use {}; host copies let go {:.2}, releases of viewed resources {:.2}; \
+         made: {:.0} for outside holders, {:.0} own, {:.0} defaults, again {:.0} (copies gone) {:.0} (views released); store full {:.0}, evicted {:.0}, places in use {}; host copies let go {:.2}, releases of viewed resources {:.2}, copies gone to the card {:.2}; \
          {:.3} ms of the title's threads in the fill ({:.3} of it making descriptors); \
-         bind: {:.0} tables bound by a run with {:.0} slots ({:.0} of them a run the list had copied already), {:.0} without a run (given from outside the fill, or bound past a fill's start), {:.0} records changed since the fill, \
+         bind: {:.0} tables bound by a run with {:.0} slots ({:.0} of them a run the list had copied already), {:.0} without a run (given from outside the fill, or bound past a fill's start), {:.0} records changed since the fill, {:.0} buffer copies gone to the card since, \
          {:.0} reading past the run, {:.0} picking by index, {:.0} not rooted, {:.0} heap with raw twins, {:.0} no dynamic room, {:.0} not in a view heap, {:.0} entries of tables gone the old way, {:.0} without a run lying past a run's start (check), {:.0} a place made again; \
          readiness {:.0} entries, {:.0} skipped as known; {:.3} ms of the list threads in the run binds; \
          check: {:.0} compared, {:.0} stale records, differ: {:.0} outside {:.0} own {:.0} default ({:.0} bytes, {:.0} words, {:.0} views, {:.0} gone); \
@@ -1009,6 +1026,7 @@ pub(crate) fn line(frames: f64) {
         IN_USE.load(Relaxed),
         moves[0],
         moves[1],
+        moves[2],
         c(Count::FillCycles) / per_ms(),
         c(Count::MakeCycles) / per_ms(),
         c(Count::Bound),
@@ -1016,6 +1034,7 @@ pub(crate) fn line(frames: f64) {
         c(Count::BoundAgain),
         c(Count::NoRun),
         c(Count::Stale),
+        c(Count::Promoted),
         c(Count::Short),
         c(Count::Indexed),
         c(Count::NotRooted),
