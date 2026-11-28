@@ -2576,6 +2576,109 @@ first), no frames saved.
 - **What it cannot say:** the picture. No frame is saved, and a missing array would show there
   only. Until a run with frames, "the card does not read the array" stays derived.
 
+### 37. Run 26, as it ran: the twin halves `title+0x3261fd0`; the frame does not follow; the workers stand ready as long as they run
+
+`20261128-152951-ownbuf-26-twin-records`, binary `c420ff0c7` staged at the same path (run 25's
+beside it as `victory-a6cca7d1c.exe`), cache `cache-own` (plain warm: 0 to make; `--again`: 3,263 in
+the library in 22 s, 0 not saved). Tables kept in `bench\ownbuffer-exe\out\tl26` (`chain.tsv`,
+`timeline.N.txt`, `chain26_ab0.txt`, `chain26_ab1.txt`). **Measured** in that run unless marked.
+Seconds are since the first present; the world begins at about 66 s; the sampler began at 166 s.
+
+**Self-check: the times are measurements.** `being made`: 0 in every frame line of the world.
+`slow_loads=31` (run 25: 394). The driver's background threads: 21, 86, 22 ms of processor a frame
+in the first three lines of the menus, 13 and 35 in the world's first ten seconds, then **0-1
+through the world before the sampler** (18 lines) and **0-2 with it** but for two lines of 4 and
+10 (29 lines).
+- **The check asked for (did run 25's busy driver threads come from the sampler):** this sampler
+  (6 threads, 910-925 looks a second each) does not make them busy. Run 25's (51 threads from the
+  first present) is not shown either way by this run; the two runs differ in nothing else I know
+  of (same folder, a newly staged binary and a library warmed `--again` both times), so the wide
+  sampler is the likeliest cause (**derived**, not shown).
+
+**The twin's own line.** With the switch on, in the world: 347 arrays a frame on average (127-809),
+496 KB a frame (103-1,576); by place `+0x4f140af` 87, `+0x4f14395` 83, `+0x793c7` 178 a frame; the
+longest array 5,398 records (345 KB). **0 arrays outside the fifth part** in all 303 lines. The
+twin: 100.0 MiB at `0x237c17b0000` beside the fifth part `0x23559b30000..0x2355ff30000`. All
+three places patched at the start (the log names each).
+
+**`title+0x3261fd0`, by phase (the sampler's tables at each phase, 170-310 s; 9 stretches off,
+7 on; 70 s each).**
+
+| | off | on | run 25 |
+|---|---|---|---|
+| frames, ms a frame | 1,397, 50.19 | 1,385, 50.45 | 2,240, 62.7 |
+| `title+0x3261fd0`, ms a frame found there | **8.54** | **4.05** | 11.52 |
+| of it on a processor | 6.94 | 2.90 | 9.35 |
+| of it at instructions that touched the mapping | 2.60 | 0.50 | 3.28 |
+| `+0x32648e6` / `+0x3264967` / `+0x3263332` | 1.125 / 1.034 / 0.023 | **none found** | 1.68 / 1.29 / 0.08 |
+| all title code of the six threads | 29.09 | 24.34 | |
+| of it reading the fifth part | 3.16 | 0.94 | 3.95 (51 threads) |
+| of it "writes the stack" | 1.60 | 0.60 | |
+| the process, processors busy | 8.10 | 8.41 | 9.45 |
+
+- The record loop's loads from the mapping are gone, and the function is 4.5 ms a frame shorter,
+  more than the 2.1 ms that stood at those loads (**derived:** a slow load's time was also found
+  at the instructions behind it; the stack stores fell by 1.0 ms with it).
+- What the function still reads through the mapping with the switch on: arena 3's matrices
+  (`+0x3263aef`..`+0x3263b58`, 0.48 ms a frame; the card reads those by index), `+0x4eea460`
+  called from it (0.3).
+- The sampler: 2,000 looks a second asked, **910-925 a thread a second got** (the timer does not wake
+  it sooner; its own thread used 5.2 ms of processor a frame; 12-17 ms a frame of the six threads'
+  time not counted).
+
+**The frame does not follow (the phases' own frame times).** The world's phases: off 47.2, 46.5,
+50.1, 52.6, 64.8, 64.9, 57.3, 60.4, 50.5, 38.8, 38.5, 54.2 ms a frame (mean 52.2); on 58.9, 52.1,
+53.4, 64.5, 74.6, 54.0, 61.6, 66.6, 38.9, 35.5, 50.4 (mean 55.5). The phases see different places
+of the film (926-4,097 draws a frame), so 10 s phases do not resolve a few ms either way: **no
+gain in the frame is shown, and none is ruled out.** A time needs the switch fixed on in one run
+and off in another, compared over the same film stretches.
+
+**The chain (14 timelines of 24 frames, 7 off and 7 on; ms a frame, by what the present waited
+on).**
+
+| | off (7) | on (7) |
+|---|---|---|
+| the frame in the windows | 55.4 | 57.3 |
+| the five workers, outside our spans | 21.0 (3.1-46.7) | 16.1 (9.2-22.2) |
+| thread 18488 (`title+0x23cefe0`, the one that polls with `Sleep`), outside our spans | 9.3 | 13.7 |
+| waits nobody seen here ended (`Sleep` mostly) | 6.8 | 2.7 |
+| woken, not running yet | 2.6 | 3.6 |
+| our spans | 9.6 | 14.6 |
+
+- In the windows with the sampler, `title+0x3261fd0` inside the chain's worker parts: off 33.0,
+  6.5, 6.3, 0.2 ms a frame (184, 204, 224, 244 s); on 2.5, 2.5, 0.8, 0.2 (174, 194, 214, 254 s).
+  Different places of the film, seven or four windows a side: a direction, not a size.
+- **Thread 18488 is in the chain's largest parts in 10 of 14 windows (6.5-20.5 ms a frame) and
+  was not sampled**: it runs `title+0x23cefe0`, not one of the two functions the sampler was
+  given. The presenting thread (12000, `title+0x2481e90`, priority 15) is hardly in the chain.
+- The timeline's fix works: a recording holds waits that began before it (104 s: 92 of them, the
+  longest since 9.6 s; 224 s: one since 43 s).
+
+**Ready time (the scheduler's word just before each look; point samples).**
+
+| thread | on a processor | ready for one | waiting | ready, ms a frame | context switches a frame |
+|---|---|---|---|---|---|
+| five workers (off phases) | 16.3-21.5 % | 8.8-16.8 % | 67-70 % | 4.4-8.4 | 193-228 |
+| five workers (on phases) | 15.1-20.4 % | 9.5-18.2 % | 67-70 % | 4.8-9.2 | 199-234 |
+| the presenting thread | 4.0 % | 0.3-0.4 % | 96 % | 0.16-0.18 | 123-126 |
+
+- **A worker stands ready without a processor half as long to as long as it runs**: 31-33 ms a
+  frame added up over the five, with 8.1-8.4 of 12 logical processors busy on average.
+- Not the title's affinity: it asks `0x1f00` for the five workers (the log), a mask that names a
+  processor this PC does not have, and **Windows refuses such a mask** (tried here on a thread of
+  a test's own: `SetThreadGroupAffinity` with `0x1f00`, `0x3f00`, `0x3fff`, `0x2000` returns 0,
+  error 87, the mask stays `0xfff`; `0xf00` is taken). So the workers may run anywhere. Their
+  priority is 0 (asked 0, given 0); the presenting thread's 15.
+- What this figure includes that is the sampler's own: each look stops the thread (45 a frame a
+  thread), which adds switches and may add ready time behind the stop. Not separated.
+
+**What stays open.** The picture (no frame saved: "the card does not read the arrays" stays
+derived). The frame time with the switch (two runs over fixed stretches). What thread 18488 does
+in its 6-20 ms a frame of the chain (the queues agent's item; it needs sampling). Why the workers
+do not get a processor at once. A small flaw seen: a run of list calls that began before a
+recording puts the trace file's time zero seconds before its first frame (the summaries count
+from the frames and are not touched).
+
 ### What the fault looks like (measured: saved frames against a run without the switch)
 
 Reference without the switch: `C:\Users\Liam\AppData\Local\Temp\claude\0a4fa67e713e57f0\
