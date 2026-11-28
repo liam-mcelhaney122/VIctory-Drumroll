@@ -186,8 +186,9 @@ pub(super) fn held() -> Option<RwLockReadGuard<'static, ()>> {
 /// Placed views named by a shape; of them answered by the thread's front; new
 /// shapes; views asked as entries; of them answered by the front; new
 /// entries; records resolved to an entry's view; of them by the front; shape
-/// numbers resolved; of them by the front; constant buffer views named whole.
-const COUNTS: usize = 11;
+/// numbers resolved; of them by the front; constant buffer views named whole;
+/// placed views the title made with padding that was not zero.
+const COUNTS: usize = 12;
 const PLACED: usize = 0;
 const PLACED_FRONT: usize = 1;
 const SHAPE_NEW: usize = 2;
@@ -199,6 +200,7 @@ const VIEW_FRONT: usize = 7;
 const NUMBERED: usize = 8;
 const NUMBERED_FRONT: usize = 9;
 const CONSTANT: usize = 10;
+const PADDED: usize = 11;
 
 static SUMS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -225,6 +227,12 @@ fn count(what: usize) {
 /// A constant buffer view was named whole in its record (for the memory line).
 pub(super) fn constant_named() {
     count(CONSTANT);
+}
+
+/// The title made a placed view whose descriptions' padding was not zero
+/// (`super::tidy_placed`).
+pub(super) fn padded() {
+    count(PADDED);
 }
 
 // ---------------------------------------------------------------------------
@@ -667,7 +675,7 @@ pub(super) fn line(frames: f64) {
     let per = |k: usize| since[k] as f64 / frames.max(1.0);
     let shapes: u64 = SHAPE_COUNT.iter().map(|n| u64::from(n.load(Relaxed))).sum();
     tracing::info!(
-        "views table per frame (VICTORY_VIEWS_FRONT now {}; counts are added up every 512 of a thread): {:.0} placed views named by a shape, {:.0} of them answered by the thread's front, {:.1} of a shape not seen before ({} shapes kept); {:.0} views written as table entries, {:.0} answered by the front, {:.1} new entries; looks: {:.0} entries resolved, {:.0} by the front, {:.0} shape numbers resolved, {:.0} by the front; {:.0} constant buffer views named whole",
+        "views table per frame (VICTORY_VIEWS_FRONT now {}; counts are added up every 512 of a thread): {:.0} placed views named by a shape, {:.0} of them answered by the thread's front, {:.1} of a shape not seen before ({} shapes kept); {:.0} views written as table entries, {:.0} answered by the front, {:.1} new entries; looks: {:.0} entries resolved, {:.0} by the front, {:.0} shape numbers resolved, {:.0} by the front; {:.0} constant buffer views named whole; {:.0} placed views made with padding that was not zero (VICTORY_VIEWS_PADDING now {})",
         if old() { "off: the lock of before" } else { "on" },
         per(PLACED),
         per(PLACED_FRONT),
@@ -681,6 +689,8 @@ pub(super) fn line(frames: f64) {
         per(NUMBERED),
         per(NUMBERED_FRONT),
         per(CONSTANT),
+        per(PADDED),
+        if super::tidies() { "on: cleared" } else { "off: left as the title passed it" },
     );
     varies::line();
 }
@@ -691,12 +701,24 @@ pub(super) fn line(frames: f64) {
 #[cfg(feature = "diagnostics")]
 mod varies {
     use super::{Shape, lock};
+    use std::collections::HashSet;
+    use std::hash::BuildHasherDefault;
     use std::sync::Mutex;
 
     const MOST: usize = 64;
     /// Per word (0: unordered; 1..15: the resource's description; 15..29: the
     /// view's without its address): the values seen and how many.
     static SEEN: Mutex<([[u32; MOST]; 29], [u8; 29], u64)> = Mutex::new(([[0; MOST]; 29], [0; 29], 0));
+    /// The shapes not seen before by kind (a texture's read, a buffer's read,
+    /// a texture's written, a buffer's written), and the buffers' shapes that
+    /// are distinct without the buffer's size and the view's first element
+    /// and count (their hashes): what would be left of them if a record
+    /// carried those three numbers itself, as it carries the address.
+    type Kinds = ([u64; 4], HashSet<u64, BuildHasherDefault<super::Passed>>);
+    static KINDS: Mutex<Kinds> = Mutex::new(([0; 4], HashSet::with_hasher(BuildHasherDefault::new())));
+
+    /// `D3D12_RESOURCE_DIMENSION_BUFFER`.
+    const BUFFER: u32 = 1;
 
     fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -721,6 +743,19 @@ mod varies {
             }
             counts[k] += 1;
         }
+        drop(seen);
+        let buffer = shape.1[0] == BUFFER;
+        let mut kinds = lock(&KINDS);
+        kinds.0[usize::from(shape.0) * 2 + usize::from(buffer)] += 1;
+        if buffer {
+            // (`Width`: the resource's words 4 and 5. `FirstElement` and
+            // `NumElements`: the view's words 4 to 6 read, 2 to 4 written.)
+            let mut alike = *shape;
+            (alike.1[4], alike.1[5]) = (0, 0);
+            let range = if shape.0 { 2..5 } else { 4..7 };
+            alike.2[range].fill(0);
+            kinds.1.insert(super::hash_of(&alike));
+        }
     }
 
     pub(super) fn line() {
@@ -744,6 +779,13 @@ mod varies {
             })
             .collect();
         tracing::info!("views table, the shapes not seen before since the start: {shapes}; distinct values by word (those with more than one; counted to {MOST}): {}", differing.join(", "));
+        drop(seen);
+        let kinds = lock(&KINDS);
+        let [textures_read, buffers_read, textures_written, buffers_written] = kinds.0;
+        tracing::info!(
+            "views table, the shapes not seen before by kind since the start: {textures_read} of textures read, {buffers_read} of buffers read, {textures_written} of textures written, {buffers_written} of buffers written; the buffers' shapes without the buffer's size and the view's first element and count: {} distinct",
+            kinds.1.len()
+        );
     }
 }
 

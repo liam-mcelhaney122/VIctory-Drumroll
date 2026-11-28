@@ -2116,3 +2116,63 @@ in (10.28).
 made of it is no file name): `bh-m1`'s binary (the build of `7c70cfeb2`, sha256 begins
 `3662914bbcf3`) is not kept beside; it can be built again from its commit. The script reads the
 file through standard input now.
+
+### 10.28 The shapes of placed views: their descriptions' padding cleared (`VICTORY_VIEWS_PADDING`, on; 2026-11-28); built and unit-tested, not run in the title
+
+**The growth (measured).** Shapes kept after one film: 695,735 (`bh-s6`), 850,982 (`bh-s5t`), 625,042
+(`bh-v1`, where only the on half of the film names the moved reservation's views by a shape: 203
+new shapes a frame of 6,309 placed views, one in 31). A record numbers a shape in 22 bits:
+4,194,304 shapes, 65,536 a shard. Five to six films of one session fill that, and past it a view of
+a new shape is a table entry again (its shard's lock taken alone, the entry never freed: the form
+10.25 took off the title's threads). A shape is 116 bytes and 13 of index: 80 to 110 MB a film.
+
+**What makes them differ (10.27's list), and what those words are.** Read in the kit's header
+(`Microsoft GDK\261000\xbox\include\gen9\d3d12_xs.h`; the title's two methods are
+`CreatePlacedRawShaderResourceViewX` and `CreatePlacedRawUnorderedAccessViewX`, lines 22436 and
+22442, `(D3D12_RESOURCE_DESC*, D3D12XBOX_..._VIEW_DESC*, handle)`):
+
+| description | words | no field lies in | measured in `bh-v1` (distinct values among new shapes) |
+|---|---|---|---|
+| `D3D12_RESOURCE_DESC` (line 15028), 56 bytes | 14 | 1 (behind `Dimension`, before `Alignment` on 8 bytes), 13 (behind `Flags`) | word 1: 64 or more (`0x0 0x7ffb 0xffffffff 0x1 0x9 0xa4 ..`); word 13: 64 or more |
+| `D3D12XBOX_SHADER_RESOURCE_VIEW_DESC` (16037), 64 bytes | 16 | 3 (behind `Shader4ComponentMapping`, before the union on 8 bytes); 9 (the union's sixth word) for every member but `D3D12_TEX2D_ARRAY_SRV` | word 3: 64 or more (`0x0 0xa4 0x4e87c827 ..`); word 9: 64 or more (`0x0 0x7ffb 0x9 0x52f1d52c ..`) |
+| `D3D12XBOX_UNORDERED_ACCESS_VIEW_DESC` (16391), 64 bytes | 16 | 9 (`D3D12_BUFFER_UAV`, the longest member, ends at 28 of the union's 32 bytes), 15 (behind `MemoryType`) | word 15: 9 values (`0x0 0x3 0xfffffffc 0x9 0x10001 0x7ffb`; for a view that is read the same word is `TexturePerfModulation`) |
+
+`ResourceLocation` lies at words 10 and 11 in both, which is where our code has always read the
+address. So the title builds the descriptions on its stack and leaves the padding as the stack
+had it (`0x7ffb` is the high half of a host pointer: our own calls leave those on the title's
+stacks), and each such value made a shape of its own (derived from the layouts and the values;
+how many of the 625,042 shapes differ in padding alone is not counted by that run).
+
+**The form.** `tidy_placed` clears those words where the device's two methods take the
+descriptions, before the record is made, so everything behind sees one view where the title
+passed the same fields: the record's words, the shape, the second filler's notes, the host
+slots. No word a field lies in is touched; a view dimension the union has no member for keeps
+word 9. `VICTORY_VIEWS_PADDING=0` leaves the words as the title passed them (it alternates under
+`VICTORY_AB`).
+
+**What it does not bound by itself.** Words fields lie in vary too: the resource's word 4
+(`Width`: 64 or more values), the view's words 4, 6 and 7 (a buffer view's `FirstElement`,
+`NumElements` and `StructureByteStride`; a texture view's mips, slice and clamp), each 64 or
+more. Textures' shapes are as many as the title has kinds of textures and views of them; a
+buffer's shape holds its size and the view's range, and whether those go on growing through a
+film is not known. The line says it from the next run on (`VICTORY_VIEWS_SHAPES=1`): placed views
+made with padding that was not zero a frame, the new shapes by kind (textures and buffers, read
+and written), and how many of the buffers' shapes are distinct without the buffer's size and the
+view's first element and count. If the buffers' shapes still grow by the film, the next step is
+theirs alone: the view's first element folded into the address the record names (the record
+then names where the view begins, and the host copy is found by the range that holds it), which
+is host-side work in `descriptor/host.rs` and not built.
+
+**Tests.** Measured 2026-11-28, diag profile, `--features diagnostics`: 754 unit tests pass, 0 fail
+(48 ignored). New: `padding_of_a_placed_view_is_no_part_of_it` (the words cleared for a buffer's
+view, a 2D texture's, a cube array's, a 2D array's, a dimension the union has no member for and an
+unordered access view; nothing changed when not asked to clear; through the device's method two
+views that differ in padding alone have one record and one shape, and a view that differs in a
+field has another). `views_at_new_addresses_add_no_entries` passes descriptions whose padding is
+zero now (what a record gives back). The device test
+`a_table_bound_by_its_run_is_the_table_made_from_its_records` ran whole. The check without
+diagnostics passes (no warning in the files touched).
+
+**Not covered.** No title run: how many placed views a frame come with padding that is not zero,
+how many shapes a film leaves with it cleared, and that the picture is the same (two views that
+differed in padding alone are one host slot's view now) are for the next run to say.
