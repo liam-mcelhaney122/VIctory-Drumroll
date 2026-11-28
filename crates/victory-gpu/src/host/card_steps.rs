@@ -74,6 +74,55 @@ use crate::shadow::Shadow;
 /// found the bytes at once; now it finds them when the flight has landed.
 /// The landing tells the guards (`crate::watch::landing`), so a texture
 /// made from older bytes is made again. This is why stage 2 is its own.
+/// The title's buffer copies on the card whether flights are in the air or
+/// not (`VICTORY_CARD_COPIES=1`, with `VICTORY_CARD_STEPS=2`; off by
+/// default): every copy of a submission goes through [`plan`] as if flights
+/// read or wrote its bytes. Done on the card between the host copies of its
+/// source and destination, title memory is not copied in on the CPU, nor
+/// watched and refreshed again for it: what the copy wrote is the card's
+/// shader write, compared and landed by the relay like any other
+/// (`re_notes/ownres.md` 11.3 K2). A submission [`plan`] refuses goes the old
+/// way, counted by why.
+pub(super) fn card_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| stage() >= 2 && std::env::var("VICTORY_CARD_COPIES").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The proof of [`card_copies`] (`VICTORY_CARD_COPIES_CHECK=1`, builds with
+/// diagnostics): for a copy taken only because of the switch, a digest of
+/// its source's title bytes at the submission (what the CPU's copy would have
+/// put), compared with the destination's title bytes once the relay landed
+/// the card's (`Taken::landed`); counted by where the destination lies.
+#[cfg(feature = "diagnostics")]
+fn card_copies_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| card_copies() && std::env::var("VICTORY_CARD_COPIES_CHECK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Since the last line: copies taken only by [`card_copies`]; of those
+/// checked: alike, differing, unreadable; by region of the destination
+/// (below 4 GiB, the tiled heap, the general heaps, above).
+pub(crate) static WIDENED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+#[cfg(feature = "diagnostics")]
+pub(crate) static CHECKED: [[std::sync::atomic::AtomicU64; 3]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 4];
+
+/// The region a title address lies in, for the counts.
+fn region(at: usize) -> usize {
+    match at as u64 {
+        a if a < 1 << 32 => 0,
+        a if a < 0x9_0000_0000 => 1,
+        a if a < 0xa_0000_0000 => 2,
+        _ => 3,
+    }
+}
+
+/// A digest of title memory `[at, at + len)`, if it can be read.
+#[cfg(feature = "diagnostics")]
+fn title_digest(at: usize, len: usize) -> Option<u128> {
+    let mut bytes = vec![0u8; len];
+    crate::host::read_into(at as *const u8, &mut bytes).then(|| crate::texture::digest(&bytes).0)
+}
+
 pub(super) fn stage() -> u32 {
     static STAGE: OnceLock<u32> = OnceLock::new();
     *STAGE.get_or_init(|| match std::env::var("VICTORY_CARD_STEPS").ok().as_deref() {
@@ -556,7 +605,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     dst,
                     src,
                     len,
-                    asked: copy_blocked(written, dst, src, len).is_some(),
+                    asked: copy_blocked(written, dst, src, len).is_some() || card_copies(),
                 },
                 Step::Fill(_, src, len, to) => Does::Fill {
                     src: *src,
@@ -966,6 +1015,10 @@ static DONE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::Ato
 /// for the submission to run first, and the steps the CPU leaves out (their
 /// list by address, their place in it).
 pub(super) struct Taken {
+    /// [`card_copies_check`]: (destination, bytes, the source's digest at the
+    /// submission) of copies taken only by the switch.
+    #[cfg(feature = "diagnostics")]
+    check: Vec<(usize, usize, u128)>,
     own: Own,
     steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
@@ -992,6 +1045,15 @@ impl Taken {
 
     /// The submission has run and landed: the list and its buffer are free.
     pub(super) fn landed(self) {
+        #[cfg(feature = "diagnostics")]
+        for &(dst, len, before) in &self.check {
+            let row = &CHECKED[region(dst)];
+            match title_digest(dst, len) {
+                Some(now) if now == before => row[0].fetch_add(1, Ordering::Relaxed),
+                Some(_) => row[1].fetch_add(1, Ordering::Relaxed),
+                None => row[2].fetch_add(1, Ordering::Relaxed),
+            };
+        }
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
         drop(std::mem::take(&mut *self.own.list.deferred()));
@@ -1008,15 +1070,18 @@ impl Host {
         if stage() == 0 || !relay_exact() {
             return None;
         }
+        let widen = card_copies() && runs.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..))));
         let (written, copies) = {
             let line = line();
-            if line.written.is_empty() {
+            if line.written.is_empty() && !widen {
                 return None;
             }
             (line.written.clone(), copies(&line))
         };
         let looked = crate::timeline::span("steps on the card: whether in the way");
-        blocked_by(&written, runs, false)?;
+        if blocked_by(&written, runs, false).is_none() && !widen {
+            return None;
+        }
         let read = copied_read(&copies, runs);
         looked.end();
         let taken = if read {
@@ -1224,7 +1289,28 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
+        // Copies taken only by the switch: counted, and checked if asked.
+        #[cfg(feature = "diagnostics")]
+        let mut check = Vec::new();
+        if card_copies() {
+            for &(i, _) in &chosen {
+                if let Does::Copy { dst, src, len, .. } = does[i]
+                    && copy_blocked(written, dst, src, len).is_none()
+                {
+                    WIDENED[region(dst)].fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    if card_copies_check()
+                        && let Some(d) = title_digest(src, len)
+                    {
+                        check.push((dst, len, d));
+                    }
+                    let _ = (dst, src, len);
+                }
+            }
+        }
         Ok(Some(Taken {
+            #[cfg(feature = "diagnostics")]
+            check,
             own,
             steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
             copied,
@@ -1293,6 +1379,29 @@ pub(super) fn log(frames: f64) {
         d[4],
         u8::from(forward_on()),
     );
+    if card_copies() {
+        let w: Vec<f64> = WIDENED.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "title copies on the card that no flight blocked (VICTORY_CARD_COPIES=1), per frame, by destination: {:.1} below 4 GiB, \
+             {:.1} the tiled heap, {:.1} the general heaps, {:.1} above",
+            w[0],
+            w[1],
+            w[2],
+            w[3]
+        );
+        #[cfg(feature = "diagnostics")]
+        if card_copies_check() {
+            let c: Vec<Vec<u64>> = CHECKED.iter().map(|row| row.iter().map(|n| n.swap(0, Ordering::Relaxed)).collect()).collect();
+            tracing::warn!(
+                "title copies on the card checked (VICTORY_CARD_COPIES_CHECK=1), since the line, alike/differing/unreadable by \
+                 destination: below 4 GiB {:?}, the tiled heap {:?}, the general heaps {:?}, above {:?}",
+                c[0],
+                c[1],
+                c[2],
+                c[3]
+            );
+        }
+    }
     let r: Vec<f64> = RECORDED.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "steps on the card, per frame: {:.0} copy commands recorded; {:.0} reads gathered in {:.1} dispatches \
@@ -1343,6 +1452,28 @@ pub(super) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regions_of_destinations() {
+        assert_eq!(region(0x3f40_0000), 0);
+        assert_eq!(region(0x5_0000_1000), 1);
+        assert_eq!(region(0x9_6000_0000), 2);
+        assert_eq!(region(0xa_1000_0000), 3);
+    }
+
+    /// With the switch, a copy no flight blocks goes through the plan as a
+    /// blocked one does: taken, its destination written.
+    #[test]
+    fn a_copy_no_flight_blocks_can_be_planned() {
+        let does = vec![Does::Copy { dst: 0x9_0000_1000, src: 0x9_0000_0000, len: 0x100, asked: true }];
+        let chosen = plan(&does, 2, false, &mut None).unwrap();
+        assert_eq!(chosen.iter().map(|c| c.0).collect::<Vec<_>>(), vec![0]);
+        // Stage 1 does no copies.
+        assert!(plan(&does, 1, false, &mut None).is_err());
+        // A copy onto itself is refused.
+        let onto = vec![Does::Copy { dst: 0x9_0000_0080, src: 0x9_0000_0000, len: 0x100, asked: true }];
+        assert!(plan(&onto, 2, false, &mut None).is_err());
+    }
 
     fn copy(dst: usize, src: usize, len: usize, asked: bool) -> Does {
         Does::Copy { dst, src, len, asked }
