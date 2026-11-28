@@ -7443,6 +7443,48 @@ mod in_place_tests {
             assert_eq!(crate::bindholders::made_count() - made_before, 1);
             assert_eq!(places(&crate::bindholders::run(table).expect("a run")), places(&run));
             crate::bindholders::TEST_AT_RECORD.set(false);
+            // The fill written down (`VICTORY_BIND_LATE`): nothing is made at
+            // the fill; the first ask for the table's run makes it, from the
+            // records as they stood at the fill (slot 5's is written again
+            // after the fill: the run shows the fill's); a second ask makes
+            // nothing and gives the same run.
+            crate::bindholders::TEST_LATE.set(true);
+            let made_before = crate::bindholders::made_count();
+            buffer(5, 44);
+            let at_fill = crate::descriptor::view(table + 5 * 32);
+            fill();
+            assert_eq!(crate::bindholders::made_count() - made_before, 0, "written down: nothing made at the fill");
+            buffer(5, 48);
+            let late = crate::bindholders::run(table).expect("the run of the fill written down");
+            assert_eq!(crate::bindholders::made_count() - made_before, 1, "made by the first ask: the one record not in the store");
+            assert_eq!(late.slots[5].side.as_ref().map(|s| s.view.clone()), at_fill, "the record as the filler copied it");
+            assert_ne!(at_fill, crate::descriptor::view(table + 5 * 32));
+            assert_eq!(places(&late)[..5], places(&run)[..5]);
+            assert_eq!(places(&late)[6], places(&run)[6]);
+            assert!(late.constants);
+            let again = crate::bindholders::run(table).expect("the same run");
+            assert!(std::sync::Arc::ptr_eq(&again, &late));
+            assert_eq!(crate::bindholders::made_count() - made_before, 1);
+            // Handed to the threads that make runs ahead (`VICTORY_BIND_AHEAD`):
+            // the run is made without a bind asking, and an ask finds it.
+            buffer(5, 52);
+            let made_before = crate::bindholders::made_count();
+            crate::bindholders::TEST_AHEAD.set(true);
+            fill();
+            crate::bindholders::TEST_AHEAD.set(false);
+            let waited = std::time::Instant::now();
+            while crate::bindholders::made_count() == made_before && waited.elapsed() < std::time::Duration::from_secs(5) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(crate::bindholders::made_count() - made_before, 1, "made ahead, by a thread of ours");
+            let ahead = crate::bindholders::run(table).expect("the run made ahead");
+            assert_eq!(ahead.slots[5].side.as_ref().map(|s| s.view.clone()), crate::descriptor::view(table + 5 * 32));
+            assert_eq!(crate::bindholders::made_count() - made_before, 1, "the ask made nothing");
+            // Filled again as it was: the run of the fill at the hook's.
+            buffer(5, 16);
+            fill();
+            assert_eq!(places(&crate::bindholders::run(table).expect("a run")), places(&run));
+            crate::bindholders::TEST_LATE.set(false);
             // The second filler's table (an object's: layout at +8, table at
             // +0x10; run 0's count at +0xa/+0xb, the record's slot in bits
             // 16-25 of the entry): the same records, then slot 6 rewritten by

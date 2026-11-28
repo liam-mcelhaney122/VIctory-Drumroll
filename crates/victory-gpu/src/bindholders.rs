@@ -40,6 +40,16 @@
 //! moves [`crate::host::copies_gone`], and the entry is made again in a new
 //! place). The check (`VICTORY_BIND_HOLDERS_CHECK=1`, diagnostics) makes
 //! every bound slot again the old way and compares the bytes.
+//!
+//! `VICTORY_BIND_LATE=1` takes that work off the title's threads: at the hook
+//! a fill of the first fillers is only written down ([`Written`]: the table,
+//! what the layout names at each slot, the 32 bytes of each record as the
+//! filler copied them), and its run is made from that by the list thread
+//! that first binds the table ([`built`]), or before that by threads of ours
+//! that take the fills as they are written down (`VICTORY_BIND_AHEAD=1`).
+//! Measured before it (`bh-s5t`, `bh-m1`): the fill at the hook is 8.7 to
+//! 9.9 us a table on six title threads, 52 to 60 ms a frame added up, and a
+//! present's chain passes through it.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex};
@@ -133,6 +143,24 @@ pub(crate) fn answers_on() -> bool {
 /// `crate::shadow::answers_moved` where [`answers_on`], else 0.
 fn answers_now() -> u64 {
     if answers_on() { crate::shadow::answers_moved() } else { 0 }
+}
+
+/// `VICTORY_BIND_LATE`: a fill of the first fillers is only written down on
+/// the title's thread, and its run is made by the list thread that first
+/// binds the table ([`Written`], [`built`]). With `VICTORY_AB` naming it the
+/// two forms alternate while the title runs. The second filler's tables
+/// (some 40 fills a frame, their runs taken from our device's notes) are
+/// made at the hook either way.
+pub(crate) fn late() -> bool {
+    crate::opted!("VICTORY_BIND_LATE")
+}
+
+/// `VICTORY_BIND_AHEAD` (with `VICTORY_BIND_LATE`): threads of ours
+/// (`VICTORY_BIND_AHEAD_THREADS`, 2 unless set, 1 to 4) take the fills as
+/// they are written down and make their runs, so that a bind finds the run
+/// made. A bind that comes first makes it itself, as without the switch.
+pub(crate) fn ahead() -> bool {
+    crate::opted!("VICTORY_BIND_AHEAD")
 }
 
 /// Told by `crate::tablefill::hooked`: whether all three filler calls tell
@@ -955,10 +983,97 @@ const RUN_STRIPES: usize = 64;
 /// its fill).
 const RUN_FRAMES: u64 = 8;
 
+/// What a layout names at a slot of a table: its holder (0: none), whether
+/// that is the context's own, and where the holder has the record the filler
+/// copied (0: none, or the records are not taken from the holders).
+#[derive(Clone, Copy, Default)]
+struct Named {
+    named: bool,
+    holder: u64,
+    own: bool,
+    record: u64,
+    /// The check's samples: the run and the entry that named the slot.
+    #[cfg(feature = "diagnostics")]
+    entry: (u8, u32),
+}
+
+/// A fill of the first fillers as the title's thread wrote it down
+/// (`VICTORY_BIND_LATE`): everything that can change between the fill and the
+/// translation of the list that binds the table.
+///
+/// - `named`: the holders the context had in its slots (the title binds
+///   others for its next draw) and where each has its record.
+/// - `records`: the 32 bytes of each record as they stood when the filler
+///   returned. A record of the context's own holders is written in place at
+///   the next make, and our device may write any holder's record again, so
+///   they cannot be read where the holders have them later.
+/// - What is not written down, because it is looked at when the run is made
+///   and again at each bind as before: which view a record's words name
+///   (`crate::descriptor::forgets`), which host copy a view shows
+///   (`copies_epoch`), and the store's places and stamps.
+struct Written {
+    table: u64,
+    /// The frame of the fill.
+    frame: u64,
+    kind: u32,
+    /// Whether the records were taken from the holders (the switch at the fill).
+    from_holders: bool,
+    /// Whether the fill took the table's slots out of port 2's marks.
+    unmarked: bool,
+    named: Box<[Named]>,
+    records: Box<[[u64; 4]]>,
+    /// The run, once a thread has made it ([`built`]). `None` inside: a slot
+    /// of it could not be made (the table goes the old way).
+    run: std::sync::OnceLock<Option<Arc<Run>>>,
+}
+
+/// What is kept at a table's address: its run, or its fill written down,
+/// whose run the first bind makes.
+#[derive(Clone)]
+enum Kept {
+    Run(Arc<Run>),
+    Written(Arc<Written>),
+}
+
+impl Kept {
+    /// The frame of the fill.
+    fn frame(&self) -> u64 {
+        match self {
+            Kept::Run(run) => run.frame,
+            Kept::Written(written) => written.frame,
+        }
+    }
+
+    /// The table's slots.
+    #[cfg(feature = "diagnostics")]
+    fn slots(&self) -> usize {
+        match self {
+            Kept::Run(run) => run.slots.len(),
+            Kept::Written(written) => written.named.len(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Runs {
-    map: std::collections::HashMap<u64, Arc<Run>, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    map: std::collections::HashMap<u64, Kept, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     order: std::collections::VecDeque<(u64, u64)>,
+}
+
+/// `table` was filled in `frame`: its place in the order of fills, and what
+/// fills left [`RUN_FRAMES`] and more before (and nothing newer has replaced)
+/// goes into `gone`, for the caller to drop after the lock.
+fn aged(runs: &mut Runs, table: u64, frame: u64, gone: &mut Vec<Kept>) {
+    runs.order.push_back((table, frame));
+    while let Some(&(t, f)) = runs.order.front() {
+        if f + RUN_FRAMES > frame {
+            break;
+        }
+        runs.order.pop_front();
+        if runs.map.get(&t).is_some_and(|r| r.frame() == f) {
+            gone.extend(runs.map.remove(&t));
+        }
+    }
 }
 
 static RUN_MAP: std::sync::LazyLock<Box<[Mutex<Runs>]>> = std::sync::LazyLock::new(|| (0..RUN_STRIPES).map(|_| Mutex::new(Runs::default())).collect());
@@ -983,39 +1098,187 @@ fn keep_run(run: Run) -> Arc<Run> {
     let kept = run.clone();
     // (Runs let go are dropped after the lock: dropping one gives back what
     // its slots copied.)
-    let mut gone: Vec<Arc<Run>> = Vec::new();
+    let mut gone: Vec<Kept> = Vec::new();
     {
         let mut runs = runs_of(table).lock().unwrap_or_else(|e| e.into_inner());
         // A run of a table of the second filler is kept only over one taken
         // at a lower count of the table's writes: several threads make runs
         // of one table (a fill's hook each, a bind that found its run
         // behind), and the one kept last is not always the one taken last.
-        if let (Some((_, new)), Some(before)) = (&run.outside, runs.map.get(&table))
+        if let (Some((_, new)), Some(Kept::Run(before))) = (&run.outside, runs.map.get(&table))
             && let Some((_, old)) = &before.outside
             && (old > new || (old == new && before.frame > frame))
         {
             count(Count::OutsideOlderRun, 1);
             return before.clone();
         }
-        if let Some(before) = runs.map.insert(table, run) {
-            if before.frame == frame {
+        if let Some(before) = runs.map.insert(table, Kept::Run(run)) {
+            if before.frame() == frame {
                 RUNS_REPLACED.fetch_add(1, Release);
             }
             gone.push(before);
         }
-        runs.order.push_back((table, frame));
-        while let Some(&(t, f)) = runs.order.front() {
-            if f + RUN_FRAMES > frame {
-                break;
-            }
-            runs.order.pop_front();
-            if runs.map.get(&t).is_some_and(|r| r.frame == f) {
-                gone.extend(runs.map.remove(&t));
-            }
-        }
+        aged(&mut runs, table, frame, &mut gone);
     }
     drop(gone);
     kept
+}
+
+/// Keeps a fill written down at its table, over whatever an earlier fill
+/// left there (on the title's thread: one lock of the table's stripe).
+fn keep_written(written: Arc<Written>) {
+    let (table, frame) = (written.table, written.frame);
+    let mut gone: Vec<Kept> = Vec::new();
+    {
+        let mut runs = runs_of(table).lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(before) = runs.map.insert(table, Kept::Written(written)) {
+            if before.frame() == frame {
+                RUNS_REPLACED.fetch_add(1, Release);
+            }
+            gone.push(before);
+        }
+        aged(&mut runs, table, frame, &mut gone);
+    }
+    drop(gone);
+}
+
+/// Puts the run made of `written` in the fill's place at its table (the
+/// run's frame is the fill's), unless the title has filled the table again
+/// since: the newer fill stays there, and the run serves the binds that
+/// asked for it.
+fn keep_built(run: &Arc<Run>, written: &Arc<Written>) {
+    let mut runs = runs_of(written.table).lock().unwrap_or_else(|e| e.into_inner());
+    let ours = matches!(runs.map.get(&written.table), Some(Kept::Written(w)) if Arc::ptr_eq(w, written));
+    // (What goes is the map's count of `written`, which the caller holds too.)
+    let before = if ours { runs.map.insert(written.table, Kept::Run(run.clone())) } else { None };
+    drop(runs);
+    drop(before);
+    if !ours {
+        count(Count::LateNewer, 1);
+    }
+}
+
+/// The run of a fill written down: made by the thread that asks first (a
+/// bind, or a thread of [`ahead`]'s). Nobody waits for another's making: two
+/// that ask at once both make it, and the one that finishes first is the
+/// fill's run for everyone (the other's is dropped).
+fn built(written: &Arc<Written>) -> Option<Arc<Run>> {
+    if let Some(run) = written.run.get() {
+        return run.clone();
+    }
+    let store = store()?;
+    let _span = crate::timeline::span("bind holders: a run made of a fill written down");
+    let began = cycles();
+    let made = run_of(store, written.table, written.kind, written.from_holders, &written.named, Some(written), false, written.frame, began).map(Arc::new);
+    let ours = written.run.set(made.clone()).is_ok();
+    if ours {
+        match &made {
+            Some(run) => {
+                keep_built(run, written);
+                count(Count::Runs, 1);
+            }
+            // The fill took the table's slots out of port 2's marks when it
+            // was written down: marked again, since the table goes the old
+            // way (the fill stays written down with no run, so later binds
+            // of it go the old way too).
+            None => {
+                if written.unmarked {
+                    for k in 0..written.named.len() as u64 {
+                        crate::port_descriptors::mark(written.table + k * 32);
+                    }
+                    count(Count::LateRemarked, written.named.len() as u64);
+                }
+                count(Count::Incomplete, 1);
+            }
+        }
+    } else {
+        count(Count::LateRaced, 1);
+    }
+    count(Count::LateBuilt, 1);
+    count(Count::LateBuildCycles, cycles().wrapping_sub(began));
+    if ours { made } else { written.run.get().cloned().flatten() }
+}
+
+// ---------------------------------------------------------------------------
+// Runs made ahead of the binds (`VICTORY_BIND_AHEAD`).
+
+/// Queues of fills written down, one a writing thread as far as they go (a
+/// title thread takes the lock of its own queue and of no other's).
+const AHEAD_QUEUES: usize = 8;
+/// A queue longer than this takes no more (the binds make those runs).
+const AHEAD_MOST: usize = 1 << 14;
+
+static AHEAD: [Mutex<std::collections::VecDeque<Arc<Written>>>; AHEAD_QUEUES] = [const { Mutex::new(std::collections::VecDeque::new()) }; AHEAD_QUEUES];
+static AHEAD_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// This thread's queue of [`AHEAD`].
+    static AHEAD_QUEUE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+fn ahead_threads() -> usize {
+    std::env::var("VICTORY_BIND_AHEAD_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2).clamp(1, 4)
+}
+
+/// A fill was written down: handed to the threads that make runs ahead of
+/// the binds (started at the first one). Nothing is woken here: they look at
+/// the queues by themselves, so the title's thread makes no system call.
+fn hand_ahead(written: Arc<Written>) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let threads = ahead_threads();
+        for n in 0..threads {
+            if let Err(error) = std::thread::Builder::new().name(format!("victory-bind-ahead-{n}")).spawn(ahead_thread) {
+                tracing::warn!(%error, "bind holders: a thread that makes runs ahead of the binds did not start");
+            }
+        }
+        tracing::info!(threads, "bind holders: threads of ours make the runs of fills written down ahead of the binds (VICTORY_BIND_AHEAD)");
+    });
+    let queue = AHEAD_QUEUE.with(|q| {
+        if q.get() == usize::MAX {
+            q.set(AHEAD_NEXT.fetch_add(1, Relaxed) % AHEAD_QUEUES);
+        }
+        q.get()
+    });
+    let mut queue = AHEAD[queue].lock().unwrap_or_else(|e| e.into_inner());
+    if queue.len() < AHEAD_MOST {
+        queue.push_back(written);
+    } else {
+        drop(queue);
+        count(Count::LateAheadFull, 1);
+    }
+}
+
+/// One of the fills handed over, the oldest of a queue (`from`: where to
+/// begin looking, so that the threads do not all stand at one queue).
+fn ahead_take(from: usize) -> Option<Arc<Written>> {
+    (0..AHEAD_QUEUES).find_map(|k| AHEAD[(from + k) % AHEAD_QUEUES].lock().unwrap_or_else(|e| e.into_inner()).pop_front())
+}
+
+/// A thread of ours that makes the runs of fills written down. It sleeps
+/// when the queues are empty (a quarter of a millisecond, longer after many
+/// empty looks), so a bind may come first: it makes the run itself then.
+fn ahead_thread() {
+    let from = AHEAD_NEXT.fetch_add(1, Relaxed);
+    let mut idle = 0u32;
+    loop {
+        match ahead_take(from) {
+            Some(written) => {
+                idle = 0;
+                // (Not one a bind has made, nor one too old to be bound.)
+                if written.run.get().is_none() && written.frame + RUN_FRAMES > crate::frame::current() {
+                    let began = cycles();
+                    let _ = built(&written);
+                    count(Count::LateAhead, 1);
+                    count(Count::LateAheadCycles, cycles().wrapping_sub(began));
+                }
+            }
+            None => {
+                idle = idle.saturating_add(1);
+                std::thread::sleep(std::time::Duration::from_micros(if idle < 64 { 250 } else { 4000 }));
+            }
+        }
+    }
 }
 
 fn drop_run(table: u64) {
@@ -1026,17 +1289,31 @@ fn drop_run(table: u64) {
     drop(gone);
 }
 
-/// The run kept at `table`, if it is recent.
+/// What is kept at `table`, if its fill is recent.
+fn kept_at(table: u64) -> Option<Kept> {
+    let kept = runs_of(table).lock().unwrap_or_else(|e| e.into_inner()).map.get(&table).cloned()?;
+    (kept.frame() + RUN_FRAMES > crate::frame::current()).then_some(kept)
+}
+
+/// The run kept at `table`, if it is recent; of a fill written down, the run
+/// made of it (now, if nobody has made it yet).
 fn kept_run(table: u64) -> Option<Arc<Run>> {
-    let run = runs_of(table).lock().unwrap_or_else(|e| e.into_inner()).map.get(&table).cloned()?;
-    (run.frame + RUN_FRAMES > crate::frame::current()).then_some(run)
+    match kept_at(table)? {
+        Kept::Run(run) => Some(run),
+        Kept::Written(written) => {
+            if written.run.get().is_none() {
+                count(Count::LateAtBind, 1);
+            }
+            built(&written)
+        }
+    }
 }
 
 /// Whether a run starts within 64 slots before `table` (a table bound past
 /// a fill's first slot; diagnostics, for the count of tables without a run).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn run_before(table: u64) -> bool {
-    (1..=64u64).any(|k| table.checked_sub(k * 32).is_some_and(|at| kept_run(at).is_some_and(|r| r.slots.len() as u64 > k)))
+    (1..=64u64).any(|k| table.checked_sub(k * 32).is_some_and(|at| kept_at(at).is_some_and(|r| r.slots() as u64 > k)))
 }
 
 /// The run the fill left at `table`, if it is recent. A run of a table of
@@ -1168,10 +1445,15 @@ fn fill_now(fill: Fill, context: u64, kind: u32) {
         return;
     }
     let Some(store) = store() else { return };
+    #[cfg(test)]
+    let lately = late() || TEST_LATE.get();
+    #[cfg(not(test))]
+    let lately = late();
+    let lately = lately && matches!(fill, Fill::Table { .. });
     // (A span of ours: with a timeline, a present's chain says whether it
     // goes through a fill on a thread of the title's, where it would else be
     // counted as the title's own time outside our spans.)
-    let _span = crate::timeline::span("bind holders: a table's fill kept as a run");
+    let _span = crate::timeline::span(if lately { "bind holders: a table's fill written down" } else { "bind holders: a table's fill kept as a run" });
     let began = cycles();
     #[cfg(feature = "diagnostics")]
     let _in_fill = InFill::enter(began);
@@ -1202,16 +1484,6 @@ fn fill_now(fill: Fill, context: u64, kind: u32) {
     };
     // Each slot's holder and record, from the layout's entries (a slot no
     // entry names: nothing).
-    #[derive(Clone, Copy, Default)]
-    struct Named {
-        named: bool,
-        holder: u64,
-        own: bool,
-        record: u64,
-        /// The check's samples: the run and the entry that named the slot.
-        #[cfg(feature = "diagnostics")]
-        entry: (u8, u32),
-    }
     let mut named = [Named::default(); MOST];
     let mut slots = 0usize;
     let mut e = layout + 0x18;
@@ -1254,6 +1526,104 @@ fn fill_now(fill: Fill, context: u64, kind: u32) {
         count(Count::TooLong, 1);
         return;
     }
+    let now = crate::frame::current();
+    if lately {
+        write_down(table, kind, from_holders, &named[..slots], now, began);
+        return;
+    }
+    match run_of(store, table, kind, from_holders, &named[..slots], None, outside, now, began) {
+        Some(run) => {
+            let kept = cycles();
+            keep_run(run);
+            count(Count::KeepCycles, cycles().wrapping_sub(kept));
+            count(Count::Runs, 1);
+            // Its slots need not be looked at by the heaps' sync (renderer port
+            // 2's marks of the filler's stores, just set): draws bind the run.
+            if unmark_on() {
+                crate::port_descriptors::unmark(table, slots as u32);
+                count(Count::Unmarked, slots as u64);
+            }
+        }
+        None => {
+            // (A run an earlier fill left at this address is not this table's.)
+            drop_run(table);
+            count(Count::Incomplete, 1);
+        }
+    }
+    count(Count::FillCycles, cycles().wrapping_sub(began));
+}
+
+/// The 32 bytes of the record at `address` as they stand now: as this
+/// thread's device call wrote them if nothing was written there since
+/// ([`record_made`]: not read), else read where they lie ([`record_read`]).
+fn record_now(address: u64) -> [u64; 4] {
+    // (Read before the record, as in `cell_slot`.)
+    let version = version_of(address).load(Acquire);
+    let here = WROTE.with(|wrote| match wrote.borrow().get(wrote_index(address)) {
+        Some(&(at, left, words)) if at == address && left == version => Some(words),
+        _ => None,
+    });
+    match here {
+        Some(words) => {
+            count(Count::RecordHere, 1);
+            made_record(words)
+        }
+        None => {
+            crate::tablereads::read(crate::tablereads::Site::Fill, address, 32);
+            record_read(address)
+        }
+    }
+}
+
+/// The fill written down (`VICTORY_BIND_LATE`), on the title's thread: what
+/// the layout names at each slot and the record the filler copied there;
+/// nothing is looked up, no descriptor made. What it costs here: the records'
+/// bytes (the filler has just read them), three allocations and one lock of
+/// the table's stripe (with [`ahead`], one more of the thread's own queue).
+fn write_down(table: u64, kind: u32, from_holders: bool, named: &[Named], frame: u64, began: u64) {
+    let records: Box<[[u64; 4]]> = named
+        .iter()
+        .enumerate()
+        .map(|(k, slot)| {
+            // (The record where the holder has it, or the table's slot: what
+            // the fill at the hook reads.)
+            let source = if from_holders { slot.record } else { table + k as u64 * 32 };
+            if source == 0 { [0; 4] } else { record_now(source) }
+        })
+        .collect();
+    let unmarked = unmark_on();
+    let written = Arc::new(Written { table, frame, kind, from_holders, unmarked, named: named.into(), records, run: std::sync::OnceLock::new() });
+    #[cfg(test)]
+    let handed = ahead() || TEST_AHEAD.get();
+    #[cfg(not(test))]
+    let handed = ahead();
+    let for_ahead = handed.then(|| written.clone());
+    keep_written(written);
+    // Its slots need not be looked at by the heaps' sync: draws bind the run
+    // (one that cannot be made marks them again, `built`).
+    if unmarked {
+        crate::port_descriptors::unmark(table, named.len() as u32);
+        count(Count::Unmarked, named.len() as u64);
+    }
+    if let Some(written) = for_ahead {
+        hand_ahead(written);
+    }
+    count(Count::LateWritten, 1);
+    let spent = cycles().wrapping_sub(began);
+    count(Count::LateWriteCycles, spent);
+    count(Count::FillCycles, spent);
+}
+
+/// The run of the table at `table` whose slots the layout names as `named`:
+/// each slot found in the store or made. At the fill's hook (`down` none: the
+/// title's thread), or of a fill written down (`down`: the records are those
+/// written down, `frame` the fill's; on the thread that makes the run). Not
+/// kept anywhere here: the caller's. `None`: a slot could not be found or
+/// made, and the table goes the old way.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+fn run_of(store: &Store, table: u64, kind: u32, from_holders: bool, named: &[Named], down: Option<&Arc<Written>>, outside: bool, frame: u64, began: u64) -> Option<Run> {
+    let slots = named.len();
     let now = crate::frame::current();
     #[cfg(test)]
     let by_record = from_holders && (at_record() || TEST_AT_RECORD.get());
@@ -1315,11 +1685,13 @@ fn fill_now(fill: Fill, context: u64, kind: u32) {
     } else {
         (Vec::new(), None, false)
     };
-    count(Count::NameCycles, cycles().wrapping_sub(began));
+    if down.is_none() {
+        count(Count::NameCycles, cycles().wrapping_sub(began));
+    }
     let words_of = |record: &[u64; 4]| [record[0] as u32, (record[0] >> 32) as u32, record[1] as u32];
     // (Read before the slots are looked up: a copy let go meanwhile sends
     // the run to be made up again.)
-    let mut run = Run { table, frame: now, cards: crate::cardonly::promotions(), gone: crate::host::copies_gone(), answers: answers_now(), constants: false, slots: Vec::with_capacity(slots), outside: known.clone() };
+    let mut run = Run { table, frame, cards: crate::cardonly::promotions(), gone: crate::host::copies_gone(), answers: answers_now(), constants: false, slots: Vec::with_capacity(slots), outside: known.clone() };
     // Slots of a table of the second filler whose copy's source is the
     // record the layout's holder has: that holder is the store's key.
     let mut keyed: Vec<(usize, u64, u64, bool)> = Vec::new();
@@ -1392,6 +1764,11 @@ fn fill_now(fill: Fill, context: u64, kind: u32) {
                 let source = if from_holders { slot.record } else { handle };
                 if source == 0 {
                     (Ok(([0; 3], Shown::Null)), Some([0; 4]))
+                } else if let Some(down) = down {
+                    // (Written down at the fill: the record as the filler
+                    // copied it, whatever lies at its address by now.)
+                    let record = down.records[k];
+                    (shown_of(store, slot.holder, slot.own, record, None, now).map(|shown| (words_of(&record), shown)), Some(record))
                 } else if by_record {
                     (cell_slot(store, slot.holder, slot.own, source, now), None)
                 } else {
@@ -1486,22 +1863,10 @@ fn fill_now(fill: Fill, context: u64, kind: u32) {
                 }
             }
         }
-        let kept = cycles();
-        keep_run(run);
-        count(Count::KeepCycles, cycles().wrapping_sub(kept));
-        count(Count::Runs, 1);
-        // Its slots need not be looked at by the heaps' sync (renderer port
-        // 2's marks of the filler's stores, just set): draws bind the run.
-        if unmark_on() {
-            crate::port_descriptors::unmark(table, slots as u32);
-            count(Count::Unmarked, slots as u64);
-        }
+        Some(run)
     } else {
-        // (A run an earlier fill left at this address is not this table's.)
-        drop_run(table);
-        count(Count::Incomplete, 1);
+        None
     }
-    count(Count::FillCycles, cycles().wrapping_sub(began));
 }
 
 /// The fill by thread (diagnostics, for the line): which of the title's
@@ -1609,6 +1974,11 @@ thread_local! {
     pub(crate) static TEST_FROM_HOLDERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// For a test's thread: descriptors kept by the record's address.
     pub(crate) static TEST_AT_RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// For a test's thread: fills written down, their runs made at the first ask.
+    pub(crate) static TEST_LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// For a test's thread: fills written down are handed to the threads that
+    /// make runs ahead.
+    pub(crate) static TEST_AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // ---------------------------------------------------------------------------
@@ -2471,9 +2841,22 @@ pub(crate) enum Count {
     OutsideSideDiffers,
     OutsideForgotten,
     OutsideForgetCycles,
+    // Fills written down (`VICTORY_BIND_LATE`) on the title's threads, their
+    // runs made by the binding threads or ahead of them by ours.
+    LateWritten,
+    LateWriteCycles,
+    LateBuilt,
+    LateBuildCycles,
+    LateAtBind,
+    LateAhead,
+    LateAheadCycles,
+    LateAheadFull,
+    LateRaced,
+    LateNewer,
+    LateRemarked,
 }
 
-const COUNTS: usize = Count::OutsideForgetCycles as usize + 1;
+const COUNTS: usize = Count::LateRemarked as usize + 1;
 static SUMS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 thread_local! {
@@ -2685,6 +3068,25 @@ pub(crate) fn line(frames: f64) {
         c(Count::OutsideForgetCycles) / per_ms(),
         outside_tables(),
     );
+    let per = |cycles: Count, n: Count| if c(n) > 0.0 { c(cycles) / per_ms() * 1000.0 / c(n) } else { 0.0 };
+    tracing::info!(
+        "bind holders, fills written down (VICTORY_BIND_LATE now {}, VICTORY_BIND_AHEAD now {}), per frame: {:.0} fills written down by the title's threads in {:.4} ms ({:.3} us a fill); {:.0} runs made of them in {:.3} ms ({:.2} us a run), {:.0} of those by our threads ahead of the binds in {:.3} ms, {:.0} asked for by a bind before anyone had made them; {:.0} made twice at once (one dropped), {:.0} not put at the table (filled again meanwhile), {:.0} fills not handed ahead (queue full), {:.0} slots marked again for a run that could not be made",
+        if late() { "on" } else { "off" },
+        if ahead() { "on" } else { "off" },
+        c(Count::LateWritten),
+        c(Count::LateWriteCycles) / per_ms(),
+        per(Count::LateWriteCycles, Count::LateWritten),
+        c(Count::LateBuilt),
+        c(Count::LateBuildCycles) / per_ms(),
+        per(Count::LateBuildCycles, Count::LateBuilt),
+        c(Count::LateAhead),
+        c(Count::LateAheadCycles) / per_ms(),
+        c(Count::LateAtBind),
+        c(Count::LateRaced),
+        c(Count::LateNewer),
+        c(Count::LateAheadFull),
+        c(Count::LateRemarked),
+    );
     #[cfg(feature = "diagnostics")]
     stale_line(frames);
     #[cfg(feature = "diagnostics")]
@@ -2747,7 +3149,7 @@ mod tests {
 
     #[test]
     fn counts_fit_their_table() {
-        assert_eq!(COUNTS, Count::OutsideForgetCycles as usize + 1);
+        assert_eq!(COUNTS, Count::LateRemarked as usize + 1);
     }
 
     /// A block's take looks only at the tables that can reach the block: one
@@ -2853,6 +3255,121 @@ mod tests {
         let later = keep_run(run(7));
         assert!(!Arc::ptr_eq(&later, &first));
         assert!(Arc::ptr_eq(&kept_run(at).expect("the run"), &later));
+    }
+
+    fn named_at(holder: u64, own: bool, record: u64) -> Named {
+        let mut slot = Named::default();
+        (slot.named, slot.holder, slot.own, slot.record) = (true, holder, own, record);
+        slot
+    }
+
+    fn written_at(table: u64, frame: u64) -> Arc<Written> {
+        Arc::new(Written { table, frame, kind: 0, from_holders: true, unmarked: false, named: Box::new([Named::default(); 2]), records: Box::new([[0; 4]; 2]), run: std::sync::OnceLock::new() })
+    }
+
+    /// A fill written down stands at its table until its run is made; the
+    /// run takes its place; a newer fill of the table is not replaced by the
+    /// run of the one before it.
+    #[test]
+    fn a_run_made_of_a_fill_written_down_takes_its_place_unless_the_table_was_filled_again() {
+        let at = table_of(2);
+        let frame = crate::frame::current();
+        let run = || Arc::new(Run { table: at, frame, cards: 0, gone: 0, answers: 0, constants: false, slots: Vec::new(), outside: None });
+        let first = written_at(at, frame);
+        keep_written(first.clone());
+        assert!(matches!(kept_at(at), Some(Kept::Written(w)) if Arc::ptr_eq(&w, &first)), "the fill written down");
+        let made = run();
+        keep_built(&made, &first);
+        assert!(matches!(kept_at(at), Some(Kept::Run(r)) if Arc::ptr_eq(&r, &made)), "the run in the fill's place");
+        // Filled again (written down), then the run of the first fill comes late.
+        let second = written_at(at, frame);
+        keep_written(second.clone());
+        keep_built(&run(), &first);
+        assert!(matches!(kept_at(at), Some(Kept::Written(w)) if Arc::ptr_eq(&w, &second)), "the newer fill stays");
+        // A fill at the hook over a fill written down: its run stands there.
+        let hooked = keep_run(Run { table: at, frame, cards: 0, gone: 0, answers: 0, constants: false, slots: Vec::new(), outside: None });
+        assert!(matches!(kept_at(at), Some(Kept::Run(r)) if Arc::ptr_eq(&r, &hooked)));
+    }
+
+    /// What a fill written down keeps of a record: the bytes as they stand
+    /// when it is written down, from this thread's device call if that wrote
+    /// them last, else read.
+    #[test]
+    fn a_record_is_taken_as_it_stands_at_the_fill() {
+        let at = table_of(1);
+        // SAFETY: the test's own memory.
+        unsafe { (at as *mut [u64; 4]).write([0x1111, 0x2222, 0x3333, 0x4444]) };
+        assert_eq!(record_now(at), [0x1111, 0x2222, 0x3333, 0x4444], "read where it lies");
+        let words = [crate::descriptor::VIEW_TAG, 7, 9];
+        record_made(at, words);
+        assert_eq!(record_now(at), made_record(words), "as this thread's device call wrote it");
+        // Written by another call since (the address's count moved): read again.
+        record_changed(at);
+        assert_eq!(record_now(at), [0x1111, 0x2222, 0x3333, 0x4444]);
+    }
+
+    /// A fill written down keeps the holders and the records of its moment,
+    /// and is what stands at the table.
+    #[test]
+    fn a_fill_written_down_keeps_what_the_filler_copied() {
+        let records = table_of(3);
+        let table = table_of(3);
+        for k in 0..3u64 {
+            // SAFETY: the test's own memory.
+            unsafe { ((records + k * 32) as *mut [u64; 4]).write([k + 1, 10 + k, 20 + k, 30 + k]) };
+        }
+        let named = [named_at(0x7ff0_1000_0000, false, records), Named::default(), named_at(0x7ff0_1000_0060, true, records + 64)];
+        write_down(table, 0, true, &named, crate::frame::current(), cycles());
+        // (Written again where the holder has it, after the fill.)
+        // SAFETY: the test's own memory.
+        unsafe { (records as *mut [u64; 4]).write([99, 99, 99, 99]) };
+        let Some(Kept::Written(written)) = kept_at(table) else { panic!("the fill written down") };
+        assert_eq!(written.records[..], [[1, 10, 20, 30], [0; 4], [3, 12, 22, 32]]);
+        assert_eq!(written.named.len(), 3);
+        assert!(written.named[0].named && !written.named[1].named && written.named[2].own);
+        assert!(written.run.get().is_none());
+    }
+
+    /// Timing, not a test of behaviour (`--ignored --nocapture`): what a fill
+    /// written down costs the thread that writes it, with five threads
+    /// writing at once (tables of 7 slots at addresses of their own, each
+    /// filled again every 512 fills, as frame memory comes again; a frame
+    /// every 1,200 fills of a thread, so that old fills age out as they do).
+    #[test]
+    #[ignore]
+    fn bench_fills_written_down_by_five_threads() {
+        const FILLS: u64 = 400_000;
+        let threads: Vec<_> = (0..5u64)
+            .map(|seed| {
+                std::thread::spawn(move || {
+                    let records = table_of(7);
+                    let mut named = [Named::default(); 7];
+                    for (k, slot) in named.iter_mut().enumerate() {
+                        *slot = named_at(0x7ff0_0000_0000 + seed * 0x10_0000 + k as u64 * 0x60, k % 2 == 0, records + k as u64 * 32);
+                    }
+                    let frame = crate::frame::current();
+                    let began = std::time::Instant::now();
+                    for i in 0..FILLS {
+                        let table = 0x6000_0000_0000 + seed * 0x1000_0000 + (i % 512) * 7 * 32;
+                        write_down(table, 0, true, &named, frame + i / 1200, cycles());
+                    }
+                    began.elapsed().as_nanos() as f64 / FILLS as f64
+                })
+            })
+            .collect();
+        let each: Vec<f64> = threads.into_iter().map(|t| t.join().expect("a writer")).collect();
+        println!("a fill of 7 slots written down, five threads at once: {:.0} ns a fill (by thread: {:?})", each.iter().sum::<f64>() / each.len() as f64, each.iter().map(|ns| ns.round()).collect::<Vec<_>>());
+        let records = table_of(7);
+        let mut named = [Named::default(); 7];
+        for (k, slot) in named.iter_mut().enumerate() {
+            *slot = named_at(0x7ff8_0000_0000 + k as u64 * 0x60, false, records + k as u64 * 32);
+        }
+        let frame = crate::frame::current();
+        let began = std::time::Instant::now();
+        for i in 0..FILLS {
+            write_down(0x6800_0000_0000 + (i % 512) * 7 * 32, 0, true, &named, frame + i / 1200, cycles());
+        }
+        println!("one thread alone: {:.0} ns a fill", began.elapsed().as_nanos() as f64 / FILLS as f64);
     }
 
     #[test]
