@@ -1732,6 +1732,116 @@ table of remaining readers. If the differences are 0 or in slots no draw uses, t
 stands; if not, the lines name the reader and the slots, and `REDIRECT=high` with a write watch
 is the later run that catches the writer.
 
+### 31. Run 23, as it ran: 54.8 ms a frame with the side store read, against 50.2 without the switch
+
+`20261128-090914-ownbuf-23-redirect-records`, binary `250a252f2` staged at the same path (the two
+older ones beside it as `victory-0e542f59f.exe` and `victory-3950c6a9b.exe`), warmed with `--again`
+(3,263 made in 32 s, 7 without a host pipeline; 3,263 in the library), cache `cache-own`, frames in
+`cap23`, timeline in `tl23`. **Measured** in that run unless marked.
+
+**Self-check.** `being made` drops: only before the world (the last at 14:10:09, 9 draws a frame);
+0 in the world's lines. Driver background threads 0.7 ms a frame (mean of 29 lines, most 7).
+`slow_loads=50`, 7,595 ms, before the world. No device loss, exit code 0, the film whole (247.2 s).
+Sampler and allocator counters off.
+
+**In place.** The reservation `0x169ce540000+0xb900000`, the mapping `0x169cf040000+0xae00000`; the
+title's globals named it; 6 of 6 record stores patched, each with the side store; the side store
+38 MB beside the heap.
+
+**Frame time by set of the switch, over the same film windows** (`windows.py`, 8 s phases, the
+first second of a phase left out):
+
+| set | phases | ms a frame | run 17 there | ratio | run 20 there | ratio |
+|---|---|---|---|---|---|---|
+| mapping read and compared (switch off) | 15 | 78.3 | 50.4 | 1.55 | 55.4 | 1.41 |
+| **side store read** (`VICTORY_OWN_BUFFER_REDIRECT_RECORDS`) | 16 | **54.8** | 50.2 | **1.09** | 55.7 | 0.99 |
+
+Whole film, both sets mixed: 3,815 world frames in 247.2 s (64.8 ms). Run 22 was 186.6 ms.
+
+**The submitting thread** (timeline, 8 frames each): in the two windows at 52.2 and 45.8 ms a frame
+(208 and 224 s; the side store's phases by their frame time and by `the heaps' records: pages read
+and compared` at 0.7 and 0.9 ms: derived) `submissions joined` is 37.2 and 31.7 ms a frame (run 17:
+28.9-35.2; run 20: 42-50; run 22: 147-221), `own buffer: the batch's list` 3.4 and 3.3 ms, the card
+runs 26.6 and 27.4 ms and is idle 25.6 and 16.6 ms. In the other two (99.6 and 99.9 ms a frame):
+`submissions joined` 64.9 and 36.8, the heaps' records 5.8 and 10.1 ms. `a copy's refresh` is
+6.8-12.5 ms a frame of span time in all four, the longest 1.5-1.9 ms (run 22: 184-264 ms, each
+103-115 ms).
+
+**Part 1, the six copies: gone as a read.** `copies beside B per frame`: 0.0 refreshes read whole
+out of the mapping in every line of the run; 99-119 copies a frame (median by set) given their bytes
+from `B` on the card, 4.6 MB a frame; 1.0 refresh of `B` itself left out. 64 copies were named (the
+log's limit), all with `from B on the card`, none with `READ WHOLE`: run 22's six among them
+(`P5+0x5cef384` 3,160,000 bytes, `P5+0x5c5a9b8`, `P5+0x56ed698`, `P5+0x5736b68`, `P5+0x54aee88`),
+smaller ones at the top of the fifth placeholder, many of 4 to 0x214 bytes in the fourth
+placeholder and one in the pool (`+0x12df30`, 0x1f8 bytes); the thread that asks is the submitting
+one. So the copies of run 22 were copies beside `B` (now also measured, not only read).
+
+**Part 2, the records.** Per frame, median of the lines of each set (`byset.py`):
+
+| | mapping read and compared | side store read |
+|---|---|---|
+| records read out of the mapping | 165,800, 225.9 ms over the threads (1.36 us each) | 0 |
+| records read from the side store | 0 | 163,840, 7.5 ms over the threads |
+| the sync out of the mapping | 17.5 ms | 0 (2,427 runs from the side store) |
+| all counted reads of the mapping | 168,185 reads, 2.7 MB, 251.5 ms | **29 reads, 182 KB, 6.0 ms** |
+
+(Run 22 counted 66,539 record reads a frame: only `record_at` and `view` were counted then; the
+twelve direct reads are in now. The 225.9 ms are summed over the recording threads and the
+submitting thread, not a frame's time.)
+
+**The compare** (mapping phases; 149 lines, every record read compared):
+
+- **Every reading place of a draw's or dispatch's table: 0 differences in the whole film.**
+  `draw.rs:4703` (20,956 reads a frame), `:4868` and `:4898` (12,303 each), `:4163` (9,844),
+  `:2368` (8,602), `:4243` and `:4775` (5,445), `:4778`, `:4966`, `:1811`, `:5156`: all 0.
+- **The sync's runs: 0 slots differed.**
+- **4,469,655 differences, all at the heap pass's reading places** (the pass that goes over the
+  heap's slots in rounds for shaders that pick a view by index, not through a table):
+  `host.rs:3827` (`HostHeap::mirror`) 2,232,185; `draw.rs:739` (`heap_look`, the pass's census,
+  diagnostics) 2,124,719; `function.rs:250` (the pass's `record_at` in a closure) 43,261;
+  `host.rs:2301` and `:2468` (the pass's texture slots) 19,176 and 19,173; `draw.rs:3256`
+  (`heap_textures`) 19,114. About 3,000 a frame (derived: the sum over the mapping phases' roughly 1,500 frames) of the 41,600 records a frame these places read. Spread
+  evenly over the pool's slot ranges (the twelve largest of range and place all near 30,000).
+  201 more agreed at the second look (the store's two writes a few instructions apart).
+- **The 24 written out are all of one kind**: the heap holds no view record (`00000000 00000000
+  bf800000`: other data of the frame allocator) and the side store holds a view record (first word
+  `45495676`, the tag) that one of the fed writers put there earlier. That is port 2's own stated
+  assumption ("a slot whose view record the title overwrote with other data keeps showing its old
+  view"), now counted. **Not measured: the kinds of the other 4.47 million** (the line counts
+  places and ranges, not whether the heap's or the side store's words are a view). A difference
+  where the heap holds a view and the side store another would be a writer of records that is not
+  fed; none was written out, and no table's read differed, but the count by kind is missing.
+- Descriptor copies with their source on the mapping: 0.
+
+**The picture.** `oneframe.py`: 140 candidates in 1,977 frames with the side store read (70.8 per
+1,000; run 17: 75), 213 in 1,348 in the mapping's phases (158; fewer frames a second, so motion
+counts more). The sheet of the 53 the candidates' rule keeps, viewed: **no stray region**; two are
+cross-fades between a scene and a credits card and between two cards (card changes, not faults);
+the beach with its known dark patch.
+
+**What still reads the mapping with the side store read** (per frame, median of its lines):
+
+| reader | reads | bytes | ms a frame | known by |
+|---|---|---|---|---|
+| title copies at their place (source in the mapping) | 24 | 142 KB | 4.65 | measured |
+| title copies at the submission | 6 | 37 KB | 1.35 | measured |
+| descriptor records, the sync, fills, copies beside `B`, descriptor copies | 0 | 0 | 0 | measured |
+| the title's own code | | | 4-5 | run 22's sampler (derived; not measured again) |
+
+**What it comes to.** The redirect with both readers taken away runs the film at 54.8 ms a frame
+where run 17 (no owned buffer) has 50.2 and run 20 (the mirror's best set) 55.7: the mirror's cost
+is gone and 4.6 ms a frame are left over run 17, of which 6 ms of counted reads are the title's
+copies out of the buffer (30 a frame; the card can do them, `card_copy` does so for copies within
+`B`). The side store is right for everything a table's reader read in this film. What is open is
+the heap pass: with the side store it sees old view records where the heap has other data (about
+3,000 slots a frame) and makes them; the next run should count the differences by kind (view or
+not, on either side) at the heap pass's places, which settles whether any of them is a record the
+side store lacks, and say whether the pass has any business in the pool at all (whether a view a
+shader picks by index ever lies in the frame allocator's memory: not read yet).
+
+Scripts: `tools/bench/ownbuf/records.py <run.log>` adds the records' line up by reading place;
+`byset.py` has the redirect's lines by set; `windows.py`, `oneframe.py`, `thumbs.py` as before.
+
 ### What the fault looks like (measured: saved frames against a run without the switch)
 
 Reference without the switch: `C:\Users\Liam\AppData\Local\Temp\claude\0a4fa67e713e57f0\
