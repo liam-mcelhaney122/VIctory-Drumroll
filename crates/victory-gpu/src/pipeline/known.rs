@@ -359,7 +359,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let began = std::time::Instant::now();
         let root = entry.first_chunk::<16>().and_then(|id| roots.get(id));
         let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref(), root.map(Vec::as_slice)))
+            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref(), root.map(Vec::as_slice), root.is_none()))
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }

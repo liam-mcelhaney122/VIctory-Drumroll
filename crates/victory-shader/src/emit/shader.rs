@@ -134,7 +134,11 @@ pub const fn host_word_register(pixel: bool) -> u32 {
 /// is the form of the translation running on this thread.
 pub fn title_roots_switch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_TITLE_ROOTS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_TITLE_ROOTS").is_ok_and(|v| v.trim() == "1")
+            // (`VICTORY_AB` naming it: both layouts in one run, `victory-gpu` `rootlayout::active`.)
+            || std::env::var("VICTORY_AB").is_ok_and(|v| v.split([',', '+']).any(|s| s.trim() == "VICTORY_TITLE_ROOTS"))
+    })
 }
 
 thread_local! {

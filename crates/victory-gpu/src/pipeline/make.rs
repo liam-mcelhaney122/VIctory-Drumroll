@@ -35,6 +35,8 @@ pub(crate) struct Pending {
     pub(crate) graphics: Option<Box<GraphicsState>>,
     /// The title root signature's blob, kept under `VICTORY_TITLE_ROOTS=1` (`crate::rootlayout`).
     root: Option<Arc<[u8]>>,
+    /// Today's layout asked for on purpose (`HostPipeline::new`'s `plain`).
+    plain: bool,
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
@@ -78,6 +80,7 @@ impl Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
             shaders,
             graphics,
+            plain: root.is_none() && crate::rootlayout::on(),
             root,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
@@ -101,7 +104,7 @@ impl Pending {
         self.make_with(|| {
             let _building = crate::timeline::span("pipeline: build a host pipeline");
             let began = Instant::now();
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), self.root.as_deref());
+            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), self.root.as_deref(), self.plain);
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
         });

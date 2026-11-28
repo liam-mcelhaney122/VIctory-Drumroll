@@ -447,6 +447,10 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
+    /// Under `VICTORY_TITLE_ROOTS` (`crate::rootlayout`): the same with today's layout, for the
+    /// phases of `VICTORY_AB` with the switch off; `host` is the fixed layout's.
+    #[cfg(windows)]
+    plain: Option<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -485,7 +489,17 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    make::ready(pending(pipeline(this)))
+}
+
+/// The form of a title pipeline a draw takes now: the fixed layout's, or today's while
+/// `crate::rootlayout::active` is off.
+#[cfg(windows)]
+fn pending(p: &Pipeline) -> &Arc<make::Pending> {
+    match &p.plain {
+        Some(plain) if !crate::rootlayout::active() => plain,
+        _ => &p.host,
+    }
 }
 
 /// Host pipelines queued and not made yet.
@@ -551,7 +565,7 @@ pub(crate) fn note_drop(this: This) {
         let p = pipeline(this);
         skipped_shader(p)
             .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
+            .or_else(|| make::missing(pending(p)))
     };
     if let Some(why) = why {
         note_why(why);
@@ -606,6 +620,15 @@ fn hand_out(
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
+    // Today's layout too where the fixed one may be asked for (`crate::rootlayout::active`).
+    #[cfg(windows)]
+    let plain = root.as_ref().filter(|_| crate::rootlayout::alternates()).map(|_| {
+        let g = graphics.as_ref().map(|g| Box::new(g.duplicate()));
+        let plain = Arc::new(make::Pending::with_root(shaders.clone(), g, None));
+        known::note(plain.key(), &shaders, plain.graphics.as_deref(), None);
+        make::early(&plain);
+        plain
+    });
     #[cfg(windows)]
     let host = Arc::new(make::Pending::with_root(shaders.clone(), graphics, root));
     #[cfg(windows)]
@@ -626,6 +649,8 @@ fn hand_out(
         packet: [0; 8],
         #[cfg(windows)]
         host,
+        #[cfg(windows)]
+        plain,
         #[cfg(windows)]
         builder,
         shaders,

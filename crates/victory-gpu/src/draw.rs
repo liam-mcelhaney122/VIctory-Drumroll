@@ -1426,7 +1426,7 @@ impl State {
     }
 
     /// Root constants `values` for host parameter `param`: those the host list lacks.
-    fn send_constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
+    fn send_constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32], words: bool) {
         use crate::rootlayout::{Count, count};
         let span = if self.sent_holds(compute) {
             self.sent[usize::from(compute)].constants(param, values)
@@ -1437,7 +1437,7 @@ impl State {
             count(Count::Unchanged, 1);
             return;
         };
-        count(Count::HostConstants, 1);
+        count(if words { Count::HostWords } else { Count::HostConstants }, 1);
         let from = values[first as usize..].as_ptr().cast();
         // SAFETY: an open list; the parameter holds `first + n` constants.
         unsafe {
@@ -1496,7 +1496,7 @@ impl State {
                 // (`Layout::fits` let no other through.)
                 _ => continue,
             };
-            self.send_constants(list, compute, layout.title_param(slot, pixel), values);
+            self.send_constants(list, compute, layout.title_param(slot, pixel), values, false);
         }
         if let Some((param, words)) = stage.user_data {
             let mut room = [0u32; crate::rootlayout::HOST_WORDS_MOST as usize];
@@ -1516,7 +1516,7 @@ impl State {
                 self.user.clear();
                 self.user.extend_from_slice(&room[..words as usize]);
             }
-            self.send_constants(list, compute, param, &room[..(words as usize).min(room.len())]);
+            self.send_constants(list, compute, param, &room[..(words as usize).min(room.len())], true);
         }
     }
 }

@@ -151,6 +151,31 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// A copy whose input elements point into its own names.
+    pub(crate) fn duplicate(&self) -> GraphicsState {
+        let names = self.names.clone();
+        let inputs = self
+            .inputs
+            .iter()
+            .zip(&names)
+            .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC { SemanticName: PCSTR(name.as_ptr().cast()), ..*e })
+            .collect();
+        GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs,
+            names,
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
+    }
+
     /// Whether the draws are a pass over the screen: no vertex input, no
     /// depth or stencil, a target. Such passes fill tables once; their shaders
     /// are few. (After Belobug/VIctory-Belobug-AMD 18e57db8.)
@@ -487,9 +512,11 @@ impl HostPipeline {
     /// pipeline names) gives the fixed layout of `crate::rootlayout` where every stage fits it
     /// and the host takes the pipeline; else the layout of what the shaders read, the reason
     /// counted.
-    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, title_root: Option<&[u8]>) -> Option<HostPipeline> {
+    /// `plain`: today's layout asked for on purpose (the other form of a title pipeline under
+    /// `VICTORY_AB`), not counted as a fallback.
+    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, title_root: Option<&[u8]>, plain: bool) -> Option<HostPipeline> {
         use crate::rootlayout::fell_back;
-        if !crate::rootlayout::on() {
+        if !crate::rootlayout::on() || plain {
             return Self::build(shaders, g, None);
         }
         let Some(root) = title_root else {

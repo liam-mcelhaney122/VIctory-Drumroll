@@ -35,9 +35,29 @@ use victory_shader::emit::{
     TITLE_PIXEL_TABLE_SPACE, TITLE_ROOT_SPACE,
 };
 
-/// `VICTORY_TITLE_ROOTS=1`.
+/// `VICTORY_TITLE_ROOTS=1`, or `VICTORY_AB` naming it: the fixed layouts are made (pipelines keep
+/// their title root signature, translations of both forms, the heap sampler block).
 pub(crate) fn on() -> bool {
     victory_shader::emit::title_roots_switch()
+}
+
+/// Whether `VICTORY_AB` alternates the switch (diagnostics builds): title pipelines then have a
+/// host pipeline of each layout.
+pub(crate) fn alternates() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::ab::bit("VICTORY_TITLE_ROOTS").is_some()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        false
+    }
+}
+
+/// Whether binds use the fixed layouts now: the switch, or under `VICTORY_AB` its phase. A title
+/// pipeline then has a host pipeline of each layout (`pipeline.rs` `Pipeline::plain`).
+pub(crate) fn active() -> bool {
+    on() && crate::opted!("VICTORY_TITLE_ROOTS")
 }
 
 /// `VICTORY_TITLE_ROOTS_RESEND=1` (diagnostics): the fixed layouts, but every root argument sent
@@ -662,6 +682,8 @@ pub(crate) enum Count {
     /// Host root calls made in `bind`: constants (the user-data block, or the title's
     /// parameters and host words), root views and one-view tables, root signatures.
     HostConstants,
+    /// Of the constants calls under a fixed layout: those of our host words.
+    HostWords,
     HostViews,
     HostSignatures,
     /// Under the switch: host calls left out because the host list had the same.
@@ -670,7 +692,7 @@ pub(crate) enum Count {
     FixedBinds,
     PipelineBinds,
 }
-const COUNTS: usize = 7;
+const COUNTS: usize = 8;
 static COUNTED: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 thread_local! {
@@ -725,10 +747,11 @@ pub(crate) fn line(frames: f64) {
     }
     let fallbacks = FALLBACKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     tracing::info!(
-        "root arguments per frame (VICTORY_TITLE_ROOTS {}): {:.0} set by the title; host calls in binds {:.0} constants, {:.0} views and one-view tables, {:.0} root signatures; {:.0} left out as unchanged; binds {:.0} with fixed layouts, {:.0} with per-pipeline ones; since the start {} pipelines and {} title signatures with fixed layouts, pipelines kept per-pipeline by reason {:?}",
-        if on() { "on" } else { "off" },
+        "root arguments per frame (VICTORY_TITLE_ROOTS {}): {:.0} set by the title; host calls in binds {:.0} constants ({:.0} of them our host words), {:.0} views and one-view tables, {:.0} root signatures; {:.0} left out as unchanged; binds {:.0} with fixed layouts, {:.0} with per-pipeline ones; since the start {} pipelines and {} title signatures with fixed layouts, pipelines kept per-pipeline by reason {:?}",
+        if active() { "on" } else if on() { "off (made)" } else { "off" },
         n[Count::TitleSets as usize],
-        n[Count::HostConstants as usize],
+        n[Count::HostConstants as usize] + n[Count::HostWords as usize],
+        n[Count::HostWords as usize],
         n[Count::HostViews as usize],
         n[Count::HostSignatures as usize],
         n[Count::Unchanged as usize],
