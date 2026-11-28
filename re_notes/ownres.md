@@ -1716,3 +1716,97 @@ with its failure count, the revised card UA (off unless set), the census (off), 
 declared region (on wherever the account is). Settings for the combined run: 18.0 plus
 `VICTORY_PIECE_SPLIT=1`. `VICTORY_CARD_UA` stays unset until a census has filled the table and a
 check run shows 0 touches.
+
+## 21. The film's missing content at the bar (155-187 s), against the owned resources (2026-11-28, offline)
+
+Input: a research agent's tables of 168 runs (owned resources with the unit copies and the redirect's
+records on: 4 of 5 known runs faulty, the whole one `ownres-check-ua-split`). Compared here:
+`ownres-units` (faulty) and `ownres-check-ua-split` (whole), second by second from the first frame of
+500 draws (`film_seconds.py`).
+
+### 21.1 What the two runs' own lines show
+
+- **The title's streaming goes quiet in the faulty run at the cut to the bar.**
+  - The whole run streams on through 153-166 s: chunks given addresses 198-280 a second at
+    154-155 and 131-220 at 161-163; streamed pages written up to 508 a second; write-backs up to
+    221; units back to 22,500.
+  - The faulty run frees the old scene at 152-155 (units 23,857 to 14,956), streams one burst at
+    157-158 (353 and 135 chunks), then **nothing at 159-163**: 0 chunks, 0 pages, 0 write-backs.
+    Units stay at 14,000-18,000 to the end of the scene.
+  - Draws follow: 801-1,664 a frame at 156-172 against 1,881-3,385 in the whole run.
+- **Two frames of 1.74 s and 1.97 s** (the gaps between the frame-end lines) at 160.0 and 162.7 s in
+  the faulty run, inside the silence. The whole run's longest is 1.38 s.
+- **Not separating**:
+  - registrations of units' own copies: the whole run registers more at the cut, because it streams
+    more;
+  - the reservation's guard faults (1-11 a frame in both);
+  - warnings;
+  - the pipeline library's slow loads: in `ownres-units` the last rise was 25 s before the world;
+    `ownres-copies` is whole with 502.
+- **Different before and at the cut**: guard faults on the tiled heap's processor side.
+  - Faulty: 15-37 a frame at 148-151, 64-152 a frame at 152-158.
+  - Whole, with the piece split: 2-7 a frame before the cut, and 95-103 only during its streaming
+    at 154-155.
+
+### 21.2 The mechanisms, most likely first, each with the count that settles it in one run
+
+1. **A title thread held by our work on it at the cut.** At the cut the title releases a scene and
+   loads the next one through the very routines we hook: the chunk allocator and free, the
+   write-backs, the texture release. On those threads our code:
+   - takes the owned resources' table write lock (`life_mut`), which the list threads read about
+     10,000 times a frame (`answer`);
+   - runs `flush`, which takes the title buffer map's write lock and empties every list thread's
+     lookup cache (`BUFFERS_CHANGED`);
+   - and takes guard faults on processor parts beside card parts, 60-114 us each, through the
+     guards' lock.
+
+   A stall of a streaming thread of a second or two at the cut would give exactly the silence and
+   the two long frames.
+   - **Settles it**: the new line `own resources on the title's threads, a second` (diagnostics).
+     It gives each hook's calls, total ms and longest call, `flush`, the table lock's total and
+     longest wait, and the longest frame. A longest call or wait of hundreds of ms at 155-165 s in
+     a faulty run proves it.
+   - Fault books at 152, 156, 160, 164 s (settings only) give the fault-to-resume time on the
+     title's threads by instruction there.
+2. **The title's own throttle: the tiled heap's page budget.** The chunk allocator fails before it
+   starts if the bytes in use plus what it needs pass the limit (title+0x14c6d2 sets
+   title+0x98d26d0). A streaming system that meets that backs off until memory frees.
+   - **Settles it**: the same line now gives the heap's MB in use and its limit each second, and
+     the failure flag's three stores since the start. They are counted in every run with
+     `VICTORY_OWN_RESOURCES` (before, only with the piece split).
+   - A count rising at 157-164 s in a faulty run proves it.
+3. **The reads themselves are late** (DirectStorage requests queued or slow), the title waiting on
+   them.
+   - **Settles it**: `VICTORY_DSTORAGE_LINE=1` (new). The requests' line comes once a second at
+     info level: requests, MB/s, busy workers, staging waits, the longest request, requests
+     waiting.
+   - A longest request of a second or more, or a waiting queue, at 157-164 s proves it.
+
+### 21.3 The piece split
+
+Its one whole run took the title's own bookkeeping off the guarded blocks. Before the cut the title's
+processor-side faults were 2-7 a frame against 15-37, and none of the 64-152 a frame of 152-158.
+If mechanism 1 goes through guard faults on the streaming threads, the piece split is a cure. But one
+whole run in a set that is whole about one time in five is no evidence by itself: a second and third
+run with it on, with the line above, decide it.
+
+### 21.4 The redirect's records
+
+Read in my paths: nothing of the owned resources reads the records or the side store.
+- What they share is the layer's own locks and maps: the title buffer map (`flush` writes it; the
+  records path resolves views through the same lookups) and the guards' lock.
+- With the records on, the title's descriptor stores (on its threads) also write the side store.
+  That is more work on the same threads at the same moment, not a shared state.
+
+Plausible as load on the same locks; not shown by any count. Mechanism 1's line, in a run with the
+records on and one without, says whether the waits grow with them.
+
+### 21.5 Added (commit below), all diagnostics or behind switches
+
+- `ownres`: hooks and taps timed; the table lock's wait; `flush`; the longest frame; the heap's use
+  and limit; the failure stores. One line a second.
+- The failure-flag stubs are applied with `VICTORY_OWN_RESOURCES` too.
+- `dstorage`: `VICTORY_DSTORAGE_LINE=1`.
+- Settings for the next combined run to carry:
+  - `VICTORY_DSTORAGE_LINE=1`;
+  - `VICTORY_FAULT_BOOK_AT=152,156,160,164`, or added to its own moments.

@@ -37,6 +37,9 @@
 //! does today when the heap is full (title+0x14c81f takes back what it
 //! placed). Both are in the line.
 
+// The line runs from diagnostics paths only.
+#![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::OnceLock;
@@ -165,6 +168,12 @@ static NEW_PAGES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 struct Failures([AtomicU64; 3]);
 static FAILURES: Failures = Failures([const { AtomicU64::new(0) }; 3]);
 static FAILURES_SAID: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The failure-flag stores since the start, by store (`crate::ownres`'s line).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn failures_since_start() -> [u64; 3] {
+    [0, 1, 2].map(|i| FAILURES.0[i].load(Relaxed))
+}
 
 /// Where the loader's failure stubs count (three `u64`).
 pub fn failure_counts_address() -> usize {

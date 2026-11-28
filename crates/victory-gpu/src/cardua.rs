@@ -60,6 +60,9 @@
 //! returns at once for the pool's copy; `Shadow::gpu_writes` counts the
 //! writes declared on it. Nothing else of that file changes.
 
+// The check, the census and the line run from diagnostics paths only.
+#![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};

@@ -385,10 +385,15 @@ pub fn run(
             Err(why) => println!("piece split: nothing patched: {why}"),
         }
         victory_hle::piecesplit::hooked(applied.is_ok());
-        // The tiled heap's failure flag: its three stores counted (VICTORY_PIECE_SPLIT's line).
-        // SAFETY: as above; the counts are the layer's static.
+    }
+    // The tiled heap's failure flag: its three stores counted (the piece split's line and the
+    // owned resources' line), with either switch.
+    #[cfg(windows)]
+    if execute && (victory_hle::piecesplit::wanted() || victory_hle::ownres::wanted()) {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, nothing of it has run yet; the counts are the layer's static.
         let counted = unsafe { victory_loader::piece_split::apply_failures(image.base(), size, victory_hle::piecesplit::failure_counts_address()) };
-        println!("piece split: {counted} of 3 stores of the tiled heap's failure flag counted");
+        println!("tiled heap: {counted} of 3 stores of its failure flag counted");
     }
     // The title's allocator bookkeeping in the graphics buffer
     // (VICTORY_GFX_ALLOC=count, check or 1): its slab links, pool-block
