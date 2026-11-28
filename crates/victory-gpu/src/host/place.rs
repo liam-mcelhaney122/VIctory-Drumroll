@@ -91,6 +91,7 @@ impl Placed {
         let mut bytes = vec![0u8; self.len];
         // (What is not there reads as zeros, as any copy's source.)
         copy_mapped(bytes.as_mut_ptr(), self.src as *const u8, self.len, false);
+        crate::ownbuf::bus_probe(self.src, self.len);
         if let Some(to) = self.from {
             // SAFETY: the list's own upload memory of that many bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
@@ -174,7 +175,7 @@ pub(super) static READERS: [std::sync::atomic::AtomicU64; 5] = [const { std::syn
 ///
 /// # Safety
 /// An open list.
-unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+pub(crate) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
     static ENHANCED: OnceLock<bool> = OnceLock::new();
     let enhanced = *ENHANCED.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
@@ -231,8 +232,12 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
 
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
+///
+/// And the owned buffer, with `VICTORY_OWN_BUFFER_COPIES_CARD`: the card
+/// copies out of it at the copy's place, so the layer does not read the
+/// source on the processor (`crate::ownbuf::copies_card`).
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
-    crate::shadow::peek(src as u64, len as u64).filter(|s| s.written() && !s.in_place())
+    crate::shadow::peek(src as u64, len as u64).filter(|s| (s.written() && !s.in_place()) || crate::ownbuf::copies_card(src as u64, len as u64))
 }
 
 impl HostList {
@@ -246,9 +251,13 @@ impl HostList {
             return false;
         };
         let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
+            crate::ownbuf::beside(crate::ownbuf::Beside::PlacedIn, dst as u64, src as u64, len as u64);
             return false;
         };
         let own = shaders_own(src, len);
+        if own.is_none() {
+            crate::ownbuf::beside(crate::ownbuf::Beside::PlacedOut, src as u64, dst as u64, len as u64);
+        }
         let scratch = match &own {
             Some(_) => None,
             None if len <= MOST => match self.scratch_at(len as u64) {

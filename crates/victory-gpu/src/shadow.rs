@@ -4339,6 +4339,47 @@ impl Shadow {
         Answer::Held
     }
 
+    /// [`Shadow::refresh`] by the units of `crate::ownres`: whether they
+    /// answered (held: the list keeps the copy and gets no step; to take: the
+    /// list refreshes their range whole and the copy holds it from then on).
+    /// With the proof on (diagnostics), one answer in sixteen is compared with
+    /// title memory first.
+    fn owned_resource(self: &Arc<Self>, list: &HostList, address: usize, len: usize) -> bool {
+        use crate::ownres::Own;
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.clamp(start, end), address.saturating_add(len).clamp(start, end));
+        if from >= to {
+            return false;
+        }
+        let own = crate::ownres::answer(self.id, (start, end), from, to - from);
+        if own == Own::No {
+            return false;
+        }
+        if !list.refresh_new(self, address, len) {
+            return true;
+        }
+        match own {
+            Own::Held => {
+                #[cfg(feature = "diagnostics")]
+                if let Some((a, b)) = crate::ownres::check_now(from, to) {
+                    if crate::ownres::title_changed(a, b) {
+                        self.retake_all();
+                        list.push_refresh(self, address, len);
+                        return true;
+                    }
+                }
+                list.keep_copy(self);
+            }
+            Own::Take(taking) => {
+                list.push_refresh(self, taking.from, taking.to - taking.from);
+                let id = self.id;
+                list.defer_host(move || crate::ownres::took(id, &taking));
+            }
+            Own::No => {}
+        }
+        true
+    }
+
     /// Whether a byte of title memory `[from, to)` (inside the copy) is not
     /// what the copy holds of it. Memory that cannot be read now says
     /// nothing (no).
@@ -4539,6 +4580,8 @@ impl Shadow {
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
                 title.resize(n, 0);
+                // (`crate::ownres`'s census leaves out what could not be read.)
+                let mut holes = false;
                 if !read(at, &mut title[..]) {
                     // A page of it is not there: each on its own.
                     let mut page = at;
@@ -4547,6 +4590,7 @@ impl Shadow {
                         let piece = &mut title[page - at..page - at + m];
                         if !read(page, piece) {
                             piece.fill(0);
+                            holes = true;
                         }
                         page += m;
                     }
@@ -4563,6 +4607,11 @@ impl Shadow {
                         let d = a.iter().zip(b).filter(|(x, y)| x != y).count() as u64;
                         if d != 0 {
                             crate::port_classes::census_differed(at + k * 64, d);
+                            if holes {
+                                crate::ownres::unreadable(d);
+                            } else {
+                                crate::ownres::differed(at + k * 64, d);
+                            }
                         }
                     }
                 }
@@ -4615,9 +4664,31 @@ impl Shadow {
         shadow
     }
 
+    /// The title's graphics buffer as a buffer of ours (`crate::ownbuf`):
+    /// shaped as memory in place, so that nothing copies, watches or lands
+    /// anything for it.
+    pub(crate) fn owned(placed: crate::inplace::Placed, start: u64, len: u64) -> Shadow {
+        Shadow::placed(placed, start, len, false)
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // The title's graphics buffer, owned (`crate::ownbuf`): its bytes go
+        // up when the title says, ahead of the submission; nothing to do
+        // here, and it stands for good.
+        if crate::ownbuf::is_owned(self.id) {
+            // (The check notes what the list reads, to compare at its
+            // submission.)
+            crate::ownbuf::read_by(list, address, len);
+            return;
+        }
+        // Another copy of the owned buffer's memory (a view's own bytes,
+        // `exact`): taken from `B` on the card at this place of the list, not
+        // from the title's memory, which lacks what shaders wrote.
+        if crate::ownbuf::from_owned(self, list, address, len) {
+            return;
+        }
         let len = len.min(self.start + self.len - address);
         // A root view's refresh runs to the copy's end: cut at its title
         // buffer object's (`crate::refreshcut`, `VICTORY_CUT_TO_OBJECT`).
@@ -4633,6 +4704,11 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         crate::bufmap::read(address as usize, len as usize);
         crate::pool_cpu::read((self.start, self.len), address as usize, len as usize);
+        // Resources the title said final (`crate::ownres`,
+        // VICTORY_OWN_RESOURCES=1): taken once a generation, then held.
+        if crate::ownres::acting() && self.place.is_none() && self.owned_resource(list, address as usize, len as usize) {
+            return;
+        }
         // Title buffers classed written once (`crate::port_classes`): what
         // this copy took of them needs no refresh, and the list gets no
         // step for it (the copy's buffer is kept for the list all the
@@ -4729,8 +4805,12 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            // (The owned buffer: counted, and a test, `crate::ownbuf`.)
+            crate::ownbuf::shader_writes(self.id, list);
             return;
         }
+        // (Counted: another copy than the owned buffer over its memory.)
+        crate::ownbuf::beside(crate::ownbuf::Beside::WritesBeside, address, 0, len);
         // Write-combined title memory, which the title's CPU does not read
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
@@ -7115,11 +7195,19 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    // The title's graphics buffer, owned (`crate::ownbuf`).
+    if let Some(owned) = crate::ownbuf::lookup(address, len) {
+        return Some(owned);
+    }
     let end = address.checked_add(len.max(1))?;
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    // The title's graphics buffer, owned (`crate::ownbuf`): one range test.
+    if let Some(owned) = crate::ownbuf::lookup(address, len) {
+        return Some(owned);
+    }
     let quick = quick_find();
     if quick {
         let answer = found(address, len);
@@ -7681,6 +7769,7 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// for it, more than they worked: profile of 2026-11-25). A copy's buffer
 /// is made outside the lock.
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    crate::ownbuf::exact_asked(address, len);
     /// Copies kept before the idle ones are looked for, and the askings an
     /// idle one stays for.
     const MANY: usize = 256;

@@ -3254,6 +3254,48 @@ impl HostHeap {
         }
     }
 
+    /// A table's run of descriptors made where the title filled it
+    /// (`crate::bindholders`) copied into the dynamic slots from `first` on,
+    /// in one `CopyDescriptors`, with their words in the table of element
+    /// strides after the copies, and a hold of its own that a slot still has
+    /// let go of, as [`HostHeap::make_listed_all`] leaves its slots (what
+    /// they show is held by the caller until it gives the slots back with
+    /// [`HostHeap::release_nulled`]). `false` (nothing written): this heap
+    /// cannot take a table so (raw twins), or the run is longer than the
+    /// dynamic slots.
+    pub(crate) fn put_run(&self, first: u32, from: &[D3D12_CPU_DESCRIPTOR_HANDLE], words: &[u32]) -> bool {
+        let n = from.len() as u32;
+        let (true, Some(host)) = (self.batches(), host()) else {
+            return false;
+        };
+        if n == 0 || first < self.count || first.saturating_add(n) > self.count + self.dynamic {
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        for k in 0..n {
+            if let Some(written) = self.written.get((first + k) as usize) {
+                written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let to = self.cpu(first);
+        // SAFETY: `n` slots of our heap (checked above), and `n` places of a
+        // heap of ours the card does not see, one descriptor each.
+        unsafe {
+            host.device.CopyDescriptors(1, &to, Some(&raw const n), n, from.as_ptr(), None, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+        if slot_words_on() {
+            for (k, &word) in words.iter().enumerate().take(n as usize) {
+                self.table_word(first + k as u32, word);
+            }
+        }
+        for k in 0..n {
+            if self.kept_any.has(first + k) {
+                self.keep(first + k, None);
+            }
+        }
+        true
+    }
+
     /// Makes the `n` slots from `first` on read nothing, by copies of null
     /// views. Their own holds stay as they are (the next to make a slot lets
     /// go of it).
@@ -5313,6 +5355,28 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
 /// ([`raw_twins`]; a constant buffer's is the same view again, other views
 /// have none).
+/// The descriptor of `view` made at `at`, a place of a heap of ours the card
+/// does not see (`crate::bindholders`), as a dynamic slot of a table made in
+/// one go has it ([`HostHeap::make_listed_all`]: no raw twin): what it holds,
+/// and its word in the table of element strides. A view the host cannot make
+/// gets the null view [`HostHeap::make_at`] would give it (word 0, nothing
+/// held).
+pub(crate) fn make_beside(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> (Kept, u32) {
+    match make_twinned(view, at, None) {
+        Some(kept) => (kept, slot_word(view)),
+        None => {
+            null_for(view, at);
+            (None, 0)
+        }
+    }
+}
+
+/// A null shader resource view at `at`, as a slot without a view gets
+/// (`crate::bindholders`).
+pub(crate) fn null_beside(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    null_view(at);
+}
+
 fn make_twinned(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,

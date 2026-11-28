@@ -544,6 +544,15 @@ pub(crate) struct State {
     /// host list keeps that buffer, so a view in the same memory is an address worked out, with
     /// no look-up and nothing more to keep.
     placed_in: [AtomicU64; 3],
+    /// The runs of tables bound by a copy (`crate::bindholders`): what their
+    /// slots show is held by them until the list's slots are given back.
+    runs: Vec<std::sync::Arc<crate::bindholders::Run>>,
+    /// The title's slots of texture views read through such runs that were
+    /// taken out of the queue of textures picked by index in this recording.
+    run_tabled: std::collections::HashSet<(usize, u32), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Tables bound by a run in this list: (table, slots) -> the run and the
+    /// first dynamic slot it was copied to (bound there again).
+    run_slots: std::collections::HashMap<(u64, u32), (usize, u32), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl Drop for State {
@@ -580,6 +589,10 @@ impl State {
         for held in self.held.drain(..) {
             crate::host::retire_resource(held);
         }
+        // (What runs show is let go by the host's rule when the last one goes.)
+        self.runs.clear();
+        self.run_tabled.clear();
+        self.run_slots.clear();
         // The title's own slots it had for itself: another list's to take.
         if !self.in_place.is_empty() {
             let list = claimer(self.recording);
@@ -4440,6 +4453,143 @@ impl State {
         (texture_class(&view), deps)
     }
 
+    /// Binds the table `group` reads by the run the title's fill left of it
+    /// (`crate::bindholders`): its first `n` descriptors copied into dynamic
+    /// slots of the list in one go, held by the list until it gives them
+    /// back; then what the draw reads of it made ready in the list as a
+    /// table made afresh has it (P1, P2: buffer copies brought up to date,
+    /// textures uploaded and put in the read state). Its byte offset in the
+    /// heap; `None`: the table goes the old way (counted why).
+    fn bind_run(&mut self, list: &HostList, plan: &TablePlan, group: &TableGroup, compute: bool) -> Option<u32> {
+        use crate::bindholders::{Count, count};
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+            return None;
+        };
+        let n = group.max_dword / 8 + 1;
+        // (A table gone the old way: why, and its slots.)
+        let old = |why: Count| {
+            count(why, 1);
+            count(Count::OldSlots, group.entries.len() as u64);
+            None
+        };
+        // (A constant buffer of the table reads nothing through it only where
+        // constant buffers are root views.)
+        if !plan.rooted || group.has_cbv || crate::port_cbv::on() || card_constants() {
+            return old(Count::NotRooted);
+        }
+        // (A shader that picks slots by index reads the title's own.)
+        if !group.indexed.is_empty() {
+            return old(Count::Indexed);
+        }
+        let Some(heap) = self.heap_of(table).filter(|heap| !heap.samplers() && (table - heap.start) % 32 == 0) else {
+            return old(Count::NoHeap);
+        };
+        let Some(host) = heap.host() else {
+            return old(Count::NoHeap);
+        };
+        let Some(run) = crate::bindholders::run(table) else {
+            #[cfg(feature = "diagnostics")]
+            if crate::bindholders::check() && crate::bindholders::run_before(table) {
+                count(Count::NoRunPast, 1);
+            }
+            return old(Count::NoRun);
+        };
+        if n as usize > run.slots.len() {
+            return old(Count::Short);
+        }
+        if !run.current(n).0 {
+            return old(Count::Stale);
+        }
+        if !host.batches() {
+            return old(Count::NoBatch);
+        }
+        let heap_at = std::ptr::from_ref(heap) as usize;
+        let run_at = std::sync::Arc::as_ptr(&run) as usize;
+        // Bound by this list before (the same run): its slots again.
+        let again = self.run_slots.get(&(table, n)).filter(|(at, _)| *at == run_at).map(|&(_, first)| first);
+        let first = match again {
+            Some(first) => {
+                count(Count::BoundAgain, 1);
+                first
+            }
+            None => {
+                let Some(first) = host.dynamic(n) else {
+                    return old(Count::NoRoom);
+                };
+                self.batched.push((heap_at, first, n));
+                first
+            }
+        };
+        let copying = crate::bindholders::cycles();
+        let put = again.is_some() || crate::bindholders::put(host, first, &run, n);
+        count(Count::PutCycles, crate::bindholders::cycles().wrapping_sub(copying));
+        if !put {
+            // A place made again since the fill: the slots made one by one.
+            count(Count::PlaceMoved, 1);
+            for (k, slot) in run.slots.iter().enumerate().take(n as usize) {
+                match &slot.side {
+                    Some(side) => host.make_at(first + k as u32, &side.view),
+                    None => host.make_null(first + k as u32),
+                }
+            }
+        }
+        count(Count::Bound, 1);
+        count(Count::BoundSlots, u64::from(n));
+        #[cfg(feature = "diagnostics")]
+        if again.is_none() && crate::bindholders::check() {
+            crate::bindholders::check_run(&run, n);
+        }
+        // The title's own slots of this table are a table's, as of one made
+        // afresh; a texture's leaves the queue of textures picked by index
+        // once a recording (read: made where it is for a shader that picks it
+        // all the same).
+        let marking = crate::bindholders::cycles();
+        let title_first = heap.index(table).filter(|first| first + n <= host.count());
+        if let Some(title) = title_first {
+            for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
+                host.slot_tabled(title + k);
+                if !run.slots[k as usize].side.as_ref().is_some_and(|s| s.texture) {
+                    continue;
+                }
+                let read = group.entry(k).is_some();
+                if self.run_tabled.insert((heap_at, (title + k) | u32::from(read) << 31)) {
+                    host.texture_slot_tabled(title + k, read);
+                    if read {
+                        host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                    }
+                }
+            }
+        }
+        // What the draw reads, made ready in the list. (Where a view's
+        // resource is the host's own, kept current by its writer, nothing
+        // would be left to do here for its slot: the test sits at this point.)
+        let readying = crate::bindholders::cycles();
+        count(Count::MarkCycles, readying.wrapping_sub(marking));
+        let reads_once = crate::listcost::on();
+        for u in group.entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+            let k = u.table_offset_dwords / 8;
+            let Some(side) = run.slots.get(k as usize).and_then(|s| s.side.as_ref()) else {
+                continue;
+            };
+            count(Count::ReadyAsked, 1);
+            if reads_once {
+                if known_ready(&self.known, list, u.kind, side.words, || Some(side.view.clone())).is_some() {
+                    count(Count::ReadySkipped, 1);
+                } else {
+                    readable_noted(&mut self.known, list, u.kind, side.words, &side.view);
+                }
+            } else {
+                readable(list, u.kind, &side.view);
+            }
+        }
+        count(Count::ReadyCycles, crate::bindholders::cycles().wrapping_sub(readying));
+        if again.is_none() {
+            self.run_slots.insert((table, n), (run_at, first));
+            self.runs.push(run);
+        }
+        Some(first * 32)
+    }
+
     /// For the census of `crate::moved`: every entry `group` reads of the
     /// table at `table` gone through whole, as before a table was kept;
     /// whether that changed anything in the list.
@@ -4693,6 +4843,25 @@ impl State {
                 census_plain += u64::from(matches!(self.roots_ref(compute).get(usize::from(slot)), Some(Root::Table(_))));
             }
         }
+        // Tables the title's fill left a run of (`crate::bindholders`): copied
+        // into dynamic slots of the list in one go and bound there; nothing
+        // below goes through them.
+        let mut mapped = [0u64; 4];
+        let mut run_made: Few<(u8, u32), 8> = Few::default();
+        if crate::bindholders::used() {
+            let began = crate::bindholders::cycles();
+            for group in &plan.groups {
+                if let Some(offset) = self.bind_run(list, plan, group, compute) {
+                    mapped[usize::from(group.slot / 64)] |= 1u64 << (group.slot % 64);
+                    run_made.push((group.slot, offset));
+                }
+            }
+            for (f, m) in fresh.iter_mut().zip(mapped) {
+                *f &= !m;
+            }
+            crate::bindholders::count(crate::bindholders::Count::BindCycles, crate::bindholders::cycles().wrapping_sub(began));
+        }
+        clock.lap(Part::Runs);
         // Who reads, and as what, as far as [`readable`] goes by it.
         let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
         // The tables of the title's own slots ([`own_tables_once`]): one
@@ -4716,7 +4885,7 @@ impl State {
             for group in &plan.groups {
                 let slot = group.slot;
                 // (What a shader writes through is declared at every draw.)
-                if selected_slot(&fresh, slot) || group.has_uav {
+                if selected_slot(&fresh, slot) || group.has_uav || selected_slot(&mapped, slot) {
                     continue;
                 }
                 let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -4837,7 +5006,7 @@ impl State {
         }
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
-            if selected_slot(&fresh, group.slot) || selected_slot(&ready, group.slot) {
+            if selected_slot(&fresh, group.slot) || selected_slot(&ready, group.slot) || selected_slot(&mapped, group.slot) {
                 continue;
             }
             match noted.iter_mut().find(|note| note.0 == group.slot) {
@@ -4875,6 +5044,9 @@ impl State {
         clock.lap(Part::Own);
         let mut made = Few::default();
         for &r in redirected.iter() {
+            made.push(r);
+        }
+        for &r in run_made.iter() {
             made.push(r);
         }
         for group in &plan.groups {
@@ -6172,6 +6344,8 @@ pub(crate) fn table_line(frames: f64) {
     crate::tablecosts::line(frames);
     crate::viewstore::line(frames);
     crate::tablefill::line(frames);
+    crate::bindholders::line(frames);
+    crate::drawcensus::line(frames);
     crate::tablecosts::places_line(frames);
     crate::listcost::line(frames);
     crate::samestate::line(frames);
@@ -7259,6 +7433,146 @@ mod in_place_tests {
             for k in 0..SLOTS {
                 assert_eq!(views.slot_bytes(first + k), Some(null), "slot {k}");
             }
+        });
+    }
+
+    /// A table bound by the run its fill left (`crate::bindholders`) is,
+    /// descriptor for descriptor, what the old way makes of its records: the
+    /// views a draw reads, one it does not, the same view twice, a slot with
+    /// nothing; a constant buffer (a root view) reads nothing. The fill of
+    /// the same records by the same holders again takes the stored
+    /// descriptors; a table whose records changed after its fill is not
+    /// bound by its run.
+    #[test]
+    fn a_table_bound_by_its_run_is_the_table_made_from_its_records() {
+        use victory_shader::resource::RootIndexedView;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        crate::descriptor::with_test_view_heap_of(64, |heap| {
+            let Some(views) = heap.host() else {
+                return;
+            };
+            if !views.batches() {
+                return; // a heap with raw twins is not bound by runs
+            }
+            let start = crate::shadow::own_window_cells(1 << 18) as u64;
+            let len = 128u64 << 10;
+            crate::shadow::register(start as usize, start, len);
+            struct Tidy(u64);
+            impl Drop for Tidy {
+                fn drop(&mut self) {
+                    crate::shadow::unregister(self.0 as usize, self.0);
+                }
+            }
+            let _tidy = Tidy(start);
+            // The title's table at its slot 8, written as its filler would.
+            let table = heap.start + 8 * 32;
+            let buffer = |k: u64, first: u32| {
+                let resource: [u32; 14] = [1, 0, 0, 0, len as u32, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+                let mut desc = [0u32; 16];
+                desc[..10].copy_from_slice(&[39, 1, 5768, 0, first, 0, 64, 0, 1, 0]);
+                (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
+                crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, table + k * 32);
+            };
+            let address = start + 0x4010;
+            crate::descriptor::create_cbv(std::ptr::null(), &[address as u32, (address >> 32) as u32, 480, 0], table);
+            buffer(1, 4);
+            buffer(2, 8);
+            buffer(4, 12);
+            buffer(5, 16);
+            buffer(6, 4);
+            const SLOTS: u32 = 7;
+            // Its layout (slot count at +8, run 0's count at +0xb, entries
+            // from +0x18: holder slot k, byte offset k * 32) and a context
+            // whose run-0 holders (at +0x40) lie outside it.
+            let mut layout = [0u8; 0x18 + 4 * SLOTS as usize];
+            layout[8..10].copy_from_slice(&(SLOTS as u16).to_le_bytes());
+            layout[0xb] = SLOTS as u8;
+            for k in 0..SLOTS {
+                let entry = k | (k * 32) << 11;
+                layout[0x18 + 4 * k as usize..][..4].copy_from_slice(&entry.to_le_bytes());
+            }
+            let mut context = vec![0u64; 0x40 / 8 + 64];
+            let holders = 0x7ff0_0000_0000u64;
+            for k in 0..SLOTS as usize {
+                // (Slot 3 has no holder: a default record, here nothing.)
+                context[0x40 / 8 + k] = if k == 3 { 0 } else { holders + k as u64 * 0x60 };
+            }
+            let fill = || crate::bindholders::filled_for_test(table, layout.as_ptr() as u64, context.as_ptr() as u64);
+            let made_before = crate::bindholders::made_count();
+            fill();
+            let Some(run) = crate::bindholders::run(table) else {
+                return; // no store here
+            };
+            assert_eq!(run.slots.len(), SLOTS as usize);
+            assert!(run.constants);
+            assert_eq!(crate::bindholders::made_count() - made_before, 5, "five views made");
+            // The same records by the same holders: nothing made again.
+            fill();
+            assert_eq!(crate::bindholders::made_count() - made_before, 5, "taken from the store");
+            let entry = |kind: ResourceType, dwords: u32| UsedResource {
+                kind,
+                root: RootType::Table,
+                table_offset_dwords: dwords,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot: 2,
+            };
+            let named = [entry(ResourceType::Cbv, 0), entry(ResourceType::Srv, 8), entry(ResourceType::Srv, 16), entry(ResourceType::Srv, 48)];
+            let plan = TablePlan::rooted(&named, &[] as &[RootIndexedView], &[]);
+            let Ok(list) = host.new_list() else {
+                return;
+            };
+            let mut state = State::default();
+            state.set_heaps(&[std::ptr::from_ref(heap).cast()]);
+            state.set_table(false, 2, table);
+            let group = &plan.groups[0];
+            let Some(offset) = state.bind_run(&list, &plan, group, false) else {
+                panic!("bound by its run");
+            };
+            let first = offset / 32;
+            assert!(first >= views.count(), "in dynamic slots");
+            assert_eq!(state.runs.len(), 1);
+            // Bound again by the list: the same slots, nothing copied again.
+            assert_eq!(state.bind_run(&list, &plan, group, false), Some(offset));
+            assert_eq!((state.runs.len(), state.batched.len()), (1, 1));
+            let in_run: Vec<_> = (0..SLOTS).map(|k| views.slot_bytes(first + k)).collect();
+            // The old way, slot by slot, in dynamic slots of a list of its own.
+            let Some(old) = views.dynamic(SLOTS) else {
+                return;
+            };
+            for k in 0..SLOTS {
+                match crate::descriptor::view(table + u64::from(k) * 32) {
+                    Some(view) if !matches!(view, View::Constant(..)) => views.make_at(old + k, &view),
+                    _ => views.make_null(old + k),
+                }
+            }
+            let made: Vec<_> = (0..SLOTS).map(|k| views.slot_bytes(old + k)).collect();
+            let Some(null) = made[3] else {
+                return; // descriptors cannot be read here
+            };
+            for k in [1, 2, 4, 5, 6] {
+                assert_eq!(in_run[k], made[k], "slot {k}");
+            }
+            assert_eq!(in_run[3], Some(null));
+            assert_eq!(in_run[0], Some(null), "a constant buffer is a root view");
+            assert_eq!(in_run[1], in_run[6]);
+            assert!(in_run[1] != in_run[2] && in_run[1] != Some(null));
+            views.release(old, SLOTS);
+            // Given back: the slots read nothing, the run is let go.
+            drop(state);
+            for k in 0..SLOTS {
+                assert_eq!(views.slot_bytes(first + k), Some(null), "slot {k}");
+            }
+            // A record rewritten after the fill: not bound by the run.
+            buffer(6, 20);
+            let mut state = State::default();
+            state.set_heaps(&[std::ptr::from_ref(heap).cast()]);
+            state.set_table(false, 2, table);
+            assert_eq!(state.bind_run(&list, &plan, &plan.groups[0], false), None);
         });
     }
 

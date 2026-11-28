@@ -516,6 +516,39 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
 }
 
+/// The lanes a translated program fixes its waves to (`PSV0`'s expected
+/// minimum and maximum), if it fixes them.
+fn wave_lanes(dxil: &[u8]) -> Option<(u32, u32)> {
+    use victory_shader::{Container, FourCC};
+    let c = Container::parse(dxil).ok()?;
+    // The part: its size (u32), then the runtime info, whose bytes 16..24
+    // are the expected lane counts.
+    let d = c.part(FourCC::PSV0)?.data;
+    let at = |i: usize| Some(u32::from_le_bytes(d.get(i..i + 4)?.try_into().ok()?));
+    let (min, max) = (at(4 + 16)?, at(4 + 20)?);
+    (min != 0 || max != u32::MAX).then_some((min, max))
+}
+
+/// The widest wave the host runs (0 if not known).
+fn host_wave_lanes(device: &ID3D12Device) -> u32 {
+    static LANES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LANES.get_or_init(|| {
+        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: the feature query writes the structure of the given size.
+        let asked = unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
+        };
+        if asked.is_ok() { o1.WaveLaneCountMax } else { 0 }
+    })
+}
+
+/// The lanes a program needs and the host's widest wave, if the host cannot
+/// run waves that wide.
+fn lanes_refused(fixed: Option<(u32, u32)>, host_max: u32) -> Option<(u32, u32)> {
+    let (min, _) = fixed?;
+    (host_max != 0 && min > host_max).then_some((min, host_max))
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -908,6 +941,24 @@ impl HostPipeline {
             )
         };
         if compute.is_some() {
+            // A translation that keeps the console's 64-lane waves
+            // (`WaveSize(64)`: wave64 code whose lane reads or LDS cross
+            // 32-lane halves, `victory_shader` `lower.rs`) on a host whose
+            // waves are 32 at most: the driver refuses it with
+            // E_INVALIDARG and no reason (seven of the title's programs on
+            // an RTX 3080 Ti, re_notes/pipelines.md section 8). Named here.
+            if let Some((needed, host_max)) =
+                lanes_refused(wave_lanes(&code_bytes(&code(0))), host_wave_lanes(&host.device))
+            {
+                tracing::warn!(
+                    ?shaders,
+                    needed,
+                    host_max,
+                    "host pipeline refused before the driver: the translation keeps the console's waves of 64 lanes \
+                     (cross-lane code or LDS it cannot split into two waves of 32) and the host's waves are narrower"
+                );
+                return None;
+            }
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -1372,6 +1423,43 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    /// A container with one `PSV0` part whose runtime info expects
+    /// `min`..`max` lanes (the layout `victory_shader` writes).
+    fn with_lanes(min: u32, max: u32) -> Vec<u8> {
+        let mut psv = 48u32.to_le_bytes().to_vec();
+        let mut info = [0u8; 48];
+        info[16..20].copy_from_slice(&min.to_le_bytes());
+        info[20..24].copy_from_slice(&max.to_le_bytes());
+        psv.extend(info);
+        let header = 32 + 4;
+        let total = header + 8 + psv.len();
+        let mut c = b"DXBC".to_vec();
+        c.extend([0u8; 16]);
+        c.extend([1u8, 0, 1, 0]);
+        c.extend((total as u32).to_le_bytes());
+        c.extend(1u32.to_le_bytes());
+        c.extend((header as u32).to_le_bytes());
+        c.extend(b"PSV0");
+        c.extend((psv.len() as u32).to_le_bytes());
+        c.extend(psv);
+        c
+    }
+
+    /// A program that keeps 64-lane waves is refused on a host of 32 (as
+    /// the seven of re_notes/pipelines.md section 8 were by the driver), not
+    /// on a host of 64; one without a fixed wave size never is.
+    #[test]
+    fn programs_fixed_to_waves_wider_than_the_hosts_are_refused() {
+        assert_eq!(wave_lanes(&with_lanes(64, 64)), Some((64, 64)));
+        assert_eq!(wave_lanes(&with_lanes(0, u32::MAX)), None);
+        assert_eq!(wave_lanes(b"not a container"), None);
+        assert_eq!(lanes_refused(wave_lanes(&with_lanes(64, 64)), 32), Some((64, 32)));
+        assert_eq!(lanes_refused(wave_lanes(&with_lanes(64, 64)), 64), None);
+        assert_eq!(lanes_refused(wave_lanes(&with_lanes(32, 32)), 32), None);
+        assert_eq!(lanes_refused(None, 32), None);
+        assert_eq!(lanes_refused(wave_lanes(&with_lanes(64, 64)), 0), None, "host lanes unknown: the driver decides");
+    }
 
     /// A triangle mesh shader of our own and a pixel shader for it.
     const MS: &str = "struct V { float4 p : SV_Position; };

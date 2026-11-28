@@ -25,6 +25,10 @@
 mod console_insn;
 pub mod buffer_hook;
 pub mod buffer_sites;
+#[cfg(windows)]
+pub mod own_resources;
+#[cfg(windows)]
+pub mod gfx_alloc;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
@@ -32,7 +36,10 @@ pub mod descriptor_sites;
 pub mod port_locks;
 #[cfg(windows)]
 pub mod table_fill;
+#[cfg(windows)] pub mod draw_census;
 pub mod alloc_sites;
+#[cfg(windows)]
+pub mod own_buffer;
 pub mod port_writes;
 pub mod frame_rate;
 pub mod prepare;

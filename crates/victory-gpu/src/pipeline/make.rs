@@ -231,6 +231,141 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     p.made.get().is_some_and(|made| made.is_some())
 }
 
+/// `VICTORY_PIPELINE_AT_CREATE=1` (P7, `re_notes/pipelines.md`): a title
+/// pipeline an earlier run drew or dispatched with (the used list, keyed by
+/// what the title passes, so it outlives a change of the translator) has its
+/// host pipeline made or loaded **before the title's creation call
+/// returns**. The title marks a combination made only when device `0x2b0`
+/// (`+0x2479760`) or `0x1f0` returns, and skips its draws until then
+/// (`+0x248ce00`: no `0x68` while `[ctx+0x32148]` is null), so the time
+/// this takes is the title's own wait and never one of our dropped draws.
+/// The build runs on our workers (64 MB stacks); the title's thread waits.
+/// Pipelines no run has used yet (some 77,000 of the 80,000 the title
+/// creates while it loads, `+0xb59e40`) stay as before: made at first use.
+pub(crate) fn at_create_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_PIPELINE_AT_CREATE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                draw_waits = draw_waits(),
+                guard_ms = draw_guard().as_millis() as u64,
+                "host pipelines of used title pipelines are made inside the title's creation call"
+            );
+        }
+        on
+    })
+}
+
+/// `VICTORY_PIPELINE_DRAW_WAITS=1` (on with `VICTORY_PIPELINE_AT_CREATE=1`
+/// unless `=0`; an in-run switch of `VICTORY_AB`): a first use whose host
+/// pipeline is not made waits for it instead of being dropped past the
+/// half-second budget, up to [`draw_guard`] a frame over all threads.
+fn draw_waits() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PIPELINE_DRAW_WAITS") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_PIPELINE_DRAW_WAITS").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => std::env::var_os("VICTORY_PIPELINE_AT_CREATE").is_some_and(|v| v == "1"),
+    })
+}
+
+/// What a frame may wait for pipelines with [`draw_waits`]
+/// (`VICTORY_PIPELINE_DRAW_GUARD_MS`, 20 s): below the title's 30 s GPU
+/// watchdog (decision 0007), which ended a run whose first world frame
+/// waited for 1,200 pipelines. Past it a draw is dropped as before.
+fn draw_guard() -> Duration {
+    static GUARD: OnceLock<Duration> = OnceLock::new();
+    *GUARD.get_or_init(|| {
+        let millis = std::env::var("VICTORY_PIPELINE_DRAW_GUARD_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(20_000);
+        Duration::from_millis(millis)
+    })
+}
+
+/// How long a creation call waits at most (a compile that hangs in the
+/// driver must not hang the title's loading for ever); then the pipeline
+/// goes on being made and its first use finds it or waits for it.
+const CREATE_LIMIT: Duration = Duration::from_secs(60);
+
+/// Since the start: title pipelines created (graphics, compute); of them
+/// made inside the creation call, the microseconds those calls waited and
+/// the longest; those left without a host pipeline (refused, or past
+/// [`CREATE_LIMIT`]); first uses that waited ([`draw_waits`]) and their
+/// microseconds; draws and dispatches dropped while their host pipeline
+/// was being made (diagnostics, `super::note_drop`).
+pub(crate) static CREATION: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+pub(crate) const CREATED_GRAPHICS: usize = 0;
+pub(crate) const CREATED_COMPUTE: usize = 1;
+const MADE_AT_CREATE: usize = 2;
+const CREATE_WAIT_US: usize = 3;
+const CREATE_WAIT_MAX_US: usize = 4;
+const CREATE_WITHOUT: usize = 5;
+const DRAW_WAITS: usize = 6;
+const DRAW_WAIT_US: usize = 7;
+pub(crate) const DROPPED_BEING_MADE: usize = 8;
+
+/// At the title's creation, with [`at_create_on`]: makes `p` before the
+/// call returns if a run has used it; else as [`early`] would not.
+pub(crate) fn at_create(p: &Arc<Pending>) {
+    if p.shaders.is_empty() || !super::library::wanted_early(&p.key) {
+        return;
+    }
+    // (Counted as started early: the driver's commit after the workers
+    // run out goes by it, `drained`.)
+    super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+    let _waiting = crate::timeline::span("pipeline: the title's creation waits for its host pipeline");
+    let began = Instant::now();
+    start(p, REQUESTED);
+    let made = wait_until(p, CREATE_LIMIT);
+    let us = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    CREATION[MADE_AT_CREATE].fetch_add(1, Ordering::Relaxed);
+    CREATION[CREATE_WAIT_US].fetch_add(us, Ordering::Relaxed);
+    CREATION[CREATE_WAIT_MAX_US].fetch_max(us, Ordering::Relaxed);
+    if !made.is_some_and(|m| m) {
+        CREATION[CREATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
+        if made.is_none() {
+            tracing::warn!(shaders = ?p.shaders, "a host pipeline not made within a minute of the title's creation call; it goes on being made");
+        }
+    }
+}
+
+/// Waits for `p` to be made, at most `limit`: whether it has a host
+/// pipeline, or `None` if it is not made yet.
+fn wait_until(p: &Pending, limit: Duration) -> Option<bool> {
+    let started = Instant::now();
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() {
+        let rest = limit.saturating_sub(started.elapsed());
+        if rest.is_zero() {
+            break;
+        }
+        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    drop(held);
+    p.made.get().map(Option::is_some)
+}
+
+/// The counts of [`CREATION`] for the five-second report.
+pub(crate) fn creation_line() -> String {
+    let [graphics, compute, made, wait_us, max_us, without, waits, waits_us, dropped] =
+        std::array::from_fn(|i| CREATION[i].load(Ordering::Relaxed));
+    format!(
+        "title pipelines created since the start: {graphics} graphics, {compute} compute; {made} made inside the creation \
+         call ({:.1} s waited there, the longest {:.0} ms, {without} without a host pipeline); first uses that waited: {waits} \
+         ({:.1} s); dropped while being made: {dropped} (VICTORY_PIPELINE_AT_CREATE={}, draw waits {})",
+        wait_us as f64 / 1e6,
+        max_us as f64 / 1e3,
+        waits_us as f64 / 1e6,
+        u8::from(at_create_on()),
+        if draw_waits() { "on" } else { "off" }
+    )
+}
+
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
@@ -256,13 +391,26 @@ fn shared_budget() -> bool {
 /// Waits for `p` while both frame `frame` and pipeline `p` have budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let waits = draw_waits();
+    let budget = if waits {
+        draw_guard()
+    } else if screen {
+        screen_budget()
+    } else {
+        wait_budget()
+    };
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now); of the passes over the screen too.
     static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
-    let Some((waited, elapsed)) = wait_with(p, frame, budget, shared_budget(), &SPENT[usize::from(screen)]) else {
+    // (With draw waits one guard covers both kinds: it is the frame's.)
+    let spent = &SPENT[usize::from(screen && !waits)];
+    let Some((waited, elapsed)) = wait_with(p, frame, budget, waits || shared_budget(), spent) else {
         return;
     };
+    if waits {
+        CREATION[DRAW_WAITS].fetch_add(1, Ordering::Relaxed);
+        CREATION[DRAW_WAIT_US].fetch_add(waited.as_micros().min(u128::from(u64::MAX)) as u64, Ordering::Relaxed);
+    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
@@ -605,6 +753,34 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// With the switch, a pipeline a run has used is made before the
+    /// creation call returns (here refused at once: a geometry stage); one
+    /// no run has used is left to its first use.
+    #[test]
+    fn a_used_pipeline_is_made_inside_its_creation_call() {
+        let shader = super::super::shader("geometry", b"made inside the creation call");
+        let p = Arc::new(Pending::new(vec![shader], None));
+        let made_before = CREATION[MADE_AT_CREATE].load(Ordering::Relaxed);
+        at_create(&p);
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(p.made.get().is_none());
+        super::super::library::note_used(&p.key);
+        at_create(&p);
+        assert!(matches!(p.made.get(), Some(None)));
+        assert!(CREATION[MADE_AT_CREATE].load(Ordering::Relaxed) > made_before);
+        assert!(CREATION[CREATE_WITHOUT].load(Ordering::Relaxed) >= 1);
+    }
+
+    /// A wait for a pipeline nobody makes ends at its limit.
+    #[test]
+    fn a_creation_wait_ends_at_its_limit() {
+        let p = Pending::new(Vec::new(), None);
+        let started = Instant::now();
+        assert_eq!(wait_until(&p, Duration::from_millis(30)), None);
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

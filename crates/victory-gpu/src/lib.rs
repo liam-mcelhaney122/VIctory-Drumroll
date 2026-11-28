@@ -76,6 +76,10 @@ pub mod port_buffers;
 #[cfg(windows)]
 pub mod port_classes;
 #[cfg(windows)]
+pub mod ownres;
+#[cfg(windows)]
+pub mod gfxalloc;
+#[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
 mod rootcb;
@@ -86,7 +90,12 @@ pub mod port_descriptors;
 #[cfg(windows)]
 pub mod tablefill;
 #[cfg(windows)]
+mod bindholders;
+#[cfg(windows)] pub mod drawcensus;
+#[cfg(windows)]
 pub mod port_alloc;
+#[cfg(windows)]
+pub mod ownbuf;
 #[cfg(windows)]
 mod pool_cpu;
 mod refreshcut;
