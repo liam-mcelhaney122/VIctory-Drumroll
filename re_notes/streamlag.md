@@ -189,3 +189,24 @@ make, 0 to store [log]. Drops "being made" at world 0-11 s (57, 18, 4), none fro
   3,861 (158 s line) against run 24's 4,045.
 - The 18:19:58 notes copy = world 194.6 s, outside the stretch; the census cannot see a process
   that lives under a second.
+
+## 9. Drive replay without the title (2026-11-28 18:37-18:42, one --all queue entry)
+
+`tools/streamlag/replay`: st-base's requests of world 150-175 s (49,432; source size p50 5,783 B,
+p95 134,139 B) at random new offsets in their files (60 files, about 135 GB of packages), asked at
+3,000 a second, six in flight, buffered reads through per-thread handles; reads under 50 us 4-10 %
+(cold as intended). Writer as the capture: 64 B + 388,800 B appended unflushed per frame, a 0.5 MB
+file every 16th frame. [log: scratchpad replay1/replay.tsv]
+
+| phase (s) | reads done/s | MB/s | read p50 | read p95 | worst | disk read ms (mean) |
+|---|---|---|---|---|---|---|
+| alone (60) | 718 | 23.5 | 1.6 ms | 92 ms | 228 ms | 18.6 |
+| writer 8.5 MB/s (60) | 1,026 | 33.9 | 1.8 ms | 72 ms | 337 ms | 17.6 |
+| alone (60) | 1,209 | 39.7 | 1.3 ms | 96 ms | 329 ms | 17.9 |
+| writer 25.2 MB/s (45) | 385 | 12.4 | 2.3 ms | 148 ms | 382 ms | 42.7 |
+| alone (60) | 1,412 | 46.5 | 1.4 ms | 95 ms | 420 ms | 23.5 |
+
+(Means of the per-second figures.) From the first second, reads alone: p95 144-178 ms, 170-946
+reads a second against 3,000 asked; queue wait grows to 45 s by second 60. The drive serves
+cold small random reads with a share of about 150 ms outliers by itself; a writer at the
+capture's rate changes nothing, at three times it makes it worse. Disk queue 6-10.
