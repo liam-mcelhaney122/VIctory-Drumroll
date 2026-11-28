@@ -965,3 +965,197 @@ bytes in place, or a copy), so by 14.4 no removal is expected. For: the picture 
 constant buffers as raw root views (first time `bind` runs with them); views sent a frame and of
 them in place; tables made a frame against `rl2-on1` (the fixed layout without P4); the fills that
 remain; frame time, list threads and submitting thread by phase.
+
+### 14.8 `p4-ab1`: what it says (`20261128-043411-p4-ab1`, binary `8b103a09f`, 266 s, read at 04:45)
+
+**A run that counts** (**measured**): `(ok)`, no device removal; no "being made" above 0 after the
+title's first frames; driver background threads 0.0 ms a frame in all 23 frame lines; 3,247
+pipelines and 70 title signatures with fixed layouts, none kept per-pipeline; one pipeline
+compiled in the run, not in the early list. 27 phases in the world, 21 of them after the 46th
+second (10 with copies, 11 in place).
+
+**Picture** (**looked at**): the two sheets of twelve frames (`rootlayout-exe\sheets-p4\sheet-bits0.png`
+copies, `sheet-bits1.png` in place) and one frame of the in-place set at full size (`frame-5033`):
+faces lit and textured, credit text whole, materials as in `rl2-on1`, no black face and no block
+of a wrong colour. Loud-colour figures over 402 frames in phases: no flat saturated cell in either
+set. **Not done**: a dense count of one-frame strays against a run without P4.
+
+**In place against copies, in the run** (medians over the phases after the 46th second; a phase
+against the mean of its two neighbours of the other set; `phases_rl.py` in my scratchpad):
+
+| a frame | copies | in place | in place against its neighbours |
+|---|---|---|---|
+| raw root views of tables' constant buffers sent | 5,351 | 5,721 | |
+| of them bound at the title's bytes | 0 | 4,589 | |
+| fills read out of the title's graphics memory (port 1 line) | 3,408 | 123 | 0.030, lower in 9 of 9 |
+| the submitting thread's "copies and fills", ms | 3.39 | 2.24 | per 1,000 list calls 0.64, 9 of 9 |
+| the submitting thread, sum of its line's parts, ms | 40.3 | 41.3 | per 1,000 list calls 0.937, 7 of 9 |
+| list calls by our threads, us a call | 7.68 | 8.17 | 1.017, 4 of 9 |
+| frame, mean ms | 57.5 | 65.5 | -2.6 ms raw (0.962, 6 of 9), but per 1,000 list calls 1.010, 4 of 9 |
+
+The phases in place had 9 % fewer draws than their neighbours (the film, not the switch), which
+is all of the raw frame-time difference: **in place takes the fills away (3,408 to 123 a frame) and
+6 % off the submitting thread, and shows no frame-time gain in this run.**
+
+**Against the fixed layout without P4** (`rl2-on1`), over the same stretches of the film (world
+time from the capture's "first frame of 500 draws or more" line; `stretch.py`):
+
+| a frame, world seconds 46 to 106 | `rl2-on1` | P4 copies | P4 in place |
+|---|---|---|---|
+| tables made | 7,562 | 3,062 | 3,241 |
+| per 1,000 list calls | 250 | 102 | 100 |
+| tables made holding a constant buffer | 7,257 | 111 | 106 |
+| fills out of the title's frame blocks at recording (`VICTORY_ALLOC_FILLS`) | 8,652 | 232 | 227 |
+| fills read out of the title's graphics memory (port 1) | 1,786 | 3,756 | 134 |
+| host root-view calls | 2,663 | 8,586 | 8,827 |
+| host root-constant calls | 15,479 | 12,605 | 13,494 |
+| list calls by our threads, us a call | 5.93 | 7.68 | 8.68 |
+
+So **the fills that remain in place are about 360 a frame** (134 + 227) against about 10,400
+without P4 (1,786 + 8,652) and about 3,990 with P4's copies; **tables made fall from 250 to about
+100 per 1,000 list calls**, as 13.5 expected. The host root-view calls rise by about 6,000 a
+frame (the raw views), the root-constant calls fall by 2,000 to 2,900.
+
+**What P4 costs as built: list-thread time.** 5.93 us a list call without P4, 7.68 with copies,
+8.68 in place (the P4 run had stack sampling in this stretch and `rl2-on1` none; over world
+seconds 14 to 46, where neither had it, 6.60 against 7.83, and 48.1 ms a frame against 52.1; one
+run each). With about 30,000 list calls a frame that is 50 to 80 ms of the four list threads'
+time a frame. Where it goes (**read** in the 40 stack samples: 97 running stacks in `State::bind`,
+13 of them in `shadow::find`, `Shadow::refresh` and `stamps`; and in the code): `bind` works out
+every constant buffer's address before the filter drops the host call, and in place that is, for
+each buffer of each stage of each draw, a look-up of the host buffer by address (a tree under a
+lock) and a `Shadow::refresh`, which reads an environment variable on every call
+(`pool_cpu::asked`, existing code of another module, not cached) and queues a refresh step that
+copies nothing. **Derived**: about 19,000 such look-ups a frame (5,400 binds a frame; 3.5
+constant buffers a pipeline by the warm step's counts, 9,692 in 2,800), of which 5,700 end in a
+host call.
+
+**The cut, built after the run (14.11)**: the title's constants lie in one region in place, so
+the host list remembers the buffer its last such view lay in and works the address out; one
+look-up and one refresh a host list instead of one a view.
+
+### 14.9 `rl3-ab`: the further run on the removal (`20261128-044307-rl3-ab`, binary `c55cbc842`)
+
+**The device was removed again, with the layout taken once a title list** (**measured**):
+- The harness says `(ok)` because its 120 s sample ended (09:47:56 UTC); the title ran on and lost
+  the device at 09:48:19.07: `device state ... unknown (0); no page fault address; breadcrumbs []`,
+  0x887A0005. **372 ms after a change of the switch**, this time from on to off (phase 37, on,
+  ended 09:48:18.695). It was the 24th change of the switch in the world (the world began in
+  phase 14); `rl2-ab2` went at its 2nd, `rl-ab1` 5.9 s after its 8th.
+- The context line is there now: `the submitting thread was preparing a submission (nothing of
+  ours was running on the card), of 33 lists, for 2.3 ms; pipeline library: serialise of the whole
+  library ... running for 5447.5 ms on thread 2060, load of ... [compute 781e845d3e7ddced] running
+  for 227.9 ms on thread 21024; ... this run has not replaced the file; ... samplers Early, 23 heap
+  samplers (23 known from earlier runs; none written into a live heap in this run) ...; the PC has
+  2754 MB of memory free and 5688 MB left to commit; the card's memory: 7983 of 11316 MB of its own
+  used, 7502 of 15570 MB of the PC's shared with it`.
+- The first call to fail was the creation of a title pipeline made 0.24 s before: compute program
+  `781e845d3e7ddced`, translated in the per-pipeline form at 09:48:18.832 and in the fixed form at
+  09:48:19.066, the fixed form's pipeline refused with the removal at 09:48:19.067 while the other
+  form's load was still running. The trail before it shows the same compute program loaded by two
+  threads at overlapping times again and again (the two forms of one title pipeline, each 400 to
+  700 ms): `c4023b5da8f2ce0d`, `9eeba5c4a5cc1bff`, `f73607ad12ab905d`, `40769e6c239f937d`,
+  `326652d23fe73e99` in the last 2.7 s.
+- No event of the driver or of Windows graphics in the System or Application log between 04:42 and
+  04:50 local time. (**Read** too: the 300 `nvlddmkm` 153 events since the restart are all between
+  03:05 and 03:09, inside another branch's `ownbuf-21-pool-reads-no-net`; none at any of this
+  branch's three removals.)
+
+**The run is no time result** (**measured**): hundreds of pipelines "being made" through the whole
+world (645 falling to 369), driver background threads 298 ms a frame (150 median), 1,764 slow
+loads taking 873 s in all, the world reached after 124 s instead of 63 to 78. Its binary lay in a
+folder of its own (`rootlayout-exe\latch\victory.exe`) while `cache-b` had been warmed by
+`rootlayout-exe\victory.exe`: the library had every pipeline (`made=1`), but the driver compiled
+them again. **Assumed**, not shown: the driver's own cache goes by the program's path. **My
+mistake in staging**: a binary for a run that counts goes where the warm step's binary lay, or
+gets a warm step of its own.
+
+**What it settles**: host lists holding binds of both layouts are **not** the cause (no list
+held both in this run, and the device went all the same). The change stays in (it is what an
+in-run switch should do, and changes nothing without `VICTORY_AB`), but it is no fix.
+
+**Where the removal stands** (three alternating runs, three removals; three runs with the fixed
+layout alone and not alternating, `rl-dred1`, `rl2-on1`, `p4-ab1`, none):
+- It is a removal no command of ours on the card causes: device state unknown, no page fault, no
+  breadcrumb node, no driver event, the submitting thread preparing or a list thread recording
+  when it is noticed.
+- Two of three came within 0.4 s of a change of the switch (39 ms after off to on, 372 ms after on
+  to off), the third 5.9 s after one. By chance alone two of three within 0.4 s of an 8 s phase's
+  start is about 1 in 140 (**derived**: 3 x 0.05^2 x 0.95).
+- Ruled out by measurement: memory (8.8 and 5.7 GB left to commit, the card 6.5 and 8.0 of
+  11.3 GB), the library's file replaced under its mapping (not replaced in `rl2-ab2` and
+  `rl3-ab`), heap samplers written into a live heap (none in `rl2-ab2` and `rl3-ab`; four in
+  `rl2-on1`, which ran whole), host lists of both layouts (`rl3-ab`).
+- **Not ruled out, and what the trail points at**: with the alternation every title pipeline has
+  two host pipelines, made at the same time by two of the four pipeline workers from the same
+  title programs. In `rl3-ab` the removal came in the quarter second in which a new title
+  pipeline's two forms were being made. A change of the switch is also the moment at which the
+  other form of every pipeline first bound since the last change is asked for. That is as far as
+  three runs and the reading go; it is a lead, not a cause.
+
+**What would decide it** (no run of this turn):
+1. The debug layer (the user's decision, still open): one alternating run with
+   `VICTORY_D3D12_DEBUG=1` names the call if the runtime removes the device for a call of ours.
+2. Without it: an alternating run with `VICTORY_PIPELINE_WORKERS=1` (no two pipelines made at once;
+   the binary and `cache-b` as they are). Whole twice: the two forms made at once are the
+   trigger, and the fix is to make a pipeline's second form after its first. Removed: not that.
+3. `VICTORY_AB=600,VICTORY_TITLE_ROOTS` (both forms made, the switch never changes, today's
+   layout bound throughout): a removal there needs no change of the switch at all.
+
+### 14.10 `rl2-off1` (`20261128-045224-rl2-off1`, binary `d80bb0210`, the switch absent): no time result, and what it shows instead
+
+Made for the off side of the measurement (the alternation cannot give it while it loses the
+device): the same binary at the same path, `cache-b`, `VICTORY_ROOT_CONSTANTS=0`, no switch, 60 s.
+
+**Measured**: `(ok)`, whole, no removal. But **driver background threads 567 ms a frame** (354
+median, 121 least), 318 to 309 pipelines "being made" through the whole world, 337 slow loads
+taking 179 s, 224 ms a frame. The library was loaded whole (668,950,136 bytes, mapped) and
+nothing was compiled by us (`made=0`): the driver compiled again what the library handed it.
+
+**So `rl3-ab`'s slow loads were not its binary's folder** (14.9 assumed that; this run's binary
+lay where the warm step's did). The runs from `cache-b`, in order (**measured**, each run's last
+library line and `summary.txt`):
+
+| run | local time | slow loads | their seconds | driver threads, ms a frame |
+|---|---|---|---|---|
+| warm step | 03:37 to 03:56 | | | |
+| `rl2-on1` | 04:00 | 30 | 3.9 | 0.0 |
+| `rl2-ab2` (removed 04:06:53) | 04:05 | 270 | 93.8 | not sampled |
+| `rl3-ab` (removed 04:48:19) | 04:43 | 1,764 | 873.5 | 298 |
+| `rl2-off1` | 04:52 | 337 | 179.1 | 567 |
+
+`p4-ab1` (04:34, from `cache-p4`, warmed 04:10 to 04:23): 5 slow loads, 4.5 s, driver threads 0.0.
+
+**Read** in the driver's own cache folder (`%LOCALAPPDATA%\NVIDIA\DXCache`, 8.9 GB in 273 files,
+looked at, nothing touched): one file is exactly 4,096 MB and was last written at 04:34
+(`0002a9ddd953f4b6.nvph`); beside it a 1,024 MB file written at 04:44 (`...f4b7`), two of 512 MB
+written at 04:23 (`...f4b8`, `...f4b9`).
+
+**What is not known**: why the driver no longer had `cache-b`'s pipelines at 04:43. Two readings
+fit the times, and no run of this turn tells them apart: (a) the removal of 04:06 took the
+driver's entries of that program with it (`cache-p4` was warmed after it and loaded fast); (b)
+the driver's cache file reached 4 GB at about 04:34 and lost older entries (`cache-p4`'s were the
+newest). Either way **a cache warmed before 04:06 may load slowly now, whoever's it is**: the
+"driver background threads" line of the next run of each branch says so, and a warm step puts it
+right. `cache-b` needs one before its next run that counts.
+
+**One thing the run does show about the removal**: 230 s with the driver compiling pipelines the
+whole time on four workers, one form a title pipeline, and the device stayed. In `rl3-ab` the same
+load with two forms a pipeline lost it. So slow loads alone do not remove the device.
+
+### 14.11 After the runs: P4's in-place bind without a look-up a view (built and tested, not run)
+
+`State::table_constant` (`draw.rs`), `rootlayout::placed_at`: the host list remembers the buffer in
+place its last raw view lay in (the title memory it is of and the card's address of its start);
+a view in the same memory is an address worked out, with no look-up and no further refresh. The
+first view of a host list in a buffer does what every view did before (the look-up, and the
+refresh that keeps the buffer for the list). A new host list of the same title list starts
+empty (`State::replay`). Unit test `a_view_in_the_buffer_a_list_keeps_is_an_address_worked_out`
+(ranges, the buffer's last byte, an address off 4 bytes, no buffer, overflow).
+
+**The run it needs** (the one further run): `p4-ab1` again with this binary at the P4 binary's
+path, `cache-p4` (its pipelines and translations are unchanged by this, so no warm step unless the
+driver threads line says otherwise), `--sample 120`, no stack sampling this time; and for the
+comparison against the fixed layout without P4 a run from a `cache-b` warmed again
+(`VICTORY_TITLE_ROOTS=1` alone, the same sample). Read: list calls us a call in place against
+copies and against the run without P4 (now 8.68, 7.68, 5.93), frame time by the same stretches.
