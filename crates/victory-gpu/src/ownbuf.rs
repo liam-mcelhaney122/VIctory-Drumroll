@@ -858,6 +858,12 @@ fn pool_whole() -> bool {
 /// in the material heap; in the arenas' top ends it can (arena 1's are
 /// written by both, `re_notes/writers-buffer.md` 4), a slice coming round
 /// again every second or third frame with much the same bytes.
+///
+/// Shown: this is the one-frame stray geometry. With it no stray frame in
+/// 9,621 frames (one uncertain), without it 19-21 in 3,571 (runs
+/// `ownbuf-18-p5-dwords-force` to `ownbuf-21-pool-reads-no-net`); it sends
+/// 7.5 MB a frame in place of 3.2 and costs nothing that shows with
+/// [`direct`]. A set that is to draw right has it on.
 fn forced() -> bool {
     crate::opted!("VICTORY_OWN_BUFFER_FORCE")
 }
@@ -1139,6 +1145,7 @@ fn heap_reads() -> bool {
 /// it compares a sixteenth of the heap a submission (5-8 MB and 1.1-1.5 ms a
 /// frame in run `ownbuf-19-force-writes-forget`) to send bytes no list has
 /// read; what a list reads is told at its submission whatever the net does.
+/// Run `ownbuf-21-pool-reads-no-net`: nothing wrong in 887 frames with it.
 fn no_net() -> bool {
     crate::opted!("VICTORY_OWN_BUFFER_NO_NET")
 }
@@ -1155,8 +1162,11 @@ fn no_net() -> bool {
 /// named 23-24 MB a frame of the 52-54 MB the joined telling compared (run
 /// `ownbuf-19-force-writes-forget`), a block of 128 KiB whole each.
 ///
-/// Assumed, to be shown by frames: that nothing reads the pool another way
-/// (a view longer than 64 KiB into it, a shader indexing it by address).
+/// Assumed: that nothing reads the pool another way (a view longer than
+/// 64 KiB into it, a shader indexing it by address). **The assumption is
+/// wrong**: run `ownbuf-21-pool-reads-no-net` lost walls and bodies for whole
+/// shots in its phases. Kept as a test of what else reads the pool; never
+/// part of a set that is to draw right.
 fn pool_reads() -> bool {
     crate::opted!("VICTORY_OWN_BUFFER_POOL_READS")
 }
@@ -1359,8 +1369,11 @@ pub(crate) fn is_owned(id: u64) -> bool {
 /// that writes `B` behind that place leaves the copy with the bytes from
 /// before: `Shadow::gpu_writes` does nothing for a buffer in place, and with
 /// `VICTORY_READS_ONCE` a draw does not even ask again until the list writes
-/// title memory. Read in the code, not seen in a run; 365 such copies were
-/// asked for a frame and 120 taken in run `ownbuf-14-cost-hooks-fills`.
+/// title memory. Read in the code; 365 such copies were asked for a frame
+/// and 120 taken in run `ownbuf-14-cost-hooks-fills`. Run
+/// `ownbuf-19-force-writes-forget`: the case occurs (100-157 shader writes
+/// declared on `B` a frame, at 1.4-11.3 of them the list had such copies),
+/// and forgetting them removes no stray frame (11 in 887 frames with it).
 fn writes_forget() -> bool {
     crate::opted!("VICTORY_OWN_BUFFER_WRITES_FORGET")
 }
@@ -1840,7 +1853,8 @@ fn unit_at(off: u64, e: &Extent) -> (usize, usize) {
 /// pool, the heap, the arenas' slices and the reads' first megabyte all
 /// compared at every submission (runs `ownbuf-12c`, `ownbuf-15-heap-reads`,
 /// `ownbuf-16-wide-arenas-left`), so what is missing may be not a telling
-/// but bytes a telling takes away.
+/// but bytes a telling takes away. Run `ownbuf-18-p5-dwords-force`: it is
+/// not this (3-4 strays in 821 frames with it; 30,800 pieces a frame).
 fn p5_dwords() -> bool {
     crate::opted!("VICTORY_OWN_BUFFER_P5_DWORDS")
 }

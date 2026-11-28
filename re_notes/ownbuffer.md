@@ -1297,6 +1297,99 @@ asked for.
 - **Question 2** (bit 1, `NO_NET`): the same.
 - Fixed on: run 20's set. 6 s phases. No tripwire, no verifier. Timelines as before.
 
+### 25. Run 21: what it says (`20261128-030347-ownbuf-21-pool-reads-no-net`, `3950c6a9b`)
+
+Ran to its end; no `being made` in the world; no device loss; the driver's background threads at
+0.7 ms a frame. Tests of its build: `victory-gpu` 689 passed, `victory-loader` 77 passed.
+
+- **`POOL_READS` is wrong and is rejected** (**measured**): with the pool's give-backs not told
+  the picture breaks, not for one frame but for whole shots (walls and bodies missing, a room
+  open to the sky, the car's inside flat green: `poolreads21.png` in my scratchpad, 18 of its
+  frames); the one-frame regions the rule counts rise from 129 to 347 in 1,000 frames. The reads'
+  telling then sends 0.76-0.85 MB a frame of what the give-backs brought, and that is not all of
+  it: **the card reads the pool in a way that is neither a fill of ours nor a read the layer
+  notes over its first 64 KiB.** Which way is **not looked at**. The joined telling fell from
+  50.5 to 40.0 MB and from 7.9 to 6.4 ms with it, so what it would have saved was 1.5 ms.
+- **`NO_NET`**: nothing wrong in its 887 frames alone (22 candidates looked at, none a stray);
+  1.06 of run 17's time over the same windows against 1.13 for the set beside it, which is
+  inside what ten phases scatter. It saves the net's 1.1-1.5 ms of the submitting thread.
+  **Not contradicted, small, and one set of ten phases**: left off, a variable to try in a whole
+  run.
+- The set without either (run 20's): no stray in its 958 frames (32 candidates looked at).
+  **With forced tellings, runs 18 to 21: 0 clear and 1 uncertain in 9,621 frames.**
+
+### 26. State when the turn is given back (2026-11-28, 03:20)
+
+**What the owned buffer is now** (the set of run 20; every part a variable of its own, nothing of
+it a default): `VICTORY_OWN_BUFFER=1` with `MAPPED` (`B` in card memory the processor maps),
+`DIRECT` (a telling writes it there), `MARKS` and `POOL_LINES` (one joined telling a submission,
+the pool by lines), `FILLS_CARD` and `COPIES_CARD` (no processor read of the pool for fills and
+title copies), `HEAP_READS` (the material heap told by what is read of it, no hooks, no bitmap
+compare), `WIDE` (the compare on four threads), `FORCE` (what the processor just wrote goes up
+whatever the mirror holds).
+
+**What it costs** (**measured**, run 20 against run 17, the same binary, driver quiet in both):
+56.3 ms a frame against 51.5 over the whole film, 1.09. On the submitting thread, which binds the
+frame in both: `submissions joined` 42-50 ms against 29-35; of that `take_batch` 18-20 ms: the
+tellings at the submission 11.6-13.4 (the joined compare 7.9 ms for 50 MB looked at and 7.2 MB
+sent; the reads' telling 1.9; the net 1.1-1.5), the batch's list 3.0-3.8 (3,100-3,700 fills
+copied on the card), the lists' reads walked 2.4, the fills' sources 0.5-0.7.
+
+**How it got there** (ms a frame over the same windows as run 17, ratio):
+stage 1's design at 109-160 ms (runs 7-10, another night); mapped with notes and direct tellings
+73 ms under a busy driver (run 13, the set with both); with the heap's bitmap compare 1.32-1.33 (runs 14, 15); the
+heap by hooks 1.21-1.23 but 8 strays in 1,000 frames; the heap by reads 1.12; with the compare on
+several threads 1.10-1.13 (runs 18, 19); with forced tellings 1.09-1.13 in sets of ten phases
+(runs 18, 19, 21), 1.09 over the whole film (run 20), and the strays gone.
+
+**The picture** (**measured**): no stray frame in 9,621 frames with forced tellings (1 uncertain);
+the lighting as shown by runs 8-11. Not compared frame by frame against run 17 beyond the stray
+count; the full-size frames of both are there for that (below).
+
+**Placed in this turn**: the one-frame stray geometry (the compare left out a store of bytes the
+mirror already held over bytes a shader had written since: section 21); the verifier's "pool"
+differences (a stretch across the pool's end: section 13); the dark patch over the beach and the
+cards with a second shape (the film's and the path's in place: section 16).
+
+**Tried and not kept**: the heap's hooks (strays), `ARENAS_LEFT`, `READS_FULL+ARENAS_WHOLE`,
+`P5_DWORDS`, `WRITES_FORGET` (none removes a stray), `POOL_READS` (breaks the picture). All
+remain switches, off.
+
+**What is left of mine in `take_batch`, by size**: the joined compare (7.9 ms: the give-backs'
+23-24 MB cannot go, run 21; the arenas' 28 MB are compared at two submissions each by design;
+the bulk write-back's 14 MB lie mostly over the arenas'); the net (1.1-1.5 ms, `NO_NET` is there);
+the forced ranges are still compared for a count before they go up (not measured apart; under
+1 ms by their 4 MB). None of these is a gain of more than 1-2 ms of the submitting thread.
+
+**What the next gain of size waits for** (it is not mine): the mirror, the tellings and the
+compare, 11.6-13.4 ms of the submitting thread a frame, go only when the title writes into `B`'s
+mapping itself, and the batch's list of fills (3.0-3.8 ms) only when constants are read where
+they lie. In stage 4's order:
+1. **Table records taken from the holder, never read out of the table** (`fast/bindholders`,
+   stage 2), and port 2's stores handing over the value they store. With the pool in mapped
+   memory the layer's own reads of it go through the bus: **derived** 40-170 ms a frame for port
+   2's slot compare and 14-61 ms for the records at draws, from **measured** 0.8-3.4 us a load
+   (stage 3) and 31-36 MB/s, 12-16 us a read of 400-500 bytes (run 13's probe: 10.7-12.2 ms a
+   frame for the 670-910 reads of fills and copies, which are on the card since).
+2. **P4's raw constant views** (form 2 or port 5): 1,150-1,400 fills out of the pool and
+   2,000-2,500 past it a frame become addresses in `B`.
+3. **M13's allocators**: the three that keep their bookkeeping in the buffer; every allocation
+   or release would be a load through the bus. Their counts a frame are **not measured** by me.
+4. Then the bases redirected (`+0x1e86513`, `+0x1e86547`, `+0x1e86578`, `+0x247ac20`'s store),
+   judged by frame time and frames against run 17. Run 21 adds a caution for the census that
+   must come before: the card reads the pool in a way the layer does not note today.
+
+**Plan item V7**: full-size frames (1920x1080, `full-<frame>-<second>s.png`, 14 a run at 15, 20,
+40, 45, 70, 75, 98, 121, 126, 131, 136, 151, 196, 206 s of the world) lie in my scratchpad:
+`cap17` with the switch off, `cap13` to `cap16` and `cap18` to `cap21` with it on. None was
+looked at for skin or resolution, as asked.
+
+**Code**: `fast/ownbuffer`, last commit of this turn below this note's. The staged binary
+(`bench\ownbuffer-exe\victory.exe`) is built from `3950c6a9b`; the commit after it changes comments
+and this note only. Shared files touched in this turn: `shadow.rs` (two lines in `gpu_writes`),
+`host.rs` (`HostList::owned_written`, 17 lines), `host/place.rs` and `capture.rs` (stage 4, before
+the runs). Nothing changes with `VICTORY_OWN_BUFFER` unset.
+
 ## HAND-OVER of the first agent (2026-11-27, 18:20)
 
 **State in one paragraph.** Branch `fast/ownbuffer` (worktree `.worktrees\ownbuffer`, off `fast/next`
