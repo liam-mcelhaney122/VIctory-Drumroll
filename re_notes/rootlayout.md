@@ -1681,3 +1681,190 @@ of the title's threads are found as this test's own is (they are threads of the 
 other: assumed); that `port_classes::way_at` knows the objects the samples fall in (it does while
 the title's buffer creation tells the layer, `VICTORY_PORT_CLASSES=1` in the set: the run's
 lines say).
+
+### 15.11 The run `place1`: what it says (**measured**, 2026-11-28 12:14 to 12:33; read afterwards)
+
+**Two title runs were made where one was granted. My mistake.** The run was queued as one
+background script of three steps (plan, again, run). I stopped that task to add a check on the
+plan step and queued the corrected script. The stop did not end the first script's shell: when
+its plan process was ended by hand, the old shell went on to its run step, took a ticket and ran
+the title (run A, `20261128-121446-place1`), before the corrected script ran the plan and the
+title (run B, `20261128-122724-place1`). Both went through the machine queue, both with the
+same binary (`8fc0be92a`), settings and cache, both wrote into `frames-place1` (run B's dense
+stream replaced run A's; run A's full-size frames remain beside run B's). **Rule from it**: a
+queued script of several steps is not stopped half-way; if it must be, its shell is ended too.
+
+Run A is **neither a time nor a picture result**: 12 of its 46 frame lines of the world have
+pipelines being made (`made=0 loaded=3251`, 633 slow loads of 264 s: the library's first load
+by this binary), driver background threads 119.9 ms a frame. Its counts agree with run B's
+(`heaps-9` computed, switch off: 1,041.5 binds and 13,843.9 KB a frame). Everything below is
+run B unless it says otherwise.
+
+**Gates, run B** (351 s, world 247.2 s, 42 phases of 8 s):
+
+| gate | read |
+|---|---|
+| pipelines | `made=0 loaded=3235`, no host pipeline compiled in the run, 0 of 47 frame lines of the world with pipelines being made; the plan before it: 0 to make, 0 to put in the library |
+| device | kept; no ERROR line; outcome ok, exit code 1 (as runs p4-ab2, 23 and 24: the harness's end) |
+| switches | in place on throughout, read length off and on by phase, as the lines say them |
+| driver background threads | **114.1 ms a frame (median 123, most 193): above the gate of about 100, so this run gives no time result** |
+
+The driver's threads were busy although the binary was staged at the settled path: the binary
+and the library were new (translation `d665f6ac`), and this was the second title run on that
+library after its warm step.
+
+**What is bound in place and what stays a copy** (run B, read length off, 101 lines, a frame):
+
+- **9,918 views bound in the buffer where the title wrote them** (7,735 in the pool, 1,990 in
+  the fourth placeholder, 193 in the fifth; 4,221 KB named, none copied, no fill).
+- Left as copies: 4,141 binds, **1,326 copies made, 14,112 KB copied, 13,982 KB of them read by
+  the programs at most**. Why not in place: 3,781 lie elsewhere, 296 have no constant buffer
+  there, 360 are read past the title's view.
+- Against run 23 (4,313 copies and 14,650 KB a frame by the runtime's older line; this run's
+  same line: 1,383 copies, 14,125 KB): the bind in place takes about 2,930 copies a frame (68 %)
+  and about 525 KB (3.6 %).
+
+| region | kind | binds | copies made | KB copied | KB read at most |
+|---|---|---|---|---|---|
+| `heaps-9` | computed | 1,038 | 1,038 | **13,795** | 13,795 |
+| `heaps-9` | root | 2,640 | 199 | 310 | 183 |
+| `elsewhere` | root | 103 | 39 | 4.2 | 1.9 |
+| `res-pool` | root | 360 | 49 | 1.8 | 1.8 |
+
+Nothing was counted in `res-p4`, `res-p5`, `res-low`, `tiled-cpu`, `tiled-card`, `image`,
+`stack`, `pool-a` or `below-4g`. The tiled heap's two sides are known to the run only with the
+owned resources on, which this set has off, so a copy out of a loaded chunk would have been
+counted under `elsewhere` here; `elsewhere` is 4 KB a frame, and the largest eight of its 28
+places are the small objects named below. **99.96 % of the copied constant bytes lie in
+the general heaps at `0x9........`**, and 97.8 % of all of them are read at offsets the
+programs compute (kind `computed`: the table of views, a fresh copy for every ask).
+
+**The largest places** (one window of 32 lines, both sets; every one is offset 0 of a title
+buffer object of class "written once" as `port_classes` has it, made through `title+0xb69420`
+(its call returns to `title+0xb694cf`), usage 0x104, memory flags 0x1605, bytes copied in at
+creation, table `title+0x61e0360`):
+
+| place | kind | copies | KB copied | the creation is called from |
+|---|---|---|---|---|
+| `0x99571aa00+0x7e30` | computed | 233,225 | **7,338,034** | `title+0x15e40a6` |
+| `0x979befa60+0x340` | computed | 211,583 | 171,536 | `title+0xccc594` |
+| `0x99449ed80+0xd60` | root | 37,905 | 112,012 | `title+0x15e4056` |
+| `0x948a0fbb0+0x220` | root | 117,095 | 60,322 | `title+0xcd3955` |
+| `0x961119b10+0x800` | computed | 17,776 | 35,552 | `title+0xcca1c9` |
+| `0x948a0f8b0+0x300` | computed | 11,268 | 8,451 | `title+0x570ad81` |
+| `0x961bcfd00+0x230` | root | 17,822 | 7,850 | `title+0x5708fec` |
+| `0x961a8fb00+0x220` | root | 5,938 | 2,814 | `title+0xcc4c31` |
+
+**One object takes 94.8 % of the region's bytes in that window** (7,338,034 of 7,743,352 KB):
+about 430 copies and 13.4 MB a frame. `elsewhere` (`0x5........`, about 4 KB a frame): objects of
+0x70 bytes made `title+0x4ec5496 < title+0x213e627`, usage 0x4, flags 0x1600, memory brought,
+table `title+0x61e0350`. `res-pool`: no buffer object; these are the binds read past the
+title's view (1.8 KB a frame).
+
+**The allocation, read in the decompiled C** (`text_0015.c`, function `title+0x15e3f90`, 1,918
+bytes, one caller `title+0x57780e0`; nothing of it copied here). When its argument is 2 it makes
+two buffer objects through `title+0xb69420` (274 bytes, 41 callers: the creation the samples
+name), each from a description with usage 0x104 and a block of the stack as the bytes copied in:
+
+- `title+0xb69420(title+0x8492dd0, 0xd6, 0x10, 1)`, description size 0xd60, returning to
+  `title+0x15e4056`: the object of the third row;
+- `title+0xb69420(title+0x849ac40, 0x7e3, 0x10, 1)`, description size 0x7e30, returning to
+  `title+0x15e40a6`: **the object of the first row, a global of the image at `title+0x849ac40`
+  holding 0x7e3 (2,019) entries of 16 bytes**.
+
+**Derived**: count times entry size is the view length the run measured, for both. **Not read**:
+what the entries are, who writes them and how often, and whether the title's processor code
+reads them back. Users of the global seen by name only: a call through a table with arguments
+`(object, out, 7, 0)` in `text_0032.c`, a bind through a list method at `+0x98` with a slot kept
+at `+0x5540` of a context in `text_0050.c`, and `title+0x4dbce00(x, 0, object)` in
+`text_0054.c`. "Written once" is the layer's class by the writes it sees at the creation; the
+title writes its general heaps without telling the layer, so the class does not say the bytes
+stay as they are.
+
+**The read length in the same run** (alternated by 8 s phases; not a time result by the driver
+gate):
+
+| | read length off | read length on |
+|---|---|---|
+| frame line, mean of its lines (18 and 22 lines): ms a frame | 56.5 | 56.6 |
+| preparing thread ms | 37.5 | 38.5 |
+| copies to the card ms / MB | 17.4 / 30.3 | 19.3 / 30.3 |
+| by phases from 16 on (14 each), medians: ms a frame mean / median | 58.25 / 55.25 | 58.25 / 52.85 |
+| preparing ms / copies to the card ms / MB | 37.33 / 17.55 / 30.50 | 38.80 / 19.33 / 31.18 |
+| constants copied, KB a frame (`heaps-9` root) | 310.4 | 182.5 |
+
+By pairs of neighbouring phases (13 pairs): ms a frame 0.999 of the neighbours (7 of 13 lower),
+preparing 0.968 (7 of 13), copies to the card ms 1.096 (5 of 13 lower), constants copied
+0.992 (9 of 13 lower). **The read length takes 128 KB of 14.1 MB a frame (0.9 %) and nothing
+that the frame, the preparing thread or the copies to the card show.** It cannot touch the
+large item: that object is read at computed offsets, so its copy keeps the view's length, and
+what the programs read of it at most is all of it.
+
+**Picture** (run B; sheets in `bench\rootlayout-exe\sheets-place1`, looked at):
+
+1. **The film stood still for 16.8 s after the beach shot, and run 23 does not show that.**
+   From frame 5152 (165.2 s) to frame 5559 (182.0 s), 408 frames, the picture is one dark
+   standing picture of the beach at dusk with the woman alone (mean light 14 of 255 against 100
+   before; mean change from frame to frame 0.29, grain only), then the film goes on with the
+   next card and is 16 s behind run 23 to the end (at 196 s: this run the credits card, run 23
+   the sofa; at 206 s: the kitchen against the sofa). The first frames of it: frame 5152 a
+   coarse dark shore, 5153 the woman lit orange before a black sky, 5154 the sky there. It
+   begins in a phase with the read length off and runs through one with it on. Run A's full
+   frames at 196 and 206 s show the sofa as run 23's do, so **the same binary and settings do not
+   always do it**. The lines of that time say nothing about it (no warning but one unmirrored
+   view, no pipeline made, 860 and 911 draws a frame). **Cause unknown**; the bind in place is
+   not shown to be clear of it by one run without it.
+2. Apart from that the film is whole on the sheet of 12 frames (10 to 230 s): scenes and cards
+   as run 23 has them, the beach with its known dark patch in the sky.
+3. **The close-up at 126 s shows the same tone steps as run 23's**, in a library warmed from
+   empty: the cheek at true size looks alike in both, and measured alike (red levels used 70 of
+   93 against 66 of 91; mean run of equal red along a row 1.15 px in both; neighbours differing
+   by 2 or more 54.2 % against 53.9 %). No frame known to be free of bands was at hand to
+   measure against, so this says "as run 23", not "banded" by a measure of its own.
+4. One-frame candidates: 128 in 1,828 frames with the read length off (70.0 per 1,000), 171 in
+   1,911 with it on (89.5 per 1,000); run 23: 70.8, run 17: 75. The two sets cover different
+   film, so the rates are not a comparison of the switch (rule: a switch-off run over the same
+   film windows). Of 371 hits 53 are kept by the rule and were looked at: scene cuts, card
+   changes, grain in the dim rooms, the standing stretch's first frames. **One card change shows
+   two frames of horizontal strips of both cards with colour fringes** (frames 5783 and 5785,
+   195.6 s, read length on); run 23's same change (frames 4406 to 4411) is a flicker between
+   the two cards with one colour-split ghost frame, so the change flickers by the film's own
+   making, but the strips were seen in this run only. Not counted as a fault, not cleared.
+
+**The two counts of run 23 against each other**: both are means of the line `constants as root
+views per frame`; 4,313 copies and 14.65 MB is the mean of the 236 lines that follow a frame
+line of 500 draws or more; the owned-resources agent's note says it averaged from the first
+frame line with 2,000 draws, which on the same log gives 4,284 copies and 14.6 MB (231 lines),
+and the lines after frame lines of 2,000 draws or more give 4,890 and 15.3 MB; its script
+`r23_split.py` prints no such line, so 5,469 and 15.9 MB could not be made again here and the
+difference is **unexplained**.
+
+**What follows for the bytes outside the reservation**:
+
+- **Redirecting is the larger item, and it is one allocation, not the general heap.** One
+  object of 0x7e30 bytes made at one place (`title+0x15e3f90`, the creation returning to
+  `title+0x15e40a6`, the global at `title+0x849ac40`) is about 13.4 of the 14.1 MB a frame; its
+  sister of 0xd60 bytes from the same function is the third largest. With these two on the
+  mapping the bind in place takes them as it takes the pool's (the view begins at the object's
+  start, so the 4-byte rule holds), and no copy and no fill is left for them.
+- **Shortening the copies is 0.9 %** and cannot reach that object.
+- **Before the patch, two things to read** (decompiled C, the three users above): whether the
+  title's processor code reads the table back, because loads from card-mapped memory cost 0.8 to
+  3.4 us each on this PC and a table read in volume must not go there; and how the title writes
+  it (whole each frame, or entries).
+- **Smaller, and independent of the patch**: the table of views makes a copy for every ask
+  (`HostList::root_constants_held`), where a root view's copy is kept for the list
+  (`root_filled`). One copy of a source for a list would take the 430 copies a frame of this
+  object down to the number of lists that use it. Not built: whether the title writes the
+  table between two draws of one list is the same unread question.
+
+**For the owned-buffer agent** (its files, changed only in this worktree's copy; to be taken
+over or named differently there): `ownbuf::extent() -> Option<Extent>` (the buffer's start, the
+two placeholder starts, the end), used by `constplace::buffer`; `ownbuf::redirect_low() ->
+Option<(usize, usize)>` with `ownbuf::redirect::low_start()` (the reservation's first two
+parts, for the region `res-low`).
+
+**Not in the samples**: the return address of the title's bind call (15.9 item 3); the object
+and its making stand for it.
+**Still owed**: on against off for the fixed layout as two plain runs; the removal's three
+deciders (14.9); what makes the film stand after the beach shot.
