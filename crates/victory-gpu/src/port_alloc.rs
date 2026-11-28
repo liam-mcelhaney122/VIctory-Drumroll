@@ -103,7 +103,12 @@ pub fn wanted() -> bool {
     if census::asked() || crate::ab::bit("VICTORY_ALLOC_FILLS").is_some() || crate::ab::bit("VICTORY_ALLOC_HEAP").is_some() {
         return true;
     }
-    crate::switch::on("VICTORY_ALLOC_FILLS") || crate::switch::on("VICTORY_ALLOC_HEAP") || crate::pool_cpu::asked() || crate::pool_cpu::early_asked()
+    crate::switch::on("VICTORY_ALLOC_FILLS")
+        || crate::switch::on("VICTORY_ALLOC_HEAP")
+        || crate::pool_cpu::asked()
+        || crate::pool_cpu::early_asked()
+        // The owned buffer reads the pool's records at each give-back.
+        || crate::ownbuf::wanted()
 }
 
 /// Where the pool's description lies (addresses; the first 0: not told).

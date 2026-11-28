@@ -381,6 +381,67 @@ pub fn run(
             Err(what) => println!("allocator census: not read, the title's bytes differ at {what} (another build?)"),
         }
     }
+    // The owned graphics buffer (VICTORY_OWN_BUFFER=1): the title's
+    // give-backs and write-back tell the layer, and where its buffer lies is
+    // read from its globals. Needs the pool's description just above.
+    #[cfg(windows)]
+    if execute && victory_hle::ownbuf::wanted() {
+        use victory_loader::own_buffer::{GIVE_BACK, GIVE_BACK_2, Hooked, WRITE_BACK, apply, find};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped.
+        match unsafe { find(image.base(), size) } {
+            Ok(g) => {
+                let at = |offset: usize| image.base() + offset;
+                victory_hle::ownbuf::found(victory_hle::ownbuf::Globals {
+                    pool_base: at(g.pool_base),
+                    pool_size: at(g.pool_size),
+                    p4_base: at(g.p4_base),
+                    p4_size: at(g.p4_size),
+                    p5_base: at(g.p5_base),
+                    p5_size: at(g.p5_size),
+                    slices: at(g.slices),
+                    slice_bytes: at(g.slice_bytes),
+                    slice_counts: at(g.slice_counts),
+                    current: at(g.current),
+                    packed: at(g.packed),
+                    tail: at(g.tail),
+                    tail_bytes: at(g.tail_bytes),
+                    slab_count: at(g.slab_count),
+                    slab_table: at(g.slab_table),
+                    slab_2: at(g.slab_2),
+                    heap_base: at(g.heap_base),
+                    heap_bytes: at(g.heap_bytes),
+                    heap_range: at(g.heap_range),
+                    heap_range_bytes: at(g.heap_range_bytes),
+                    heap_bitmap: at(g.heap_bitmap),
+                });
+                // SAFETY: the image stays mapped, nothing of it has run yet,
+                // and the hooks are the layer's.
+                let (give, give_2, back) = unsafe {
+                    (
+                        apply(image.base(), size, victory_hle::ownbuf::give_back_hook(), &GIVE_BACK) == Hooked::Done,
+                        apply(image.base(), size, victory_hle::ownbuf::give_back_2_hook(), &GIVE_BACK_2) == Hooked::Done,
+                        apply(image.base(), size, victory_hle::ownbuf::write_back_hook(), &WRITE_BACK) == Hooked::Done,
+                    )
+                };
+                let said = |done: bool| if done { "patched" } else { "not patched" };
+                println!("own buffer: the give-backs {} and {}, the write-back {}", said(give), said(give_2), said(back));
+                victory_hle::ownbuf::hooked(give, give_2, back);
+                // The material heap told by its four writers
+                // (VICTORY_OWN_BUFFER_HEAP_HOOKS, off unless asked for).
+                if victory_hle::ownbuf::heap_hooks_wanted() {
+                    // SAFETY: as above.
+                    let placed = victory_loader::own_buffer::HEAP_WRITERS
+                        .iter()
+                        .filter(|entry| unsafe { apply(image.base(), size, victory_hle::ownbuf::heap_writer_hook(), entry) } == Hooked::Done)
+                        .count();
+                    println!("own buffer: {placed} of the material heap's 4 writers patched");
+                    victory_hle::ownbuf::heap_hooked(placed);
+                }
+            }
+            Err(what) => println!("own buffer: not owned, the title's bytes differ at {what} (another build?)"),
+        }
+    }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
