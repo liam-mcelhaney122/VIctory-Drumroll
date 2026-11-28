@@ -385,6 +385,7 @@ fn slot_of(store: &Store, holder: u64, own: bool, record: [u64; 4], handle: u64,
         }
     });
     if let Some(found) = front {
+        count(Count::FrontHits, 1);
         return Ok(found);
     }
     let words = [record[0] as u32, (record[0] >> 32) as u32, record[1] as u32];
@@ -608,7 +609,10 @@ fn fill_now(table: u64, layout: u64, context: u64, kind: u32) {
             nothing(&mut run, Holder::Nothing);
             continue;
         }
-        match slot_of(store, holder, own, record, handle, now) {
+        let looked = cycles();
+        let found = slot_of(store, holder, own, record, handle, now);
+        count(Count::SlotCycles, cycles().wrapping_sub(looked));
+        match found {
             Ok((place, stamp, side)) => {
                 count(
                     match class {
@@ -638,7 +642,9 @@ fn fill_now(table: u64, layout: u64, context: u64, kind: u32) {
     }
     if complete {
         count(Count::Slots, slots as u64);
+        let kept = cycles();
         keep_run(run);
+        count(Count::KeepCycles, cycles().wrapping_sub(kept));
         count(Count::Runs, 1);
     } else {
         // (A run an earlier fill left at this address is not this table's.)
@@ -880,6 +886,12 @@ pub(crate) enum Count {
     Evicted,
     FillCycles,
     MakeCycles,
+    SlotCycles,
+    KeepCycles,
+    FrontHits,
+    PutCycles,
+    MarkCycles,
+    ReadyCycles,
     // The bind.
     Bound,
     BoundSlots,
@@ -1000,10 +1012,10 @@ pub(crate) fn line(frames: f64) {
         "bind holders per frame (VICTORY_BIND_HOLDERS now {}): fill: {:.0} tables ({:.0} for dispatches), {:.0} runs kept with {:.0} slots, {:.0} not kept ({:.0} too long); \
          slots: {:.0} outside holders, {:.0} own, {:.0} default records, {:.0} no view, {:.0} constant buffers, {:.0} of views let go; \
          made: {:.0} for outside holders, {:.0} own, {:.0} defaults, again {:.0} (copies gone) {:.0} (views released); store full {:.0}, evicted {:.0}, places in use {}; host copies let go {:.2}, releases of viewed resources {:.2}, copies gone to the card {:.2}; \
-         {:.3} ms of the title's threads in the fill ({:.3} of it making descriptors); \
+         {:.3} ms of the title's threads in the fill ({:.3} of it making descriptors, {:.3} in the store's lookups with the making, {:.3} keeping runs; {:.0} answers from the thread's front); \
          bind: {:.0} tables bound by a run with {:.0} slots ({:.0} of them a run the list had copied already), {:.0} without a run (given from outside the fill, or bound past a fill's start), {:.0} records changed since the fill, {:.0} buffer copies gone to the card since, \
          {:.0} reading past the run, {:.0} picking by index, {:.0} not rooted, {:.0} heap with raw twins, {:.0} no dynamic room, {:.0} not in a view heap, {:.0} entries of tables gone the old way, {:.0} without a run lying past a run's start (check), {:.0} a place made again; \
-         readiness {:.0} entries, {:.0} skipped as known; {:.3} ms of the list threads in the run binds; \
+         readiness {:.0} entries, {:.0} skipped as known; {:.3} ms of the list threads in the run binds ({:.3} copying, {:.3} marking the title's slots, {:.3} readiness); \
          check: {:.0} compared, {:.0} stale records, differ: {:.0} outside {:.0} own {:.0} default ({:.0} bytes, {:.0} words, {:.0} views, {:.0} gone); \
          own holders at the fill: same {:.0} graphics {:.0} compute, changed {:.0} graphics {:.0} compute: record moved {:.0}, made by our device {:.0}, copied by our device {:.0}, no device write seen {:.0}",
         if used() { "on" } else { "off" },
@@ -1032,6 +1044,9 @@ pub(crate) fn line(frames: f64) {
         moves[2],
         c(Count::FillCycles) / per_ms(),
         c(Count::MakeCycles) / per_ms(),
+        c(Count::SlotCycles) / per_ms(),
+        c(Count::KeepCycles) / per_ms(),
+        c(Count::FrontHits),
         c(Count::Bound),
         c(Count::BoundSlots),
         c(Count::BoundAgain),
@@ -1050,6 +1065,9 @@ pub(crate) fn line(frames: f64) {
         c(Count::ReadyAsked),
         c(Count::ReadySkipped),
         c(Count::BindCycles) / per_ms(),
+        c(Count::PutCycles) / per_ms(),
+        c(Count::MarkCycles) / per_ms(),
+        c(Count::ReadyCycles) / per_ms(),
         c(Count::CheckCompared),
         c(Count::CheckStale),
         c(Count::DifferOutside),

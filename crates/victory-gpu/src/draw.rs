@@ -4279,7 +4279,10 @@ impl State {
                 first
             }
         };
-        if again.is_none() && !crate::bindholders::put(host, first, &run, n) {
+        let copying = crate::bindholders::cycles();
+        let put = again.is_some() || crate::bindholders::put(host, first, &run, n);
+        count(Count::PutCycles, crate::bindholders::cycles().wrapping_sub(copying));
+        if !put {
             // A place made again since the fill: the slots made one by one.
             count(Count::PlaceMoved, 1);
             for (k, slot) in run.slots.iter().enumerate().take(n as usize) {
@@ -4299,6 +4302,7 @@ impl State {
         // afresh; a texture's leaves the queue of textures picked by index
         // once a recording (read: made where it is for a shader that picks it
         // all the same).
+        let marking = crate::bindholders::cycles();
         let title_first = heap.index(table).filter(|first| first + n <= host.count());
         if let Some(title) = title_first {
             for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
@@ -4318,6 +4322,8 @@ impl State {
         // What the draw reads, made ready in the list. (Where a view's
         // resource is the host's own, kept current by its writer, nothing
         // would be left to do here for its slot: the test sits at this point.)
+        let readying = crate::bindholders::cycles();
+        count(Count::MarkCycles, readying.wrapping_sub(marking));
         let reads_once = crate::listcost::on();
         for u in group.entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
             let k = u.table_offset_dwords / 8;
@@ -4335,6 +4341,7 @@ impl State {
                 readable(list, u.kind, &side.view);
             }
         }
+        count(Count::ReadyCycles, crate::bindholders::cycles().wrapping_sub(readying));
         if again.is_none() {
             self.run_slots.insert((table, n), (run_at, first));
             self.runs.push(run);
