@@ -2176,3 +2176,216 @@ diagnostics passes (no warning in the files touched).
 **Not covered.** No title run: how many placed views a frame come with padding that is not zero,
 how many shapes a film leaves with it cleared, and that the picture is the same (two views that
 differed in padding alone are one host slot's view now) are for the next run to say.
+
+### 10.29 Check run `bh-l1` (2026-11-28): the fill written down, at the bind and ahead; the padding cleared; the render thread and our list threads; a hand-over
+
+Granted by the orchestrating agent: the build of `c230f8010` staged at `bench\bindholders-exe\victory.exe`
+(sha256 begins `ad902f3fb1ac37f97584b3ee`; the binary of before kept beside it as
+`victory-sha-b6bfd7201aab.exe`), one warm step `--again` directly before (3,268 pipelines made
+again, all in the library, 0 not saved), cache `cache-own`; `bh-m1`'s settings (run 24's redirect
+settings, `VICTORY_OWN_RESOURCES=1`, binding by holder on for the whole film with all parts, the
+check with `VICTORY_TABLE_READS=1`, the dense capture set), `VICTORY_AB=8,VICTORY_BIND_LATE,VICTORY_BIND_AHEAD`,
+`VICTORY_VIEWS_SHAPES=1`, the padding cleared for the whole film, timelines at 200, 208, 216 and
+224 s. Result folder `bench\20261128-164921-bh-l1`, log beside the binary `bh-l1.txt`, timelines
+`tl-bh-l1`, frames `frames-bh-l1`. Measured in that run unless said. A check run: its times are a
+direction, not a size.
+
+**Gates.** Driver background threads: median 0.0, most 1.0 ms CPU a frame over the summary's 46
+samples; in the log 17,387 ms since the start at the last line before the world and 17,918 at the
+end: 531 ms in the film, 391 of them in the world's first two lines (4 and 2 ms a frame, 21:50:26
+and 21:50:31), every later line 0 or 1. `slow_loads` 2 (224 ms) when all pipelines were made.
+Library loaded mapped. No device removal. Draws dropped "being made": one frame line before the
+world (122); in the world 0 until 21:55:46, then 2 a frame in the last three frame lines (28 draws
+since the start), which are phases 47 and 48, the last two. The known missing content of this
+switch set is there: phases 27 to 31 (world seconds about 155 to 187) have 1,326 to 2,991 draws a
+frame. Four frames looked at (`frame-2354`, `frame-3610` in a late phase, `frame-3826` in a phase
+with both at the start of that stretch, `frame-5122`): the film whole with the tone bands of this
+cache; nothing else seen (a look at four frames, not a count of one-frame faults).
+
+**The check: 0 differences in every combination.** Over all 296 lines of the film: stale records
+0; differ 0 outside, 0 own, 0 default, 0 bytes; of the noted slots compared at the fills' hooks, 0
+not the note; 0 tables without a run for a side-store difference. Compared per frame (medians of
+the lines wholly inside one phase): 57,846 slots with neither switch, 61,714 late, 61,111 ahead
+alone, 65,099 late and ahead; 544,000 to 614,000 slots a frame compared at binds; 3,600 to 3,700
+noted slots at the fills' hooks. Of the fills written down: 0 made twice at once, 0 not put at
+the table, 0 not handed ahead for a full queue, 0 slots marked again. The round trip of the
+views' naming: 660,932 checked, 0 named no view, 0 named another view.
+
+**Per combination** (film phases 8 to 48; lines wholly inside one phase; per frame, medians).
+
+| | neither (the fill at the hook) | late (the run made at the bind) | ahead alone (the fill at the hook) | late and ahead |
+|---|---|---|---|---|
+| phases, frames | 11, 1,153 | 10, 983 | 10, 1,113 | 10, 986 |
+| frame, median of the phases' medians | 60.3 ms | 69.8 | 66.2 | 65.2 |
+| against the hook phases nearest before and after | | 1.048, 2 of 10 lower | | 1.011, 3 of 10 lower |
+| the fill on the title's threads, summed | 57.4 ms, 9.44 us a fill | 33.3 ms, 5.10 us | 57.9 ms, 9.40 us | 32.3 ms, 5.35 us |
+| on each of the five workers (busiest first) | 13.0, 11.8, 11.2, 10.6, 9.8 | 7.4, 6.8, 6.5, 6.1, 5.5 | 12.6, 12.2, 11.4, 11.0, 10.3 | 7.2, 6.8, 6.2, 5.8, 5.7 |
+| on the render thread | 0.63 | 0.67 | 0.71 | 0.60 |
+| of it the fills written down | | 26.0 ms in 6,492 (4.09 us) | | 26.9 ms in 5,999 (4.58 us) |
+| runs made of fills written down | | 5,848 in 30.5 ms (5.39 us), all asked for by a bind | | 6,010 in 41.5 ms (7.16 us): 5,879 by the two threads ahead in 41.3 ms, 83 asked for by a bind first |
+| the list threads in the run binds, summed | 142.2 ms | 172.1 | 150.5 | 142.3 |
+
+- **The form does what it was built for, and less than the bench said.** The fill on the title's
+  threads falls from 57 to 32 or 33 ms a frame summed, about 5 ms on each worker. A fill written
+  down costs 4.1 to 4.6 us on the title's thread here, not the 0.9 us derived in 10.26 (383 ns in
+  the bench plus the naming loop). What the difference is made of is not measured apart; read in
+  the code and seen in the timeline: under the check the naming loop takes one mutex for every own
+  holder it names (`own_record_seen`'s table: the waits at `fill_now < tablefill::filled`, 0.7 to
+  3.9 ms a frame in the windows), and the written fill waits at a lock in `write_down` (the
+  table's stripe of the runs' map or the thread's queue: 1.9 to 2.2 ms a frame). So 4.1 to 4.6 us
+  is the check run's figure and an upper bound for a run without the check; the lower one is the
+  bench's.
+- **The frame does not follow.** Late at the bind: 1.048 of the hook phases around it, 2 of 10
+  lower (the making, 30.5 ms a frame, lands on the list threads: their run binds go from 142 to
+  172 ms summed). Late and ahead: 1.011, 3 of 10 lower (the list threads are back at 142 ms, the
+  making is 41 ms a frame on two threads of ours). In this run binding by holder is on with the
+  check, which costs the list threads more than it saves them; a timing run without the check
+  would say whether late and ahead gains anything, and the chain says the most it can gain: the
+  fill at the hook is on the present's chain for 2.0 ms a frame at 216 s here, 6.3 and 1.7 ms in
+  `bh-m1`.
+- The runs made ahead wait too: in the window with both on (224 s), 7.4 of their 20.2 ms a frame
+  (spans of 5 us or more) are waits, 6.7 of them at `shown_of < run_of < built`; the two threads
+  ahead carry 11.4 and 8.1 ms a frame of those spans.
+
+**The timeline windows.** They begin where an A/B phase ends, and two of them ran into a stall and
+across the switch: window 200 s is 8 frames of 203 ms (the switch to late 0.64 s into it), window
+208 s is 8 frames of 160 ms (late for its first 1.1 s, then the switch back to the hook). Clean:
+216 s (ahead alone, so the fill at the hook; 62.8 ms a frame) and 224 s (late and ahead; 57.4 ms,
+of which 34.8 ms on the chain is a streaming request, as at 224 s in `bh-v1`).
+
+| the present's chain, ms a frame | 216 s, the fill at the hook | 224 s, late and ahead |
+|---|---|---|
+| a long list call + recording inside our list calls (our four list threads) | 18.61 + 12.74 | 1.71 + 0.2 |
+| the render thread outside our spans | 10.86 | 1.56 |
+| the fill (bind holders) | 2.04 | 0.28 |
+| streaming: a request | | 34.78 |
+| workers outside our spans | 6.3 | 4.1 |
+
+- In window 208 s the chain holds 21.7 ms a frame of the fill: **one fill of a table of the second
+  filler, at the hook, took 167.3 ms** (thread 20436, from 896 ms into the window; inside it one
+  wait of 0.25 ms at `host::retire_resource < shown_of < run_of`, nothing else recorded), and the
+  frame it lies in is 179 ms. The second filler's tables stay at the hook in the late form. What
+  the 167 ms are is not known (no wait in anything wrapped: the thread running in the making of
+  what a slot shows, or standing without a processor). Open, and the largest single thing this
+  run shows about the hook.
+- The first fills at the hook after a switch back from late take long once (35.6, 16.6 and 13.8
+  ms on three threads at the switch in window 208 s): the alternation's own cost, in the phases
+  after a late one.
+
+**The render thread (asked: thread 20832 of `bh-v1`).** It is the thread of `title+0x23cefe0`, not
+one of the five workers. Read in the decompilation's index (function bounds and callers): its
+waits' stacks are `+0x43c3d5d` (in `+0x43c38a0`, 2,191 bytes, whose one caller is `+0x23cf4c0`) <
+`+0x23cf4f2` (in `+0x23cf4c0`, one caller `+0x23cf210`) < `+0x23cf2d3` (in `+0x23cf210`, one caller
+`+0x23cefe0`, itself called by `+0x23cefb0` alone); the workers wait at `+0x43c421e`, in their
+function `+0x43c4140`, called from the thread start `+0x2215ea0`. It is the one thread that polls
+with `Sleep` from `+0x4fb0c27` (in `+0x4fb0ad0` < `+0x4fb0a90` < `+0x4fb0a50`: the fence wait of
+`fencewait.md`). The timeline names every thread of the title by the common start
+`victory-image-..+0x2215ea1`; the stacks tell them apart. In `bh-l1` it is thread 12176. Per frame:
+
+| window | frame | waits for its workers' jobs (in `+0x43c38a0`) | waits at `+0x569f0` from `+0x23cf4c0` | Sleep poll: calls, ms from first to last, of it slept | runs otherwise | on the present's chain |
+|---|---|---|---|---|---|---|
+| `bh-v1` 200 s | 53.8 | 24.3 ms in 5.6 | 4.5 | 303, 11.2, 5.0 | 13.7 | 8.4 |
+| `bh-v1` 208 s | 51.9 | 19.7 in 5.1 | 3.8 | 179, 7.3, 2.4 | 20.9 | 14.0 |
+| `bh-v1` 216 s | 49.4 | 20.3 in 6.0 | 3.8 | 113, 4.7, 1.8 | 20.5 | 13.4 |
+| `bh-v1` 224 s | 40.7 | 17.4 in 3.5 | 1.2 | 243, 15.5, 12.0 | 6.6 | 2.9 |
+| `bh-l1` 216 s | 62.8 | 22.6 in 4.8 | 3.9 | 235, 9.6, 3.9 | 26.5 | 10.9 |
+| `bh-l1` 224 s | 57.4 | 20.6 in 3.8 | 1.3 | 431, 24.2, 20.6 | 10.3 | 1.6 |
+
+So it hands jobs to the five workers 4 to 6 times a frame and waits 17 to 24 ms a frame for them,
+polls the fence, and runs 7 to 27 ms a frame of its own (title code outside our spans; the poll's
+time between two `Sleep`s is 3 to 6 ms of the stretches). What it runs in those ms the timeline
+does not say (its sampler follows the presenting thread only).
+
+**"Recording inside our list calls, plus a long list call" (asked: 16.08 ms at 208 s in `bh-v1`).**
+It is not on a thread of the title's: with `VICTORY_THIN=1` the title's threads write list calls
+down and our four list threads run them, and the chain's two rows are those threads.
+
+| | each list thread runs list calls, of the frame | calls a frame (four threads) | calls of 50 us or more: a frame, summed | the longest call |
+|---|---|---|---|---|
+| `bh-v1` 208 s (binding by holder not set) | 39.0 to 43.7 ms of 51.9 | 26,853 | 465, 65.0 ms | 12.4 ms |
+| `bh-v1` 200 s | 41.4 to 45.3 of 53.8 | 22,329 | 500, 85.9 ms | 10.0 ms |
+| `bh-l1` 216 s (binding by holder with the check) | 58.9 to 60.1 of 62.8 | 24,901 | 1,000, 133.0 ms | 8.1 ms |
+| `bh-l1` 224 s (the same; the frames with the streaming request) | 41.8 to 44.0 of 57.4 | 9,891 | 501, 134.3 ms | 36.5 ms |
+
+At 224 s in `bh-l1` each of the four list threads has one call of 26.4 to 36.5 ms in the window,
+where the chain holds 34.8 ms a frame of "streaming: a request"; what those calls wait for or run
+is not read (no run needed: the window's file has it).
+
+By method at 208 s in `bh-v1` (calls of 50 us or more, summed over the threads): `list::execute_indirect`
+43.3 ms a frame in 355 calls, calls with no frame of their own under `Recording::run` 19.6 ms in
+100, `list::reset` 2.0 ms in 9. Of the 65 ms, 6.9 are waits (at the host heap's locks from
+`draw::State::bind` and `tables`: `texture_slot_since`, `texture_slot_tabled`, `queue_texture`,
+`view_at`, `mirror`), 3.0 the heap pass over textures; 64 calls in the 8 frames take over 1 ms.
+**Our list threads are busy 75 to 84 % of the frame without binding by holder and 94 to 96 % with
+it under the check, and the chain passes through them for 16 ms (`bh-v1`, 208 s) and 31 ms
+(`bh-l1`, 216 s) a frame: with the render thread's own running, that is what the frame is made of
+here.**
+
+**The two locks under the device's copies (asked).** Measured in `bh-v1`'s four windows (who waited,
+and who woke it):
+
+- At `HostHeap::mirror < descriptor::mirror < copy_simple`: 2.0 to 9.9 ms a frame, 1.9 to 9.3 of it
+  a title thread ended by another title thread. Read: it is the slot's lock (`Made::lock`, one of
+  16,384 by the slot's index), held through all of `mirror`, also while `mirror` waits inside
+  `note_buffer` for the heap's `textures` lock; the second filler's copiers (`+0x4fd2b50`,
+  `+0x4fd2bf0`) write the same tables' slots from several workers. So a title thread stands behind
+  another's wait.
+- At `HostHeap::queue_texture`: 5.3 to 9.7 ms a frame over all threads; of it a title thread
+  ended by a list thread 1.2 to 2.1, a title thread ended by another title thread 0.5 to 5.5 (the
+  rest: list threads and the records', views' and aside threads waiting there themselves). Read:
+  `textures` is one mutex for the whole heap around the queue of texture slots; every slot written
+  takes it (title threads through `mirror`, list threads at every draw's `texture_slot_since`,
+  `_done`, `_tabled`, the records' and views' threads), and the heap pass holds it while it walks
+  the whole queue (`texture_slots_due`, with some 6,500 to 13,000 slots waiting).
+- The form that would end them (not built): the queue's per-slot state in atomics a writer sets
+  without a lock (as the slots' keys already are), each thread's newly written slots in a list of
+  its own that the pass takes over once a frame, so nobody waits for the pass and the pass for
+  nobody; and `mirror` letting go of the slot's lock before the queue step. Beyond that, the
+  port's form for the copy itself: the title's thread writes the copy down (destination, source,
+  count) and a thread of ours brings the host slots up to date.
+
+**The padding cleared (10.28), in the title.** Shapes kept at the film's end: **43,649**, against
+625,042 after half a film of them in `bh-v1` and 695,735 to 850,982 a film before. Per frame
+(medians of the film's lines): 7,126 placed views, 6,830 of them made with padding that was not
+zero, 6,998 answered by the thread's front (98 %; 80 % in `bh-v1`), 4.7 of a shape not seen before
+(203 in `bh-v1`), 6.9 in the film's last quarter: still growing, some 100 a second through the
+film (11,213 at the world's start, so a film adds about 32,000). By kind: 2,088 of textures read,
+34,995 of buffers read, 6,566 of buffers written, 0 of textures written; **the buffers' shapes
+without the buffer's size and the view's first element and count: 88**. So what still varies is
+those three numbers of buffer views (as the count leaves them out: the resource's words 4 and 5,
+and the view's words 4 to 7 read, 2 to 5 written), and a film fills a hundredth of the 4.19
+million. A record that carried them would leave about 2,200 shapes; not built. Entries of the
+table at the end: 9,529, 12 MB (10,965,096 and 4,326 MB in `bh-m1`).
+Private bytes, median and most: 26,141 and 27,701 MB (`bh-m1`, the same settings but for the
+alternated switches: 27,334 and 29,926); left to commit, median and least: 4,314 and 2,680 MB
+(1,512 and 441).
+
+**A correction to 10.27.** The device's copies come from the second filler's copiers `+0x4fd2b50`
+and `+0x4fd2bf0` (functions of their own beside `+0x4fd29e0`, section 4), not from inside the
+filler's own function.
+
+**Hand-over of `fast/bindholders`** (head after this section; new frame-rate work goes to fresh agents).
+
+| what | switch | state |
+|---|---|---|
+| the views table without a shared lock; placed views of the moved reservation named whole | `VICTORY_VIEWS_FRONT` (on; `0`: the form of before) | merged into `fast/combined` (`363e301ce`); run `bh-v1`: 0.947 of the off phases, 14 of 20 pairs lower; 0 new entries a frame |
+| the write path's timeline spans; the round trip of the naming | diagnostics | merged with it |
+| the padding of placed views' descriptions cleared | `VICTORY_VIEWS_PADDING` (on; `0`: left) | `c230f8010`, not merged; run `bh-l1` (whole film on): shapes 43,649, round trip 0 faults, no picture fault seen beyond the two known; no run with it alternated |
+| binding by holder with its parts, answers, the check | `VICTORY_BIND_HOLDERS=1` and its part switches (off) | in `fast/combined` with the merge of `363e301ce`, every switch unset there; 0 differences in `bh-m1` and `bh-l1`; the fill costs the title's workers 57 ms a frame summed and saves the list threads 22 (`bh-s5t`) |
+| the fill written down, the run made at the bind or ahead | `VICTORY_BIND_LATE`, `VICTORY_BIND_AHEAD`, `VICTORY_BIND_AHEAD_THREADS` (off) | `9ae3bb0b3`, in `fast/combined` with the same merge, unset there; check run `bh-l1`: 0 differences; no timing run; the frame did not follow in the check run |
+
+Not in `fast/combined` (read with `git merge-base --is-ancestor` against its head `bcc2f8d2e`):
+`2cadb19e9` (notes 10.27), `c230f8010` (the padding, with notes 10.28) and this section's commit.
+A trial merge of `c230f8010` with `fast/combined` at `8f95ddb34` had no textual conflict (in
+memory, not built; the trunk has moved since).
+
+Open, by what the chain says matters for the frame: (1) our four list threads, 75 to 96 % busy,
+16 to 31 ms of the chain (mostly `list::execute_indirect`); (2) the render thread's own running,
+7 to 27 ms a frame, and its waits for the workers' jobs; (3) the one fill of a second filler's
+table that took 167 ms at the hook; (4) the host heap's two locks under the device's copies and
+the draws (the device's copies take 7.5 to 17.8 ms a frame of the title's threads in `bh-v1`,
+most of it these waits; 6.9 ms of the list threads' long calls); (5) the buffers' shapes (bounded
+in practice, not by construction); (6) what a view's write does in its spans of over 100 us with
+the front on (3.1 ms a frame at 208 s in `bh-v1`); (7) a timing run of late and ahead without the
+check, if the fill is still wanted off the title's threads; (8) the assumption of 10.25 that no
+memory of the title lies in `[0xF0_0000_0000, 0x100_0000_0000)`.
