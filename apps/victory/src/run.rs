@@ -307,9 +307,14 @@ pub fn run(
     }
     // The title's constants tables over card memory of ours (VICTORY_CONSTANTS_TABLE): they hear
     // of the two creations through the creation's beginning, placed here where the classes above
-    // did not place it (alone: the classes stay off).
+    // did not place it (alone: the classes stay off). The block above places it for the classes,
+    // the owned resources and the card's unordered-access buffers; the same three are left out
+    // here, or the second placing would find its bytes changed and say "not patched".
     #[cfg(windows)]
-    if execute && victory_hle::constants_table_wanted() && !(victory_hle::port_classes::wanted() || victory_hle::ownres::wanted()) {
+    if execute
+        && victory_hle::constants_table_wanted()
+        && !(victory_hle::port_classes::wanted() || victory_hle::ownres::wanted() || victory_hle::cardua::wanted())
+    {
         use victory_loader::buffer_hook::{Hooked, MAKING, apply};
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, nothing of it has run yet, and the hook is the layer's.
