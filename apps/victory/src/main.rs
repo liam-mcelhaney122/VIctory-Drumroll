@@ -146,6 +146,24 @@ enum Command {
         #[arg(long, hide = true)]
         library: bool,
     },
+    /// Condition the store of unpacked streamed data ahead of a run, as a PC
+    /// port's install step would: every piece earlier runs asked for
+    /// (`wanted.txt` in the store) and that is not stored yet is read from
+    /// the game folder, decoded with every core and stored. The store is the
+    /// folder runs name with VICTORY_UNPACKED_STORE.
+    #[cfg(windows)]
+    Condition {
+        /// The store's folder.
+        #[arg(long)]
+        store: PathBuf,
+        /// The game folder (default: beside the title executable named in
+        /// the runtime's game-path.txt).
+        #[arg(long)]
+        game: Option<PathBuf>,
+        /// Threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -238,6 +256,8 @@ fn main() -> Result<()> {
         Command::Warm { jobs, limit, again, used, plan, these, library } => {
             warm::run(jobs, limit, again, used, plan, these, library)
         }
+        #[cfg(windows)]
+        Command::Condition { store, game, jobs } => condition(&store, game, jobs),
         Command::Run {
             exe,
             unimplemented,
@@ -253,6 +273,30 @@ fn main() -> Result<()> {
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
     }
+}
+
+#[cfg(windows)]
+fn condition(store: &std::path::Path, game: Option<PathBuf>, jobs: Option<usize>) -> Result<()> {
+    use anyhow::Context;
+    let game = match game {
+        Some(game) => game,
+        None => {
+            let runtime = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).context("LOCALAPPDATA")?.join("DexNom Runtime");
+            let exe = std::fs::read_to_string(runtime.join("game-path.txt")).context("game-path.txt")?;
+            PathBuf::from(exe.trim()).parent().context("the game path has no folder")?.to_path_buf()
+        }
+    };
+    let jobs = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let started = std::time::Instant::now();
+    let (stored, skipped, bytes, failed) =
+        victory_hle::modules::dstorage::condition(store, &game, jobs).context("conditioning the store")?;
+    let secs = started.elapsed().as_secs_f64();
+    println!(
+        "conditioned: {stored} pieces, {:.1} MB, in {secs:.1} s ({:.0} MB/s) with {jobs} threads; {skipped} skipped (file changed or missing), {failed} failed",
+        bytes as f64 / 1e6,
+        bytes as f64 / 1e6 / secs.max(1e-9)
+    );
+    Ok(())
 }
 
 fn show_config() -> Result<()> {
