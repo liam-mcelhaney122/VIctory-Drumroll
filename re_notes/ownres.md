@@ -817,9 +817,10 @@ tripwire's demotions counted:
 | 2 | off | on | landing ms and MB, copy-back ms, tripwire demotions and their stalls against 0 |
 | 3 | on | on | both: the picture (frames by phase) |
 
-`VICTORY_LAND_AT_LOCK` is read once, so it cannot alternate. It needs its own pair of runs, or
-must be made switchable first: reading `land_at_lock` through `crate::ab` as `ownres` does is a
-small change. Until then the run is
-`VICTORY_AB=8,VICTORY_CARD_COPIES` with `VICTORY_LAND_AT_LOCK=1` fixed (one card-only state for
-the whole run: demotions cannot be undone at a phase change, so alternating it would compare a
-mix anyway).
+`VICTORY_CARD_COPIES` alternates through `VICTORY_AB` (commit `0f6a15c9a`). `VICTORY_LAND_AT_LOCK`
+does not, and should not: card-only is a one-way state (a demotion is not undone at a phase
+change), so alternating it would compare a mix. **The run asked for:**
+`VICTORY_AB=8,VICTORY_CARD_COPIES` with `VICTORY_CARD_COPIES_CHECK=1` and `VICTORY_LAND_AT_LOCK=1`
+fixed, on the redirect's run-24 set. Phases 0/1 give the card copies' time, MB and check counts.
+The whole run against run 24 (same set, no landing at lock) gives the landing and copy-back ms and
+the tripwire's demotions, as counts and by phase-0 time.
