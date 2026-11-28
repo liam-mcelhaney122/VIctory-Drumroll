@@ -29,6 +29,20 @@ BASE = {
     "VICTORY_CAPTURE_FULL": "15,20,40,45,70,75,98,121,126,131,136,151,196,206",
 }
 NOTES = "VICTORY_OWN_BUFFER_MARKS+VICTORY_OWN_BUFFER_POOL_LINES+VICTORY_OWN_BUFFER_HEAP_HOOKS"
+# Run 20's set (the mirror's best: section 26 of the notes), which the redirect's runs stand on.
+CANDIDATE = {
+    "VICTORY_OWN_BUFFER_CHECK": "",
+    "VICTORY_OWN_BUFFER_VERIFY": "",
+    "VICTORY_OWN_BUFFER_MAPPED": "1",
+    "VICTORY_OWN_BUFFER_MARKS": "1",
+    "VICTORY_OWN_BUFFER_POOL_LINES": "1",
+    "VICTORY_OWN_BUFFER_DIRECT": "1",
+    "VICTORY_OWN_BUFFER_FILLS_CARD": "1",
+    "VICTORY_OWN_BUFFER_COPIES_CARD": "1",
+    "VICTORY_OWN_BUFFER_HEAP_READS": "1",
+    "VICTORY_OWN_BUFFER_WIDE": "1",
+    "VICTORY_OWN_BUFFER_FORCE": "1",
+}
 RUNS = {
     "12": (
         "ownbuf-12-cost-stray",
@@ -174,6 +188,32 @@ RUNS = {
             "VICTORY_AB": "6,VICTORY_OWN_BUFFER_POOL_READS,VICTORY_OWN_BUFFER_NO_NET",
             "VICTORY_TIMELINE": "200+208+216+224,8," + str(HERE / "tl21" / "timeline.json"),
         },
+    ),
+    "22": (
+        "ownbuf-22-redirect",
+        "run 22: the bare redirect, whole film: the title's graphics reservation on B's mapping in card memory (the title writes B itself, nothing of the mirror runs), on run 20's set; the sampler and the allocators' call counts; frame time and stray frames against runs 17 and 20; timelines",
+        {**CANDIDATE, "VICTORY_OWN_BUFFER_REDIRECT": "1", "VICTORY_OWN_BUFFER_SAMPLE": "10", "VICTORY_OWN_BUFFER_ALLOC_COUNT": "1", "VICTORY_TIMELINE": "200+208+216+224,8," + str(HERE / "tl22" / "timeline.json")},
+    ),
+    "23": (
+        "ownbuf-23-redirect-records",
+        "run 23: the redirect with its two largest readers taken away: the heap pass's refreshes of copies beside B are card copies from B (run 22: six copies, 5.6 MB and 203 ms a frame read whole), and the view heap's records are kept in a side store the readers take or compare with (VICTORY_OWN_BUFFER_REDIRECT_RECORDS, 8 s phases: on = side store read, off = mapping read and each record compared); sampler and allocator counters off",
+        {**CANDIDATE, "VICTORY_OWN_BUFFER_REDIRECT": "1", "VICTORY_AB": "8,VICTORY_OWN_BUFFER_REDIRECT_RECORDS", "VICTORY_TIMELINE": "200+208+216+224,8," + str(HERE / "tl23" / "timeline.json")},
+    ),
+    "24": (
+        "ownbuf-24-redirect-account",
+        "run 24: the redirect with the side store read for the whole film and a sentinel in the compare's place; the side store forgets taken pool blocks; title copies at their place out of the mapping left to the landing; the account of what unified-memory machinery still runs, with VICTORY_OWN_RESOURCES alternated (8 s phases); timelines",
+        {
+            **CANDIDATE,
+            "VICTORY_OWN_BUFFER_REDIRECT": "1",
+            "VICTORY_OWN_BUFFER_REDIRECT_RECORDS": "1",
+            "VICTORY_AB": "8,VICTORY_OWN_RESOURCES",
+            "VICTORY_TIMELINE": "200+208+216+224,8," + str(HERE / "tl24" / "timeline.json"),
+        },
+    ),
+    "22h": (
+        "ownbuf-22h-high",
+        "run 22h: the address-width question alone: the graphics reservation above 4 GiB as ordinary memory (REDIRECT=high), everything else run 20's set",
+        {**CANDIDATE, "VICTORY_OWN_BUFFER_REDIRECT": "high", "VICTORY_TIMELINE": "200+208+216+224,8," + str(HERE / "tl22h" / "timeline.json")},
     ),
 }
 

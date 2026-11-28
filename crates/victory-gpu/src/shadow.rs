@@ -97,6 +97,9 @@ pub(crate) struct Shadow {
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
+    /// The kind of read (`crate::bufmap::Read`) that asked last for a
+    /// refresh of this copy (for `crate::ownbuf::account`).
+    asked_as: AtomicU8,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
@@ -4171,6 +4174,28 @@ impl Shadow {
         self.window
     }
 
+    /// For `crate::ownbuf::account`: 0 a window, 1 a title buffer's copy, 2
+    /// a copy in the card's memory.
+    pub(crate) fn account_kind(&self) -> usize {
+        if self.card.is_some() {
+            2
+        } else if self.window {
+            0
+        } else {
+            1
+        }
+    }
+
+    /// The kind of read that asked last for a refresh of this copy.
+    pub(crate) fn asked_as(&self) -> u8 {
+        self.asked_as.load(Ordering::Relaxed)
+    }
+
+    /// A read of kind `read` asks for a refresh of this copy.
+    pub(crate) fn ask_as(&self, read: u8) {
+        self.asked_as.store(read, Ordering::Relaxed);
+    }
+
     /// The CPU side's bytes at offset `at` of the copy, `n` of them (fewer
     /// at its end).
     pub(crate) fn side(&self, at: usize, n: usize) -> Vec<u8> {
@@ -4689,6 +4714,8 @@ impl Shadow {
         if crate::ownbuf::from_owned(self, list, address, len) {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        self.ask_as(crate::bufmap::reading_now());
         let len = len.min(self.start + self.len - address);
         // A root view's refresh runs to the copy's end: cut at its title
         // buffer object's (`crate::refreshcut`, `VICTORY_CUT_TO_OBJECT`).
@@ -4773,6 +4800,7 @@ impl Shadow {
             #[cfg(feature = "diagnostics")]
             noted: Default::default(),
             card: None,
+            asked_as: AtomicU8::new(0),
             window: false,
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
@@ -5758,6 +5786,8 @@ impl Shadow {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let _why = crate::bufmap::why(crate::bufmap::Why::Unwatched);
+        // (Out of the owned buffer's mapping: the copy is named, once.)
+        crate::ownbuf::whole_read(self, from, to);
         let taken = if self.card.is_some() && unwatched_compare() && !crate::host::upcheck::on() {
             self.take_compared(from, to)
         } else {

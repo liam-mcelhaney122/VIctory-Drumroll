@@ -46,23 +46,198 @@ pub fn on() -> bool {
 
 /// What the patched stores read (`victory_loader::descriptor_sites`,
 /// `MARKS_LEN` bytes): the heap's first byte, its length (0: none), the map
-/// of slots, the map of chunks of [`CHUNK`] slots.
+/// of slots, the map of chunks of [`CHUNK`] slots. Behind them
+/// (`MARKS_SIDE_LEN`, read only by stubs made with the side store): the side
+/// store of the heap's records ([`side_at`]), null if there is none.
 #[repr(C)]
 pub struct Marks {
     start: AtomicU64,
     len: AtomicU64,
     slots: AtomicPtr<AtomicU8>,
     chunks: AtomicPtr<AtomicU8>,
+    side: AtomicPtr<u8>,
 }
 
-const _: () = assert!(size_of::<Marks>() == 32);
+const _: () = assert!(size_of::<Marks>() == 40);
 
 pub static MARKS: Marks = Marks {
     start: AtomicU64::new(0),
     len: AtomicU64::new(0),
     slots: AtomicPtr::new(std::ptr::null_mut()),
     chunks: AtomicPtr::new(std::ptr::null_mut()),
+    side: AtomicPtr::new(std::ptr::null_mut()),
 };
+
+/// Whether the heap's records are kept in a side store too: the title's
+/// graphics reservation is to lie on card memory the processor maps
+/// (`VICTORY_OWN_BUFFER_REDIRECT=1`), where a record read back costs a
+/// microsecond and more. The launcher asks the same before it makes the
+/// stubs (`descriptor_sites::apply_with`).
+pub fn side_wanted() -> bool {
+    on() && crate::ownbuf::redirect_mapped()
+}
+
+/// The side store's bytes for `[at, at + n)` of the marked heap, if it has
+/// one and they lie in it.
+///
+/// What it holds: every record one of the title's patched stores wrote (the
+/// stub puts the 32 bytes at the slot's offset, after the heap's), every
+/// record our device's calls wrote ([`side_put`], [`side_copied`]), the
+/// bytes of the title's `memcpy`/`memmove` into the heap and of the layer's
+/// copies of title memory into it. What it does not hold: what any other
+/// code of the title's stores into the heap (the frame allocator's other
+/// data, and writers of records nobody has found yet). Zero where nothing
+/// of the above wrote (assumed equal to the heap's fresh memory; the
+/// readers' compare says, `crate::ownbuf::records`).
+#[inline]
+pub(crate) fn side_at(at: u64, n: u64) -> Option<*mut u8> {
+    let len = MARKS.len.load(Acquire);
+    let off = at.wrapping_sub(MARKS.start.load(Relaxed));
+    if off >= len || n > len - off {
+        return None;
+    }
+    let side = MARKS.side.load(Relaxed);
+    // SAFETY: the side store holds the heap's length (and is never freed).
+    (!side.is_null()).then(|| unsafe { side.add(off as usize) })
+}
+
+/// Since the last line: records our calls put into the side store, bytes
+/// copies put into it.
+static SIDE_FED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// What [`SIDE_FED`] counted since it was last asked.
+pub(crate) fn side_fed() -> [u64; 2] {
+    [0, 1].map(|i| SIDE_FED[i].swap(0, Relaxed))
+}
+
+/// Our own call wrote `bytes` at `handle` (a record's words): into the side
+/// store too.
+#[inline]
+pub(crate) fn side_put(handle: u64, bytes: &[u8]) {
+    if let Some(side) = side_at(handle, bytes.len() as u64) {
+        // SAFETY: inside the side store (`side_at`).
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), side, bytes.len()) };
+        SIDE_FED[0].fetch_add(1, Relaxed);
+    }
+}
+
+/// Whether the side store forgets the slots of a pool block when the title
+/// takes the block (`VICTORY_OWN_BUFFER_REDIRECT_FORGET`, on with the side
+/// store; `0`: off).
+///
+/// Why (measured, run 23, `re_notes/ownbuffer.md` section 31): the pool part
+/// of the view heap is the title's frame allocator's memory. A block that
+/// held tables is taken again and filled with other data by stores nothing
+/// here sees; the side store then kept the old records, and the pass over
+/// the heap's slots made views of them (about 3,000 slots a frame) where the
+/// heap itself held no record. The block's take is the one moment its memory
+/// is given out again (read: the allocator only moves forward inside a block,
+/// and title+0x5c280, which picks the block, is called by the two takes
+/// alone), so the side store's part for the block is zeroed there: no record,
+/// as the heap's other data reads.
+pub fn forget_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| side_wanted() && std::env::var("VICTORY_OWN_BUFFER_REDIRECT_FORGET").ok().is_none_or(|v| v.trim() != "0"))
+}
+
+/// The hook of both places of `victory_loader::own_buffer::BLOCK_TAKEN`.
+pub fn block_taken_hook() -> usize {
+    block_taken as *const () as usize
+}
+
+/// Told by the launcher: whether both takes tell.
+pub fn forget_hooked(done: bool) {
+    FORGET_HOOKED.store(done, Relaxed);
+    if done {
+        tracing::info!("own buffer redirect: the side store forgets a pool block's slots when the title takes the block (both takes tell; VICTORY_OWN_BUFFER_REDIRECT_FORGET)");
+    } else {
+        tracing::warn!("own buffer redirect: the pool blocks' takes do NOT tell: the side store keeps the records of blocks taken again, as in run 23");
+    }
+}
+
+static FORGET_HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Since the last line: blocks forgotten, their bytes, the nanoseconds;
+/// takes left alone (no size, or not all in the side store).
+static FORGOT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`FORGOT`], taken, and whether the takes tell.
+pub(crate) fn forgot() -> ([u64; 4], bool) {
+    ([0, 1, 2, 3].map(|i| FORGOT[i].swap(0, Relaxed)), FORGET_HOOKED.load(Relaxed))
+}
+
+/// The stub's kept registers at the place: `rax` the taken block's base,
+/// `r15` the pool's block size (`mov r15d, [title+0x75df1cc]` just before).
+extern "system" fn block_taken(kept: *const [usize; 15], _stack: usize) {
+    // SAFETY: the stub's kept registers.
+    let (base, size) = unsafe { ((*kept)[14] as u64, (*kept)[0] as u64) };
+    forget(base, size);
+}
+
+/// The side store holds no record in `[base, base + size)` from here on.
+/// `false` (and nothing done) if that is not all inside it.
+pub(crate) fn forget(base: u64, size: u64) -> bool {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let side = if size == 0 { None } else { side_at(base, size) };
+    let Some(side) = side else {
+        FORGOT[3].fetch_add(1, Relaxed);
+        return false;
+    };
+    let began = std::time::Instant::now();
+    // SAFETY: inside the side store (`side_at`), which holds bytes only.
+    unsafe { std::ptr::write_bytes(side, 0, size as usize) };
+    // (A table of the second filler in the block: what our device noted of
+    // its slots is gone with the side store's records.)
+    crate::bindholders::forgotten(base, size);
+    FORGOT[0].fetch_add(1, Relaxed);
+    FORGOT[1].fetch_add(size, Relaxed);
+    FORGOT[2].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    if !SAID.swap(true, Relaxed) {
+        tracing::info!(base = format_args!("{base:#x}"), size = format_args!("{size:#x}"), "own buffer redirect: the first pool block taken, its slots forgotten in the side store (the block size is the title's, read at the take)");
+    }
+    true
+}
+
+/// `n` bytes were copied from `src` to `dst` (after the copy): what of the
+/// destination lies in the marked heap is put into the side store too. The
+/// bytes are taken from `src`, or, where `src` itself lies in the heap's part
+/// on the mapping, from the side store (reading them there is what the side
+/// store is for).
+///
+/// # Safety
+/// `src` is readable for `n` bytes (the copy just read it).
+#[inline]
+pub(crate) unsafe fn side_copied(dst: u64, src: *const u8, n: usize) {
+    // SAFETY: by the caller.
+    unsafe { side_copied_as(dst, src, src as u64, n) }
+}
+
+/// [`side_copied`] where the bytes copied are at `bytes` (a copy the caller
+/// holds of what lay at the title address `src`).
+///
+/// # Safety
+/// `bytes` is readable for `n` bytes.
+#[inline]
+pub(crate) unsafe fn side_copied_as(dst: u64, bytes: *const u8, src: u64, n: usize) {
+    let side = MARKS.side.load(Relaxed);
+    let len = MARKS.len.load(Acquire);
+    if side.is_null() || len == 0 {
+        return;
+    }
+    let start = MARKS.start.load(Relaxed);
+    let (lo, hi) = (dst.max(start), dst.saturating_add(n as u64).min(start + len));
+    if lo >= hi {
+        return;
+    }
+    let (from, m) = (src + (lo - dst), (hi - lo) as usize);
+    let in_heap = from >= start && from + m as u64 <= start + len;
+    // SAFETY: both ranges inside the side store, or the bytes the copy read.
+    unsafe {
+        let source =
+            if in_heap && crate::ownbuf::redirect_in_mapping(from as usize) { side.add((from - start) as usize).cast_const() } else { bytes.add((lo - dst) as usize) };
+        std::ptr::copy(source, side.add((lo - start) as usize), m);
+    }
+    SIDE_FED[1].fetch_add(m as u64, Relaxed);
+}
 
 /// Slots a byte of the map of chunks stands for (4 KiB of records).
 const CHUNK: usize = 128;
@@ -122,6 +297,17 @@ fn adopt_now(start: u64, count: u32) -> bool {
     let writers: &'static [AtomicUsize] = Box::leak((0..(count * 32).div_ceil(1 << 16)).map(|_| AtomicUsize::new(0)).collect());
     MARKS.slots.store(slots.as_ptr().cast_mut(), Release);
     MARKS.chunks.store(chunks.as_ptr().cast_mut(), Release);
+    // The side store (never freed, as the maps; a record's 32 bytes more, for
+    // a store at the heap's last bytes).
+    if side_wanted() {
+        let side: &'static mut [u8] = Box::leak(vec![0u8; count * 32 + 32].into_boxed_slice());
+        MARKS.side.store(side.as_mut_ptr(), Release);
+        tracing::warn!(
+            start = format_args!("{start:#x}"),
+            mb = (count * 32) >> 20,
+            "renderer port 2: the view heap's records are kept in a side store too (the title's patched stores, our device's calls, copies into the heap); who reads it is VICTORY_OWN_BUFFER_REDIRECT_RECORDS's"
+        );
+    }
     MARKS.start.store(start, Release);
     // Last: a store that sees a length sees the rest.
     MARKS.len.store(count as u64 * 32, Release);
@@ -407,12 +593,18 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
         let (lo, hi) = ((to as u64).max(start), (to as u64 + n as u64).min(start + len));
         if lo < hi {
             COPIES[0].fetch_add(1, Relaxed);
+            // (The side store gets the bytes, and the words are looked at
+            // there: not read back out of the heap.)
+            // SAFETY: the copy just read `from`.
+            unsafe { side_copied(to as u64, from, n) };
+            let side = MARKS.side.load(Relaxed);
             // Each slot whose first word now lies in the copy and is a view's.
             let mut slot = (lo - start).div_ceil(32);
             let mut marked = 0;
             while start + slot * 32 + 4 <= hi {
-                let at = start + slot * 32;
-                // SAFETY: just written by the copy, inside the heap.
+                let at = if side.is_null() { start + slot * 32 } else { side as u64 + slot * 32 };
+                // SAFETY: just written by the copy, inside the heap (or the
+                // same bytes in the side store).
                 if unsafe { (at as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG {
                     mark_slot(slot as usize);
                     marked += 1;
@@ -504,16 +696,18 @@ mod tests {
 
     #[test]
     fn marks_layout_is_what_the_stores_read() {
-        assert_eq!(size_of::<Marks>(), victory_loader_marks_len());
+        assert_eq!(size_of::<Marks>(), victory_loader_marks_len().1);
         assert_eq!(std::mem::offset_of!(Marks, start), 0);
         assert_eq!(std::mem::offset_of!(Marks, len), 8);
         assert_eq!(std::mem::offset_of!(Marks, slots), 16);
         assert_eq!(std::mem::offset_of!(Marks, chunks), 24);
+        assert_eq!(std::mem::offset_of!(Marks, side), victory_loader_marks_len().0);
     }
 
-    /// `victory_loader::descriptor_sites::MARKS_LEN` (no dependency on the loader).
-    fn victory_loader_marks_len() -> usize {
-        32
+    /// `victory_loader::descriptor_sites::MARKS_LEN` and `MARKS_SIDE_LEN` (no
+    /// dependency on the loader).
+    fn victory_loader_marks_len() -> (usize, usize) {
+        (32, 40)
     }
 
     /// Slots marked as the stores mark them, and by our calls, come out once

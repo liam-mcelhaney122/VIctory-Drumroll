@@ -505,9 +505,35 @@ pub(crate) fn sync_heaps() {
                     let at = std::time::Instant::now();
                     let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
                     changed.clear();
-                    // SAFETY: as below; title memory is read by a copy that
-                    // fails where a page is not there.
-                    let whole = unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
+                    let run = (count * step) as usize;
+                    let whole = match crate::ownbuf::records_run(lead, run) {
+                        // The heap's part in the owned buffer's mapping, read
+                        // beside it (`crate::ownbuf::records`).
+                        // SAFETY: the side store's bytes for the run.
+                        crate::ownbuf::RecordsRun::Side(side) => unsafe { copied.changes_in_place(first as u32, side, count as usize, &mut bits, &mut changed) },
+                        // Or out of the mapping once, into a copy that is
+                        // compared with the side store and then looked at.
+                        crate::ownbuf::RecordsRun::Check(side) => {
+                            page_bytes.resize(run, 0);
+                            let bus = crate::ownbuf::bus_begin(lead);
+                            let read = crate::host::read_into(lead as *const u8, &mut page_bytes);
+                            crate::ownbuf::bus_end(crate::ownbuf::Bus::Sync, run, bus);
+                            if read {
+                                crate::ownbuf::records_run_check(lead, &page_bytes, side);
+                            }
+                            // SAFETY: the copy's bytes.
+                            read && unsafe { copied.changes_in_place(first as u32, page_bytes.as_ptr(), count as usize, &mut bits, &mut changed) }
+                        }
+                        crate::ownbuf::RecordsRun::Heap => {
+                            // (Counted if they lie in the owned buffer's mapping.)
+                            let bus = crate::ownbuf::bus_begin(lead);
+                            // SAFETY: as below; title memory is read by a copy that
+                            // fails where a page is not there.
+                            let whole = unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
+                            crate::ownbuf::bus_end(crate::ownbuf::Bus::Sync, run, bus);
+                            whole
+                        }
+                    };
                     out.ns[1] += since(at);
                     // (A run of marked slots is no page; nor does it ask the guards.)
                     if !port || check {
@@ -529,8 +555,21 @@ pub(crate) fn sync_heaps() {
                     // where 2,048 reads in place would fault.
                     let at = std::time::Instant::now();
                     page_bytes.resize(to - from, 0);
-                    if !crate::host::read_into(from as *const u8, &mut page_bytes) {
-                        continue;
+                    // (The heap's part in the owned buffer's mapping: from
+                    // the side store, or read and compared with it.)
+                    let source = crate::ownbuf::records_run(from, to - from);
+                    if let crate::ownbuf::RecordsRun::Side(side) = source {
+                        // SAFETY: the side store's bytes for the range.
+                        unsafe { std::ptr::copy_nonoverlapping(side, page_bytes.as_mut_ptr(), to - from) };
+                    } else {
+                        let bus = crate::ownbuf::bus_begin(from);
+                        if !crate::host::read_into(from as *const u8, &mut page_bytes) {
+                            continue;
+                        }
+                        crate::ownbuf::bus_end(crate::ownbuf::Bus::Sync, to - from, bus);
+                        if let crate::ownbuf::RecordsRun::Check(side) = source {
+                            crate::ownbuf::records_run_check(from, &page_bytes, side);
+                        }
                     }
                     out.ns[0] += since(at);
                     out.pages += 1;
@@ -1540,7 +1579,21 @@ fn record(handle: u64, view: View) {
     let [i, generation] = words_for(view);
     let words = [VIEW_TAG, i, generation];
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    let write = move || unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
+    let write = move || {
+        unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
+        // (The heap's records beside it, `crate::port_descriptors::side_at`:
+        // inside the write, so that for a slot of a table of the second
+        // filler the heap's bytes, the side store's and the note change
+        // under one lock.)
+        #[cfg(windows)]
+        {
+            let mut bytes = [0u8; 12];
+            for (to, word) in bytes.chunks_mut(4).zip(words) {
+                to.copy_from_slice(&word.to_le_bytes());
+            }
+            crate::port_descriptors::side_put(handle, &bytes);
+        }
+    };
     // (In a slot of such a table: stored and noted under the table's lock.)
     #[cfg(windows)]
     if !kept.as_ref().is_some_and(|kept| crate::bindholders::made_noted(handle, kept, words, write)) {
@@ -1691,8 +1744,10 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     }
     #[cfg(windows)]
     crate::tablereads::read_by(crate::tablereads::Site::RecordAt, handle, 12, std::panic::Location::caller());
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    // (A descriptor slot the title passes back. In the owned buffer's
+    // mapping: counted by the caller's place, and read as
+    // `crate::ownbuf::records` says.)
+    let words = crate::ownbuf::record_words(handle);
     (words[0] == VIEW_TAG).then_some(words)
 }
 
@@ -1704,8 +1759,8 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     }
     #[cfg(windows)]
     crate::tablereads::read_by(crate::tablereads::Site::View, handle, 12, std::panic::Location::caller());
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    // (As in `record_at`.)
+    let [tag, i, generation] = crate::ownbuf::record_words(handle);
     if tag != VIEW_TAG {
         return None;
     }
@@ -1787,6 +1842,25 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
     }
 }
 
+/// The 32 bytes of the record at `at`, a source of our device's copy, read
+/// once: out of the side store where the source lies in the heap's part on
+/// the owned buffer's mapping and the readers take the side store
+/// (`crate::ownbuf::records`: no load through the bus), else where it lies
+/// (counted if that is the mapping).
+#[cfg(windows)]
+fn source_record(at: u64) -> [u64; 4] {
+    if crate::ownbuf::redirect_in_mapping(at as usize)
+        && crate::ownbuf::records_from_side()
+        && let Some(side) = crate::port_descriptors::side_at(at, 32)
+    {
+        // SAFETY: inside the side store.
+        return unsafe { (side as *const [u64; 4]).read_unaligned() };
+    }
+    crate::ownbuf::records_copy_source(at, 32);
+    // SAFETY: a record of the source range, descriptor slots the title owns.
+    unsafe { (at as *const [u64; 4]).read_unaligned() }
+}
+
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let Some(step) = increment(kind).map(u64::from) else {
@@ -1797,12 +1871,12 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // A copy that may reach a table of the title's second filler: each
         // record is stored and noted under that table's lock
         // (`crate::bindholders::copy_noted`), from the source as it is now
-        // (all of it read first: the ranges may meet).
+        // (all of it read first: the ranges may meet; each record read once,
+        // [`source_record`]).
         #[cfg(windows)]
         let noted = step == 32 && crate::bindholders::outside_span(dst, len);
-        // SAFETY: a record of the source range, descriptor slots the title owns.
         #[cfg(windows)]
-        let read = |i: u64| unsafe { ((src + i * 32) as *const [u64; 4]).read_unaligned() };
+        let read = |i: u64| source_record(src + i * 32);
         #[cfg(windows)]
         let (one, many);
         #[cfg(windows)]
@@ -1815,10 +1889,15 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             many = (0..u64::from(count)).map(read).collect::<Vec<_>>();
             &many
         };
-        // SAFETY: both ranges are descriptor slots the title owns.
         #[cfg(windows)]
         if !noted {
-            unsafe { crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize) };
+            // (A source in the owned buffer's mapping is read there: counted.)
+            crate::ownbuf::records_copy_source(src, len);
+            // SAFETY: both ranges are descriptor slots the title owns.
+            unsafe {
+                crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize);
+                crate::port_descriptors::side_copied(dst, src as *const u8, len as usize);
+            };
         }
         // SAFETY: as above.
         #[cfg(not(windows))]
@@ -1829,8 +1908,15 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         for i in 0..u64::from(count) {
             let (to, from) = (dst + i * step, src + i * step);
             if let Some(record) = records.get(i as usize) {
+                // (The side store's bytes of the slot with the heap's, from
+                // the same 32 bytes: under the table's lock where the slot is
+                // a known table's, so that the two and the note are in one
+                // order for every thread that copies into the slot.)
                 // SAFETY: a slot of the destination range, and 32 bytes of ours.
-                let put = |record: &[u64; 4]| unsafe { crate::titlewrite::put(to as *mut u8, record.as_ptr().cast(), 32) };
+                let put = |record: &[u64; 4]| unsafe {
+                    crate::titlewrite::put(to as *mut u8, record.as_ptr().cast(), 32);
+                    crate::port_descriptors::side_put(to, std::slice::from_raw_parts(record.as_ptr().cast::<u8>(), 32));
+                };
                 if !crate::bindholders::copy_noted(to, from, *record, put) {
                     put(record);
                 }
@@ -1959,8 +2045,10 @@ pub(crate) extern "system" fn create_heap(
         #[cfg(windows)]
         pending: Default::default(),
         #[cfg(windows)]
+        // (Up to the owned buffer's mapping, if the heap runs onto it:
+        // `crate::ownbuf::watched_len`.)
         written: (placed && visible)
-            .then(|| crate::watch::track(start as usize, size as usize, true))
+            .then(|| crate::watch::track(start as usize, crate::ownbuf::watched_len(start as usize, size as usize), true))
             .flatten(),
     });
     // Renderer port #2: the title's own stores tell this heap's slots.

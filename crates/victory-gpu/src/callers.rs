@@ -53,7 +53,7 @@ fn module_of(at: usize) -> Option<(usize, usize)> {
 }
 
 /// The module this code is in (the runtime's executable): `[base, end)`.
-fn own() -> (usize, usize) {
+pub(crate) fn own() -> (usize, usize) {
     static OWN: OnceLock<(usize, usize)> = OnceLock::new();
     *OWN.get_or_init(|| module_of(own as *const () as usize).unwrap_or((0, 0)))
 }

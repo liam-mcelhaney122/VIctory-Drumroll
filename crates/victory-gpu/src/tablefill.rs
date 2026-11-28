@@ -311,7 +311,7 @@ unsafe fn note_into(notes: &Notes, table: u64, slots: u32) -> bool {
     for k in 0..slots {
         crate::tablereads::read(crate::tablereads::Site::TableFill, table + u64::from(k) * 32, 12);
         // SAFETY: a slot of the table the title has just filled, in its heap.
-        let words = unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() };
+        let words = crate::ownbuf::record_words(table + u64::from(k) * 32);
         if k == 0 {
             check = check_of(words);
         }
@@ -351,7 +351,7 @@ unsafe fn note_from(notes: &Notes, start: u64, index: u32, table: u64) -> Option
     let views = cell[0].load(Relaxed);
     crate::tablereads::read(crate::tablereads::Site::TableFill, table, 12);
     // SAFETY: a slot of a bound heap, in title memory.
-    let first = unsafe { (table as *const [u32; 3]).read_unaligned() };
+    let first = crate::ownbuf::record_words(table);
     if check_of(first) != check {
         count(Count::Stale, 1);
         return None;
@@ -361,7 +361,7 @@ unsafe fn note_from(notes: &Notes, start: u64, index: u32, table: u64) -> Option
         let mut again = Views::default();
         for k in 0..slots {
             // SAFETY: as above, the table's slots.
-            let words = unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() };
+            let words = crate::ownbuf::record_words(table + u64::from(k) * 32);
             again.add(k, words);
         }
         if again.0 != views {

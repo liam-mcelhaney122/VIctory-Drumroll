@@ -29,6 +29,13 @@
 /// (a byte each), the map of chunks (a byte for 128 slots).
 pub const MARKS_LEN: usize = 32;
 
+/// With the side store ([`apply_with`]): a fifth cell, the store's first byte
+/// (null: none). A stub then also puts the record's 32 bytes at the slot's
+/// offset in it, so that the layer can read what the title wrote into its
+/// heap without reading the heap (`victory-gpu`'s `ownbuf::records`: the
+/// heap in card memory, `VICTORY_OWN_BUFFER_REDIRECT`).
+pub const MARKS_SIDE_LEN: usize = 40;
+
 /// A store of the title's to hook: the window's offset in the image, the
 /// store's offset in the window and its length, and the window's bytes.
 pub struct Site {
@@ -81,10 +88,24 @@ fn lea_of(store: &[u8]) -> Option<[u8; 4]> {
     Some([0x48 | u8::from(x) << 1 | u8::from(b), 0x8d, 0x04, sib])
 }
 
+/// Whether the store's source is `ymm0` (the register field of its ModRM
+/// byte is 0 by [`lea_of`]'s test; here: not extended).
+fn stores_ymm0(store: &[u8]) -> bool {
+    match store.first() {
+        Some(0xc5) | Some(0xc4) => store.get(1).is_some_and(|p| p & 0x80 != 0),
+        _ => false,
+    }
+}
+
 /// The code at `to` for the store `store` at `at`: the store, the marks, back
-/// to `at + store.len()`.
-fn stub(store: &[u8], at: usize, to: usize, marks: usize) -> Option<Vec<u8>> {
+/// to `at + store.len()`. `side`: the record's bytes (`ymm0`, which every
+/// site stores: checked) are put into the side store too
+/// ([`MARKS_SIDE_LEN`]), if its cell is not null.
+fn stub(store: &[u8], at: usize, to: usize, marks: usize, side: bool) -> Option<Vec<u8>> {
     let lea = lea_of(store)?;
+    if side && !stores_ymm0(store) {
+        return None;
+    }
     let mut out = store.to_vec();
     out.push(0x50); // push rax
     out.extend(lea); // lea rax, [base+index]
@@ -93,7 +114,13 @@ fn stub(store: &[u8], at: usize, to: usize, marks: usize) -> Option<Vec<u8>> {
     out.extend((marks as u64).to_le_bytes());
     out.extend([0x48, 0x2b, 0x02]); // sub rax, [rdx]
     out.extend([0x48, 0x3b, 0x42, 0x08]); // cmp rax, [rdx+8]
-    out.extend([0x73, 0x18]); // jae past the marks
+    out.extend([0x73, if side { 0x18 + 14 } else { 0x18 }]); // jae past the marks
+    if side {
+        out.extend([0x48, 0x8b, 0x4a, 0x20]); // mov rcx, [rdx+32]
+        out.extend([0x48, 0x85, 0xc9]); // test rcx, rcx
+        out.extend([0x74, 0x05]); // jz past the store
+        out.extend([0xc5, 0xfc, 0x11, 0x04, 0x01]); // vmovups [rcx+rax], ymm0
+    }
     out.extend([0x48, 0xc1, 0xe8, 0x05]); // shr rax, 5: the slot
     out.extend([0x48, 0x8b, 0x4a, 0x10]); // mov rcx, [rdx+16]
     out.extend([0xc6, 0x04, 0x01, 0x01]); // mov byte [rcx+rax], 1
@@ -124,6 +151,17 @@ pub enum Hooked {
 /// The image stays mapped and no thread runs its code yet; `marks` stays
 /// valid for as long as the image runs.
 pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> Vec<Hooked> {
+    // SAFETY: by the caller.
+    unsafe { apply_with(base, size, marks, sites, false) }
+}
+
+/// [`apply`]; with `side`, the cells at `marks` are [`MARKS_SIDE_LEN`] bytes
+/// and each stub puts its record into the side store too.
+///
+/// # Safety
+/// As [`apply`]; the side store, once its cell is set, holds the heap's
+/// length and 32 bytes more, for as long as the image runs.
+pub unsafe fn apply_with(base: usize, size: usize, marks: usize, sites: &[Site], side: bool) -> Vec<Hooked> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -149,7 +187,7 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
             };
             let to = *place + *used;
             let store = &site.bytes[site.store..site.store + site.len];
-            let (Some(body), Some(jump)) = (stub(store, at, to, marks), crate::console_insn::jump(at, to)) else {
+            let (Some(body), Some(jump)) = (stub(store, at, to, marks, side), crate::console_insn::jump(at, to)) else {
                 return Hooked::Failed("not a store of the expected form, or out of reach");
             };
             if *used + body.len() > crate::console_insn::STUBS_LEN {
@@ -295,6 +333,94 @@ mod tests {
                 assert_eq!(std::slice::from_raw_parts(below.add(0x20), 32), &record);
                 assert!(slots.iter().chain(&chunks).all(|&b| b == 0));
                 drop(marks);
+            }
+        }
+    }
+
+    /// The marks with the side store's cell.
+    #[repr(C)]
+    struct MarksSide {
+        marks: Marks,
+        side: *mut u8,
+    }
+
+    /// As above with the side store: the record is in the heap and at the
+    /// slot's offset in the side store; with a null cell, and before the
+    /// heap, the side store is not written.
+    #[test]
+    fn a_hooked_site_puts_its_record_into_the_side_store() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        assert_eq!(size_of::<MarksSide>(), MARKS_SIDE_LEN);
+        let mov = |to: u8, from: u8| [0x48 | (from >> 3) << 2 | (to >> 3), 0x89, 0xc0 | (from & 7) << 3 | (to & 7)];
+        for site in &SITES {
+            let store = &site.bytes[site.store..site.store + site.len];
+            assert!(stores_ymm0(store));
+            let lea = lea_of(store).unwrap();
+            let base = lea[3] & 7 | (lea[0] & 1) << 3;
+            let index = lea[3] >> 3 & 7 | (lea[0] & 2) << 2;
+            let load_at = site.store - if site.bytes[site.store - 5] == 0xc4 { 5 } else { 4 };
+            let load = &site.bytes[load_at..site.store];
+            let load_reg = if load[0] == 0xc4 { load[4] & 7 | 8 } else { load[3] & 7 };
+            let mut code: Vec<u8> = vec![0x56, 0x57, 0x53];
+            code.extend(mov(11, 1));
+            code.extend(mov(3, 2));
+            code.extend(mov(6, 8));
+            for scratch in [7, 10, 2] {
+                code.extend(mov(scratch, 9));
+            }
+            let rex = usize::from(site.bytes[0] == 0x41);
+            let offset = site.bytes[rex + 1] & 7 | if rex == 1 { 8 } else { 0 };
+            let table = if offset == base { index } else { base };
+            code.extend(mov(load_reg, 6));
+            code.extend(mov(table, 3));
+            code.extend(mov(offset, 11));
+            let at = code.len();
+            code.extend(site.bytes);
+            code.extend(lea);
+            code.extend([0x5b, 0x5f, 0x5e]);
+            code.extend([0xc5, 0xf8, 0x77, 0xc3]);
+            type F = unsafe extern "system" fn(u64, *mut u8, *const u8, *mut u8) -> u64;
+            // SAFETY: fresh memory for code and data, changed before it runs.
+            unsafe {
+                let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+                assert_ne!(place, 0);
+                let (plain, hooked) = (place + 0x100 - at, place + 0x1100 - at);
+                std::ptr::copy_nonoverlapping(code.as_ptr(), plain as *mut u8, code.len());
+                std::ptr::copy_nonoverlapping(code.as_ptr(), hooked as *mut u8, code.len());
+                let heap = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+                let scratch = [0u8; 64];
+                let (mut slots, mut chunks) = (vec![0u8; 0x8000 / 32], vec![0u8; 0x8000 / 32 / 128]);
+                let mut side = vec![0u8; 0x8000 + 32];
+                let mut cells = Box::new(MarksSide {
+                    marks: Marks { start: heap as u64 + 0x2000, len: 0x8000, slots: slots.as_mut_ptr(), chunks: chunks.as_mut_ptr() },
+                    side: side.as_mut_ptr(),
+                });
+                let mine = [Site { window: 0x1100, ..*site }];
+                assert_eq!(apply_with(place, 0x10000, &raw const *cells as usize, &mine, true), [Hooked::Done]);
+                let (plain, hooked): (F, F) = (std::mem::transmute(plain), std::mem::transmute(hooked));
+                let record: [u8; 32] = std::array::from_fn(|k| k as u8 ^ 0xa5);
+                let table = heap.add(0x2000 + 0x40 * 32);
+                let first = plain(0x60 | 0x8000_0000, table.add(0x4000), record.as_ptr(), scratch.as_ptr().cast_mut());
+                let left = hooked(0x60 | 0x8000_0000, table, record.as_ptr(), scratch.as_ptr().cast_mut());
+                assert_eq!(first.wrapping_sub(0x4000), left, "the registers the window leaves");
+                assert_eq!(std::slice::from_raw_parts(table.add(0x60), 32), &record);
+                let slot = 0x40 + 3;
+                assert_eq!(&side[slot * 32..slot * 32 + 32], &record);
+                assert_eq!(side.iter().filter(|&&b| b != 0).count(), record.iter().filter(|&&b| b != 0).count());
+                assert_eq!((slots[slot], chunks[slot / 128]), (1, 1));
+                // Before the heap: stored, nothing else.
+                side.fill(0);
+                slots.fill(0);
+                let below = heap.add(0x1000);
+                hooked(0x20, below, record.as_ptr(), scratch.as_ptr().cast_mut());
+                assert_eq!(std::slice::from_raw_parts(below.add(0x20), 32), &record);
+                assert!(side.iter().chain(&slots).all(|&b| b == 0));
+                // No side store: marked as ever.
+                cells.side = std::ptr::null_mut();
+                hooked(0x60, table, record.as_ptr(), scratch.as_ptr().cast_mut());
+                assert_eq!(slots[slot], 1);
+                assert!(side.iter().all(|&b| b == 0));
+                drop(cells);
             }
         }
     }

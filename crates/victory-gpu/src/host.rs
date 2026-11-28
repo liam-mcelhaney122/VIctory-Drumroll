@@ -5026,6 +5026,9 @@ impl Host {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         card_mark(Some(1));
         let mut dirty = crate::shadow::card_dirty(sent_as);
+        for (shadow, ranges) in &dirty {
+            crate::ownbuf::account::card_sent(shadow.span().0 as usize, ranges);
+        }
         gathering.end();
         card_mark(Some(2));
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
@@ -6574,8 +6577,10 @@ impl Host {
         }
         stage.next("submit: the lists' steps");
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
+        // (For title copies at their place out of the owned buffer's mapping.)
+        let cpu_reads = place::cpu_reads(runs);
         for (_run, list) in runs.iter().enumerate() {
-            list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            list.run_deferred(&mut batch, &air, &cpu_reads, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude() {
                 #[cfg(feature = "diagnostics")]
@@ -7451,9 +7456,22 @@ impl HostList {
         let found = coming.wait();
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
-        deferred
-            .copies
-            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        // (A copy over the owned buffer's memory while the title's buffer is
+        // `B`'s mapping, `crate::ownbuf::coming`: `B` itself needs nothing,
+        // a copy beside it gets its bytes from `B` on the card, ahead of the
+        // submission's lists; neither is read out of the mapping.)
+        deferred.copies.splice(
+            at..at,
+            found.into_iter().filter_map(|(shadow, from, to)| match crate::ownbuf::coming(&shadow, from, to) {
+                crate::ownbuf::Coming::Refresh => {
+                    // (The heap pass asks without `Shadow::refresh`.)
+                    shadow.ask_as(crate::ownbuf::account::READ_HEAP);
+                    Some(Step::Refresh(shadow, from as usize, (to - from) as usize))
+                }
+                crate::ownbuf::Coming::Nothing => None,
+                crate::ownbuf::Coming::Card => Some(Step::Host(Box::new(move || crate::ownbuf::card_refresh(&shadow, from, to)), (0, 0))),
+            }),
+        );
     }
 
     /// Only after the list's last submission finished (every one is waited
@@ -8192,9 +8210,12 @@ impl HostList {
         if size > 0 && !owned && (pooled || crate::rootcb::early_on()) {
             // Now, on the thread that records the list, and no step at the
             // submission (`crate::rootcb::early_on` says what that leans on).
+            let bus = crate::ownbuf::bus_begin(src as usize);
             copy_mapped(data, src, size as usize, false);
+            crate::ownbuf::bus_end(crate::ownbuf::Bus::EarlyFill, size as usize, bus);
             crate::rootcb::count(crate::rootcb::Count::Early);
             crate::rootcb::add(crate::rootcb::Count::Bytes, u64::from(size));
+            crate::ownbuf::account::root(src as usize, size as usize, true);
             if pooled && crate::pool_cpu::check_due() {
                 // A share of them compared at the submission with what the
                 // title holds then (the census of `VICTORY_POOL_EARLY`).
@@ -8205,6 +8226,7 @@ impl HostList {
             let to = shared.then(|| card_steps::FillTo::Buffer(buffer.clone(), at));
             self.deferred().copies.push(Step::Fill(data as usize, src as usize, size as usize, to));
             crate::rootcb::add(crate::rootcb::Count::Bytes, u64::from(size));
+            crate::ownbuf::account::root(src as usize, size as usize, false);
         }
         Some((buffer, gpu))
     }
@@ -8717,7 +8739,7 @@ impl HostList {
     /// lists of a submission, through many ranges). Copies and fills that
     /// `taken` names (by their place) are left out: they are done on the
     /// card ([`card_steps`]).
-    fn run_deferred(&self, batch: &mut Batch, air: &[(usize, usize)], taken: impl Fn(usize) -> bool) {
+    fn run_deferred(&self, batch: &mut Batch, air: &[(usize, usize)], cpu_reads: &[(usize, usize)], taken: impl Fn(usize) -> bool) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         // The time and the bytes of the copies and fills, some 13,000 a
@@ -8742,6 +8764,7 @@ impl HostList {
                     // Within the owned buffer: on the card, from `B` to `B`
                     // (what shaders wrote there is in `B` alone).
                     if crate::ownbuf::card_copy(dst, src, len) {
+                        crate::ownbuf::account::step(crate::ownbuf::account::Step::CopyCard, len, None);
                         continue;
                     }
                     batch.fill();
@@ -8754,7 +8777,18 @@ impl HostList {
                     }
                     #[cfg(feature = "diagnostics")]
                     crate::bufmap::copied(dst, src, len);
+                    let bus = crate::ownbuf::bus_begin(src);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    crate::ownbuf::bus_end(crate::ownbuf::Bus::Copy, len, bus);
+                    // (Into the view heap: its records beside it get the
+                    // bytes too, `crate::port_descriptors::side_at`.)
+                    if crate::port_descriptors::side_at(dst as u64, 0).is_some() || crate::port_descriptors::side_at((dst + len.max(1) - 1) as u64, 0).is_some() {
+                        let mut bytes = vec![0u8; len];
+                        if read_into(src as *const u8, &mut bytes) {
+                            // SAFETY: the bytes just read.
+                            unsafe { crate::port_descriptors::side_copied_as(dst as u64, bytes.as_ptr(), src as u64, len) };
+                        }
+                    }
                     crate::ownbuf::cpu_copied(dst, src, len);
                     crate::ownbuf::beside(crate::ownbuf::Beside::CopyOut, src as u64, dst as u64, len as u64);
                     // With the submission's one asking: the journal learns it.
@@ -8764,6 +8798,7 @@ impl HostList {
                     if send::own() {
                         crate::shadow::send_copied(dst, len);
                     }
+                    crate::ownbuf::account::copy(dst, src, len, started);
                     (started, len)
                 }
                 &Step::Fill(dst, src, len, ref to) => {
@@ -8778,6 +8813,7 @@ impl HostList {
                         _ => None,
                     };
                     if crate::ownbuf::card_fill(src, len, card) {
+                        crate::ownbuf::account::fill(src, len, None, true);
                         continue;
                     }
                     crate::port::filled(src, len);
@@ -8788,10 +8824,14 @@ impl HostList {
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
+                        crate::ownbuf::account::fill(src, len, None, false);
                         continue;
                     }
                     let started = std::time::Instant::now();
+                    let bus = crate::ownbuf::bus_begin(src);
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    crate::ownbuf::bus_end(crate::ownbuf::Bus::Fill, len, bus);
+                    crate::ownbuf::account::fill(src, len, Some(started), false);
                     (started, len)
                 }
                 Step::Placed(p) => {
@@ -8799,7 +8839,16 @@ impl HostList {
                     if crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::port_journal::prep_wrote();
                     }
-                    let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
+                    // Out of the owned buffer's mapping, on the card: title
+                    // memory at the destination is left to the landing (no
+                    // read of the mapping here), unless a step of the
+                    // submission reads it on the processor.
+                    let lands = p.source_on_card() && {
+                        let lands = !touches(cpu_reads, p.dst, p.dst + p.len);
+                        crate::ownbuf::placed_counted(p.len, lands);
+                        lands
+                    };
+                    let free = !lands && !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     batch.fill();
                     if free {
                         batch.title_written();
@@ -8807,6 +8856,7 @@ impl HostList {
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
+                    crate::ownbuf::account::step(if lands { crate::ownbuf::account::Step::PlacedLands } else { crate::ownbuf::account::Step::Placed }, p.len, Some(started));
                     (started, p.len)
                 }
                 Step::Refresh(shadow, address, len) => {
@@ -9848,7 +9898,9 @@ impl Batch {
     fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
+        let _account = crate::ownbuf::account::refreshing(shadow.account_kind(), shadow.asked_as());
         let copied = shadow.update(from, to - from);
+        crate::ownbuf::account::refreshed(from, to, copied, started);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
@@ -10249,6 +10301,7 @@ impl Batch {
         }
         let took = started.elapsed();
         PREPARING[0].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+        crate::ownbuf::account::step_ns(crate::ownbuf::account::Step::FillWide, took.as_nanos() as u64);
         #[cfg(feature = "diagnostics")]
         SPLIT[7].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -10446,6 +10499,15 @@ fn stream_refresh() -> bool {
 }
 
 fn copy_mapped_as(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, stream: bool) {
+    // Out of the mapping the title's graphics buffer is
+    // (`VICTORY_OWN_BUFFER_REDIRECT`): a read through the bus, counted and
+    // timed (one load of a flag when nothing is moved).
+    let bus = crate::ownbuf::bus_begin(src as usize);
+    copy_mapped_now(dst, src, len, title_dst, stream);
+    crate::ownbuf::bus_end(crate::ownbuf::Bus::Copied, len, bus);
+}
+
+fn copy_mapped_now(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, stream: bool) {
     // A card-only copy there gives its bytes back first (`crate::cardonly`).
     crate::cardonly::touch2(dst as usize, src as usize, len);
     #[cfg(feature = "diagnostics")]

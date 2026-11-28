@@ -68,6 +68,13 @@ impl Placed {
         self.from.is_some()
     }
 
+    /// Whether the card takes the source out of the owned buffer's mapping
+    /// and the destination's title memory may be left to the landing
+    /// (`crate::ownbuf::placed_lands`).
+    pub(super) fn source_on_card(&self) -> bool {
+        self.from.is_none() && crate::ownbuf::placed_lands(self.src, self.len)
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
         let source = touches(written, self.src, self.src + self.len);
@@ -90,7 +97,9 @@ impl Placed {
         }
         let mut bytes = vec![0u8; self.len];
         // (What is not there reads as zeros, as any copy's source.)
+        let bus = crate::ownbuf::bus_begin(self.src);
         copy_mapped(bytes.as_mut_ptr(), self.src as *const u8, self.len, false);
+        crate::ownbuf::bus_end(crate::ownbuf::Bus::Placed, self.len, bus);
         crate::ownbuf::bus_probe(self.src, self.len);
         if let Some(to) = self.from {
             // SAFETY: the list's own upload memory of that many bytes.
@@ -100,11 +109,51 @@ impl Placed {
             return None;
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
+        // (Into the view heap: its records beside it get the bytes too.)
+        // SAFETY: the bytes just copied.
+        unsafe { crate::port_descriptors::side_copied_as(self.dst as u64, bytes.as_ptr(), self.src as u64, self.len) };
         crate::watch::wrote(self.dst, self.len);
+        // (The owned buffer's mapping is all there, and is not read back.)
+        if self.len > 0 && crate::ownbuf::redirect_in_mapping(self.dst) && crate::ownbuf::redirect_in_mapping(self.dst + self.len - 1) {
+            return Some(bytes);
+        }
         // Title memory that is not all there was left alone.
         let mut there = vec![0u8; self.len];
         (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
     }
+}
+
+/// What the steps of `runs` read on the processor (the kinds [`read_by`]
+/// knows: a copy at its place with its source taken on the processor, a
+/// buffer copy, a fill, a texture, a step of ours that names its range), in
+/// order and joined: for the copies at their place out of the owned buffer's
+/// mapping, whose destination is left to the landing unless one of these
+/// reads it ([`Placed::source_on_card`]). Empty if no list has such a copy.
+pub(super) fn cpu_reads(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let any = runs.iter().any(|list| list.deferred().copies.iter().any(|s| matches!(s, Step::Placed(p) if p.source_on_card())));
+    let mut ranges = Vec::new();
+    if !any {
+        return ranges;
+    }
+    for list in runs {
+        let read: Vec<(usize, usize)> = list
+            .deferred()
+            .copies
+            .iter()
+            .filter_map(|step| match step {
+                Step::Placed(p) => p.from.is_some().then_some((p.src, p.src + p.len)),
+                &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => Some((src, src + len)),
+                Step::Texture(staging) => {
+                    let (at, len) = staging.memory();
+                    Some((at, at + len))
+                }
+                Step::Host(_, (from, to)) => Some((*from, *to)),
+                _ => None,
+            })
+            .collect();
+        join_ranges(&mut ranges, read);
+    }
+    ranges
 }
 
 /// Whether a copy waits for flights before its submission is prepared: not;
