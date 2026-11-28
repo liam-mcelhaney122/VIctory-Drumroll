@@ -1793,11 +1793,12 @@ mod proof {
             per(n[N_TAKEN]),
             per(n[N_TAKEN_BYTES]) / 1024.0,
         );
-        if all_lies != 0 {
+        let unreadable = UNREADABLE.swap(0, Relaxed);
+        if all_lies != 0 || unreadable != 0 {
             tracing::info!(
                 "own resources: bytes found differing a frame {:.1} KB (readable pages only; {:.1} KB more on pages that could not be read, left out), by what they lie in: {lies_text}; of the told-done ones {:.1} KB in buffer objects, {:.1} KB outside them",
                 per(all_lies) / 1024.0,
-                per(UNREADABLE.swap(0, Relaxed)) / 1024.0,
+                per(unreadable) / 1024.0,
                 per(in_object[0]) / 1024.0,
                 per(in_object[1]) / 1024.0
             );
