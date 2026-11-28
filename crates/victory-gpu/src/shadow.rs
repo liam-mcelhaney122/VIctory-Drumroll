@@ -4580,6 +4580,8 @@ impl Shadow {
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
                 title.resize(n, 0);
+                // (`crate::ownres`'s census leaves out what could not be read.)
+                let mut holes = false;
                 if !read(at, &mut title[..]) {
                     // A page of it is not there: each on its own.
                     let mut page = at;
@@ -4588,6 +4590,7 @@ impl Shadow {
                         let piece = &mut title[page - at..page - at + m];
                         if !read(page, piece) {
                             piece.fill(0);
+                            holes = true;
                         }
                         page += m;
                     }
@@ -4604,7 +4607,11 @@ impl Shadow {
                         let d = a.iter().zip(b).filter(|(x, y)| x != y).count() as u64;
                         if d != 0 {
                             crate::port_classes::census_differed(at + k * 64, d);
-                            crate::ownres::differed(at + k * 64, d);
+                            if holes {
+                                crate::ownres::unreadable(d);
+                            } else {
+                                crate::ownres::differed(at + k * 64, d);
+                            }
                         }
                     }
                 }

@@ -96,9 +96,21 @@ fn mode_of(text: &str) -> u8 {
     }
 }
 
+/// The switch's place among those that change while the title runs
+/// (`VICTORY_AB`, diagnostics): off in its phases is as `census`.
+fn changing() -> Option<u32> {
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: OnceLock<Option<u32>> = OnceLock::new();
+        *BIT.get_or_init(|| crate::ab::bit("VICTORY_OWN_RESOURCES"))
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    None
+}
+
 /// Whether the launcher is to patch the title for it.
 pub fn wanted() -> bool {
-    mode() != 0
+    mode() != 0 || changing().is_some()
 }
 
 /// Whether the title's patches are in (all of them, or none).
@@ -107,7 +119,14 @@ static WORKING: AtomicBool = AtomicBool::new(false);
 /// Whether copies and textures are answered by the units now.
 #[inline]
 pub(crate) fn acting() -> bool {
-    mode() == 2 && WORKING.load(Relaxed)
+    if !WORKING.load(Relaxed) {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(bit) = changing() {
+        return crate::ab::on(bit);
+    }
+    mode() == 2
 }
 
 /// Whether the proof runs ([`check`]).
@@ -891,6 +910,11 @@ const TEXTURE_NAMES: [&str; CLASSES] = ["R2 loaded", "R11 with bytes", "R12 empt
 /// Alive now, by class (buffers then textures).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 static ALIVE: [AtomicU64; 2 * CLASSES] = [const { AtomicU64::new(0) }; 2 * CLASSES];
+/// Buffers made with bytes and R5: their creation (where it returned to,
+/// the place above) and bytes, for the census of the ones the title locks.
+#[cfg(feature = "diagnostics")]
+static PLACES: RwLock<Option<HashMap<u64, (u32, u32, u64)>>> = RwLock::new(None);
+
 /// The mip-streaming manager's textures alive: their memory (card address, bytes).
 static MIP: RwLock<Option<HashMap<u64, (u64, u64)>>> = RwLock::new(None);
 /// The title's objects told made: their class (buffers and textures apart).
@@ -1225,6 +1249,8 @@ pub(crate) fn buffer_made(object: u64, start: u64, len: u64, made: &crate::port_
         2 => Kind::Brought,
         _ => return,
     };
+    #[cfg(feature = "diagnostics")]
+    PLACES.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(object, (made.path, made.place, len));
     if plausible(start, len) {
         life_mut().own(start, len, kind, object, crate::frame::current());
     }
@@ -1260,6 +1286,8 @@ pub(crate) fn locked(object: usize) {
             disarm(start, start + len, false);
         }
     }
+    #[cfg(feature = "diagnostics")]
+    proof::locked_place(object as u64);
 }
 
 /// `crate::port_locks`: the title unlocks its object: final again.
@@ -1355,7 +1383,7 @@ pub(crate) fn texture_generation(at: usize, len: usize) -> Option<u64> {
 // The census and the proof (diagnostics).
 
 #[cfg(feature = "diagnostics")]
-pub(crate) use proof::{check_now, differed, fault, frame, texture_checked, title_changed};
+pub(crate) use proof::{check_now, differed, fault, frame, texture_checked, title_changed, unreadable};
 
 #[cfg(feature = "diagnostics")]
 fn disarm(from: u64, to: u64, gone: bool) {
@@ -1501,6 +1529,31 @@ mod proof {
             CHECK_LIES[lies * 3 + 1].fetch_add(1, Relaxed);
             CHECK_LIES[lies * 3 + 2].fetch_add(differing, Relaxed);
             life_mut().changed(card, card + (to - from) as u64, true);
+        }
+    }
+
+    /// Bytes the census found differing on pages it could not read (left out).
+    static UNREADABLE: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn unreadable(bytes: u64) {
+        UNREADABLE.fetch_add(bytes, Relaxed);
+    }
+
+    /// Locks of buffers made with bytes (or R5) since the line, by creation:
+    /// (where it returned to, place) -> (locks, distinct objects, their bytes).
+    static LOCKED: Mutex<Option<(HashMap<(u32, u32), (u64, u64, u64)>, std::collections::HashSet<u64>)>> = Mutex::new(None);
+
+    pub(crate) fn locked_place(object: u64) {
+        let Some(&(path, place, len)) = PLACES.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.get(&object)) else {
+            return;
+        };
+        let mut g = LOCKED.lock().unwrap_or_else(|e| e.into_inner());
+        let (by, seen) = g.get_or_insert_with(Default::default);
+        let row = by.entry((path, place)).or_default();
+        row.0 += 1;
+        if seen.insert(object) {
+            row.1 += 1;
+            row.2 += len;
         }
     }
 
@@ -1742,11 +1795,23 @@ mod proof {
         );
         if all_lies != 0 {
             tracing::info!(
-                "own resources: bytes found differing a frame {:.1} KB, by what they lie in: {lies_text}; of the told-done ones {:.1} KB in buffer objects, {:.1} KB outside them",
+                "own resources: bytes found differing a frame {:.1} KB (readable pages only; {:.1} KB more on pages that could not be read, left out), by what they lie in: {lies_text}; of the told-done ones {:.1} KB in buffer objects, {:.1} KB outside them",
                 per(all_lies) / 1024.0,
+                per(UNREADABLE.swap(0, Relaxed)) / 1024.0,
                 per(in_object[0]) / 1024.0,
                 per(in_object[1]) / 1024.0
             );
+        }
+        if let Some((by, seen)) = LOCKED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let mut rows: Vec<_> = by.into_iter().collect();
+            rows.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+            let text = rows
+                .iter()
+                .take(10)
+                .map(|((path, place), (locks, objects, bytes))| format!("title+{path:#x} < title+{place:#x}: {:.1} locks a frame, {objects} buffers, {:.1} KB", per(*locks), *bytes as f64 / 1024.0))
+                .collect::<Vec<_>>()
+                .join("; ");
+            tracing::info!(buffers = seen.len(), "own resources: buffers made with bytes that the title locks, by creation: {text}");
         }
         if checking() {
             let mut sites: Vec<((u8, usize), u64)> = SITES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_iter().collect();
