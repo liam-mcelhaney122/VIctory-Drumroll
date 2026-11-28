@@ -3585,6 +3585,8 @@ pub fn writing(at: usize, len: usize) {
 /// written, as by [`writing`], and nothing is mapped for it (the addresses
 /// may be pages shown without a view, `crate::tiletable`, and stay so).
 pub fn filled(at: usize, len: usize) {
+    // Resources the title said final there are new (`crate::ownres`).
+    crate::ownres::ours_wrote(at, len);
     // A card-only copy there gives the rest of its bytes back first, these
     // left to the writer (`crate::cardonly`; nothing more after
     // [`writing`]'s).
@@ -3620,6 +3622,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    crate::ownres::ours_wrote(at, len);
     // As in [`writing`].
     crate::cardonly::kernel_write(at, len);
     crate::tiletable::map_all(at, len);
@@ -3711,6 +3714,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    crate::ownres::ours_wrote(at, len);
     // Written through another view (or by the kernel): a card-only copy
     // there gives the rest of its bytes back (`crate::cardonly`).
     crate::cardonly::kernel_write(at, len);
@@ -4018,6 +4022,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::ownres::remapped(at, len, crate::ownres::side_of(at));
     crate::cardonly::touch(at, len, "the runtime maps title memory");
     #[cfg(feature = "diagnostics")]
     crate::bufmap::remapped(at, len);
@@ -4031,6 +4036,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::ownres::remapped(at, len, 3);
     // A card-only copy there gives its bytes back first (`crate::cardonly`):
     // its pages may be mapped again elsewhere.
     crate::cardonly::runtime(at, len, "the runtime unmaps title memory");
@@ -4238,6 +4244,12 @@ pub(crate) fn install() {
         // A page made read-only to find who writes it (`crate::writers`).
         #[cfg(feature = "diagnostics")]
         if crate::writers::fault(at, r.ExceptionAddress as usize) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // A page of a resource the title said final, made read-only by the
+        // proof (`crate::ownres`, VICTORY_OWN_RESOURCES_CHECK).
+        #[cfg(feature = "diagnostics")]
+        if crate::ownres::fault(at, r.ExceptionAddress as usize) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if ours.is_none()

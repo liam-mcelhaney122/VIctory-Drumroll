@@ -76,6 +76,8 @@ pub mod port_buffers;
 #[cfg(windows)]
 pub mod port_classes;
 #[cfg(windows)]
+pub mod ownres;
+#[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
 mod rootcb;

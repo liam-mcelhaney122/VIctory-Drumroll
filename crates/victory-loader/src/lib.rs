@@ -25,6 +25,8 @@
 mod console_insn;
 pub mod buffer_hook;
 pub mod buffer_sites;
+#[cfg(windows)]
+pub mod own_resources;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;

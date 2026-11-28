@@ -37,6 +37,22 @@ pub(crate) enum What {
     /// A store (the instruction at `a`) was done beside the guard of block
     /// `b`.
     Stored = 10,
+    /// Blocks `[a, b]` were mapped anew; c: the side (1 the tiled heap's
+    /// processor side, 2 its card side, 0 elsewhere, 3 unmapped)
+    /// (`crate::ownres::remapped`).
+    Remapped = 11,
+    /// A refresh found `b` bytes differing in block `a`; c: the asker in the
+    /// low byte (0xff: not known where bytes are compared), 0x100 when they
+    /// lie in no title buffer object, and what they lie in at bits 16..
+    /// (`crate::ownres::Lies`).
+    Differed = 12,
+    /// A loaded resource's chunk got its address: blocks `[a, b]` (processor
+    /// side); c: 0 its processor part, 1 its card part.
+    Chunk = 13,
+    /// The title said a resource's card part final ("done"): blocks `[a, b]`.
+    Done = 14,
+    /// A batch's pages were written: blocks `[a, b]` (processor side).
+    Final = 15,
 }
 
 #[repr(C)]
