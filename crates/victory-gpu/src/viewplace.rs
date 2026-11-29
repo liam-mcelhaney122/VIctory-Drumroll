@@ -258,7 +258,19 @@ pub(crate) fn changed() {
 
 /// What every place depends on that no single copy says: a place made at
 /// another value is not served. Each count only grows.
+///
+/// With the per-copy rule of tables deciding (`VICTORY_TABLE_MOVES=1`,
+/// `crate::tablemoves`), none of the three: promotions keep the copy and its
+/// resource (no making reads card-only state), and the movers of
+/// `answers_moved` and of the levels shown name their copy then
+/// (`crate::shadow::register`, `crate::resource`'s `uploaded` and
+/// `card_wrote`; `re_notes/tablemoves.md` 1.2), so a place is stale only by
+/// its own copy's generation. `VICTORY_VIEW_PLACES_CHECK` compares bytes and
+/// resource and so checks that.
 pub(crate) fn epoch() -> u64 {
+    if crate::tablemoves::rule_on() {
+        return OURS.load(Relaxed);
+    }
     crate::cardonly::promotions()
         .wrapping_add(crate::shadow::answers_moved())
         .wrapping_add(LEVELS.load(Relaxed))
@@ -1343,6 +1355,24 @@ mod tests {
         assert!(valid(&again, epoch));
         assert!(!valid(&over_b, epoch + 1) && !valid(&over_none, epoch + 1));
         // (The entries hold no resource: nothing to retire.)
+    }
+
+    /// With the per-copy rule deciding, the places' epoch does not follow
+    /// levels shown (nor promotions or other buffers over memory: each names
+    /// its copy then); without it, it does.
+    #[test]
+    fn the_places_epoch_leaves_the_named_movers_to_their_copies_under_the_per_copy_rule() {
+        use crate::tablemoves::{Mode, test_mode};
+        test_mode(Some(Mode::Decide));
+        let (before, ours) = (epoch(), OURS.load(Relaxed));
+        levels_moved();
+        // (Only `changed`, of tests, moves it then.)
+        assert!(epoch() == before || OURS.load(Relaxed) != ours, "levels shown do not move it");
+        test_mode(Some(Mode::Off));
+        let before = epoch();
+        levels_moved();
+        assert_ne!(epoch(), before, "without the rule they do");
+        test_mode(None);
     }
 
     /// The token a table's slot keeps (`crate::tablemoves`): stale only when

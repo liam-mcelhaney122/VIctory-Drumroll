@@ -22,7 +22,10 @@
 //! the card-only state itself). So each slot keeps its descriptor's copy
 //! token (the copy and its generation when the place was made,
 //! `crate::viewplace::token_of`) and the bind compares it per slot read: one
-//! load and a comparison, beside the note the bind already reads.
+//! load and a comparison, beside the note the bind already reads. With `=1`
+//! the view places drop the same global count from their validity
+//! (`crate::viewplace::epoch`), for the same reason: a place is then stale
+//! by its own copy only.
 //!
 //! - `1` (or `on`): the per-copy rule decides at the bind, and the fill's
 //!   "shown already" shortcut asks the slot's token instead of the sum.
