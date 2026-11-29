@@ -1723,6 +1723,16 @@ pub(crate) fn card_copy(dst: usize, src: usize, len: usize) -> bool {
 /// Since the last line: copies from `B` to `B` done on the card.
 static COPIES: AtomicU64 = AtomicU64::new(0);
 
+/// For `crate::ownheap`: `B` and the offset in it of `[at, at + len)`, if all of the range
+/// lies in the buffer (where the card finds bytes a title copy takes out of it).
+pub(crate) fn card_place(at: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+    if !inside(at, len) {
+        return None;
+    }
+    let o = OWNED.get()?;
+    Some((o.buffer.clone(), at - o.extent.start))
+}
+
 /// Whether the copy numbered `id` is `B`'s: its refresh is left out.
 #[inline]
 pub(crate) fn is_owned(id: u64) -> bool {
