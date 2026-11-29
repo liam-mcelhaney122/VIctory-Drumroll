@@ -1,6 +1,6 @@
 //! What a write of a view heap's slot means for the queue of textures picked
 //! by index ([`TextureQueue`]), noted without the queue's lock
-//! (`VICTORY_HEAP_NOTES=1`, `re_notes/heaplocks.md`).
+//! (on by default, `VICTORY_HEAP_NOTES=0` turns it off; `re_notes/heaplocks.md`).
 //!
 //! The queue is one mutex per heap. In the form of before every slot write
 //! of a texture view took it (the title's threads, through the device's

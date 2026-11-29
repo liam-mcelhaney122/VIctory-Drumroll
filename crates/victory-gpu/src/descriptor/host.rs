@@ -1020,17 +1020,14 @@ pub(crate) static TABLED_WRITES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether writes of slots note what they mean for the queue of textures
-/// picked by index without its lock ([`notes`], `VICTORY_HEAP_NOTES=1`;
-/// off: each takes the lock, as before). Read at every write, so that
-/// `VICTORY_AB` can alternate it; the two forms work on one queue (a write
-/// under the lock first applies the slot's waiting note).
+/// picked by index without its lock ([`notes`]; on by default,
+/// `VICTORY_HEAP_NOTES=0`: each takes the lock, as before). Read once; with
+/// `VICTORY_AB` naming it (diagnostics), at every write, so that it can
+/// alternate; the two forms work on one queue (a write under the lock first
+/// applies the slot's waiting note). Only an alternation mixes the two forms
+/// in one process (see `notes::Notes::post` on that case).
 fn heap_notes() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_HEAP_NOTES") {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_NOTES").is_some_and(|v| v == "1"))
+    crate::toggled!("VICTORY_HEAP_NOTES")
 }
 
 /// Since the last frame line, waits for the host heap's locks that were
