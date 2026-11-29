@@ -264,9 +264,11 @@ pub(crate) enum Refusal {
     /// Without unordered access, and the title asks its other allocator for
     /// the memory (not the write-combined heap's): [`decide_written`].
     OtherAllocator = 7,
+    /// With unordered access, and this module's own switch is off.
+    UnorderedOff = 8,
 }
 
-const REFUSALS: usize = 8;
+const REFUSALS: usize = 9;
 const REFUSAL_NAMES: [&str; REFUSALS] = [
     "no unordered access",
     "a row names it read back or dynamic",
@@ -276,6 +278,7 @@ const REFUSAL_NAMES: [&str; REFUSALS] = [
     "pool full",
     "creation not told or no pool",
     "the title's other allocator",
+    "unordered access with VICTORY_CARD_UA off",
 ];
 
 /// The creation's allocator argument (`dl` at title+0x6dce2, bits 0-1 of the
@@ -697,6 +700,19 @@ pub fn hooked(done: bool) {
     }
 }
 
+/// Since the start: buffers refused, and their bytes, by reason. (The line's
+/// means per frame print 0.0 for one buffer in a second of thirty frames: a
+/// single big buffer refused for its size at load was not to be seen in run 6.)
+static REFUSED_SINCE: [[AtomicU64; 2]; REFUSALS] = [const { [const { AtomicU64::new(0) }; 2] }; REFUSALS];
+/// Since the start: buffers made in the pool, and their bytes.
+static MADE_SINCE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn refuse(why: Refusal, bytes: u64) {
+    REFUSED[why as usize].fetch_add(1, Relaxed);
+    REFUSED_SINCE[why as usize][0].fetch_add(1, Relaxed);
+    REFUSED_SINCE[why as usize][1].fetch_add(bytes, Relaxed);
+}
+
 /// The creation's allocation (title+0x6dce2): `rsi` the object, `ebp` its
 /// usage word, `r8d` the bytes. Writes the memory into the kept `rax`, or 0
 /// for the title's allocator.
@@ -732,17 +748,18 @@ pub extern "system" fn allocating(kept: *const [usize; 15], _stack: usize) {
         let listed = way.as_ref().is_some_and(|w| makers().is_some_and(|m| m.listed(&w.made, census_seconds())));
         decide(usage, bytes, way.as_ref(), listed, after(), most())
     } else {
-        Err(Refusal::NotTold)
+        // (Run 6 counted these as "creation not told": a reason of their own.)
+        Err(Refusal::UnorderedOff)
     };
     let rule = match decided {
         Ok(rule) => rule,
         Err(why) => {
-            REFUSED[why as usize].fetch_add(1, Relaxed);
+            refuse(why, bytes);
             return;
         }
     };
     let Some(m) = made() else {
-        REFUSED[Refusal::NotTold as usize].fetch_add(1, Relaxed);
+        refuse(Refusal::NotTold, bytes);
         return;
     };
     let offset = POOL.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|p| {
@@ -753,13 +770,17 @@ pub extern "system" fn allocating(kept: *const [usize; 15], _stack: usize) {
         Some(at)
     });
     let Some(offset) = offset else {
-        REFUSED[Refusal::Full as usize].fetch_add(1, Relaxed);
+        refuse(Refusal::Full, bytes);
         return;
     };
     MADE_N[0].fetch_add(1, Relaxed);
     MADE_N[1].fetch_add(bytes, Relaxed);
+    MADE_SINCE[0].fetch_add(1, Relaxed);
+    MADE_SINCE[1].fetch_add(bytes, Relaxed);
     MADE_BY[rule as usize].fetch_add(1, Relaxed);
     kept[RAX] = m.mapped + offset as usize;
+    // (The check of the live read, `crate::ownheap`: whose room this was.)
+    crate::ownheap::made((m.mapped + offset as usize) as u64, bytes);
 }
 
 /// A buffer's room, given back to the pool when dropped: after the
@@ -794,6 +815,7 @@ pub extern "system" fn freeing(kept: *const [usize; 15], _stack: usize) {
         }
         return;
     }
+    crate::ownheap::freed(at);
     crate::host::retire_after_submissions(Returning(offset));
 }
 
@@ -1005,6 +1027,14 @@ fn say(n: f64) {
         check_guarding = GUARDING.load(Relaxed),
         asked = format_args!("{:.1}", per(&ASKED)),
         refused = refused.join(", "),
+        made_since_start = format_args!("{} ({} KB)", MADE_SINCE[0].load(Relaxed), MADE_SINCE[1].load(Relaxed) >> 10),
+        refused_since_start = REFUSED_SINCE
+            .iter()
+            .zip(REFUSAL_NAMES)
+            .filter(|(r, _)| r[0].load(Relaxed) != 0)
+            .map(|(r, name)| format!("{name} {} ({} KB)", r[0].load(Relaxed), r[1].load(Relaxed) >> 10))
+            .collect::<Vec<_>>()
+            .join(", "),
         stray_frees = STRAY_FREES.load(Relaxed),
         touch_sites = sites,
         "card UA buffers a frame (VICTORY_CARD_UA): made in the pool, given back, shader writes declared on them (each landed before), touches by the processor (must be 0)"

@@ -76,6 +76,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::shadow::Shadow;
 
+#[path = "ownheap/check.rs"]
+mod check;
+
 const MIB: u64 = 1 << 20;
 
 /// Whether the switch is set (`VICTORY_OWN_HEAP`, read once).
@@ -155,6 +158,60 @@ pub(crate) fn pool_size(bytes: u64) -> Option<u64> {
 #[inline]
 pub(crate) fn holds(address: u64, len: u64) -> bool {
     wanted() && crate::cardua::inside(address, len)
+}
+
+/// The check of the live read (`VICTORY_OWN_HEAP_CHECK`, [`check`]): the submitting thread
+/// begins to prepare submission `number`.
+#[inline]
+pub(crate) fn preparing(number: u64) {
+    check::preparing(number);
+}
+
+/// The check: the card has run submission `number`; no fence behind it is told yet.
+#[inline]
+pub(crate) fn ran(number: u64) {
+    check::ran(number);
+}
+
+/// The check: `list` reads `[address, address + len)` of the pool in place.
+#[inline]
+pub(crate) fn read_by(list: &crate::host::HostList, address: u64, len: u64) {
+    if check::on() {
+        check::read_by(list.key(), address, len);
+    }
+}
+
+/// [`read_by`] for the list with this key.
+#[inline]
+pub(crate) fn read_by_key(key: usize, address: u64, len: u64) {
+    if check::on() {
+        check::read_by(key, address, len);
+    }
+}
+
+/// The check: these lists are submitted now.
+#[inline]
+pub(crate) fn submitting(runs: &[&crate::host::HostList]) {
+    if check::on() {
+        check::submitting(runs.iter().map(|l| l.key()));
+    }
+}
+
+/// The check: a buffer of the pool is made; the title frees one; it locks one to write it
+/// (`kind`: its lock record's, 2 the rotating lock).
+#[inline]
+pub(crate) fn made(at: u64, len: u64) {
+    check::made(at, len);
+}
+
+#[inline]
+pub(crate) fn freed(at: u64) {
+    check::freed(at);
+}
+
+#[inline]
+pub(crate) fn locked(at: u64, len: u64, kind: u8) {
+    check::locked(at, len, kind);
 }
 
 /// Whether `[address, address + len)` meets the pool, with the switch.
@@ -345,26 +402,43 @@ pub(crate) fn fill(data: usize, src: usize, len: usize, to: Option<(&ID3D12Resou
         }
         crate::cardua::place(src as u64, len as u64)
     };
+    let mut live = false;
     let from = match planned {
         Plan::Card(from) if from == src => {
             FILLS[0].fetch_add(1, Relaxed);
             FILLS[1].fetch_add(len as u64, Relaxed);
+            check::read_now(src as u64, len as u64);
+            live = true;
             ahead(None)
         }
         // The copy's source on the card, where a copy in place holds it.
         Plan::Card(from) => match in_place(from as u64, len as u64) {
             Some(place) => {
                 FILLS[3].fetch_add(1, Relaxed);
+                if holds(from as u64, len as u64) {
+                    check::read_now(from as u64, len as u64);
+                }
                 Some(place)
             }
-            None => ahead(Some("its copy's source is not in a copy in place")),
+            None => {
+                check::read_now(src as u64, len as u64);
+                ahead(Some("its copy's source is not in a copy in place"))
+            }
         },
-        Plan::Early(why) => ahead(Some(why)),
+        Plan::Early(why) => {
+            check::read_now(src as u64, len as u64);
+            ahead(Some(why))
+        }
         Plan::Bytes(_) => None,
     };
     let Some((from, off)) = from else {
         return false;
     };
+    if live {
+        // (The check: the card reads these bytes when it runs the batch; one in so many
+        // is taken now, as the submitting thread read them before the pool.)
+        check::fill_noted(src as u64, len, data, buffer);
+    }
     push(Entry { to: buffer.clone(), at, from, off, n: len as u64 });
     true
 }
@@ -395,6 +469,7 @@ static COPIES: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 pub(crate) fn copied_into(writes: &mut Vec<Write>, dst: usize, src: usize, len: usize, bytes: Option<Vec<u8>>) {
     COPIES[0].fetch_add(1, Relaxed);
     COPIES[1].fetch_add(len as u64, Relaxed);
+    check::copied_into(dst as u64, len as u64);
     writes.push(Write { dst, len, source: bytes.map_or(Source::Card(src), Source::Bytes) });
 }
 
@@ -408,6 +483,7 @@ pub(crate) fn copied_out(src: usize, len: usize, lands: bool) -> bool {
     let k = if lands { 2 } else { 4 };
     COPIES[k].fetch_add(1, Relaxed);
     COPIES[k + 1].fetch_add(len as u64, Relaxed);
+    check::read_now(src as u64, len as u64);
     true
 }
 
@@ -458,6 +534,7 @@ pub(crate) fn card_refresh(copy: &Arc<Shadow>, from: u64, to: u64) {
         return;
     }
     let Some((pool, off)) = crate::cardua::place(from, n) else { return };
+    check::read_now(from, n);
     push(Entry { to: copy.buffer.clone(), at: copy.offset(from), from: pool, off, n });
     BESIDE[0].fetch_add(1, Relaxed);
     BESIDE[2].fetch_add(n, Relaxed);
@@ -485,6 +562,7 @@ pub(crate) fn from_heap(copy: &Arc<Shadow>, list: &crate::host::HostList, addres
     if !list.refresh_new(copy, address as usize, n as usize) {
         return true;
     }
+    read_by(list, address, n);
     list.keep_copy(copy);
     // SAFETY: an open list; live buffers (the list keeps the copy, the pool stands for
     // good), both ranges inside them.
@@ -551,6 +629,72 @@ pub(crate) fn texture_read(at: usize, n: usize) {
     if READS[3].fetch_add(1, Relaxed) < 16 {
         tracing::warn!(at = format_args!("{at:#x}"), bytes = n, "own heap: a texture of the title's in the pool is read on the processor, through the bus");
     }
+}
+
+/// Per frame-rate line: DirectStorage requests written straight into the pool (address
+/// destinations): compressed ones (the inflater reads its own output back for matches, through
+/// the bus) and their bytes, uncompressed ones and their bytes.
+static STREAMED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// DirectStorage is about to write `len` bytes at `at` (an address destination); `compressed`:
+/// decoded there (zlib or BCPack). Counted if that is the pool's memory, the first few said.
+pub fn streamed_into(at: usize, len: usize, compressed: bool) {
+    if !touches(at as u64, len as u64) {
+        return;
+    }
+    let k = if compressed { 0 } else { 2 };
+    STREAMED[k + 1].fetch_add(len as u64, Relaxed);
+    if STREAMED[k].fetch_add(1, Relaxed) < 8 && compressed {
+        tracing::warn!(at = format_args!("{at:#x}"), len, "own heap: a compressed DirectStorage request is decoded straight into the pool (card memory read back through the bus)");
+    }
+}
+
+/// What a copy of write-combined title memory is that the processor still refreshes: the
+/// pool did not take its memory. Pure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Left {
+    /// A title buffer's copy the card was declared to write (shaders, or a title copy at its
+    /// place): `VICTORY_CARD_UA`'s kind of buffer, not this switch's.
+    CardWritten = 0,
+    /// A title buffer's copy the card was never declared to write, bigger than the pool's
+    /// biggest buffer.
+    TooBig = 1,
+    /// A title buffer's copy the card was never declared to write, small enough for the pool:
+    /// its creation was refused for another reason, or never reached the pool's decision.
+    Missed = 2,
+    /// A window of title memory outside the buffers the layer knows, card-written.
+    WindowCardWritten = 3,
+    /// Such a window the card was never declared to write: memory that is no buffer object's.
+    Window = 4,
+}
+
+/// [`Left`] of a copy: `window` and `written` as the copy says, `len` its bytes, `most` the
+/// pool's biggest buffer.
+pub(crate) fn left_class(window: bool, written: bool, len: u64, most: u64) -> Left {
+    match (window, written) {
+        (true, true) => Left::WindowCardWritten,
+        (true, false) => Left::Window,
+        (false, true) => Left::CardWritten,
+        (false, false) if len > most => Left::TooBig,
+        (false, false) => Left::Missed,
+    }
+}
+
+/// Per frame-rate line, by [`Left`]: refreshes, bytes asked, bytes copied.
+static LEFT: [[AtomicU64; 3]; 5] = [const { [const { AtomicU64::new(0) }; 3] }; 5];
+
+/// The processor refreshed `[from, to)` of `shadow` and copied `copied` bytes (where the
+/// account books its refresh rows): counted by what the copy is, if the title memory is
+/// write-combined (the heap's).
+pub(crate) fn left(shadow: &Shadow, from: usize, to: usize, copied: usize) {
+    if !wanted() || to <= from || !crate::shadow::is_write_combined(from as u64, (to - from) as u64) {
+        return;
+    }
+    let class = left_class(shadow.is_window(), shadow.written(), shadow.span().1, crate::cardua::heap_most());
+    let cells = &LEFT[class as usize];
+    cells[0].fetch_add(1, Relaxed);
+    cells[1].fetch_add((to - from) as u64, Relaxed);
+    cells[2].fetch_add(copied as u64, Relaxed);
 }
 
 /// Per frame-rate line: lists of copies sent ahead of submissions, and their copies.
@@ -691,11 +835,54 @@ pub(crate) fn log(frames: f64) {
         reads[3],
         kb(reads[4]),
     );
+    let streamed = take(&STREAMED);
+    tracing::info!(
+        "own heap, DirectStorage requests written straight into the pool per frame: {:.1} compressed ({:.1} KB, decoded in card memory: the inflater reads its output back through the bus), {:.1} uncompressed ({:.1} KB)",
+        streamed[0],
+        kb(streamed[1]),
+        streamed[2],
+        kb(streamed[3]),
+    );
+    let left: Vec<Vec<f64>> = LEFT.iter().map(|cells| take(cells)).collect();
+    tracing::info!(
+        "own heap, what the pool did NOT take: refreshes the processor still does of copies of write-combined title memory, per frame (KB asked, KB copied): \
+         buffers the card writes (shaders or a title copy at its place: VICTORY_CARD_UA's kind) {:.1} ({:.1}, {:.1}); buffers the card never wrote, bigger than the pool's biggest ({} KB) {:.1} ({:.1}, {:.1}); \
+         buffers the card never wrote, small enough (refused for another reason or never asked at their creation: see the pool's refusals since the start) {:.1} ({:.1}, {:.1}); \
+         windows outside the buffers the layer knows: card-written {:.1} ({:.1}, {:.1}), never {:.1} ({:.1}, {:.1})",
+        left[0][0],
+        kb(left[0][1]),
+        kb(left[0][2]),
+        crate::cardua::heap_most() >> 10,
+        left[1][0],
+        kb(left[1][1]),
+        kb(left[1][2]),
+        left[2][0],
+        kb(left[2][1]),
+        kb(left[2][2]),
+        left[3][0],
+        kb(left[3][1]),
+        kb(left[3][2]),
+        left[4][0],
+        kb(left[4][1]),
+        kb(left[4][2]),
+    );
+    check::log(frames);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_the_pool_did_not_take_is_classed_by_what_it_is() {
+        let most = 16 << 20;
+        assert_eq!(left_class(false, true, 4096, most), Left::CardWritten);
+        assert_eq!(left_class(false, true, 64 << 20, most), Left::CardWritten, "its size does not matter: not this switch's kind");
+        assert_eq!(left_class(false, false, most + 1, most), Left::TooBig);
+        assert_eq!(left_class(false, false, most, most), Left::Missed, "the pool takes a buffer of exactly its biggest");
+        assert_eq!(left_class(true, true, 4 << 20, most), Left::WindowCardWritten);
+        assert_eq!(left_class(true, false, 4 << 20, most), Left::Window);
+    }
 
     #[test]
     fn the_budget_holds_the_pool_beside_the_rest_or_it_is_refused() {

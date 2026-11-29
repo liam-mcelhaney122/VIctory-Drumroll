@@ -474,6 +474,7 @@ pub(crate) fn behind_line(frames: f64) {
     crate::tiletable::line(frames);
     if behind::on() {
         crate::list::thin::line(frames);
+        crate::list::forms::line(frames);
         behind::line(frames);
     }
 }

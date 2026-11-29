@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A line as crates/victory-gpu/src/portline.rs writes it (its test
@@ -86,9 +87,29 @@ func TestTheLastWorldLineIsTheEndFigure(t *testing.T) {
 		lineWith("1", 300, map[string]string{"tables_made": "30/1"}),
 		lineWith("0", 5, nil),
 	}, "\n") + "\n"
-	r := Read(bufio.NewReader(strings.NewReader(log)))
+	r := Read(bufio.NewReader(strings.NewReader(log)), time.Time{})
 	if r.PortSeen != 4 || r.Last == nil || r.Last.Frames != 300 || r.Last.Total["tables_made"] != 30 {
 		t.Fatalf("%+v", r.Last)
+	}
+}
+
+func TestLinesFromTheCloseOnAreLeftOut(t *testing.T) {
+	log := strings.Join([]string{
+		lineWith("1", 200, map[string]string{"tables_made": "10/1"}),
+		strings.Replace(lineWith("1", 300, map[string]string{"tables_made": "30/1"}), "02:07:30.505101Z", "02:08:10.000000Z", 1),
+	}, "\n") + "\n"
+	r := Read(bufio.NewReader(strings.NewReader(log)), time.Date(2026, 11, 29, 2, 8, 0, 0, time.UTC))
+	if r.PortSeen != 1 || r.Dropped != 1 || r.Last == nil || r.Last.Frames != 200 {
+		t.Fatalf("%d %d %+v", r.PortSeen, r.Dropped, r.Last)
+	}
+	r = Read(bufio.NewReader(strings.NewReader(log)), time.Time{})
+	if r.PortSeen != 2 || r.Dropped != 0 || r.Last.Frames != 300 {
+		t.Fatalf("without -close: %d %d", r.PortSeen, r.Dropped)
+	}
+	// A line stamped at the close itself is left out too.
+	r = Read(bufio.NewReader(strings.NewReader(log)), time.Date(2026, 11, 29, 2, 8, 10, 0, time.UTC))
+	if r.PortSeen != 1 || r.Dropped != 1 {
+		t.Fatalf("at the close: %d %d", r.PortSeen, r.Dropped)
 	}
 }
 
@@ -104,7 +125,7 @@ func TestOldLinesGiveWhatTheySay(t *testing.T) {
 		"2026-11-29T02:07:30Z INFO victory_gpu::ownbuf::account: own buffer account [land] per frame (landings into title memory, count/KB by region and the title buffer's class there): x900000000-gfx-coherent.read-back=6.53/193.69; x948a00000-gfx-wc.unknown=138.20/885.05; x948a00000-gfx-wc.card-only=7.20/142.90",
 		"2026-11-29T02:07:30Z INFO victory_gpu::ownbuf::account: own buffer account [watch] per frame (write watch): res-low.none.other=0.13/1.467/0.00/0.000; other.card-copy.other=0.47/29.867/0.00/0.000; other.none.other=0.00/0.000/8.00/320.000; x900000000-gfx-coherent.none.other=1.67/0.053/22.20/26.163",
 	}, "\n") + "\n"
-	r := Read(bufio.NewReader(strings.NewReader(log)))
+	r := Read(bufio.NewReader(strings.NewReader(log)), time.Time{})
 	if !r.World || r.Last != nil {
 		t.Fatal("old lines, with a world")
 	}
@@ -126,5 +147,49 @@ func TestOldLinesGiveWhatTheySay(t *testing.T) {
 	}
 	if mean("other_region_kib_walked") != 320*1024 {
 		t.Fatalf("other %v", mean("other_region_kib_walked"))
+	}
+}
+
+func TestTheRestOfTheTablesBoundAreNoWorkAndTheirFallBacksAreNotZero(t *testing.T) {
+	zero := map[string]string{"lists_submitted": "50/5", "host_lists_submitted": "50/5", "tables_at_fill": "9000/90",
+		"outside_at_write": "1700/17", "sampler_tables_bound": "300/3", "picked_bound": "40/0.4"}
+	l, ok := ParseLine(lineWith("1", 10, zero))
+	if !ok {
+		t.Fatal("not parsed")
+	}
+	for _, n := range []string{"fell_index", "outside_at_write", "sampler_tables_bound", "picked_bound", "fell_outside", "fell_samplers"} {
+		if _, ok := l.Total[n]; !ok {
+			t.Fatalf("%s not read", n)
+		}
+	}
+	v := func(n string) float64 { return float64(l.Total[n]) }
+	has := func(n string) bool { _, ok := l.Total[n]; return ok }
+	if got := Judge(v, has)[0]; got.State != "zero" {
+		t.Fatalf("tables bound as written or at the title's offset are no (A) work: %+v", got)
+	}
+	// A fall-back of an outside table is in tables_fell_back too.
+	l.Total["fell_outside"] = 3
+	l.Total["tables_fell_back"] = 3
+	if got := Judge(v, has)[0]; got.State != "not zero" {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestTablesThatFellBackAreNotZeroAndOldLogsAreNotJudgedOnThem(t *testing.T) {
+	zero := map[string]string{"lists_submitted": "50/5", "host_lists_submitted": "50/5", "tables_at_fill": "9000/90"}
+	l, _ := ParseLine(lineWith("1", 10, zero))
+	v := func(n string) float64 { return float64(l.Total[n]) }
+	has := func(n string) bool { _, ok := l.Total[n]; return ok }
+	if got := Judge(v, has)[0]; got.State != "zero" {
+		t.Fatalf("tables bound at the fill are no (A) work: %+v", got)
+	}
+	l.Total["tables_fell_back"] = 2
+	if got := Judge(v, has)[0]; got.State != "not zero" {
+		t.Fatalf("%+v", got)
+	}
+	// A line of a build before the figure: judged as before.
+	delete(l.Total, "tables_fell_back")
+	if got := Judge(v, has)[0]; got.State != "zero" {
+		t.Fatalf("%+v", got)
 	}
 }

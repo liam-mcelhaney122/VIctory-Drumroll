@@ -170,6 +170,21 @@ fn mirror(handle: u64) {
     }
 }
 
+/// `f` with the host heap of the shader-visible heap of the title's whose
+/// slot `handle` is (`crate::tablesfill`: a table's fill, on the title's
+/// thread), while the heaps' list is held; `None` if there is none yet.
+#[cfg(windows)]
+pub(crate) fn with_heap_at<R>(handle: u64, f: impl FnOnce(&host::HostHeap) -> R) -> Option<R> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let &(_, _, at) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle))?;
+    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes the
+    // `SHADER_HEAPS` lock held here.
+    let heap = unsafe { &*(at as *const Heap) };
+    heap.index(handle)?;
+    let host = heap.host.get()?.as_ref()?;
+    Some(f(host))
+}
+
 /// Whether [`sync_heaps`] is done (`VICTORY_HEAP_SYNC=0`: not).
 #[cfg(windows)]
 fn sync_on() -> bool {
@@ -454,7 +469,24 @@ pub(crate) fn sync_heaps() {
                         }
                         blocks
                     }
-                    None => written.take(start as usize, end as usize),
+                    // With tables at the fill the pool's part is not guarded
+                    // (`crate::tablesrest`, part `pool`): asked about the rest.
+                    None => match crate::tablesrest::pool_unguarded(start, end) {
+                        Some((pool, pool_end)) => {
+                            let mut blocks = written.take(start as usize, pool);
+                            if pool_end < end as usize {
+                                blocks.extend(written.take(pool_end, end as usize));
+                            }
+                            crate::tablesrest::fallback_asked((end - start) - (pool_end - pool) as u64, (pool_end - pool) as u64);
+                            blocks
+                        }
+                        None => {
+                            if crate::tablesrest::asked() != 0 {
+                                crate::tablesrest::fallback_asked(end - start, 0);
+                            }
+                            written.take(start as usize, end as usize)
+                        }
+                    },
                 };
                 phase.end();
                 spent[0] += since(began);
@@ -1726,6 +1758,10 @@ fn record(handle: u64, view: View) {
     // (After the write: answers kept by this record's address end here.)
     #[cfg(windows)]
     crate::bindholders::record_made(handle, words);
+    // (A slot of a table given from outside: its host slot written now,
+    // `crate::tablesrest`.)
+    #[cfg(windows)]
+    crate::tablesrest::device_wrote(handle);
     #[cfg(windows)]
     mirror(handle);
 }
@@ -2032,6 +2068,9 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             #[cfg(feature = "diagnostics")]
             crate::bindholders::device_wrote(to, crate::bindholders::Writer::Copied);
             crate::bindholders::record_changed(to);
+            if step == 32 {
+                crate::tablesrest::device_wrote(to);
+            }
             mirror(to);
         }
     }

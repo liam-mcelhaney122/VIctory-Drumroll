@@ -29,6 +29,7 @@ use super::wire::{
     self, ALL, Barrier, Cmd, Content, Delta, Frame, Loc, MISSING, NONE, Place, Slot, Va, ZERO, slot,
 };
 
+mod cost;
 pub mod diverge;
 pub mod look;
 mod loss;
@@ -694,6 +695,12 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
         return ladder(folder, options, &[("with the experiments".into(), second)]);
     }
     let mut player = Player::load(folder, options)?;
+    if let Some((rounds, threads)) = cost::asked() {
+        for line in player.record_cost(options, rounds, threads)? {
+            println!("{line}");
+        }
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     let what = if options.edited() {
         "with the experiments"
@@ -934,11 +941,16 @@ impl Player {
             return Err(e).with_context(|| lost(&player, "its descriptors could not be made"));
         }
         step("descriptors", &mut at);
-        if let Err(e) = player.load_contents() {
+        // (`VICTORY_REPLAY_RECORD_COST`: lists are recorded and never sent, so the card's
+        // memory needs no contents and nothing to restore from.)
+        let record_cost = cost::asked().is_some();
+        if record_cost {
+            player.notes.push("record cost: no contents loaded".into());
+        } else if let Err(e) = player.load_contents() {
             return Err(e).with_context(|| lost(&player, "the contents of the card's memory could not be put there"));
         }
         step("contents", &mut at);
-        if let Err(e) = player.make_masters(options.buffers, options.restore) {
+        if !record_cost && let Err(e) = player.make_masters(options.buffers, options.restore) {
             return Err(e).with_context(|| lost(&player, "the copies to restore from could not be made"));
         }
         step("copies to restore from", &mut at);

@@ -36,26 +36,33 @@ for key in ("VICTORY_TEXWAIT", "VICTORY_STREAM_LAG", "VICTORY_CAPTURE_ASIDE", "V
 put("VICTORY_OWN_HEAP", "1")
 put("VICTORY_OWN_HEAP_MB", "1024")
 # Our own memory: upload arenas in place and unwatched; processor-only title memory unwatched;
-# memory.rs's directory and arenas answered from their writers' announcements, unwatched
-# (re_notes/portline.md 6: "with the switch, ours_kib_walked - arena_kib_walked 0").
+# memory.rs's directory and arenas: the check form (its author, through the coordinator): the
+# watch kept, the kernel's answer compared with the announcements, misses counted and named;
+# =1 only after a film with announced_misses 0.
 put("VICTORY_UPLOAD_OWN", "1")
 put("VICTORY_UNWATCHED_CPU", "1")
-put("VICTORY_MEMORY_ANNOUNCED", "1")
+put("VICTORY_MEMORY_ANNOUNCED", "check")
 # Textures of the tiled heap by announced writes (fast/owntex), its check form: one taken
 # texture in 16 stays on the old path and every change the old path finds is compared with the
 # announcements. It needs the tiled heap's words from VICTORY_OWN_RESOURCES.
 assert env.get("VICTORY_OWN_RESOURCES") == "1", "VICTORY_OWN_RESOURCES"
 put("VICTORY_OWN_TEXTURES", "check")
 put("VICTORY_OWN_TEXTURES_SAMPLE", "16")
+# Stage A: views made once and copied from their place (fast/nativedesc), every 64th hit made
+# the old way too and compared; fixed for the whole film.
+put("VICTORY_VIEW_PLACES", "1")
+put("VICTORY_VIEW_PLACES_CHECK", "64")
 # Merged reads for the whole film, with the check every 100th served slice.
 put("VICTORY_DSTORAGE_MERGE", "1")
 put("VICTORY_DSTORAGE_MERGE_CHECK", "100")
-# The read census on the title's general heap (pool 0, "Game Virtual"), three windows of 20
-# frames at world 60, 112 and 177 s; no re-arm of touched pages only.
+# The read census on the title's general heap (pool 0, "Game Virtual"), three windows (10, 20, 20
+# frames) at world 60, 112 and 177 s; no re-arm of touched pages only.
 put("VICTORY_READ_SITES", "0x900000000+0x48a00000")
 put("VICTORY_READ_SITES_CENSUS", "1")
 put("VICTORY_READ_SITES_WORLD", "1")
-put("VICTORY_READ_SITES_FRAMES", "20")
+# (10 frames in the first window, on the coordinator's word: readsites takes one count per
+# window since fe61d1512.)
+put("VICTORY_READ_SITES_FRAMES", "10,20,20")
 put("VICTORY_READ_SITES_AT", "60,112,177")
 # One timeline window of 8 frames asked at process 198 s: in run 5 (same arithmetic) the window
 # asked at 198 began 1.3 s late, about film 127 s, in the quiet 113-155 s and clear of the

@@ -6,8 +6,9 @@
 //! what shaders write in a range need not be fetched and landed if no CPU code
 //! of the title ever reads it.
 //!
-//! How: for `VICTORY_READ_SITES_FRAMES` frames (40 unless given) from each of
-//! the times `VICTORY_READ_SITES_AT` gives (seconds after the first present,
+//! How: for `VICTORY_READ_SITES_FRAMES` frames (40 unless given; one count per
+//! window by commas, `10,20,20`, a window past the list taking the last) from
+//! each of the times `VICTORY_READ_SITES_AT` gives (seconds after the first present,
 //! `150` unless given; several with commas), every committed 4 KiB page of the
 //! named ranges that is read-only or read-write gets the guard flag
 //! (`PAGE_GUARD`) at the end of each frame. The first access to a page faults
@@ -263,8 +264,8 @@ fn other_views(ranges: &[(usize, usize)], mut shown: Vec<(usize, usize)>) -> Vec
 }
 
 /// The settings: the times, the frames, what is named.
-fn settings() -> Option<&'static (Vec<u64>, u64, Named)> {
-    static SETTINGS: OnceLock<Option<(Vec<u64>, u64, Named)>> = OnceLock::new();
+fn settings() -> Option<&'static (Vec<u64>, Vec<u64>, Named)> {
+    static SETTINGS: OnceLock<Option<(Vec<u64>, Vec<u64>, Named)>> = OnceLock::new();
     SETTINGS
         .get_or_init(|| {
             let named = named(&std::env::var("VICTORY_READ_SITES").ok()?);
@@ -273,14 +274,14 @@ fn settings() -> Option<&'static (Vec<u64>, u64, Named)> {
             }
             let times = std::env::var("VICTORY_READ_SITES_AT").unwrap_or_else(|_| "150".into());
             let times: Vec<u64> = times.split(',').filter_map(|t| t.trim().parse().ok()).collect();
-            let frames = std::env::var("VICTORY_READ_SITES_FRAMES").ok().and_then(|f| f.trim().parse().ok()).unwrap_or(40u64).max(1);
+            let frames = frames_of(std::env::var("VICTORY_READ_SITES_FRAMES").ok().as_deref());
             let said: Vec<String> = named.fixed.iter().map(|&(a, b)| format!("{a:#x}+{:#x}", b - a)).collect();
             let lengths: Vec<String> = named.lengths.iter().map(|n| format!("*+{n:#x}")).collect();
             tracing::warn!(
                 ranges = ?said,
                 by_length = ?lengths,
                 at = ?times,
-                frames,
+                frames = ?frames,
                 "read sites (VICTORY_READ_SITES): these ranges of title memory get guard pages for the frames asked for"
             );
             if census::on() {
@@ -292,6 +293,19 @@ fn settings() -> Option<&'static (Vec<u64>, u64, Named)> {
             Some((times, frames, named))
         })
         .as_ref()
+}
+
+/// `VICTORY_READ_SITES_FRAMES`: frames per window, one number for every
+/// window or one per window by commas (`10,20,20`; a window past the list
+/// takes the last); 40 unless given; at least 1 each. Pure.
+fn frames_of(text: Option<&str>) -> Vec<u64> {
+    let frames: Vec<u64> = text.unwrap_or("").split(',').filter_map(|f| f.trim().parse::<u64>().ok()).map(|f| f.max(1)).collect();
+    if frames.is_empty() { vec![40] } else { frames }
+}
+
+/// The frames of window number `window` (from 0) by [`frames_of`]'s list. Pure.
+fn frames_for(frames: &[u64], window: usize) -> u64 {
+    frames.get(window).or(frames.last()).copied().unwrap_or(40)
 }
 
 fn sites() -> Option<&'static Sites> {
@@ -1214,7 +1228,8 @@ pub(crate) fn frame() {
     if let Some(now) = clock
         && times.get(MADE.load(Relaxed)).is_some_and(|&t| now >= t)
     {
-        MADE.fetch_add(1, Relaxed);
+        let window = MADE.fetch_add(1, Relaxed);
+        let frames = frames_for(frames, window);
         if !crate::safecopy::on() {
             tracing::warn!("read sites (VICTORY_READ_SITES): not armed, VICTORY_SAFE_COPY=0 (the layer's reads would fail on guarded pages)");
             return;
@@ -1223,7 +1238,7 @@ pub(crate) fn frame() {
         rearming();
         let sites = begin(named);
         WINDOW_FRAME.store(0, Relaxed);
-        LEFT.store(*frames, Relaxed);
+        LEFT.store(frames, Relaxed);
         ARMED.iter().for_each(|a| a.store(0, Relaxed));
         PUT_BACK.store(0, Relaxed);
         ACTIVE.store(true, Release);
@@ -1461,6 +1476,18 @@ mod tests {
 
     /// No guard is set over the kernel's writes: a range less those, in
     /// pieces, whatever their order and overlap.
+    #[test]
+    fn frames_are_one_count_or_one_per_window() {
+        assert_eq!(frames_of(None), [40]);
+        assert_eq!(frames_of(Some("20")), [20]);
+        assert_eq!(frames_of(Some("10,20,20")), [10, 20, 20]);
+        assert_eq!(frames_of(Some("0, x ,5")), [1, 5]);
+        assert_eq!(frames_of(Some("")), [40]);
+        let f = frames_of(Some("10,20"));
+        assert_eq!((frames_for(&f, 0), frames_for(&f, 1), frames_for(&f, 4)), (10, 20, 20));
+        assert_eq!(frames_for(&[], 0), 40);
+    }
+
     #[test]
     fn guards_leave_out_the_kernels_writes() {
         assert_eq!(pieces_outside(0, 100, &mut []), [(0, 100)]);

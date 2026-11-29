@@ -48,7 +48,7 @@ static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
 /// Every arena's range, looked up without a lock (the port line's arena
 /// figures, [`place_for`]).
 pub(crate) static ARENA_RANGES: crate::portline::Ranges = crate::portline::Ranges::new();
-/// Every allocation [`reserve`] made: the arenas and `crate::memory`'s.
+/// Every allocation [`reserve_with`] made: the arenas and `crate::memory`'s.
 pub(crate) static OURS: crate::portline::Ranges = crate::portline::Ranges::new();
 
 /// `VICTORY_UPLOAD_OWN`: 0 off (unset), 1 arenas in place and unwatched,
@@ -128,26 +128,42 @@ fn gap(taken: &[bool], n: usize) -> Option<usize> {
     None
 }
 
-/// Fresh zeroed memory in [4 GiB, 2^37) (where the directory of memory by
-/// address reaches, `MEMORY_PAGES`), write-watched as the title's own
-/// pools are (copies then take only written pages).
-pub(crate) fn reserve(len: usize) -> Option<usize> {
-    reserve_with(len, true)
-}
-
-/// [`reserve`] for memory every writer of which announces its writes
+/// [`reserve_with`] for memory every writer of which announces its writes
 /// (`crate::watch::announce`; `crate::memory`'s): not watched with
 /// `VICTORY_MEMORY_ANNOUNCED=1`, and noted as announced memory with it on.
 pub(crate) fn reserve_announced(len: usize) -> Option<usize> {
     let mode = crate::watch::announced_mode();
     let at = reserve_with(len, mode != 1)?;
+    if mode == 2 {
+        settle(at, len);
+    }
     if mode != 0 {
         crate::watch::ANNOUNCED.insert(at as u64, (at + len) as u64);
     }
     Some(at)
 }
 
-/// [`reserve`], write-watched if `watched`.
+/// Every page of fresh watched memory `[at, at + len)` touched once and the
+/// watch reset after: the kernel reports a page as written when it is first
+/// touched, by a read too (measured on this PC: a fresh 4 MiB region read
+/// whole is reported written whole, `the_first_touch_of_fresh_memory_is_reported_written`),
+/// so the first asking of announced memory in the check form found its zero
+/// pages "written" with nothing announced (combined6: the directory's and the
+/// first arena's first askings). Settled, the check compares writes only.
+/// (The pages are made resident here, where the first refresh would have.)
+fn settle(at: usize, len: usize) {
+    use windows_sys::Win32::System::Memory::ResetWriteWatch;
+    for offset in (0..len).step_by(4096) {
+        // SAFETY: our own committed memory.
+        unsafe { ((at + offset) as *const u8).read_volatile() };
+    }
+    // SAFETY: as above, a whole allocation of ours.
+    unsafe { ResetWriteWatch(at as *const _, len) };
+}
+
+/// Fresh zeroed memory in [4 GiB, 2^37) (where the directory of memory by
+/// address reaches, `MEMORY_PAGES`), write-watched if `watched`, as the
+/// title's own pools are (copies then take only written pages).
 fn reserve_with(len: usize, watched: bool) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
@@ -266,6 +282,46 @@ mod tests {
         // SAFETY: the bytes were handed out.
         unsafe { d.start().add(ARENA).write(1) };
         drop(b);
+    }
+
+    /// Pages of `[at, at + len)` the kernel reports written (no reset).
+    fn reported(at: usize, len: usize) -> usize {
+        use windows_sys::Win32::System::Memory::GetWriteWatch;
+        let mut found = vec![0usize; len / 4096];
+        let (mut count, mut granularity) = (found.len(), 0u32);
+        // SAFETY: our own memory; the answer buffer holds `count`.
+        assert_eq!(unsafe { GetWriteWatch(0, at as *const _, len, found.as_mut_ptr().cast(), &mut count, &mut granularity) }, 0);
+        count
+    }
+
+    fn read_whole(at: usize, len: usize) -> u64 {
+        // SAFETY: our own memory.
+        (0..len).step_by(4096).map(|o| u64::from(unsafe { ((at + o) as *const u8).read_volatile() })).sum()
+    }
+
+    #[test]
+    fn the_first_touch_of_fresh_memory_is_reported_written() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        let len = 4 << 20;
+        let a = reserve_with(len, true).unwrap();
+        assert_eq!(reported(a, len), 0, "untouched");
+        // Read, never written: the kernel says every page was.
+        assert_eq!(read_whole(a, len), 0);
+        assert_eq!(reported(a, len), len / 4096, "this PC's kernel reports a first read as a write");
+        // Settled, a read reports nothing and a write its page.
+        let b = reserve_with(len, true).unwrap();
+        settle(b, len);
+        assert_eq!(reported(b, len), 0);
+        assert_eq!(read_whole(b, len), 0);
+        assert_eq!(reported(b, len), 0, "settled: reads are not writes");
+        // SAFETY: as above.
+        unsafe { ((b + 5 * 4096 + 7) as *mut u8).write_volatile(1) };
+        assert_eq!(reported(b, len), 1);
+        // SAFETY: both ours, nothing else names them.
+        unsafe {
+            VirtualFree(a as *mut _, 0, MEM_RELEASE);
+            VirtualFree(b as *mut _, 0, MEM_RELEASE);
+        }
     }
 
     #[test]

@@ -113,6 +113,10 @@ pub mod port_descriptors;
 #[cfg(windows)]
 pub mod tablefill;
 #[cfg(windows)]
+pub mod tablesfill;
+#[cfg(windows)]
+mod tablesrest;
+#[cfg(windows)]
 mod bindholders;
 #[cfg(windows)]
 mod tablereads;
@@ -192,6 +196,8 @@ mod bindsplit;
 #[cfg(windows)]
 mod viewstore;
 #[cfg(windows)]
+mod viewplace;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 mod switch;
@@ -220,6 +226,13 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+
+/// The title's window was asked to close (`WM_CLOSE`): the port-conditions
+/// line is printed now, once, as the film's end figure.
+#[cfg(windows)]
+pub fn window_close_requested() {
+    portline::close_requested();
+}
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

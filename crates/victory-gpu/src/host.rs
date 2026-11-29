@@ -5882,6 +5882,11 @@ impl Host {
         let landing = std::time::Instant::now();
         // SAFETY: a plain query on this queue's fence.
         release_completed_tables(&mut items, unsafe { self.fence.GetCompletedValue() });
+        // (The check of the pool's live read, `crate::ownheap`: the card has run
+        // these flights, and no fence behind them is told yet.)
+        if let Some(number) = items.iter().filter_map(|l| if let Late::Run(flight) = l { Some(flight.number) } else { None }).max() {
+            crate::ownheap::ran(number);
+        }
         // (`VICTORY_LAND_READ_ONLY`: the first flights land nothing the
         // title reads, so their bottom-of-pipe writes and fences are told
         // now, before the others' landing.)
@@ -6458,6 +6463,7 @@ impl Host {
                 match item {
                     Late::Run(flight) => {
                         last = flight.number;
+                        crate::ownheap::ran(flight.number);
                         for &i in &flight.order {
                             read_backs(flight.lists[i].host());
                         }
@@ -6622,6 +6628,7 @@ impl Host {
         crate::pool_cpu::submission();
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
+        crate::ownheap::preparing(this_submission);
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         ahead.part(14);
@@ -6825,6 +6832,9 @@ impl Host {
         // this submission, in a submission of their own behind the owned
         // buffer's and ahead of the lists: behind everything submitted before,
         // by the queue's order.
+        // (Its check: what these lists read of the pool in place is this
+        // submission's.)
+        crate::ownheap::submitting(runs);
         // SAFETY: a plain query.
         if let Some(batch) = crate::ownheap::take_batch(&self.device, unsafe { self.fence.GetCompletedValue() }) {
             if let Ok(copies) = batch.list.cast::<ID3D12CommandList>() {
@@ -7024,6 +7034,7 @@ impl Host {
             let _ = (_i, started);
         }
         let _ = &firsts;
+        crate::ownheap::ran(this_submission);
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
         let gpu = prepared.elapsed();
@@ -7648,7 +7659,11 @@ impl HostList {
             at..at,
             found.into_iter().filter_map(|(shadow, from, to)| {
                 match crate::ownheap::coming(&shadow, from, to) {
-                    Some(crate::ownheap::Coming::Nothing) => return None,
+                    Some(crate::ownheap::Coming::Nothing) => {
+                        // (Its check: the list reads this of the pool in place.)
+                        crate::ownheap::read_by_key(self.key(), from, to - from);
+                        return None;
+                    }
                     Some(crate::ownheap::Coming::Card) => return Some(Step::Host(Box::new(move || crate::ownheap::card_refresh(&shadow, from, to)), (0, 0))),
                     None => {}
                 }
@@ -8580,6 +8595,12 @@ impl HostList {
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+    }
+
+    /// The writes [`HostList::defer_write`] holds now, in order (the oracle's
+    /// comparison, tests).
+    pub(crate) fn deferred_writes(&self) -> Vec<(usize, crate::queue::Written, usize)> {
+        self.deferred().writes.clone()
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
@@ -10144,6 +10165,8 @@ impl Batch {
         let _account = crate::ownbuf::account::refreshing(shadow.account_kind(), shadow.asked_as());
         let copied = shadow.update(from, to - from);
         crate::ownbuf::account::refreshed(from, to, copied, started);
+        // (With the heap's switch: what the pool did not take, by what the copy is.)
+        crate::ownheap::left(shadow, from, to, copied);
         {
             use crate::portline::{Fig, add};
             add(Fig::Refreshes, 1);
