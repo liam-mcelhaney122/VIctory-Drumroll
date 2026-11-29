@@ -335,3 +335,14 @@ the pure rules).
 - Tests: `the_code_windows_name_the_globals_read` (every `[rip+d]` of the four windows reaches the
   global it is read for), `the_range_is_the_objects_tables_up_to_the_end` (the rule, and run 8's
   reading reproduced as what gave a short range).
+
+### 10.4 Tests as run on the merge (measured, 2026-11-29, through the machine queue; logs `logs/suites2`)
+
+Commit `56bfcd0ad` (`ebd1cb273` with `fast/combined8` `2f632a1e0` merged), profile `diag`,
+`--features diagnostics`: victory-gpu 953 passed, 0 failed, 50 ignored (the six `tablesrest` tests
+among them); victory-loader 108 + 2 + 1; victory-hle 196 + 1 + 1, 9 ignored; xtask 7 passed, 2 failed,
+the same two as before (`repository_passes_policy`, `documented_switches_are_read`), naming none of
+this branch's files or switches; `go test` of `tools/bench/portline` ok;
+`cargo build --profile diag -p victory --features diagnostics --bins` exit 0. The first chain was
+stopped at its two-hour limit while it waited behind a title run; the steps it had not reached ran
+again on their own. Nothing run in the title.
