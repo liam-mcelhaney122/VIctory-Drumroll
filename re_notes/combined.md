@@ -1980,3 +1980,106 @@ both runs (1,316 and 2,769 bindings), so not a sign of the grade. Scripts in the
   candidate (assumed, not measured).
 - My strict repeat rule (since the start) repeated 11a and 10t2 for drops at the start screen only
   (11a: 2, 10t2: 1, all before the world; by the brief's film rule both were results).
+
+### 16.6 The two levels of the frame time (logs on disk only; measured unless marked)
+
+No title run, no build (`tasklist`: nothing running). Runs: fast 9, 10a, 11ar (and 11a); slow 9r, 9t,
+10t, 10t2r (and 10t2); 12a apart. Readers in the scratchpad: `chaingroups.py`, `frameparts.py`,
+`settles.py`, `promos.py`, `startdiff.py`.
+
+**1. Where the 10 ms sit.**
+- *The per-second frame line's "on the GPU"* (host.rs `SUBMISSION_US[1]`: time our threads wait for
+  the card, read in the code) separates the levels in every run and every stretch (medians, ms a
+  frame, 21-113 / 113-155 / 178-close): fast 9 2.6 / 4.0 / 0.6, 10a 1.9 / 3.5 / 0.5, 11ar 2.0 / 3.1 /
+  0.3; slow 9r 9.6 / 11.3 / 4.0, 9t 10.3 / 14.6 / 5.5, 10t 10.4 / 9.4 / 5.1, 10t2r 11.1 / 11.6 / 5.8;
+  12a 41.2 / 45.5 / 13.5. "Preparing" does not (fast 18-22, slow 17.8-28.9), nor copies, draws or the
+  heap passes.
+- *By reason* (host.rs "of the waiting for the card in settles, per frame, by what settled"): all of
+  it is **"lists in the air"** (`WHY_MOST`: the submitting thread waits because the card is the
+  bound of lists behind) in every run; every other reason 0 (12a: 0.5 "a synchronous submission or
+  present" in the last stretch). Fast 1.9-3.1 / 2.5-4.0 / 0.3-0.65; slow 8.6-10.7 / 10.6-12.5 /
+  4.4-6.3; 12a 43.2 / 47.6 / 13.0. Against the frame (fast and slow means of the runs): +8 of +10 ms
+  in the first stretch, +9 of +4 in the second, +4.5 of +11 in the calm one: the same part in all
+  three, the card's side; the second and third stretches do not add up to the frame's difference
+  (the wait is one thread's, the frame is the chain's).
+- *The card's own time* (the timeline's card line, the only one; one window at 135 s in each
+  judged run and 9t, three in the time forms): card running a frame 10a 25.2, 11ar 24.6 against 9r
+  36.2, 9t 35.3, 10t 32.2, 10t2r 32.6 ms (12a 67.7). No per-second line gives the card's time (no
+  `VICTORY_GPU_TIMING`); the queue's fence times and the present's wait are not in any line here.
+- *The path in the 135 s window, grouped* (ms a frame, 10a / 11ar / 9r / 9t / 10t / 10t2r): frame
+  66.4 / 64.8 / 75.5 / 56.6 / 45.9 / 44.1; the title's own work 7.3 / 2.5 / 6.1 / 5.4 / 8.8 / 13.1;
+  card 3.9 / 4.0 / 0.0 / 13.1 / 10.5 / 6.5; landing 13.2 / 11.3 / 4.2 / 3.3 / 3.4 / 6.8; bind 1.8 /
+  4.5 / 0.8 / 6.7 / 3.5 / 6.1; heap pass and views 15.6 / 9.2 / 10.9 / 8.2 / 0.3 / 2.3; submission
+  3.6 / 5.8 / 4.7 / 3.3 / 6.8 / 2.5; our spans on the title's threads 5.3 / 3.8 / 1.8 / 0 / 1.1 / 0.5;
+  unattributed waits 0.4 / 1.1 / 33.6 / 2.6 / 0.4 / 0.2. **The window cannot compare the levels:**
+  the fast runs' windows are slower than the slow runs' (the stretch says the opposite by 3 ms) and
+  carry 13 ms of landing and 9-16 ms of the heap's views the time forms' windows do not; the judged
+  set's read census is at 60, 112 and 177 s, not 135 s, so that is not it (not explained); the
+  first and calm stretches have windows only in time forms, which are all slow. 8 frames a window.
+
+**2. What differs before the film** (10a against 10t, run 9 against 9r; start lines with times,
+addresses and numbers taken out, then the named items one by one):
+- The same in all seven: the adapter (RTX 3080 Ti, 12,084 MB), the display mode reported (1920x1080),
+  the card's memory budget before and after the swap chain (11,316 MB, 1,517-1,534 MB in use), the
+  budget's change at the world's start (11,316 to 11,003-11,028 MB, every run), the card-UA pool at
+  the close (82,262-82,285 KB, 63,349-63,372 written), the own heap's pool, the internal resolution in
+  the captured frames (1280x720), the library file (unchanged), the plans (0 to make).
+- `touches_locks` at the close: fast 0.67 / 1.21 / 0.67, slow 0.70 / 0.67 / 1.22 / 1.05: no split.
+- Buffers moved to the card's memory ("a buffer's host copy is in the card's memory"): 7,700-8,215
+  buffers, 3,696-4,043 MB per run, alike by stretch at both levels (12a 3,566 MB); which buffers
+  cannot be compared (addresses differ every run: 228-289 in common between any two).
+- The card-UA table: every run of run 10's turn began with the same table by digest, 9 and 9r with
+  run 9's starting table, so the table's choices are the same input at both levels (read in
+  `cardua.rs`: the table is read once at the first lookup); what the runtime rules took is the
+  same by the pool's size.
+- Not in any line: the swap chain's present mode, flip model, tearing, the window's foreground; the
+  per-second memory in use (only the start and the budget change are logged).
+- **What fits all seven runs: the run's place in its turn.** Starts (UTC): 9 14:53, 9r 15:09, 9t
+  15:24; 10a 16:27, 11a 16:38, 11ar 16:49, 12a 17:00, 10t 17:16, 10t2 17:32, 10t2r 17:43. In each
+  turn the first runs are fast and every run from some point on is slow: after run 9 (its warm made
+  nothing) in run 9's turn, after 12a in mine. Two turns only; a state of the machine that changes
+  during a turn (the card's clocks or temperature) would give this and is not logged (derived).
+
+**3. What the time set changes** (read in the code): `VICTORY_CARD_UA_HEAP=check` places nothing and
+runs the old path (`uaheap.rs` 44-55), so with it unset the family's buffers go where they go with
+`check`; with the card-UA census off the table read from `makers.txt` at the first lookup decides
+in both (`cardua.rs` 198-217); `VICTORY_LAND_READ_ONLY=trip` is `=1` with a tripwire (no hit in any
+run), so the landings are the same; `MEMORY_ANNOUNCED=check`, `OWN_TEXTURES=observe` and the read
+census add work in the judged runs only. **Ruled out for the levels:** 9 and 9r share binary and set
+and sit at different levels, so no difference of the sets fits all runs; and every addition of the
+judged set is extra work, yet the judged runs are the fast ones.
+
+**4. 12a's 30 ms:** the same "lists in the air" wait, +41 / +45 / +12.5 ms a frame against 10a: the
+card is behind. The pool is a `D3D12_HEAP_TYPE_GPU_UPLOAD` heap (`cardua.rs` 653: the card's memory,
+mapped by the processor). Shader writes declared on pool buffers (card UA line, at the close): 12a
+411 a frame, 370 MB; 10a 345, 19.7 MB. Its one window (192 ms frames against the stretch's 87.5: an
+outlier) has on the path a landing's job 42.8 ms, our list threads outside our spans 44.6, a joined
+streaming read 18.1, a copy's refresh 11.1, the card 14.7. The title's code touching the pool (the
+heap form's line, since the start): locks read-back 2,352, rotating 20,092; `memcpy` reads 2,352
+(14.7 MB); `streamed_ms` 0.006; reads the census saw 0. No line counts the title's plain loads from
+mapped pool memory (`check_guarding=false`: the mapping is not guarded). Cause not shown; the
+landing work over the newly declared writes is the first candidate (assumed).
+
+**5. Not readable after the fact:** no line of ours holds the card's temperature, clocks, power or
+power state, or the processor's frequency; the System log has no power, thermal, WHEA or display
+driver event between 14:45 and 17:55 UTC. To log them, once a second into the run's folder (tools
+on this PC: `nvidia-smi` 621.40, `typeperf`; field and counter names checked with their own query):
+
+    nvidia-smi --query-gpu=timestamp,pstate,temperature.gpu,clocks.gr,clocks.sm,clocks.mem,power.draw,enforced.power.limit,utilization.gpu,clocks_event_reasons.active --format=csv,noheader -l 1 -f "<run folder>\gpu-1s.csv"
+    typeperf "\Processor Information(_Total)\% Processor Performance" "\Processor Information(_Total)\Actual Frequency" "\Processor Information(_Total)\% Performance Limit" "\Processor Information(_Total)\% Processor Utility" -si 1 -f CSV -o "<run folder>\cpu-1s.csv" -y
+
+Cost (assumed, to be read in the first run that carries them): one driver query a second and four
+counters a second, each a process of its own; started before the title and stopped after its close.
+
+| candidate | verdict |
+|---|---|
+| the card's own time a frame (lists in the air; card running in the windows) | fits all runs: it is where the difference sits |
+| the switch set | ruled out (9 and 9r) |
+| the driver's background, other processes' load | ruled out (quiet and alike) |
+| the library, the plans, pipelines made | ruled out (unchanged; made only at the start screen) |
+| card-UA pool, own heap pool, `touches_locks` | ruled out (same at both levels) |
+| buffers moved to the card's memory, by count and bytes | ruled out; which buffers: cannot be told |
+| internal resolution, display mode, budget at start | ruled out |
+| present mode, flip, tearing, foreground, memory in use during the film | cannot be told from the logs |
+| the run's place in its turn | fits all runs (two turns) |
+| the card's clocks, temperature, power state; the processor's frequency | cannot be told from the logs |
