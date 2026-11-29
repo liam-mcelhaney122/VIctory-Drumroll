@@ -81,6 +81,7 @@ var Figs = []Fig{
 	{"tex_changes_announced", "B", "=check: changes the old path found that an announcement covered", ""},
 	{"tex_unannounced", "B", "=check or =observe: changes the old path found that nothing announced (once per address in the log, per address in the own textures line)", "a change in a texture neither sampled nor on the old path"},
 	{"tex_excluded_kib", "B", "KiB of tiled-heap memory the title locked, left on the old path", ""},
+	{"tex_announced_elsewhere", "B", "announcements repeated at another address showing the same bytes (the tiled heap's twin view, the runtime's views)", ""},
 	{"lists_submitted", "C", "lists the title submitted", ""},
 	{"lists_replayed", "C", "recordings our list threads replayed to the end", "lists replayed only in part"},
 	{"calls_replayed", "C", "calls they replayed", ""},

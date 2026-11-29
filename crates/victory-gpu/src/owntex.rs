@@ -279,6 +279,51 @@ pub(crate) fn announce(at: usize, len: usize, from: Source) {
         add(Fig::TexAnnounced, 1);
         BY_SOURCE[from as usize].fetch_add(1, Relaxed);
     }
+    // The same bytes at every other address that shows them: a read into the
+    // tiled heap's processor view lands in a texture sampled at its card
+    // view (run 6: the credit card's picture kept the one before, held at the
+    // card view while the new one was read in at the other).
+    for (to, n) in other_views_of(at, len, crate::ownres::tiled_heap()) {
+        blocks().announce(to as u64, n as u64);
+        add(Fig::TexAnnouncedElsewhere, 1);
+        // Slots of textures placed there are due again too (taken ones are
+        // not looked at after their upload). Not when only observing.
+        if acting() {
+            crate::descriptor::host::remapped(to, n);
+        }
+    }
+}
+
+/// The other addresses of `[at, at + len)`: its twin in the tiled heap's other
+/// view (`heap`: the title's three words), and those the runtime's views show
+/// the same pages at (`crate::inplace`), as (address, bytes), joined where
+/// they repeat.
+fn other_views_of(at: usize, len: usize, heap: Option<(u64, u64, u64)>) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = twin(at as u64, len as u64, heap).into_iter().collect();
+    let end = at.saturating_add(len);
+    for (page, others) in crate::inplace::shown_elsewhere(at & !0xffff, end) {
+        let (lo, hi) = (at.max(page), end.min(page + 0x1_0000));
+        if lo >= hi {
+            continue;
+        }
+        out.extend(others.into_iter().map(|o| (o + (lo - page), hi - lo)));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// `[at, at + len)` at the tiled heap's other view, if it lies wholly in one.
+pub(crate) fn twin(at: u64, len: u64, heap: Option<(u64, u64, u64)>) -> Option<(usize, usize)> {
+    let (cpu, size, card) = heap?;
+    let end = at.checked_add(len)?;
+    if at >= cpu && end <= cpu.saturating_add(size) {
+        Some(((at - cpu + card) as usize, len as usize))
+    } else if at >= card && end <= card.saturating_add(size) {
+        Some(((at - card + cpu) as usize, len as usize))
+    } else {
+        None
+    }
 }
 
 /// The newest epoch over a texture's memory, None outside the kept range.
@@ -560,12 +605,13 @@ pub(crate) fn changed(at: usize, len: usize, then: Option<u64>, how: &'static st
             let first = {
                 let mut map = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner());
                 let map = map.get_or_insert_with(HashMap::new);
+                let full = map.len() >= ADDRESSES_MOST;
                 match map.get_mut(&at) {
                     Some(e) => {
                         e.count += 1;
                         false
                     }
-                    None if map.len() < ADDRESSES_MOST => {
+                    None if !full => {
                         map.insert(at, Unannounced { count: 1, bytes: len, how, tiled, writer: None });
                         true
                     }
@@ -768,6 +814,16 @@ mod tests {
         assert!((3_000..5_000).contains(&n), "{n}");
         assert_eq!(sampled_by(0x1_2345_0000, 16), sampled_by(0x1_2345_ffff, 16));
         assert!(!(0..1000u64).any(|i| sampled_by(i << 16, 0)));
+    }
+
+    #[test]
+    fn an_address_of_the_tiled_heap_has_its_twin_in_the_other_view() {
+        let heap = Some((0x1_0000_0000, 0x4_0000_0000, 0x5_0000_0000));
+        assert_eq!(twin(0x1_8c00_0000, 0x12_0000, heap), Some((0x5_8c00_0000, 0x12_0000)));
+        assert_eq!(twin(0x5_8c00_0000, 0x12_0000, heap), Some((0x1_8c00_0000, 0x12_0000)));
+        assert_eq!(twin(0x4_ffff_0000, 0x2_0000, heap), None);
+        assert_eq!(twin(0x9_48a0_0000, 0x1000, heap), None);
+        assert_eq!(twin(0x1_8c00_0000, 0x1000, None), None);
     }
 
     #[test]

@@ -211,6 +211,8 @@ pub(crate) enum Fig {
     TexUnannounced,
     /// KiB of tiled-heap memory the title locked, left on the old path.
     TexExcludedKib,
+    /// Announcements repeated at another address showing the same bytes.
+    TexAnnouncedElsewhere,
     // ---- (C) lists (`crate::list::thin`, `crate::queue`).
     /// Lists the title submitted (`ExecuteCommandLists`, non-null entries).
     ListsSubmitted,
@@ -293,6 +295,7 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("tex_changes_announced", 'B'),
     ("tex_unannounced", 'B'),
     ("tex_excluded_kib", 'B'),
+    ("tex_announced_elsewhere", 'B'),
     ("lists_submitted", 'C'),
     ("lists_replayed", 'C'),
     ("calls_replayed", 'C'),
