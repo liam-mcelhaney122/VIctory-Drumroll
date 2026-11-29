@@ -98,6 +98,8 @@ enum Named {
     At { host: u64, offset: u64, title: u64 },
     /// The constant at word `index` names something of the list's own.
     Word { index: usize },
+    /// The constant at word `index` stands for `title` (compared as that value).
+    WordAs { index: usize, title: u64 },
 }
 
 thread_local! {
@@ -107,6 +109,14 @@ thread_local! {
 
 /// Whether any list was armed (until then nothing is noted).
 static NAMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A list was armed for a case (`crate::replay::tap::arm`): from now on our
+/// code tells what its host words mean. (Set where a list is armed, not only
+/// by [`Case::arm`]: the tap's own tests arm lists directly, and passed only
+/// when another test had armed a case before them.)
+pub(crate) fn naming_begins() {
+    NAMING.store(true, Ordering::Relaxed);
+}
 
 /// Whether our code tells the oracle what its host words mean.
 #[inline]
@@ -150,6 +160,29 @@ pub(crate) fn name_at(list: &crate::host::HostList, host: u64, offset: u64, titl
 pub(crate) fn name_word(list: &crate::host::HostList, index: usize, kind: &'static str) {
     if naming() {
         noted(list, Named::Word { index }, kind);
+    }
+}
+
+/// The next call on `list` carries at word `index` (as the tap writes the
+/// call down) a constant of the list's own that stands for `title`: compared
+/// by that value (a table made for the draw, by the title records it was made
+/// from).
+#[inline]
+pub(crate) fn name_word_as(list: &crate::host::HostList, index: usize, title: u64, kind: &'static str) {
+    if naming() {
+        noted(list, Named::WordAs { index, title }, kind);
+    }
+}
+
+/// Whether `list` is recorded for a case now (its calls are written down):
+/// work done only to tell the oracle is done only then.
+pub(crate) fn armed(list: &crate::host::HostList) -> bool {
+    #[cfg(feature = "diagnostics")]
+    return naming() && crate::replay::tap::armed(list.list.raw());
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = list;
+        false
     }
 }
 
@@ -254,6 +287,16 @@ fn apply_one(call: &mut Call, what: Named) -> bool {
         Named::Word { index } => {
             if index < call.words.len() && index < 64 {
                 call.ids |= 1 << index;
+                return true;
+            }
+            false
+        }
+        Named::WordAs { index, title } => {
+            if index < call.words.len() {
+                call.words[index] = title;
+                if index < 64 {
+                    call.ids &= !(1 << index);
+                }
                 return true;
             }
             false
@@ -941,6 +984,28 @@ mod tests {
         let out = compare(&host, &stream, method, op);
         assert_eq!(out.differences.len(), 1);
         assert_eq!(out.differences[0].kind, "draw: a texture upload on one side only");
+    }
+
+    /// A table made for the draw stands for the title records it was made
+    /// from: each side's own place compares equal when both were made from
+    /// the same records, and differs when the title rewrote them between the
+    /// two moments; untold (the one-to-one matching of the place) the first
+    /// meeting passes whatever the records were.
+    #[test]
+    fn a_table_made_for_the_draw_compares_by_its_records() {
+        let made = |place: u64, records: Option<u64>| {
+            let mut c = Call { slot: 0, words: vec![0, 1, 0, place], ids: 1 << 3, own: None };
+            if let Some(records) = records {
+                assert!(apply_one(&mut c, Named::WordAs { index: 3, title: records }));
+                assert_eq!(c.ids, 0, "compared as a value");
+            }
+            Entry::Host(c)
+        };
+        let host = [title(0), made(5, Some(0xaa))];
+        assert!(compare(&host, &[title(0), made(9, Some(0xaa))], method, op).differences.is_empty());
+        assert_eq!(compare(&host, &[title(0), made(9, Some(0xab))], method, op).differences.len(), 1, "rewritten records");
+        let untold = [title(0), made(5, None)];
+        assert!(compare(&untold, &[title(0), made(9, None)], method, op).differences.is_empty(), "the place's first meeting");
     }
 
     /// A texture whose upload the prelude decides is told with no host call
