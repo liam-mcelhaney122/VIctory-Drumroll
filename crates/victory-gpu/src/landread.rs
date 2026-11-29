@@ -537,6 +537,11 @@ pub(crate) fn landed(title: usize, parts: &[(usize, usize)], put: u64) {
     let Some(end) = parts.last().map(|p| p.1) else {
         return;
     };
+    // A flight declared before a range was left lands it still: that is not
+    // a write of the title's, and the snapshot takes it.
+    if ACTIVE.load(Relaxed) != 0 {
+        snapshots_take(title, title + end);
+    }
     let unread = crate::port_classes::unread_runs(title, title + end);
     if unread.is_empty() {
         return;
@@ -545,6 +550,30 @@ pub(crate) fn landed(title: usize, parts: &[(usize, usize)], put: u64) {
     let read: Vec<(usize, usize)> = less(&runs, &unread.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>());
     let all: usize = runs.iter().map(|r| r.1 - r.0).sum();
     count(stat::LANDED_UNREAD, (all - read.iter().map(|r| r.1 - r.0).sum::<usize>()) as u64);
+}
+
+/// The left ranges that meet `[from, to)` take the processor side's bytes
+/// there into their snapshots (a landing of ours just put them in, into
+/// title memory and the processor side alike).
+fn snapshots_take(from: usize, to: usize) {
+    let found: Vec<(usize, usize, Weak<Shadow>)> = {
+        let left = LEFT.read().unwrap_or_else(|e| e.into_inner());
+        meeting(&left, from, to).map(|(&a, l)| (a, l.end, l.copy.clone())).collect()
+    };
+    for (a, end, copy) in found {
+        let Some(copy) = copy.upgrade() else {
+            continue;
+        };
+        let (x, y) = (from.max(a), to.min(end));
+        let side = copy.side(x - copy.span().0 as usize, y - x);
+        let mut left = LEFT.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(l) = left.get_mut(&a)
+            && l.end == end
+            && side.len() == y - x
+        {
+            l.snapshot[x - a..y - a].copy_from_slice(&side);
+        }
+    }
 }
 
 /// Whether the relay tells the fences of flights that land nothing before
@@ -666,14 +695,8 @@ pub(crate) mod tests {
     fn off_by_default() {
         if std::env::var_os("VICTORY_LAND_READ_ONLY").is_none() {
             assert!(!leaving() && !early_fences());
-            assert_eq!(cut_sends_off(), [(0, 10)]);
             assert!(!would_leave(0x1000, 0x10));
         }
-    }
-
-    fn cut_sends_off() -> Vec<(usize, usize)> {
-        // (No copy is needed while nothing is left.)
-        if ACTIVE.load(Relaxed) == 0 { vec![(0, 10)] } else { Vec::new() }
     }
 
     /// A left range: sends over it are cut while title memory holds what it
@@ -694,6 +717,15 @@ pub(crate) mod tests {
             ACTIVE.fetch_add(1, Relaxed);
         }
         assert_eq!(cut_sends(&copy, vec![(0, len), (len, len + 8)]), [(len, len + 8)], "the left bytes do not go up");
+        // A flight declared before it was left lands dword 4 into title
+        // memory and the processor side: not a write of the title's.
+        title[16] = 0x10;
+        side[16] = 0x10;
+        snapshots_take(at + 16, at + 20);
+        assert_eq!(cut_sends(&copy, vec![(0, len)]), [], "still left");
+        title[16] = 0;
+        side[16] = 0;
+        snapshots_take(at + 16, at + 20);
         // The title writes dword 2.
         title[8] = 0xee;
         assert_eq!(cut_sends(&copy, vec![(0, len)]), [(0, len)], "brought back, it goes up whole");

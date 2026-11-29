@@ -1266,7 +1266,8 @@ pub(crate) fn landing(at: usize, len: usize) {
     let end = at.saturating_add(len);
     for r in sites.ranges.iter().filter(|r| r.start < end && at < r.end) {
         let (first, last) = ((at.max(r.start) - r.start) / KERNEL_PAGE, (end.min(r.end) - r.start).div_ceil(KERNEL_PAGE));
-        r.landed[first..last.min(r.landed.len())].iter().for_each(|p| p.store(whose, Relaxed));
+        // (A page `crate::landread` marked stays marked.)
+        r.landed[first..last.min(r.landed.len())].iter().for_each(|p| p.store(whose | (p.load(Relaxed) & LEFT_MARK), Relaxed));
     }
 }
 
