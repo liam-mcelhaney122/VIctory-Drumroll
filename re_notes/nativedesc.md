@@ -720,3 +720,4 @@ no place 37 %, place stale 9 %; the fill 28.5 ms of the title's threads): sectio
   fallback still looks; its opener names then tell the next writer if there is one).
 - Tests: victory-gpu 943 passed, 0 failed, 50 ignored with this change (on `3d56507d2` plus it).
   The wrapper itself is not unit-tested (it needs the patched import and the marks set up).
+- Suites on `f1043bb30`: victory-gpu 942 passed, 1 failed, 50 ignored: `watch::tests::askings_are_cut_where_one_was_refused` (alone: passed; `watch.rs` is not changed by this branch, a test of the watch family the brief names flaky); victory-loader 108 + 2 + 1, victory-hle 196 + 1 + 1, xtask the two failures of the base, the diag build exit 0. `fast/combined8` at `a832743b8` merges over this branch without a conflict (`git merge-tree`).
