@@ -220,6 +220,10 @@ pub mod titlewrite;
 mod upload;
 #[cfg(windows)]
 mod portline;
+/// Two askers of the write watch: the coherent region's census and the ray-tracing structure
+/// memory out of the watch (`VICTORY_POOL0_CENSUS`, `VICTORY_STRUCTURE_MEMORY`).
+#[cfg(windows)]
+mod pool0;
 /// Who asks the write watch and who guards, by region (`re_notes/heapbufs.md`).
 mod askcensus;
 /// The proof switch of condition (B) (`VICTORY_PROOF`).

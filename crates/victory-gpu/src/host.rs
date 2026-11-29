@@ -6697,6 +6697,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
+            crate::pool0::submission(&ranges);
             crate::watch::ask_once(&ranges);
             #[cfg(feature = "diagnostics")]
             split.part(0);
@@ -10197,6 +10198,8 @@ impl Batch {
         crate::ownheap::left(shadow, from, to, copied);
         // (The heap form's check: refreshes the form would remove, `crate::uaheap`.)
         crate::uaheap::refreshed(from, to, copied);
+        // (`VICTORY_POOL0_CENSUS`: the coherent region's refreshes by the buffer behind them.)
+        crate::pool0::refreshed(shadow.account_kind(), from, to, copied);
         {
             use crate::portline::{Fig, add};
             add(Fig::Refreshes, 1);

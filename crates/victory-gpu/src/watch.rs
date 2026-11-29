@@ -305,6 +305,12 @@ fn next_asking() -> u64 {
     ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
+/// A fresh asking number for an answer given without the kernel (`crate::pool0`'s
+/// structure memory): higher than every number any page was noted with so far.
+pub(crate) fn number_now() -> u64 {
+    next_asking()
+}
+
 /// A title-memory range whose changed pages another subsystem needs to read.
 pub(crate) struct Tracked {
     start: usize,

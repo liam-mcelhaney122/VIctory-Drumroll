@@ -224,6 +224,11 @@ pub(crate) fn class_of(ours: bool, fixed: Option<usize>, declared_kind: Option<u
     }
 }
 
+/// The port line's class of the place of `at`.
+pub(crate) fn class_at(at: usize) -> Class {
+    class_of_place(place(at))
+}
+
 fn class_of_place(p: usize) -> Class {
     let fixed = crate::ownbuf::account::FIXED;
     if p >= ARENAS {
