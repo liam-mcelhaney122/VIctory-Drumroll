@@ -206,6 +206,15 @@ it"). With it off the same is counted over every slot ("with it off"). The line,
 Saving (derived, not measured): three of the five looks of each slot on memory of its own; their
 share is what the line will say.
 
+**Tests as run (round 2).** `cargo_slot.py test --locked -p victory-gpu --profile diag --features
+diagnostics --lib`: first run 834 passed, 1 failed (`timeline::report::tests::real_waits_are_recorded_with_who_ended_them`,
+untouched file; passed alone three times of three); run again whole: 835 passed, 0 failed, 49
+ignored. New: `texwait::tests::the_lean_form_ends_only_own_memory_after_its_looks`,
+`the_queue_words_add_up`, and the census case in
+`descriptor::host::tests::the_texture_queue_serves_the_newest_writes_first`. `check --locked -p
+victory-gpu` (no diagnostics): no error. The frame line's new wording checked against both
+parsers' regexes on a sample line.
+
 ## 9. Moving the pass off the list thread: design, not built
 
 **Where it runs now (read).** `heap_buffers` (in a draw, on the thread recording that list) and
