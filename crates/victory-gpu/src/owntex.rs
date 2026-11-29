@@ -832,7 +832,7 @@ mod tests {
         assert_eq!(join_in(&mut r, 100, 50), 50);
         assert_eq!(join_in(&mut r, 300, 50), 50);
         assert_eq!(join_in(&mut r, 120, 10), 0);
-        assert_eq!(join_in(&mut r, 140, 200), 110);
+        assert_eq!(join_in(&mut r, 140, 200), 150);
         assert_eq!(r, vec![(100, 350)]);
         assert_eq!(join_in(&mut r, 400, 0), 0);
         assert!(meets(&r, 349, 1));
