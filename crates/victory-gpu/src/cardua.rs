@@ -711,6 +711,8 @@ fn refuse(why: Refusal, bytes: u64) {
     REFUSED[why as usize].fetch_add(1, Relaxed);
     REFUSED_SINCE[why as usize][0].fetch_add(1, Relaxed);
     REFUSED_SINCE[why as usize][1].fetch_add(bytes, Relaxed);
+    // (By maker, for the table of what the pool did not take: `crate::ownheap`.)
+    crate::ownheap::refused(REFUSAL_NAMES[why as usize], bytes);
 }
 
 /// The creation's allocation (title+0x6dce2): `rsi` the object, `ebp` its
@@ -736,6 +738,8 @@ pub extern "system" fn allocating(kept: *const [usize; 15], _stack: usize) {
     let heap = crate::ownheap::wanted();
     // (The whole byte, as the title's routine compares it.)
     let kind = kept[RDX] as u8;
+    // (Whose creation asks, should it be refused: `crate::ownheap`'s table by maker.)
+    crate::ownheap::asking(object);
     if written && heap {
         let pair = if kind < HEAP_KINDS { 0 } else { 2 };
         OTHER[pair].fetch_add(1, Relaxed);
@@ -841,6 +845,17 @@ pub(crate) fn place(address: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
     }
     let m = MADE.get()?.as_ref()?;
     Some((m.buffer.clone(), address - m.mapped as u64))
+}
+
+/// For `crate::ownheap`'s check: whether `address` lies in a pool buffer only the title's
+/// processor writes ([`Rule::Written`]). False for a buffer shaders may write (every other
+/// rule), and outside the pool.
+pub(crate) fn only_processor_writes(address: u64) -> bool {
+    if !inside(address, 1) {
+        return false;
+    }
+    let offset = address - RANGE.0[0].load(Relaxed);
+    POOL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|p| p.in_written(offset))
 }
 
 /// The copy for `[address, address + len)` if it lies in the pool: the pool

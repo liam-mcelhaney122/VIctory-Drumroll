@@ -38,6 +38,19 @@
 //!   memory through the bus (counted): the check costs time, and a run with
 //!   it is no timing run.
 //!
+//! **Buffers shaders may write** (unordered access: `VICTORY_CARD_UA`'s rules
+//! and the heap form `VICTORY_CARD_UA_HEAP` put them into the same pool). The
+//! lag, the frees and the reuse of rooms mean for them what they mean for the
+//! others. Two things differ. Their bytes change between a submission's
+//! preparation and its run because the card writes them, so they are never
+//! compared (counted as left out). And the title locks some of them to read
+//! what the card wrote: a lock in the window is then no write that overtakes
+//! the card's read but a read that may come before the card's write. Their
+//! locks are counted apart by the lock's kind, on a line of their own; they
+//! stay in the first line's figures too. The stamp is a buffer's, not a
+//! range's: a buffer whose parts the title reads and shaders write in turn
+//! (a ring in one buffer) shows locks in the window that are no fault.
+//!
 //! What it cannot see: a write through a pointer the title kept, outside any
 //! lock, to bytes no compared range holds; a read of the pool the layer does
 //! not resolve through the places above.
@@ -106,6 +119,12 @@ pub(crate) struct Stamp {
     pub(crate) read: u64,
     /// The title freed it: its room waits for the pool or is the pool's again.
     pub(crate) freed: bool,
+    /// Shaders may write it (unordered access: `VICTORY_CARD_UA`'s and
+    /// `VICTORY_CARD_UA_HEAP`'s buffers), not only the title's processor. Its
+    /// bytes change between a submission's preparation and its run with no
+    /// write of the title's, so it is never compared; and the title may lock
+    /// it to read what the card wrote, so its locks are counted apart.
+    pub(crate) card: bool,
 }
 
 /// The pool's buffers by their first address, each with its newest reader.
@@ -148,8 +167,15 @@ impl Book {
                 self.buffers.insert(end, Stamp { len: old_end - end, ..stamp });
             }
         }
-        self.buffers.insert(at, Stamp { len: len.max(1), read: 0, freed: false });
+        self.buffers.insert(at, Stamp { len: len.max(1), read: 0, freed: false, card: false });
         newest
+    }
+
+    /// The buffer that starts at `at` is one shaders may write.
+    pub(crate) fn card_writes(&mut self, at: u64) {
+        if let Some(stamp) = self.buffers.get_mut(&at) {
+            stamp.card = true;
+        }
     }
 
     /// Submission `number` reads the buffer that holds `at`. False: no buffer
@@ -276,6 +302,26 @@ static NOTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Lines said of single events since the start (the first of each kind).
 static SAID: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static SAMPLE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Since the last line, of pool buffers shaders may write ([`Stamp::card`]):
+/// locks in the window, behind it, of buffers never read, each by the lock's
+/// kind ([`lock_kind`]: read-back, rotating, other).
+static CARD_LOCKS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// Since the last line: fills and ranges read in place that were drawn for
+/// the compare and left out because shaders may write their buffer.
+static CARD_SKIPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Since the start: pool buffers made that shaders may write.
+static CARD_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// The cell of a lock record's kind: 0 the read-back lock (1, title+0x524dab0
+/// goes through it, as `re_notes/cardua2.md` reads it), 1 the rotating lock
+/// (2, title+0x5121550), 2 any other. Pure.
+pub(crate) fn lock_kind(kind: u8) -> usize {
+    match kind {
+        1 => 0,
+        2 => 1,
+        _ => 2,
+    }
+}
 
 /// The most bytes of one range read in place that are compared.
 const MOST_COMPARED: u64 = 1024;
@@ -318,7 +364,19 @@ pub(crate) fn made(at: u64, len: u64) {
         return;
     }
     let ran = RAN.load(Relaxed);
-    let newest = with(|s| s.book.made(at, len));
+    // (Asked of the pool outside this module's lock: the pool notes a buffer
+    // only the processor writes before it tells of it.)
+    let card = !crate::cardua::only_processor_writes(at);
+    if card {
+        CARD_MADE.fetch_add(1, Relaxed);
+    }
+    let newest = with(|s| {
+        let newest = s.book.made(at, len);
+        if card {
+            s.book.card_writes(at);
+        }
+        newest
+    });
     match window(newest, ran) {
         Window::Inside(behind) => {
             ROOMS[2].fetch_add(1, Relaxed);
@@ -375,6 +433,16 @@ pub(crate) fn locked(at: u64, len: u64, kind: u8) {
     let Some((start, stamp, w)) = found else {
         return;
     };
+    // (A buffer shaders may write: the same three places again, by the lock's
+    // kind. The title may lock it to read what the card wrote.)
+    if stamp.card {
+        let place = match w {
+            Window::Inside(_) => 0,
+            Window::Behind => 3,
+            Window::NeverRead => 6,
+        };
+        CARD_LOCKS[place + lock_kind(kind)].fetch_add(1, Relaxed);
+    }
     match w {
         Window::Inside(behind) => {
             LOCKS[which].fetch_add(1, Relaxed);
@@ -466,6 +534,11 @@ pub(crate) fn fill_noted(src: u64, len: usize, data: usize, room: &ID3D12Resourc
     if !sampled(0) || len == 0 || !crate::cardua::inside(src, len as u64) {
         return;
     }
+    // (A buffer shaders may write is not compared: [`Stamp::card`].)
+    if with(|s| s.book.holding(src).is_some_and(|(_, stamp)| stamp.card)) {
+        CARD_SKIPPED[0].fetch_add(1, Relaxed);
+        return;
+    }
     let n = len.min(MOST_FILL);
     // SAFETY: inside the pool, asked above.
     let snap = unsafe { take(src, n) };
@@ -498,6 +571,11 @@ pub(crate) fn submitting(keys: impl Iterator<Item = usize>) {
             if sampled(1)
                 && let Some((start, stamp)) = s.book.holding(address)
             {
+                // (A buffer shaders may write is not compared: [`Stamp::card`].)
+                if stamp.card {
+                    CARD_SKIPPED[1].fetch_add(1, Relaxed);
+                    continue;
+                }
                 // (An ask without a length runs to the buffer's end.)
                 let left = (start + stamp.len).saturating_sub(address).min(hi.saturating_sub(address));
                 let asked = if len > 1 { len.min(left) } else { left };
@@ -657,6 +735,29 @@ pub(crate) fn log(frames: f64) {
         per(noted[1]),
         worst.join("; "),
     );
+    // The pool's buffers shaders may write, once there is one: their locks are in
+    // the figures above too (the plain lock's column holds the read-back lock's).
+    let made = CARD_MADE.load(Relaxed);
+    if made == 0 {
+        return;
+    }
+    let (card, skipped) = (drain(&CARD_LOCKS), drain(&CARD_SKIPPED));
+    tracing::info!(
+        "own heap check, pool buffers shaders may write (VICTORY_CARD_UA, VICTORY_CARD_UA_HEAP; {made} made since the start): locks per frame by the read-back lock / the rotating lock / any other, \
+         IN THE WINDOW (a submission that uses the buffer had not run; a read-back lock there reads bytes the card has yet to write): {:.2} / {:.2} / {:.2}; behind it {:.2} / {:.2} / {:.2}; of buffers no list used yet {:.2} / {:.2} / {:.2}; \
+         left out of the compare (the card writes between the two moments): fills {:.2}, ranges read in place {:.2}",
+        per(card[0]),
+        per(card[1]),
+        per(card[2]),
+        per(card[3]),
+        per(card[4]),
+        per(card[5]),
+        per(card[6]),
+        per(card[7]),
+        per(card[8]),
+        per(skipped[0]),
+        per(skipped[1]),
+    );
 }
 
 #[cfg(test)]
@@ -691,7 +792,7 @@ mod tests {
         assert!(book.read(0x1080, 8), "an older reader does not take the stamp back");
         assert!(!book.read(0x1300, 9), "between two buffers: no buffer");
         assert!(!book.read(0xfff, 9));
-        assert_eq!(book.holding(0x1200), Some((0x1000, Stamp { len: 0x300, read: 9, freed: false })));
+        assert_eq!(book.holding(0x1200), Some((0x1000, Stamp { len: 0x300, read: 9, freed: false, card: false })));
         assert_eq!(book.holding(0x1400).map(|(s, st)| (s, st.read)), Some((0x1400, 0)));
         // Freed: the stamp stays, for whoever is given the room.
         assert_eq!(book.freed(0x1000), Some(9));
@@ -699,8 +800,8 @@ mod tests {
         // A smaller buffer in the room's first part is told the old reader, and so is the
         // next one, in what is left of the room.
         assert_eq!(book.made(0x1000, 0x100), 9);
-        assert_eq!(book.holding(0x1000), Some((0x1000, Stamp { len: 0x100, read: 0, freed: false })));
-        assert_eq!(book.holding(0x1100), Some((0x1100, Stamp { len: 0x200, read: 9, freed: true })));
+        assert_eq!(book.holding(0x1000), Some((0x1000, Stamp { len: 0x100, read: 0, freed: false, card: false })));
+        assert_eq!(book.holding(0x1100), Some((0x1100, Stamp { len: 0x200, read: 9, freed: true, card: false })));
         assert_eq!(book.made(0x1100, 0x200), 9);
         // And a third there is told the reader of the one just before it only.
         assert!(book.read(0x1100, 12));
@@ -717,6 +818,33 @@ mod tests {
         assert_eq!(book.made(0x2100, 0x200), 5, "the newest reader of both");
         assert_eq!(book.holding(0x2000).map(|(s, st)| (s, st.len, st.read)), Some((0x2000, 0x100, 3)));
         assert_eq!(book.holding(0x2300).map(|(s, st)| (s, st.len, st.read)), Some((0x2300, 0x100, 5)));
+    }
+
+    #[test]
+    fn a_buffer_shaders_may_write_is_marked_until_its_room_is_taken_again() {
+        let mut book = Book::default();
+        book.made(0x1000, 0x400);
+        book.made(0x2000, 0x100);
+        book.card_writes(0x1000);
+        // (Only a buffer's start marks it.)
+        book.card_writes(0x2010);
+        assert!(book.holding(0x13ff).is_some_and(|(_, s)| s.card));
+        assert!(book.holding(0x2000).is_some_and(|(_, s)| !s.card));
+        // Read and freed, it stays marked; a buffer made in part of its room is not, and
+        // what is left of the room keeps the mark with the reader.
+        assert!(book.read(0x1200, 4));
+        assert_eq!(book.freed(0x1000), Some(4));
+        assert_eq!(book.made(0x1000, 0x100), 4);
+        assert_eq!(book.holding(0x1000), Some((0x1000, Stamp { len: 0x100, read: 0, freed: false, card: false })));
+        assert_eq!(book.holding(0x1100), Some((0x1100, Stamp { len: 0x300, read: 4, freed: true, card: true })));
+    }
+
+    #[test]
+    fn a_lock_records_kind_picks_its_cell() {
+        assert_eq!(lock_kind(1), 0, "the read-back lock");
+        assert_eq!(lock_kind(2), 1, "the rotating lock");
+        assert_eq!(lock_kind(0), 2);
+        assert_eq!(lock_kind(7), 2);
     }
 
     #[test]

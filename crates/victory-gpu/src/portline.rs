@@ -643,6 +643,8 @@ pub(crate) fn presented(drawn: u64) {
         let now = totals();
         KEPT.lock().unwrap_or_else(|e| e.into_inner()).world = Some((now, std::time::Instant::now()));
         crate::askcensus::world_began();
+        // (The own heap's table of what its pool did not take counts from here too.)
+        crate::ownheap::world_began();
         tracing::info!(frame, "port conditions: the world began (the first frame of {WORLD_DRAWS} draws or more); totals count from here");
         #[cfg(windows)]
         modules_line("at the world's begin");
@@ -719,6 +721,16 @@ pub(crate) fn line(when: &str) {
     crate::owntex::line(when);
     // The census of askings and guards (`crate::askcensus`).
     crate::askcensus::line(when);
+    // What the own heap's pool did not take, by maker (`crate::ownheap`): at the close
+    // request and at the run's end only.
+    crate::ownheap::named_line(when);
+}
+
+/// The frames presented since the world began, its first one counted (as the line's
+/// `frames=`); `None` before the world.
+pub(crate) fn world_frames() -> Option<u64> {
+    let world_frame = WORLD_FRAME.load(Relaxed);
+    (world_frame != u64::MAX).then(|| FRAMES.load(Relaxed).saturating_sub(world_frame) + 1)
 }
 
 /// The figures whose rule is "zero over the run", not over the film: a
