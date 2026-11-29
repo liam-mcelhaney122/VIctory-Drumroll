@@ -538,6 +538,26 @@ pub(crate) fn arm(list: &ID3D12GraphicsCommandList, case: &Arc<Case>, side: Side
     true
 }
 
+/// Our own work on `list` that records no call (`oracle::told_own`): written
+/// down as a call that only carries that mark, if the list is armed.
+pub(crate) fn note_own(list: &ID3D12GraphicsCommandList, kind: &'static str, title: u64) {
+    let p = list.as_raw();
+    // SAFETY: a live list; its state is ours only if its table is.
+    unsafe {
+        if !hook::ours(p) {
+            return;
+        }
+        let tap = hook::state::<Tap>(p);
+        if !tap.armed.load(Ordering::Acquire) {
+            return;
+        }
+        let Some((case, side)) = tap.to.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return;
+        };
+        case.host(side, Call { slot: u16::MAX, words: Vec::new(), ids: 0, own: Some((kind, title)) });
+    }
+}
+
 /// The list is armed no more (if it still is for `case`).
 pub(crate) fn disarm(list: Ptr, case: &Arc<Case>) {
     // SAFETY: a live list whose table is ours (it was armed).

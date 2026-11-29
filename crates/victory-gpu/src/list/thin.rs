@@ -912,6 +912,39 @@ pub(crate) fn in_shadow() -> bool {
     SHADOW.get()
 }
 
+thread_local! {
+    /// This thread is inside a host-form method: the title's call is being
+    /// recorded onto its host list now ([`host_call`]).
+    static HOST_FORM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calls being made now on this thread record a title call of a
+/// host-form list at the title's call (on its recording thread), not later
+/// on a list thread: what such a list reads of title memory that the title
+/// may still write before submission is brought up to date at submission
+/// (`crate::texture::Late`).
+pub(crate) fn host_form_now() -> bool {
+    HOST_FORM.get()
+}
+
+/// Sets [`host_form_now`] for the life of the guard (tests).
+#[cfg(test)]
+pub(crate) struct HostFormNow(bool);
+
+#[cfg(test)]
+impl HostFormNow {
+    pub(crate) fn enter() -> HostFormNow {
+        HostFormNow(HOST_FORM.replace(true))
+    }
+}
+
+#[cfg(test)]
+impl Drop for HostFormNow {
+    fn drop(&mut self) {
+        HOST_FORM.set(self.0);
+    }
+}
+
 /// Sets [`in_shadow`] for its life.
 struct Shadow(bool);
 
@@ -1217,7 +1250,9 @@ fn host_call<R>(this: This, op: u64, call: impl FnOnce() -> R) -> R {
     let census = forms::census_on();
     let began = if census { forms::tick() } else { 0 };
     FOLLOWS_INDIRECT.set(follows);
+    let was = HOST_FORM.replace(true);
     let result = call();
+    HOST_FORM.set(was);
     FOLLOWS_INDIRECT.set(false);
     if census {
         forms::counted(forms::HOST, op, kind, pass, forms::tick().wrapping_sub(began));

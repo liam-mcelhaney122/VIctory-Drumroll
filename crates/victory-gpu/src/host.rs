@@ -1732,6 +1732,27 @@ pub(crate) struct HostList {
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
+/// A texture a list reads whose upload into its host copy is decided when the
+/// list is submitted, not where the list names it (stage C,
+/// `re_notes/hostlists1.md` 1): the console's card reads a texture's memory
+/// when the list runs, so a title write after the list's recording and before
+/// its submission is legal. The submission first brings the texture's
+/// staging buffer up to date (its `Step::Texture`, in the list's steps), then
+/// the list's prelude asks [`LateUpload::decide`], records the copy into the
+/// host copy before the list, and tells [`LateUpload::recorded`].
+pub(crate) trait LateUpload: Send + Sync {
+    /// The host texture the copy writes.
+    fn target(&self) -> &std::sync::Arc<crate::resource::HostTexture>;
+    /// At submission, the texture's memory checked: `None` if the host copy
+    /// holds what the list must read; else the copy is recorded, after an
+    /// aliasing barrier if `Some(true)`.
+    fn decide(&self) -> Option<bool>;
+    /// Records the copy (the texture is in the copy destination state).
+    fn record(&self, list: &ID3D12GraphicsCommandList);
+    /// The prelude with the copy is recorded.
+    fn recorded(&self);
+}
+
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
 /// it; lists that name no texture never have one, and every host list was
@@ -2830,6 +2851,10 @@ struct Deferred {
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
+    /// Textures the list reads whose upload is decided at submission, in the
+    /// list's prelude, after the submission checked their memory
+    /// ([`LateUpload`]; the host form's, `crate::texture::Late`).
+    late: Vec<std::sync::Arc<dyn LateUpload>>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -6738,6 +6763,12 @@ impl Host {
         let cpu_reads = place::cpu_reads(runs);
         for (_run, list) in runs.iter().enumerate() {
             list.run_deferred(&mut batch, &air, &cpu_reads, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            // Textures whose upload the prelude decides: their checks (in
+            // front, beside, or gathered for the flush) are done first.
+            if list.has_late() {
+                batch.front_textures();
+                batch.refresh_textures();
+            }
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude() {
                 #[cfg(feature = "diagnostics")]
@@ -8153,6 +8184,11 @@ impl HostList {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+        // Textures whose upload is decided now (the submission has checked
+        // their memory): in the list's order, before the states are taken.
+        let late: Vec<std::sync::Arc<dyn LateUpload>> = self.deferred().late.clone();
+        let uploading: Vec<(std::sync::Arc<dyn LateUpload>, bool)> =
+            late.into_iter().filter_map(|up| up.decide().map(|aliasing| (up, aliasing))).collect();
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
@@ -8204,13 +8240,43 @@ impl HostList {
                 }
             }
         }
+        // The late uploads: each texture from its real state (or the copy
+        // state a twin copy left it in) to the copy destination, and from
+        // there to the state the list starts with (back to the real one if
+        // the list's states do not name it).
+        let mut aliasings = Vec::new();
+        for (up, aliasing) in &uploading {
+            let texture = up.target();
+            let key = std::sync::Arc::as_ptr(texture) as usize;
+            if *aliasing {
+                aliasings.push(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                            pResourceBefore: std::mem::ManuallyDrop::new(None),
+                            // SAFETY: a borrowed pointer the barrier never releases.
+                            pResourceAfter: unsafe { std::mem::transmute_copy(&texture.texture) },
+                        }),
+                    },
+                });
+            }
+            let real = copying.get(&key).copied().unwrap_or_else(|| texture.state.load(Ordering::Relaxed));
+            if real != COPY_DEST {
+                to_copy.push(transition(&texture.texture, host_state(real), host_state(COPY_DEST)));
+                if !states.contains_key(&key) && !copying.contains_key(&key) {
+                    barriers.push(transition(&texture.texture, host_state(COPY_DEST), host_state(real)));
+                }
+            }
+            copying.insert(key, COPY_DEST);
+        }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && uploading.is_empty() {
             return None;
         }
         let Some((allocator, list)) = self
@@ -8225,11 +8291,17 @@ impl HostList {
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
+                if !aliasings.is_empty() {
+                    list.ResourceBarrier(&aliasings);
+                }
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
                 for (depth, twin, colour) in &syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
+                }
+                for (up, _) in &uploading {
+                    up.record(list);
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
@@ -8239,6 +8311,9 @@ impl HostList {
         };
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
+        }
+        for (up, _) in &uploading {
+            up.recorded();
         }
         list.cast().ok()
     }
@@ -8982,6 +9057,17 @@ impl HostList {
     /// submitted, keeping it alive until the list is reset.
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
         self.deferred().copies.push(Step::Texture(staging));
+    }
+
+    /// A texture whose upload this list's prelude decides at submission
+    /// ([`LateUpload`]); held until the list is reset.
+    pub(crate) fn defer_late(&self, upload: std::sync::Arc<dyn LateUpload>) {
+        self.deferred().late.push(upload);
+    }
+
+    /// Whether the list has textures whose upload is decided at submission.
+    fn has_late(&self) -> bool {
+        !self.deferred().late.is_empty()
     }
 
     /// Runs the list's submission-time steps; refreshes go into `batch`
@@ -13870,3 +13956,247 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+#[cfg(test)]
+mod late_upload_tests {
+    //! Textures whose upload a list's prelude decides at submission
+    //! ([`LateUpload`], `re_notes/hostlists1.md` 1).
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+
+    const R32_FLOAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
+    const PITCH: u32 = 256;
+
+    /// A texture brought up to date from `buffer` (4 x 4 single floats at
+    /// a pitch of 256 bytes) when `due` says so at submission.
+    struct Fake {
+        texture: Arc<crate::resource::HostTexture>,
+        buffer: ID3D12Resource,
+        due: AtomicBool,
+        decided: AtomicU32,
+        recorded: AtomicU32,
+    }
+
+    impl LateUpload for Fake {
+        fn target(&self) -> &Arc<crate::resource::HostTexture> {
+            &self.texture
+        }
+        fn decide(&self) -> Option<bool> {
+            self.decided.fetch_add(1, Ordering::Relaxed);
+            self.due.load(Ordering::Relaxed).then_some(false)
+        }
+        fn record(&self, list: &ID3D12GraphicsCommandList) {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: borrowed pointers the locations never release.
+                pResource: unsafe { std::mem::transmute_copy(&self.texture.texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(&self.buffer) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint() },
+            };
+            // SAFETY: an open list and live resources.
+            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+        fn recorded(&self) {
+            self.recorded.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn footprint() -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: R32_FLOAT, Width: 4, Height: 4, Depth: 1, RowPitch: PITCH },
+        }
+    }
+
+    fn buffer(host: &Host, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain object creation.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: u64::from(PITCH) * 4,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    state,
+                    None,
+                    &mut made,
+                )
+                .unwrap();
+        }
+        made.unwrap()
+    }
+
+    /// Writes `value` into every texel of the upload buffer.
+    fn fill(buffer: &ID3D12Resource, value: f32) {
+        let mut at = std::ptr::null_mut();
+        // SAFETY: an upload buffer of 4 rows at `PITCH`, mapped for writing.
+        unsafe {
+            buffer.Map(0, None, Some(&mut at)).unwrap();
+            for row in 0..4 {
+                let row = at.cast::<u8>().add(row * PITCH as usize).cast::<f32>();
+                for x in 0..4 {
+                    row.add(x).write_unaligned(value);
+                }
+            }
+            buffer.Unmap(0, None);
+        }
+    }
+
+    fn run(host: &Host, lists: &[Option<ID3D12CommandList>]) {
+        // SAFETY: plain object creation and a wait for the queue.
+        unsafe {
+            let queue: ID3D12CommandQueue = host
+                .device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            queue.ExecuteCommandLists(lists);
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            let started = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                assert!(started.elapsed() < std::time::Duration::from_secs(10), "the card did not run the lists");
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// A texture a list names while its memory holds 1.0, which the title
+    /// writes to 2.0 after the call and before the submission: the copy
+    /// the prelude records at submission (the check having found the write)
+    /// brings 2.0, and the texture is left in the state the list starts
+    /// with, so that the card runs prelude and list without fault. Decided
+    /// at the bind (as the stream form does, and the host form did), the
+    /// texture held then, nothing would have been recorded and the list
+    /// would read 1.0's upload of before.
+    #[test]
+    fn a_texture_written_after_the_call_is_uploaded_in_the_prelude_at_submission() {
+        let Some(host) = host() else { return };
+        const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+        let texture = {
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain object creation.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: 4,
+                            Height: 4,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: R32_FLOAT,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut made,
+                    )
+                    .unwrap();
+            }
+            Arc::new(crate::resource::HostTexture::new(made.unwrap(), 0))
+        };
+        let upload = buffer(host, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        fill(&upload, 1.0);
+        let fake = Arc::new(Fake {
+            texture: texture.clone(),
+            buffer: upload.clone(),
+            due: AtomicBool::new(false),
+            decided: AtomicU32::new(0),
+            recorded: AtomicU32::new(0),
+        });
+        let list = host.new_list().unwrap();
+        // The draw's bind: the texture is read in the list, and its upload
+        // left to the submission.
+        list.settle(&texture, SHADER_RESOURCE);
+        list.defer_late(fake.clone());
+        assert!(list.has_late());
+        assert_eq!(fake.decided.load(Ordering::Relaxed), 0, "nothing decided at the call");
+        // The title writes the texture after its call; the submission's
+        // check finds it.
+        fill(&upload, 2.0);
+        fake.due.store(true, Ordering::Relaxed);
+        list.close();
+        let prelude = list.prelude();
+        assert!(prelude.is_some(), "a prelude with the copy");
+        assert_eq!((fake.decided.load(Ordering::Relaxed), fake.recorded.load(Ordering::Relaxed)), (1, 1));
+        assert_eq!(texture.state.load(Ordering::Relaxed), SHADER_RESOURCE, "left as the list leaves it");
+        // What the card then holds, read back after prelude and list.
+        let back = buffer(host, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        let reader = host.new_list().unwrap();
+        // SAFETY: an open list and live resources.
+        unsafe {
+            reader.list.ResourceBarrier(&[transition(
+                &texture.texture,
+                D3D12_RESOURCE_STATES(SHADER_RESOURCE as i32),
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&back),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint() },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&texture.texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            reader.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        }
+        reader.close();
+        run(host, &[prelude, list.list.cast().ok(), reader.list.cast().ok()]);
+        // SAFETY: a read-back buffer the card has finished writing.
+        let read = unsafe {
+            let mut at = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut at)).unwrap();
+            let v = at.cast::<f32>().read_unaligned();
+            back.Unmap(0, None);
+            v
+        };
+        assert_eq!(read, 2.0, "the bytes the title wrote before the submission");
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// The same, with the check finding nothing changed: no copy, and no
+    /// prelude where nothing is to be moved either.
+    #[test]
+    fn a_texture_found_held_at_submission_gets_no_copy() {
+        let Some(host) = host() else { return };
+        let upload = buffer(host, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let stand_in = buffer(host, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+        let texture = Arc::new(crate::resource::HostTexture::new(stand_in, 0));
+        let fake = Arc::new(Fake {
+            texture: texture.clone(),
+            buffer: upload,
+            due: AtomicBool::new(false),
+            decided: AtomicU32::new(0),
+            recorded: AtomicU32::new(0),
+        });
+        let list = host.new_list().unwrap();
+        list.defer_late(fake.clone());
+        list.close();
+        assert!(list.prelude().is_none(), "nothing to move, nothing to copy");
+        assert_eq!((fake.decided.load(Ordering::Relaxed), fake.recorded.load(Ordering::Relaxed)), (1, 0));
+        // After a reset the list holds no upload to decide.
+        list.reset();
+        assert!(!list.has_late());
+    }
+}

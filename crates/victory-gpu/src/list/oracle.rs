@@ -175,6 +175,20 @@ pub(crate) fn own(list: &crate::host::HostList, kind: &'static str, title: u64) 
     Own(true)
 }
 
+/// Our own work of `kind` for title thing `title` on `list` that records no
+/// call there now (a texture whose upload the list's prelude decides at
+/// submission, `crate::texture::Late`): written down as work of the title's
+/// call being made, compared with the other side's by what it is for.
+pub(crate) fn told_own(list: &crate::host::HostList, kind: &'static str, title: u64) {
+    if !naming() {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::replay::tap::note_own(list.list.raw(), kind, title);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (list, kind, title);
+}
+
 /// A title thing as one word (a view record's key: the title's resource and
 /// the view's description), the same on both sides.
 pub(crate) fn meaning_of<T: std::hash::Hash>(thing: &T) -> u64 {
@@ -927,5 +941,24 @@ mod tests {
         let out = compare(&host, &stream, method, op);
         assert_eq!(out.differences.len(), 1);
         assert_eq!(out.differences[0].kind, "draw: a texture upload on one side only");
+    }
+
+    /// A texture whose upload the prelude decides is told with no host call
+    /// (`told_own`: a call of slot `u16::MAX` that carries only the mark):
+    /// both sides telling the same texture compare equal and count no host
+    /// call; one side only, or another texture, is the difference it was.
+    #[test]
+    fn a_texture_decided_at_submission_is_compared_by_its_mark_alone() {
+        let told = |title: u64| Entry::Host(Call { slot: u16::MAX, words: Vec::new(), ids: 0, own: Some(("texture upload", title)) });
+        let draw = || call(0, &[3, 1], 0);
+        let host = [title(0), told(0x77), draw()];
+        let out = compare(&host, &[title(0), told(0x77), draw()], method, op);
+        assert_eq!(out.differences.len(), 0, "{out:?}");
+        assert_eq!(out.host_calls, [1, 1], "the mark is no host call");
+        let out = compare(&host, &[title(0), draw()], method, op);
+        assert_eq!(out.differences.len(), 1);
+        assert_eq!(out.differences[0].kind, "draw: a texture upload on one side only");
+        let out = compare(&host, &[title(0), told(0x78), draw()], method, op);
+        assert_eq!(out.differences.len(), 1, "another texture: {out:?}");
     }
 }

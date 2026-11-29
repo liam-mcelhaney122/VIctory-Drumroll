@@ -833,6 +833,20 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             }
         }
     }
+    // A list recorded on the title's thread at the title's call (the host
+    // form, and the oracle's shadow of one): whether to upload is decided at
+    // its submission, after the check, in its prelude (`Late`). A host copy
+    // still to be made whole from the store is filled here as before.
+    if late_here() {
+        if copy.prefill.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            LATE[0].fetch_add(1, Relaxed);
+            list.defer_texture(staging.clone());
+            list.defer_late(Arc::new(Late { resource: resource as usize, copy: copy.clone(), staging, picking }));
+            crate::list::oracle::told_own(list, "texture upload", resource as u64);
+            return;
+        }
+        LATE[3].fetch_add(1, Relaxed);
+    }
     // The host texture has the staging buffer's contents: only the check
     // at submission is left, and what it finds changed the next list that
     // samples the texture uploads (a frame late where every list of the
@@ -973,6 +987,138 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             crate::descriptor::host::levels_waiting(staging.memory as u64);
         }
     });
+}
+
+/// Whether a texture a list reads now is brought up to date at the list's
+/// submission ([`Late`]): on a list recorded at the title's call (the host
+/// form, `crate::list::thin::host_form_now`) or the oracle's shadow of one.
+/// `VICTORY_HOST_TEXTURES_LATE=0`: at the bind, as the stream does.
+fn late_here() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    (crate::list::thin::host_form_now() || crate::list::thin::in_shadow())
+        && *ON.get_or_init(|| std::env::var_os("VICTORY_HOST_TEXTURES_LATE").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: textures registered by host-form lists to be decided at
+/// submission; of those decided, copied at submission; found holding what
+/// the list must read; left at the bind (a host copy still to be made whole
+/// from the store).
+pub(crate) static LATE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`LATE`] as (registered, copied, held, at the bind).
+pub(crate) fn late_counts() -> [u64; 4] {
+    LATE.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// A texture a host-form list reads, whose upload its prelude decides at
+/// submission ([`crate::host::LateUpload`]): after the submission's check has
+/// brought the staging buffer up to date, so that a title write between the
+/// title's call and its submission is in the copy (on the console the card
+/// reads the memory when the list runs). The stream form decides at its bind,
+/// which on our list threads is after submission but before that check.
+pub(crate) struct Late {
+    resource: usize,
+    copy: Arc<crate::resource::HostTexture>,
+    staging: Arc<Staging>,
+    /// The bind's [`PICKING`].
+    picking: Option<u64>,
+}
+
+// SAFETY: the staging buffer's pointers name title memory that lives as long
+// as the texture (as for the steps that hold a `Staging`), and the host copy
+// is a D3D12 resource, used from any thread.
+unsafe impl Send for Late {}
+unsafe impl Sync for Late {}
+
+/// Whether a texture is uploaded at its list's submission, from what the
+/// check left: never uploaded since its staging buffer was made, or detiled
+/// since the last upload. (Whether the host copied into it is asked at the
+/// bind, as before: a copy the list records after naming the texture, or a
+/// later list's, marks it at once, and this list still runs before that
+/// copy and reads the title's bytes.)
+fn late_upload_due(uploaded: bool, dirty: bool) -> bool {
+    !uploaded || dirty
+}
+
+impl crate::host::LateUpload for Late {
+    fn target(&self) -> &Arc<crate::resource::HostTexture> {
+        &self.copy
+    }
+
+    fn decide(&self) -> Option<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let staging = &self.staging;
+        let (uploaded, dirty) = (staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed));
+        if !late_upload_due(uploaded, dirty) {
+            LATE[2].fetch_add(1, Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexSkipped, 1);
+            return None;
+        }
+        LATE[1].fetch_add(1, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::TexUploads, 1);
+        if no_wait() && fill_unlocked() {
+            let there = match self.picking {
+                Some(there) if there != u64::MAX => there,
+                _ => mapped_bytes(staging.memory, staging.read),
+            };
+            staging.expected.store(there, Relaxed);
+        }
+        // A texture cut from a block may lie where another did (as at the
+        // bind's upload).
+        Some(crate::pool::on() && !uploaded)
+    }
+
+    fn record(&self, list: &ID3D12GraphicsCommandList) {
+        let staging = &self.staging;
+        for (i, footprint) in staging.footprints.iter().enumerate() {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: a borrowed pointer the location never releases.
+                pResource: unsafe { std::mem::transmute_copy(&self.copy.texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: staging.first - staging.level0 + i as u32,
+                },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(&staging.buffer) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: staging.base + footprint.Offset,
+                        ..*footprint
+                    },
+                },
+            };
+            // SAFETY: an open list; both locations name live resources (the
+            // list holds this upload until it is reset).
+            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+    }
+
+    fn recorded(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let staging = &self.staging;
+        staging.uploaded.store(true, Relaxed);
+        staging.dirty.store(false, Relaxed);
+        // As at the bind's upload, in the same order after the check.
+        if staging.first == staging.level0 && self.copy.grown.swap(false, Relaxed) {
+            crate::descriptor::host::levels_changed_after(staging.memory as u64);
+        }
+        let on_demand = if staging.on_demand { crate::resource::host_tiled(self.resource as This) } else { None };
+        match on_demand {
+            None => staging.note_held(),
+            Some(on_demand) => {
+                let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
+                staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
+                if waiting {
+                    crate::descriptor::host::levels_waiting(staging.memory as u64);
+                }
+            }
+        }
+    }
 }
 
 /// Records copies of levels `0..levels` of `copy` (in the copy destination
@@ -2452,6 +2598,24 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     });
     map.insert(resource as usize, s.clone());
     Some(s)
+}
+
+#[cfg(test)]
+mod late_tests {
+    use super::late_upload_due;
+
+    /// A texture uploaded and held when a host-form list names it, which the
+    /// title writes between its call and the submission: decided at the call
+    /// (as the host form did), nothing is uploaded; decided after the
+    /// submission's check, which finds the write, it is.
+    #[test]
+    fn a_write_between_the_call_and_the_submission_is_uploaded_when_decided_after_the_check() {
+        let (uploaded, held) = (true, false);
+        assert!(!late_upload_due(uploaded, held), "at the call: held");
+        let detiled = true;
+        assert!(late_upload_due(uploaded, detiled), "after the check: the write");
+        assert!(late_upload_due(false, false), "never uploaded");
+    }
 }
 
 #[cfg(test)]

@@ -579,11 +579,21 @@ pub(crate) fn line(frames: f64) {
     let was = std::mem::replace(&mut *BEFORE.lock().unwrap_or_else(|e| e.into_inner()), now);
     let rate = ticks_a_second();
     let frames = frames.max(1e-9);
+    // Textures of host lists brought up to date at submission
+    // (`crate::texture::Late`), per frame.
+    static LATE_BEFORE: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+    let late = crate::texture::late_counts();
+    let late_was = std::mem::replace(&mut *LATE_BEFORE.lock().unwrap_or_else(|e| e.into_inner()), late);
+    let late: [f64; 4] = std::array::from_fn(|i| late[i].saturating_sub(late_was[i]) as f64 / frames);
     let stage = format!(
-        "lists replayed by list threads {:.1}, host lists at submission {:.1}, left out without a recording {:.2}",
+        "lists replayed by list threads {:.1}, host lists at submission {:.1}, left out without a recording {:.2}; textures of host lists decided at submission {:.1} (copied {:.1}, held {:.1}), at the bind {:.2}",
         (now.replayed - was.replayed) as f64 / frames,
         (now.host_lists - was.host_lists) as f64 / frames,
         (now.missing - was.missing) as f64 / frames,
+        late[0],
+        late[1],
+        late[2],
+        late[3],
     );
     // The oracle's, every fifth line.
     static LINES: AtomicU64 = AtomicU64::new(0);
