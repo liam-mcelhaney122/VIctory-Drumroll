@@ -3373,6 +3373,9 @@ impl HostHeap {
             return;
         };
         let bytes = crate::viewplace::descriptor_bytes(at);
+        if bytes != placed || made.as_ref().map(|k| windows::core::Interface::as_raw(k) as usize) != placed_kept {
+            crate::viewplace::fill_differed(words, view);
+        }
         if bytes != placed {
             count(Count::CheckBytes, 1);
             fill_once!(?view, placed = ?placed, made = ?bytes, "VICTORY_TABLES_AT_FILL_CHECK: a slot written at the fill differs from the old making");
@@ -5862,6 +5865,7 @@ pub(crate) fn null_beside(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// the view yet (a texture without its host copy: made at its first use).
 pub(crate) fn place_at_create(view: &View, words: [u32; 3]) {
     let began = crate::tablesfill::cycles();
+    let _creating = crate::viewplace::creating();
     let Some(at) = staged(false, 0) else {
         return;
     };
