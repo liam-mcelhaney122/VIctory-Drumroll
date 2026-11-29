@@ -1,5 +1,6 @@
-"""Step 11a's own lines from its run.log (streamed, one pass), for the record: it decides nothing
-(11a is the last step and ends nothing; the port line's figures are read from the reader's output).
+"""Step 11a's own lines from its run.log (streamed, one pass). Exit 0 when both start lines are there
+(mode=Decide check_every=64) and moves_missed and outside_in_flight are 0 by line and by warning; with
+checks9.py's places and fill checks this decides whether 10u and 10u2 run. It ends nothing.
 
     python -I check11.py <run.log>
 
@@ -44,3 +45,8 @@ print(f"start line, outside reuse: {start_reuse[start_reuse.index('outside reuse
 print(f"mode=Decide check_every=64 in the start line: {bool(start_moves and 'mode=Decide' in start_moves and 'check_every=64' in start_moves)}")
 print(f"table moves lines {lines}; summed per-frame figures: naming another copy {missed:.2f}, outside writes checked {checked:.1f}, under a list not run {flight:.2f}")
 print(f"warnings (the first 16 of each kind): a slot naming another copy {missed_warn}, an outside slot rewritten under a list {flight_warn}")
+# Exit 0 only if both start lines are there in the asked form, lines were read, and every figure that
+# must be 0 is 0.
+ok = bool(start_moves and "mode=Decide" in start_moves and "check_every=64" in start_moves and start_reuse and lines)
+ok = ok and missed == 0 and flight == 0 and missed_warn == 0 and flight_warn == 0
+sys.exit(0 if ok else 1)

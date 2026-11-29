@@ -62,7 +62,7 @@ step "staged $COMMIT: victory.exe sha256 $(digest "$R/victory.exe")"
 grep -qa 'driver background threads: ' "$R/victory.exe" && step "the staged binary holds the driver line's text (diagnostics)" || { step "no driver line text in the staged binary (not a diagnostics build?): stop"; exit 1; }
 EXE="$(cygpath -w "$R")\\victory.exe"
 work=0
-for set in combined10a combined10b combined10c combined10d combined10e combined10f combined11a; do
+for set in combined10a combined10b combined10c combined10d combined10e combined10f combined11a combined12a combined10t combined10u combined10t2 combined10u2; do
   ENVF="$(cygpath -w "$WT/tools/bench/combined/$set-env.txt")"
   python -I "$WT/tools/bench/combined/run3.py" plan "$EXE" "$ENVF" > "$LOGS/plan-$set.txt" 2>&1
   step "plan $set exit $?: $(grep -E 'to make|to put in' "$LOGS/plan-$set.txt" | tr '\n' ' ')"
