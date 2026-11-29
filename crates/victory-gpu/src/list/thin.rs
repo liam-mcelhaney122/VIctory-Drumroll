@@ -1379,7 +1379,9 @@ mod tests {
             assert_eq!(MINE[i].0, slot);
             assert_eq!(host::MINE[i].0, slot, "{name}");
             assert_eq!(both::MINE[i].0, slot, "{name}");
-            assert_ne!(host::MINE[i].1, MINE[i].1, "{name}: the host form has its own");
+            if !matches!(name, "list_reset" | "list_reset_x") {
+                assert_ne!(host::MINE[i].1, MINE[i].1, "{name}: the host form has its own");
+            }
             if !matches!(name, "list_reset" | "list_reset_x") {
                 assert_ne!(both::MINE[i].1, host::MINE[i].1, "{name}");
             }
@@ -1429,7 +1431,7 @@ mod tests {
         list(streamed).thin.recording = Some(Arc::new(Recording::new(Who { kind: 0, ..Default::default() })));
         let host_list = made(0, false);
         list(host_list).form = Form::Host;
-        let recorded = list(host_list).host.as_ref().map(|h| std::ptr::from_ref(h) as usize);
+        let recorded = list(host_list).host.as_ref().map(|h| windows::core::Interface::as_raw(h.list.raw()) as usize);
         assert!(recorded.is_some(), "a host list from the pool");
         // Closed, as the title closes a list before it submits it.
         super::super::close(host_list);
@@ -1441,9 +1443,9 @@ mod tests {
         assert!(recordings[1].done(), "the host list's: finished");
         let back = recordings[1].back();
         assert_ne!(back, host_list);
-        let held = list(back).host.as_ref().map(|h| std::ptr::from_ref(h) as usize);
+        let held = list(back).host.as_ref().map(|h| windows::core::Interface::as_raw(h.list.raw()) as usize);
         assert_eq!(held, recorded, "the back list holds what the title's list recorded");
-        assert_ne!(list(host_list).host.as_ref().map(|h| std::ptr::from_ref(h) as usize), recorded);
+        assert_ne!(list(host_list).host.as_ref().map(|h| windows::core::Interface::as_raw(h.list.raw()) as usize), recorded);
         assert!(forms::stage_c().missing > missing, "the empty one is counted");
         // The title's list takes its next recording on the host list it was
         // given (closed: a reset succeeds).

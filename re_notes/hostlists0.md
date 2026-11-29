@@ -111,14 +111,85 @@ submitted stream.)
 
 (filled in below as they run)
 
-## 3. The proposed C1 run
+## 3. The proposed C1 run (not made; needs a grant)
 
-(below)
+**What C1 needs that C0 does not have: the offsets of the depth and shadow passes' functions.**
+C0 names passes by `title+<offset>` of the function at the pass record's +0x8; which of them are
+the depth pre-pass and the shadow cascades is not read (I did not look for it: it needs either the
+census by pass of a run, or a reading of where the pass records are built). So C1 has two parts:
+
+1. **C1a, the census alone** (can be a short stretch of any measuring run, or the first part of
+   C1 itself): `combined5-env.txt` on `fast/combined`'s build replaced by this branch's tip, plus
+   `VICTORY_LIST_CENSUS=1`. `VICTORY_HOST_LISTS` unset, so every list is in the stream as in
+   combined5. Read: the census line's passes (calls and stream milliseconds by pass, "none known"
+   for lists reset outside a job), by kind, the per-method costs on the list threads; the line
+   "the title's pass is read at list resets" (the byte check passed) or its warning. From it the
+   passes with many draws and few table binds are picked by their pipelines (the capture sheets
+   or `VICTORY_INDIRECT_COSTS` lines name the pipelines; a pass's pipelines are not in the census:
+   a gap; picking may need a reading of the pass functions the census names).
+2. **C1, the run**: the same set plus
+   `VICTORY_HOST_LISTS=pass=<depth>,pass=<shadow>[,...]`, `VICTORY_HOST_LISTS_ORACLE=16` (every
+   16th host list recorded both ways: at about 30-60 host lists a frame, derived from the
+   study's 212-232 lists a frame and an assumed share, 2-4 cases a frame), `VICTORY_LIST_CENSUS=1`.
+   Nothing that binds many tables: compute passes stay in the stream (no `kind=2`, no `all`).
+
+What to read, and what each outcome means:
+
+| read | where | outcome and meaning |
+|---|---|---|
+| oracle | "host lists oracle since the start" every 5 s; "a new kind of difference" warnings | equal and no kinds: the host form makes the stream's calls for those passes. Any kind: that title call converts differently on the title's thread; the warning names the title method and the host method, with words; must be explained before C2. "not compared" by call: which passes do queries, copies or waits (then those need the stream or the oracle widened) |
+| lists at submission | the census line's end; `port conditions` C `host_lists_submitted` | host lists a frame > 0 and about the passes' list count; `left out without a recording` must be 0 (any is a lost list: the error log names it) |
+| census | the census line | per-method ns a call on the title's threads against the stream's on list threads for the same passes: the cost C2-C3 would move (the study's open question) |
+| device | `run.log` removal lines, DRED | kept: the mixed submission is sound for the card; removed: compare the oracle and the first error |
+| film whole 155-190 s | capture sheets as in combined5 | whole: the host lists carry their work; missing pieces at the moved passes: the oracle should have shown it (then the oracle is blind to it: a finding) |
+| picture | capture sheets against combined5's at matched film places | shadows and depth as in combined5 |
+| recording threads' and list threads' time | timeline by owner (`VICTORY_TIMELINE`) | title threads up by the host form's share, list threads down by the passes' stream time; the frame time read only by matched film places (memory notes: compare runs where the films agree) |
 
 ## 4. Concerns about the existing code
 
-(below)
+1. **Uploads at a texture's first bind go into whichever list converts first, not the one that
+   runs first** (read: `list.rs` `copy_resource` calls `crate::texture::upload(list, ...)` when the
+   source is title-written; the draw bind does the same through `draw.rs`). With four stream
+   threads translating out of submission order this exists today; host lists (converted at the
+   call, earlier than any stream list of the same frame) widen the skew. A list that runs earlier
+   than the one holding the upload reads the texture unfilled. Medium sure: reasoned, not seen.
+2. **A list submitted twice without a reset runs empty the second time**, in both forms (read:
+   `detach` and `jobs_of` take the host list away at the first submission; the second finds a
+   fresh one). Whether the title does it: not known. Sure of the code, unsure it matters.
+3. **The stream decides "follows an indirect execution" afresh every 1,024 words**
+   (`thin.rs` `translate`, `before = u64::MAX` per piece): repeats are lost at pieces' starts. The
+   host form decides by the list's last call, so the two differ there (counted apart by the
+   oracle). Sure, small.
+4. **Study concern 3 holds by reading**: a list made before `thin::on()` was first true has the
+   direct table, records onto its own host list, and was dropped at submission without a word.
+   Now named (error log) and counted; with `VICTORY_HOST_LISTS` set it is submitted as a host
+   list. Whether it happens in the film: not known; the counter tells.
+5. **Lists of ours are parked with recorded, unreleased host lists** (read: `thin.rs`
+   `Recording::drop` closes a back list left in the middle and parks it; one translated and never
+   submitted is parked as it is). What they hold (resources, allocator memory) waits for their
+   next use. Sure; size not measured.
+6. **A reset of a list the title never closed ends the process** (`HostList::reset` ->
+   `reopen` -> `fail` on the D3D12 error). Both forms. Read; whether the title ever does it: not
+   known (it would have shown in runs before the stream).
+7. **`portline`'s `ListsReplayed` counts at the end of a run, not at submission**
+   (`Recording::run`): streams let go of in the middle and the oracle's streams count. For the
+   proof run (oracle off) it is the same as lists replayed and submitted, except abandoned ones.
+   Sure.
+8. The study's eight concerns where they touch C0: the silent drop is removed (1); the census's
+   time a call has the stream line's caveat (wall time inside the call, waits included) (2); the
+   form is now chosen per reset when the switch is set, still once per run otherwise (3); every
+   submitted list still gets a fresh closed host list (`detach`), the host form adds a swap with
+   a list of ours but no further open or close (4); root views and pipeline binds unchanged
+   (5, 6); the capture's gaps (7) are why the replay cannot stand in for the title here.
 
 ## 5. Not verified
 
-(below)
+- Nothing here ran inside the title: not the table swap at a reset, not the pass read, not a
+  mixed submission on the card, not the oracle's tap on a driver's list. The tests run against the
+  host device: the mixed submission's order and hand-over, and the pure parts.
+- That the title's compiler reads the table member again after each call (assumed, section 1.1).
+- That lists are reset inside their pass's job, on its thread (section 1.3).
+- The census's own cost (two counter reads and a thread-local add a call): not measured.
+- The replay loop (`victory replay`, `VICTORY_REPLAY_RECORD_COST`) was not used: it replays
+  captured host calls, below the title's list methods, so it cannot exercise either form's
+  conversion or the mixed submission.

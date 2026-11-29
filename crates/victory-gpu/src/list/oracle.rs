@@ -439,7 +439,7 @@ mod tests {
         let host = [title(1), call(1, &[0x10], 1), title(0), call(0, &[3, 1], 0), title(1), call(1, &[0x10], 1)];
         let stream = [title(1), call(1, &[0x20], 1), title(0), call(0, &[3, 1], 0), title(1), call(1, &[0x20], 1)];
         let out = compare(&host, &stream, method, op);
-        assert_eq!((out.title_calls, out.host_calls, out.differences.len()), (3, [2, 2], 0), "{out:?}");
+        assert_eq!((out.title_calls, out.host_calls, out.differences.len()), (3, [3, 3], 0), "{out:?}");
     }
 
     #[test]
