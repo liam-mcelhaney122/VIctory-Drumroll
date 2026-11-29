@@ -315,3 +315,28 @@ the line then holds the waiting part until the writing list has run is the line'
     too, when the cascades run), and leaves the frame's recording cost nearly as it is.
   - My recommendation: start with the two, and add pass 21 when the census shows the title
     threads' cost a host call for the two passes.
+
+### 6.5 Tests as run (tip `2c1d2de5c`, with `fast/combined` `959b163a8` merged, 2026-11-29)
+
+- `victory-gpu --features diagnostics`: 920 passed, 1 failed, 50 ignored. The failure is
+  `writers::tests::the_first_write_to_each_page_is_noted_with_its_callers` (known; it fails alone
+  too, `writers.rs:609`).
+- In an earlier run of the same tree before the last fixes, `list::tests::pooled_lists_are_reopened...`
+  (known) and `list::tests::a_list_parked_past_the_bound_gives_its_host_list_to_the_pool` failed with
+  only `list::` and `replay::tap` selected. The second passes alone, and all 28 `list::` tests pass
+  on one thread. Read in the test: between `settle_pool` and its look at the pool another test's
+  thread can take the list it pooled. The new tests take host lists from the same pool, so they
+  make that race likelier (concern 8).
+- New, passing: the five `list::thin` tests of 6.1 and 6.3,
+  `list::oracle::tests::parts_are_compared_by_their_waits_and_writes`,
+  `replay::tap::tests::compute_host_calls_are_written_down_and_compared`, and
+  `list::tests::the_newer_table_has_the_headers_methods_at_the_titles_call_sites`.
+- `victory-loader` 105 + 2 + 1; `victory-hle` 196 (9 ignored) + 1 + 1; `cargo check -p victory
+  --bins` and the plain `cargo check -p victory-gpu --tests` pass.
+- A fault the tests found and that is fixed here: the host side of a case did not mark its reset
+  as a title call while the stream side did, so every real case would have read "the title's calls
+  differ".
+
+Concern 8 (added): the list pool's tests read a pool that other tests in the same process take lists
+from; they can fail under parallel tests without a fault in the pool (sure of the race in the test
+code; the code under test is not implicated).
