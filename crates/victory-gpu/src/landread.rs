@@ -485,10 +485,25 @@ pub(crate) fn touch(at: usize, len: usize) {
 /// is counted and named. One load of each bound when it meets nothing.
 #[inline]
 pub(crate) fn title_copies(from: usize, n: usize) {
+    // The census and the check book every title copy out of a buffer with
+    // unordered access (`port_classes::title_copied`), landed or not: the
+    // makers' table and this module's rule then call a way unread only if
+    // nothing copies out of it either. Not with `1`, whose copies are served
+    // below (the cost of a look at the table for every copy is not measured).
+    if booking() && n != 0 {
+        crate::port_classes::title_copied(from, n);
+    }
     if n == 0 || from >= HIGH.load(Relaxed) || from.saturating_add(n) <= LOW.load(Relaxed) || HERE.get() {
         return;
     }
     title_copies_slow(from, n);
+}
+
+/// Whether every title copy is booked ([`title_copies`]): `check`, `trip`, or
+/// the card-UA census.
+fn booking() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| matches!(mode(), Mode::Check | Mode::Trip) || crate::cardua::census())
 }
 
 #[cold]
@@ -841,7 +856,7 @@ fn drain() -> bool {
 fn report() {
     let changed = drain();
     let t: Vec<u64> = TOTALS.iter().map(|t| t.load(Relaxed)).collect();
-    if t[0] == 0 && COPIED.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+    if t[0] == 0 && COPIED.lock().unwrap_or_else(|e| e.into_inner()).is_empty() && crate::port_classes::copied_unseen(1).is_empty() {
         return;
     }
     tracing::info!(
@@ -860,6 +875,13 @@ fn report() {
         );
     }
     drop(copied);
+    let unseen = crate::port_classes::copied_unseen(8);
+    if !unseen.is_empty() {
+        tracing::info!(
+            ways = %unseen.iter().map(|(w, c)| format!("{w} x{c}")).collect::<Vec<_>>().join("; "),
+            "landed only where read (VICTORY_LAND_READ_ONLY): ways with unordered access the title copies out of (memcpy, memmove) that the read census never saw read, since the start (a few): read for the rule and the makers' table"
+        );
+    }
     if !changed {
         return;
     }
