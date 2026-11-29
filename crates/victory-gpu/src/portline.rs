@@ -169,6 +169,8 @@ pub(crate) enum Fig {
     TexChangesAnnounced,
     /// `check`: changes the old path found that nothing announced (named in the log).
     TexUnannounced,
+    /// KiB of tiled-heap memory the title locked, left on the old path.
+    TexExcludedKib,
     // ---- (C) lists (`crate::list::thin`, `crate::queue`).
     /// Lists the title submitted (`ExecuteCommandLists`, non-null entries).
     ListsSubmitted,
@@ -237,6 +239,7 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("tex_looks", 'B'),
     ("tex_changes_announced", 'B'),
     ("tex_unannounced", 'B'),
+    ("tex_excluded_kib", 'B'),
     ("lists_submitted", 'C'),
     ("lists_replayed", 'C'),
     ("calls_replayed", 'C'),
@@ -459,6 +462,9 @@ pub(crate) fn line(when: &str) {
     kept.last_frames = frames;
     drop(kept);
     tracing::info!("{text} | when={}", when.replace(' ', "_"));
+    // The texture announcements' own line beside it (`crate::owntex`).
+    #[cfg(windows)]
+    crate::owntex::line(when);
 }
 
 /// What one line says.
