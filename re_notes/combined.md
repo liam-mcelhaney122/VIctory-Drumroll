@@ -78,3 +78,81 @@ against combined2 are therefore not like for like on those two counts.
 keep-copies, the plan with the run's set, a timed warm only if the plan has work, a quiet
 machine at least 600 s after the build, the run). Logs in
 `%LOCALAPPDATA%\DexNom Runtime\bench\rootlayout-exe\combined3-chain\`.
+
+## 6. Addendum to 1: the newer submitpath tip, and the chain as run
+
+`995febcd2` merges `fast/submitpath` `494658d4d` on top of `e936b35d6` (no conflicts): the
+placed-copy taken counter line and the read census on `VICTORY_READ_SITES`. Part 1 of the chain
+had built `e69a0c91a`; part 2 (`run3.sh`, swapped before it began) ran the suites and the build
+again on `52d48490a` (code = `995febcd2`) and staged that. The run's set gained
+`VICTORY_READ_SITES=0x948a00000+0x4fd00000`, `_CENSUS=1`, `_WORLD=1`, `_AT=236`, `_FRAMES=20`.
+
+**Measured** (logs in `bench\rootlayout-exe\combined3-chain\`):
+
+| step | result |
+|---|---|
+| `victory-gpu` diag+diagnostics, `e69a0c91a` | 837 passed, 1 failed (`list::tests::pooled_lists_are_reopened_handed_out_and_freed_when_idle`; alone: passed) |
+| `victory-gpu` diag+diagnostics, `52d48490a` | 844 passed, 0 failed, 49 ignored (the `writers` test passed both times) |
+| `victory-loader`, both | 105 + 2 + 1 passed |
+| `victory-hle`, both | 174 + 1 + 1 passed, 7 ignored |
+| `xtask` (`e69a0c91a`) | `documented_switches_are_read`, `repository_passes_policy` failed (known) |
+| build diag+diagnostics `52d48490a` | exit 0; staged 00:39 UTC, `victory.exe` sha256 `9306b279...3c8a8` |
+| keep-copies | `victory-b5a90a352.exe` (`11e58db0...2ca8a8`), `.pdb`, `victory-warm-`, `victory-play-b5a90a352.exe`, each checked |
+| plan | 83,619 known, 3,273 made before, 0 bad; 0 to make; 0 to put in the library: no warm made |
+| quiet | 607 s after the build, no compiler or title |
+| run | `20261128-194920-combined3`, 00:49 to 00:54 UTC, outcome ok, 322.5 s |
+
+## 7. The run's result (**measured**, `combined3.txt`, `combined3-clean-78-153.txt`, `combined3-timeline-rank.txt`, `combined3-tl-heapwaits.txt`, `combined3-census.txt` beside the staged binary)
+
+- Driver background: busy at film 5-73 s (19-330 ms a frame), 156-187 s (25-221) and 213-238 s;
+  0 to 7 ms a frame from 78 to 151 s and 192 to 208 s. Frame times are taken there only.
+- Device kept; no world frame line with draws "being made"; the library's save line is absent
+  (by `library.rs:968`, it is printed only when a pipeline was added or the early list changed;
+  `host-pipelines.bin` unchanged since 16:22; "dropped while being made" 1 since the start,
+  reached before the world): made 0 is **derived**, not read.
+- The film is whole at 155 to 190 s against combined2 (sheet `sheets-combined3\bar-155-190.png`:
+  the cards' art, the bar's room, the kitchen all there). No read-bound stretch (no second with
+  five or more busy streaming workers under 50 MB/s). `cap24` was not found.
+- Timeline windows: film 123.0, 130.1, 138.1, 146.1 s; phases 24 to 27 (bits 0 to 3), 2.2, 1.3,
+  1.3, 1.3 s into them: inside, but earlier than 3's estimate. Driver quiet in all four.
+- Capture written: frames 416 MB, timeline 69 MB, run folder 20 MB (log 19 MB).
+
+The cost line (whole film, phases with bits 0, medians): 104.75 ms a frame over the list threads
+in 2,608 calls (39 us each): checks 4.12, clamp 8.17, **bind 89.41**, host ExecuteIndirect 3.38,
+after 1.04. Calls of 50 us or more: 51.39 ms in 235 calls (193 us each): checks 3.39, clamp 3.95,
+**bind 42.08**, ExecuteIndirect 1.24, after 0.32. Counts: right after another **0.0**, repeated
+0, refusals 0, batch passes opened 156, places in a batch 2,450, window hits 0, own clamp passes
+0, dropped 0. Timeline spans (32 frames): "indirect: the bind" 76.4 ms a frame in 3,159 calls
+(longest 24.05), "a long list call" 56.8, "indirect: the clamp" 3.3, the host's ExecuteIndirect
+0.3 to 1.0.
+
+`VICTORY_INDIRECT_REPEAT`: never applied (no indirect execution followed another with no call
+between, in any line of the film), so its phases measure nothing of it. **Not established** why;
+one candidate (**read**, not tested): the title's `allocate_upload` (`thin.rs:574`, slot 148)
+puts an `UPLOAD` op into the stream, and any such op between two executions breaks adjacency.
+
+`VICTORY_HEAP_NOTES` (log line, bits 0 against 1, medians): waits at slot writes 11.59 ms in 159
+a frame to 0; at table reads 1.26 to 0; stripe locks in mirror 7.06 to 1.89; at the pass and the
+rest 2.78 to 3.82. Notes new 2,551, applied 2,585 a frame (equal: no missed drain), merged 1,095,
+removals that were nothing 26,871; writes under the lock 2,226 off, 0 on. Frame over paired
+phases: whole film (10-230 s, driver partly busy) 13 pairs, median on/off 0.988, 8 lower; clean
+78-153 s 5 pairs, 1.015, 2 lower. No frame-time effect is shown.
+
+Census (world 236.0 s, phase 38, 20 frames in 0.96 s; device kept, frames on after it): 3.5 first
+reads of a page a frame by the title, 8 distinct pages; whose bytes: the title's own 1.0,
+landed read-back class 2.5; handler 28.83 us a read (0.10 ms a frame), re-guarding 8.46 ms a
+frame (19 times); 0 reads lost. Rule: 3.5 pages a frame cost 0.00 to 0.01 ms at one load a page,
+0.7 to 3.0 ms at 256; break-even for 6 ms of the chain 1,765 to 7,500 loads a frame. Top readers:
+`title+0xb96b8f < title+0x17be292` 1.00 (the title's own), `VCRUNTIME140+0x1af3e`, `+0x1af42`,
+`+0x1afae < victory.exe+0x44b3cb` 0.90, 0.90, 0.65 (read-back class). Writes first touched over
+the window: `VCRUNTIME140+0x1afde` 9,582 pages, `+0x1d90b` 1,475. The heap's length is the
+run's own (`xmem` line: 1277 MB, `0x948a00000+0x4fd00000`).
+
+Placed copies (new line, world): copies declared written by the card although title memory took
+their bytes 0.5 a frame (0.0 KB), other placed copies 24.0; fills that waited for flights 1.62 a
+frame (342.7 summed over 233 lines), of them inside such a copy's destination **0.00** (max 0).
+Waits for flights: 486 blame lines, all "its host copy is title memory in place"; the largest
+fills 0xd0 at 0x9967bfe10 (988 ms-lines), 0xb0 at 0x97cb5f8e0 (169), 0x230 at 0x961bcfd00 (85),
+0x220 at 0x961a8fb00 (81). Fences set by the relay (bits 0): 20.75 a frame behind flights with
+something to land, 8.96 ms a frame from the landing's start to the set (0.41 each); 1.75 behind
+nothing (0.01 each). Capture aside: 710 saved frames written aside, 4 on the submitting thread.
