@@ -106,6 +106,18 @@ pub(crate) enum Fig {
     LandedDynamic,
     /// No class or no buffer object there (not known whether read).
     LandedUnknown,
+    /// Bytes landed into title buffers no code of the title is known to read
+    /// (`crate::port_classes::unread_runs`: never locked, nor any buffer
+    /// made the same way, not read back or dynamic, no read seen by the read
+    /// census; counted at `crate::land::piece` by `crate::landread`, at the
+    /// card's address). Not seen: a read with no lock outside the census.
+    LandedUnread,
+    /// Bytes of declared shader writes left on the card instead of landed
+    /// (`VICTORY_LAND_READ_ONLY`, `crate::landread`).
+    LeftOnCard,
+    /// Bytes `crate::landread` brought back from the card (a write, a lock,
+    /// another copy, a release, a reader of ours, a tripwire).
+    BroughtBack,
     /// Seals made (`crate::seal`: a copy's pages made read-only).
     SealsMade,
     /// Bytes they made read-only.
@@ -187,6 +199,9 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("landed_read_back", 'B'),
     ("landed_dynamic", 'B'),
     ("landed_unknown", 'B'),
+    ("landed_unread", 'B'),
+    ("left_on_card", 'B'),
+    ("brought_back", 'B'),
     ("seals_made", 'B'),
     ("seal_bytes", 'B'),
     ("seal_answers", 'B'),

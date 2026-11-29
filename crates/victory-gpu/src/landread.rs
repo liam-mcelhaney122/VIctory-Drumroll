@@ -316,7 +316,10 @@ pub(crate) fn to_fetch(copy: &Arc<Shadow>, from: usize, to: usize) -> Vec<(usize
         }
     }
     left_now.sort_unstable();
-    less(&[(from, to)], &left_now)
+    let kept = less(&[(from, to)], &left_now);
+    let left: usize = (to - from) - kept.iter().map(|r| r.1 - r.0).sum::<usize>();
+    crate::portline::add(crate::portline::Fig::LeftOnCard, left as u64);
+    kept
 }
 
 /// The offsets `runs` of `copy` that are to go up (`card_take`, under the
@@ -401,6 +404,7 @@ fn bring_back(at: usize, why: Why, held: Option<&Shadow>, resend: bool) {
                 }
             }
             count(stat::BACK_BYTES, len as u64);
+            crate::portline::add(crate::portline::Fig::BroughtBack, len as u64);
         }
         _ => {
             count(stat::BACK_FAILED, 1);
@@ -533,7 +537,8 @@ pub(crate) fn frame() {
 /// from and to) of which `put` bytes changed: counted where no code of the
 /// title is known to read them.
 pub(crate) fn landed(title: usize, parts: &[(usize, usize)], put: u64) {
-    if mode() == Mode::Off || put == 0 {
+    // (Counted with the switch off too: the port's line says it either way.)
+    if put == 0 {
         return;
     }
     let Some(end) = parts.last().map(|p| p.1) else {
@@ -551,7 +556,9 @@ pub(crate) fn landed(title: usize, parts: &[(usize, usize)], put: u64) {
     let runs: Vec<(usize, usize)> = parts.iter().map(|&(a, b)| (title + a, title + b)).collect();
     let read: Vec<(usize, usize)> = less(&runs, &unread.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>());
     let all: usize = runs.iter().map(|r| r.1 - r.0).sum();
-    count(stat::LANDED_UNREAD, (all - read.iter().map(|r| r.1 - r.0).sum::<usize>()) as u64);
+    let unread = (all - read.iter().map(|r| r.1 - r.0).sum::<usize>()) as u64;
+    count(stat::LANDED_UNREAD, unread);
+    crate::portline::add(crate::portline::Fig::LandedUnread, unread);
 }
 
 /// The left ranges that meet `[from, to)` take the processor side's bytes
