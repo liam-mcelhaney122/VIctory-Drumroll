@@ -3692,6 +3692,8 @@ impl State {
                     continue;
                 }
                 crate::texwait::lean_count(crate::texwait::LEAN_CHANGED);
+                // `check`: whether anything announced it (`crate::owntex`).
+                crate::owntex::look_changed(at, len);
                 if crate::texwait::lean_would_miss(done, true) && own() {
                     let on = crate::texwait::recheck_lean();
                     crate::texwait::lean_count(if on { crate::texwait::LEAN_MISSED_ON } else { crate::texwait::LEAN_MISSED_OFF });
@@ -3892,12 +3894,16 @@ impl State {
                     at_once();
                 }
                 let again = partly.map(|mapped| (frame + 1, mapped));
-                let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
+                // (Not for a texture whose memory's writes are announced:
+                // `crate::owntex`.)
+                let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None }
+                    .filter(|&(at, len)| crate::owntex::looks_after_upload(at, len));
                 match memory {
                     Some((at, len)) => {
                         #[cfg(feature = "diagnostics")]
                         let printed = std::time::Instant::now();
                         let print = crate::texture::fingerprint(at, len);
+                        crate::owntex::printed(at, len);
                         #[cfg(feature = "diagnostics")]
                         {
                             tex_census(8, 1);
@@ -4030,7 +4036,8 @@ impl State {
                 crate::texture::staged_memory(resource)
             } else {
                 None
-            };
+            }
+            .filter(|&(at, len)| crate::owntex::looks_after_upload(at, len));
             crate::texture::unstage(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
@@ -4048,6 +4055,7 @@ impl State {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
+                    crate::owntex::printed(at, len);
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                 }
                 None => host.texture_slot_done(index, write, again),

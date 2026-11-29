@@ -4718,6 +4718,13 @@ impl Shadow {
         if crate::ownbuf::from_owned(self, list, address, len) {
             return;
         }
+        // Another copy of the pool's memory (a view's own bytes, `exact`), with
+        // the heap's switch (`crate::ownheap`): taken from the pool on the card
+        // at this place of the list; the processor would read it through the
+        // bus.
+        if crate::ownheap::from_heap(self, list, address, len) {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.ask_as(crate::bufmap::reading_now());
         let len = len.min(self.start + self.len - address);
@@ -4845,6 +4852,9 @@ impl Shadow {
         }
         // (Counted: another copy than the owned buffer over its memory.)
         crate::ownbuf::beside(crate::ownbuf::Beside::WritesBeside, address, 0, len);
+        // (The same over the pool's memory, with the heap's switch:
+        // `crate::ownheap`.)
+        crate::ownheap::wrote_beside(address, len);
         // Write-combined title memory, which the title's CPU does not read
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays

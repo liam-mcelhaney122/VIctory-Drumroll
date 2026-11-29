@@ -154,10 +154,49 @@ pub(crate) enum Fig {
     ArenaRefreshes,
     /// Bytes they copied.
     ArenaRefreshBytes,
+    /// Askings of announced memory of ours (`crate::memory`'s directory and
+    /// arenas, `VICTORY_MEMORY_ANNOUNCED=1`) answered from the announcements,
+    /// no kernel asked.
+    AnnouncedAnswers,
+    /// KiB of them.
+    AnnouncedKib,
+    /// Askings that crossed announced memory and other memory: refused.
+    AnnouncedPartial,
+    /// Writes announced (`crate::watch::announce`).
+    AnnouncedWrites,
+    /// `check`: askings compared with the kernel's answer.
+    AnnouncedChecks,
+    /// `check`: 4 KiB parts the kernel found written and nothing announced
+    /// (nor a landing wrote): misses, named in the log.
+    AnnouncedMisses,
+    /// `check`: announced pages the kernel did not find written.
+    AnnouncedExtra,
     /// KiB walked by askings that overlap any memory of ours from
-    /// `crate::upload::reserve`: the upload arenas and the directory of title
+    /// `crate::upload::reserve_with`: the upload arenas and the directory of title
     /// memory by address with its arenas (`crate::memory`, 16 and 64 MiB).
     OursKibWalked,
+    // ---- (B) textures (`crate::owntex`, `VICTORY_OWN_TEXTURES`).
+    /// Announcements kept for textures (`crate::owntex::announce`; switch on).
+    TexAnnounced,
+    /// Taken textures detiled because their memory was announced.
+    TexAnnouncedDetiled,
+    /// KiB they read.
+    TexAnnouncedKib,
+    /// Taken textures answered held (nothing announced since their last detiling).
+    TexHeld,
+    /// Texture refreshes that went the old way (watch, guards, hash).
+    TexOldPath,
+    /// Of them, askings of the write watch, and askings that guard.
+    TexWatchAsks,
+    TexGuardAsks,
+    /// KiB of title memory hashed for textures (refreshes, fingerprints).
+    TexHashedKib,
+    /// Fingerprints taken at uploads and looks after upload made by the texture pass.
+    TexLooks,
+    /// `check`: changes the old path found that something announced.
+    TexChangesAnnounced,
+    /// `check`: changes the old path found that nothing announced (named in the log).
+    TexUnannounced,
     // ---- (C) lists (`crate::list::thin`, `crate::queue`).
     /// Lists the title submitted (`ExecuteCommandLists`, non-null entries).
     ListsSubmitted,
@@ -217,7 +256,25 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("arena_kib_walked", 'B'),
     ("arena_refreshes", 'B'),
     ("arena_refresh_bytes", 'B'),
+    ("announced_answers", 'B'),
+    ("announced_kib", 'B'),
+    ("announced_partial", 'B'),
+    ("announced_writes", 'B'),
+    ("announced_checks", 'B'),
+    ("announced_misses", 'B'),
+    ("announced_extra", 'B'),
     ("ours_kib_walked", 'B'),
+    ("tex_announced", 'B'),
+    ("tex_announced_detiled", 'B'),
+    ("tex_announced_kib", 'B'),
+    ("tex_held", 'B'),
+    ("tex_old_path", 'B'),
+    ("tex_watch_asks", 'B'),
+    ("tex_guard_asks", 'B'),
+    ("tex_hashed_kib", 'B'),
+    ("tex_looks", 'B'),
+    ("tex_changes_announced", 'B'),
+    ("tex_unannounced", 'B'),
     ("lists_submitted", 'C'),
     ("lists_replayed", 'C'),
     ("calls_replayed", 'C'),

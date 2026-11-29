@@ -400,7 +400,7 @@ pub(crate) fn log(frames: f64) {
     lines.push(("fill", "fills at the submission, count/KB/ms (ms of those done by themselves) by the source's region", std::mem::take(&mut out)));
     for (which, table, what, units) in [
         (0, &REFRESH_CELLS, "refreshes, count/MB asked/KB copied/ms by region, copy kind and the read that asked last", [Count, Mb, Kb, Ms]),
-        (1, &WATCH_CELLS, "write watch, askings/MB asked about/kernel askings/MB the kernel walked by region, copy kind and read", [Count, Mb, Count, Mb]),
+        (1, &WATCH_CELLS, "write watch, askings/MB asked about/kernel askings/MB the kernel walked by region, copy kind and read; a kernel asking is booked whole to the region of its first page, so kernel askings and MB walked of a row are approximate where one asking spans regions", [Count, Mb, Count, Mb]),
     ] {
         for (r, by_copy) in table.iter().enumerate() {
             for (c, by_read) in by_copy.iter().enumerate() {

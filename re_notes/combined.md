@@ -272,3 +272,148 @@ lines of a-frame rates; checked 32.2 on the same measure). Frame on/off over 12 
 0.964 (9 of 12 lower), but on phases had fewer stages (4,980 against 5,160): content, not the
 switch, by the size of what it takes (**derived**: 100 stages at about 10 us, 52.29 ms / 5,160, is
 about 1 ms a frame at most).
+
+## 10. The plain run (`combined-plain1`, 2026-11-29 night; run `20261128-232506-combined-plain1`)
+
+Marks as in sections 1-9. Readings beside the staged binary: `combined-plain1-against-5.txt`
+(`tools/bench/combined/plain1.py`), `combined-plain1-chain\` (chain, plan, probe, `drvsample.tsv`,
+`captions.tsv`).
+
+**Build (read, measured):** `fast/combined` at `fc9d37d71` (crates and apps as `9e2a8fcff`, run 5's
+tested sources; the commits after it are tools and notes only), `cargo build --profile diag -p
+victory --bins` without features through one slot (3 crates compiled, 1 min 31 s). `diag` is the
+profile `Cargo.toml` names for install and benchmark binaries and inherits `release` unchanged.
+**The installed `victory.exe` is itself a diagnostics build** (read in the binary: it holds the
+`copystat` driver line, the capture switches and the A/B phase line, all diagnostics-only modules
+in its source, fast/next `9aa4a860e`), so "as installed" and "without diagnostics" differ; this
+run is without. Staged `victory.exe` sha256 `2c7ef547...e755`, 14.7 MB (diagnostics 22.3 MB);
+checked plain by the absence of the driver line's text. The build overwrote this worktree's
+`target/diag/victory.exe` (the diagnostics binary of `a75f40287` is kept in the staged folder).
+
+**What a plain build does not write (read):** `capture`, `copystat`, `readsites`, `ab`, `book`,
+`faultbook`, `chainsample` are diagnostics-only modules (`victory-gpu/src/lib.rs`), so: no frames,
+no "first frame of 500 draws" marker, no driver background line, no process time line, no memory
+or card memory lines of the runtime, no A/B phases; `VICTORY_D3D12_DRED` is ignored (`host.rs`
+2188-2213). The frame line (`host.rs` 11559) is in every build but written every 5 s with the last
+second's mean only. The caption (" | VIctory <fps> fps <ms> ms/frame <draws> draws/frame",
+`host.rs` 11616-11649) is set once a second in every build.
+
+**Outside instruments added:** `tools/bench/combined/drvsample` (Go): the process's and the
+"D3D Background Thread*" threads' processor times once a second by GetProcessTimes and
+GetThreadTimes on kept handles (the threads found by name as `victory-gpu/src/background.rs`
+does, a thread snapshot every 5 s), and the caption 4 times a second by InternalGetWindowText (no
+message to the window), each change written. Its cost on the title is not measured (assumed
+small: one snapshot each 5 s, 4 thread time reads a second, 4 window enumerations a second).
+
+**The set (`combined-plain1-env.txt`, 80 of run 5's 98 lines; `make_env_plain.py` names each
+dropped line and why):** dropped as instruments `VICTORY_AB`, `VICTORY_TIMELINE`,
+`VICTORY_READ_SITES*` (5), `VICTORY_BIND_SPLIT`, `VICTORY_BIND_SAME_CHECK`, `VICTORY_INDIRECT_COSTS`,
+`VICTORY_TEXWAIT`, `VICTORY_STREAM_LAG`, `VICTORY_DSTORAGE_LINE`, `VICTORY_CARD_COPIES_CHECK`
+(ignored by a plain build anyway), `VICTORY_CAPTURE`, `VICTORY_CAPTURE_WORLD`,
+`VICTORY_CAPTURE_FULL`, `VICTORY_CAPTURE_ASIDE` (no capture in a plain build). `VICTORY_BIND_SAME`
+is off throughout (run 5 alternated it on in odd phases). Kept: the rest, every one read outside
+diagnostics-only code except `VICTORY_D3D12_DRED=light` (ignored). Capture written: none (0 MB).
+
+**Chain (measured, `combined-plain1-chain\chain.txt`):** one `--all` entry 04:06:12-04:30:49 UTC;
+build check 0 crates; keep-copies `victory-a75f40287.exe/.pdb`, `victory-warm-a75f40287.exe`,
+`victory-play-a75f40287.exe` checked by sha256; plan: 83,619 pipelines known, 3,273 made before
+(fingerprint `94e57b128fdccbc5`), 0 to make, 0 to put in the library; rest 04:09:31-04:24:32;
+probe 1 band 15: 1 cold second, 5,187 reads/s, p95 2.6 ms, worst 40.6 ms (pass); run from 04:25:06,
+340.8 s, world 75.4 s after the press; after it the diagnostics binaries were put back (sha256
+`beeb71a0...27d8` checked) and `staged-commit.txt` is `a75f40287` again.
+
+**Result (measured in the named files; per-frame figures derived as stated in `plain1.py`):**
+library `made=0 loaded=3267 dropped_being_made=0`; 0 world frame lines with "being made"; driver
+(outside) busy at film 1-8 s, 111 and 122 s (11-13 ms a frame) and 163-175 s (29-133 ms a frame),
+quiet elsewhere; run 5's (copystat) busy 5.4-15.7 and 166.7-172.0 s. Frame medians at quiet frame
+lines (world from run 5's marker and from the plain run's first caption of 500 draws, which the
+plain frame-line world matches within 0.1 s):
+
+| film s | plain, 5 s lines | run 5, 5 s lines | plain, every second | plain/run 5 (5 s lines) |
+|---|---|---|---|---|
+| 21-113 | 51.1 (17), 6 % at cap | 55.2 (18), 0 % | 49.3 (88), 6 % | 0.93 |
+| 113-155 | 43.3 (9), 0 % | 47.5 (8), 0 % | 42.8 (40), 0 % | 0.91 |
+| 178-211 | 33.3 (7), 86 % | 33.3 (6), 83 % | 33.3 (23), 87 % | 1.00 |
+| 211-243 | 36.8 (6), 33 % | 43.4 (6), 0 % | none (caption frozen) | 0.85 |
+| 30-80 | 47.8 (10), 10 % | 51.0 (10), 0 % | 46.5 (48), 8 % | 0.94 |
+| 80-115 | 67.9 (7), 0 % | 60.3 (7), 0 % | 57.0 (33), 0 % | 1.13 |
+| 115-160 | 43.3 (9), 0 % | 47.5 (8), 0 % | 43.3 (43), 0 % | 0.91 |
+
+Process processor time a frame (plain: outside, over the frame line's second; run 5: its own
+line): 352 / 320 / 224 / 271 ms against 380 / 368 / 252 / 304 at 21-113 / 113-155 / 178-211 /
+211-243. Harness outside view, medians: private 21,208 MB (run 5 22,061), resident 11,641 (11,857),
+nvidia-smi 8,080-8,547 MB in two samples (8,200-8,523). Film 155-190 by draws a second against run
+5's frame lines: the same sequence at the same seconds (about 1,000 at 156-159, 3,900-4,300 at
+160-163, 3,100-3,300 at 166-167, 1,400-1,800 at 171-186, 900-1,200 at 187-192); no picture.
+Read-bound seconds: not shown (the per-second read line is an instrument dropped here).
+
+The frame lines after film about 200 s come after the harness's WM_CLOSE (`bench.py` 817-822, 45 s
+wait, then kill): the caption froze at 04:29:56, the frame lines went on to 04:30:37. Run 5 alike.
+
+## 11. Combined run 6 (`combined6`, 2026-11-29 night)
+
+Marks as in sections 1-10.
+
+**Merges (read each diff first; no conflicts, `git merge` reported none):**
+
+| merge commit | tip | what |
+|---|---|---|
+| `637f27e61` | `fast/portline` `881415349` (code `e318ec977`, notes section 6 cover it: not mid-work) | the port-conditions line (always on), reader `tools/bench/portline`, `VICTORY_UPLOAD_OWN=1\|check`, `VICTORY_UNWATCHED_CPU=1`, `VICTORY_MEMORY_ANNOUNCED=1\|check` |
+| `12da17ead` | `fast/ownheap` `a7f84b225` (code `a749a1450`; `a7f84b225` adds notes only) | `VICTORY_OWN_HEAP=1`, `_MB`, `_MOST`, `_REST_MB` |
+| `84b29fa6b` | `fast/mergedreads` `d281ac0f2` | a joined read's requests decode across the workers |
+
+Files touched by more than one: `host.rs`, `lib.rs`, `shadow.rs`, `watch.rs` (portline and
+ownheap), in different hunks; `watch::landing` now calls both `ownheap::landing` and the port
+line's landed figure. Tools: `d5169ddda` (`make_env6.py`, `combined6-env.txt`, `chain6a.sh`),
+`f280b7a69` (`stage6.sh`, `run6.sh`).
+
+**The set** (`combined6-env.txt`, 101 switches, from `combined5-env.txt`): `-` `VICTORY_AB`,
+`VICTORY_BIND_SAME_CHECK`, `VICTORY_BIND_SPLIT`, `VICTORY_INDIRECT_COSTS`; `+` `VICTORY_OWN_HEAP=1`,
+`VICTORY_OWN_HEAP_MB=1024`, `VICTORY_UPLOAD_OWN=1`, `VICTORY_UNWATCHED_CPU=1`,
+`VICTORY_MEMORY_ANNOUNCED=1`, `VICTORY_DSTORAGE_MERGE=1`, `VICTORY_DSTORAGE_MERGE_CHECK=100`;
+`~` `VICTORY_READ_SITES=0x900000000+0x48a00000`, `VICTORY_READ_SITES_AT=60,112,177` (20 frames,
+census, world), `VICTORY_TIMELINE=198,8,...tl-combined6` (one window, run 5's arithmetic: asked
+198 began about film 127 s), capture into `frames-combined6` (run 5's seconds).
+`VICTORY_MEMORY_ANNOUNCED=1` is the form `re_notes/portline.md` 6 implies for the next run ("with
+the switch, ours_kib_walked - arena_kib_walked 0"); no run of it, in either form, exists.
+
+**Addendum (named by the coordinator before the machine turn):** `8cd017232` merges `fast/owntex`
+`21310c7f8` (code `3d061b8ac`; it already held `fast/combined` `098dba0ca` and `fast/portline`
+`881415349`; what it adds on top, read: `owntex.rs`, the 64 KiB announcement table over
+0x100000000-0xc00000000, eleven `tex_*` port-line figures, announcements at `watch::filled`,
+`kernel_writing` and its end, `title_memory_written`, `_remapped`, `_unmapping`, `ownres` done and
+pages-written words; `texture.rs` refresh by announcement for taken textures). No conflicts. Set
+(`ede4f7f06`, 103 switches): `+` `VICTORY_OWN_TEXTURES=check`, `VICTORY_OWN_TEXTURES_SAMPLE=16`;
+`VICTORY_OWN_RESOURCES=1` was in the set and is asserted by `make_env6.py`. The first suite chain
+(on `d5169ddda`) was stopped before it ran a test (it waited for a slot), its log kept as
+`combined6-chain/chain-stopped-d5169ddda.txt`.
+
+**Second addendum (the list closed):** `5b89f0780` merges `fast/nativedesc` `e520ee2b5`
+(`viewplace.rs`: one host descriptor per view kept in a direct-mapped store of 2^16 cells, served by
+a copy while an epoch of five growing counts stands; `places_served`, `places_made` and the
+`condition (A) per frame` line); one conflict, `tools/bench/portline/parse.go`, trivial (both
+branches added names to the A and B1 verdict lists; both kept). `ac09b9605` merges `fast/portline`
+`6a3cc72e4` (adds only `0f0f3ddc3`: `upload::reserve` removed; no caller left in the merged tree,
+read by grep). Own commits: `fe61d1512` (`VICTORY_READ_SITES_FRAMES` one count per window, for
+`10,20,20`), `dd9c81a7f` (DirectStorage requests written straight into the own heap's pool counted,
+compressed apart, in a new `own heap` line). Set `281b04967` (105 switches): `+`
+`VICTORY_VIEW_PLACES=1`, `VICTORY_VIEW_PLACES_CHECK=64`; `VICTORY_MEMORY_ANNOUNCED=check` (not `=1`:
+its author's correction through the coordinator); census frames `10,20,20`. Both crates checked to
+compile with tests through one slot before the suites. The second suite chain (on `ede4f7f06`) was
+stopped too; **`TaskStop` of a background Bash leaves its bash tree running on this host**: both
+stopped chains went on to later steps until their processes were ended by PID (logs
+`chain-stopped-*.txt`).
+
+**Chain before the word (measured, `bench\rootlayout-exe\combined6-chain\chain.txt`):** suites on
+`281b04967` (diag profile, diagnostics feature, one slot each): victory-gpu 887 passed, 0 failed,
+50 ignored (+ 1 and 0/1-ignored targets); victory-loader 105 + 2 + 1; victory-hle 196 passed, 9
+ignored, + 1 + 1; no failure, none of the known flaky ones failed; xtask the two known failures
+(`documented_switches_are_read`: VICTORY_BIND, VICTORY_HELPER_NORMAL, VICTORY_WARM named by notes
+only; `repository_passes_policy`: `re_notes/drivercomp-scripts/*.py`). Build diag + diagnostics
+exit 0 (04:57-04:59 UTC). Staging (05:00, `--all` entry): run 5's binaries kept as
+`victory-a75f40287.exe/.pdb`, `victory-warm-a75f40287.exe`, `victory-play-a75f40287.exe`, each
+checked by sha256 (exe `beeb71a0...27d8`); staged `victory.exe` sha256
+`c75b8ed7d1a77e2a800b65f93ed236d4a58dce111f0086d3ce2cee52441cd419` (crates as `281b04967`),
+diagnostics text present. Plan with `combined6-env.txt`: 83,619 known, 3,273 made before,
+fingerprint `94e57b128fdccbc5` (the plain run's), 0 bad, 0 to make, 0 to put in the library: no
+merged branch changed the translation key; no warm.

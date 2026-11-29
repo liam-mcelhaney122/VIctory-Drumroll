@@ -239,10 +239,48 @@ pub(crate) struct Finished {
     pub steps: [u64; 3],
     /// Its source came from a joined read.
     pub joined: bool,
+    /// It belongs to a planned join (served from its read or not).
+    pub in_join: bool,
+}
+
+/// Totals since the last [`take_totals`] (for the replay test): submit to
+/// done of joined and single requests, file reads and those under 50 us.
+#[derive(Default)]
+pub(crate) struct Totals {
+    pub joined: Hist,
+    pub alone: Hist,
+    pub reads: u64,
+    pub fast_reads: u64,
+    pub read_bytes: u64,
+    pub failed: u64,
+    pub all: Hist,
+}
+
+static TOTALS: Mutex<Option<Totals>> = Mutex::new(None);
+
+fn totals(f: impl FnOnce(&mut Totals)) {
+    let mut t = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+    f(t.get_or_insert_with(Totals::default));
+}
+
+pub(crate) fn take_totals() -> Totals {
+    TOTALS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()
 }
 
 pub(crate) fn finished(f: Finished) {
     OUTSTANDING.fetch_sub(1, Relaxed);
+    if let Some(t) = f.submitted {
+        let latency = us(Instant::now().saturating_duration_since(t));
+        totals(|s| {
+            if f.in_join {
+                s.joined.add(latency);
+            } else {
+                s.alone.add(latency);
+            }
+            s.failed += u64::from(f.failed);
+            s.all.add(latency);
+        });
+    }
     let now = Instant::now();
     with(|s| {
         s.done += 1;
@@ -274,6 +312,11 @@ pub(crate) fn finished(f: Finished) {
 
 /// A worker's file read command of `bytes`: a joined read or a single one.
 pub(crate) fn file_read(bytes: u64, joined: bool, took: std::time::Duration, ok: bool) {
+    totals(|s| {
+        s.reads += 1;
+        s.read_bytes += bytes;
+        s.fast_reads += u64::from(took < std::time::Duration::from_micros(50));
+    });
     with(|s| {
         if joined {
             s.reads_joined += 1;
