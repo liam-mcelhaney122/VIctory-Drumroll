@@ -387,3 +387,19 @@ pages-written words; `texture.rs` refresh by announcement for taken textures). N
 `VICTORY_OWN_RESOURCES=1` was in the set and is asserted by `make_env6.py`. The first suite chain
 (on `d5169ddda`) was stopped before it ran a test (it waited for a slot), its log kept as
 `combined6-chain/chain-stopped-d5169ddda.txt`.
+
+**Second addendum (the list closed):** `5b89f0780` merges `fast/nativedesc` `e520ee2b5`
+(`viewplace.rs`: one host descriptor per view kept in a direct-mapped store of 2^16 cells, served by
+a copy while an epoch of five growing counts stands; `places_served`, `places_made` and the
+`condition (A) per frame` line); one conflict, `tools/bench/portline/parse.go`, trivial (both
+branches added names to the A and B1 verdict lists; both kept). `ac09b9605` merges `fast/portline`
+`6a3cc72e4` (adds only `0f0f3ddc3`: `upload::reserve` removed; no caller left in the merged tree,
+read by grep). Own commits: `fe61d1512` (`VICTORY_READ_SITES_FRAMES` one count per window, for
+`10,20,20`), `dd9c81a7f` (DirectStorage requests written straight into the own heap's pool counted,
+compressed apart, in a new `own heap` line). Set `281b04967` (105 switches): `+`
+`VICTORY_VIEW_PLACES=1`, `VICTORY_VIEW_PLACES_CHECK=64`; `VICTORY_MEMORY_ANNOUNCED=check` (not `=1`:
+its author's correction through the coordinator); census frames `10,20,20`. Both crates checked to
+compile with tests through one slot before the suites. The second suite chain (on `ede4f7f06`) was
+stopped too; **`TaskStop` of a background Bash leaves its bash tree running on this host**: both
+stopped chains went on to later steps until their processes were ended by PID (logs
+`chain-stopped-*.txt`).
