@@ -55,6 +55,17 @@ func TestALineIsReadWithItsTotalsAndMeans(t *testing.T) {
 	if _, ok := ParseLine("some other line"); ok {
 		t.Fatal("not a port line")
 	}
+	// The messages beside the port line share its prefix but are not port
+	// lines (combined8's log; the film is cut at the port line printed with
+	// when=at_the_close_request, not at the message).
+	for _, s := range []string{
+		"2026-11-29T10:49:48.520491Z  INFO victory_gpu::portline: port conditions: the window was asked to close (WM_CLOSE); the film ends here",
+		"2026-11-29T10:46:32.054155Z  INFO victory_gpu::portline: port conditions: the world began (the first frame of 500 draws or more); totals count from here frame=1776",
+	} {
+		if _, ok := ParseLine(s); ok {
+			t.Fatalf("taken for a port line: %s", s)
+		}
+	}
 }
 
 func TestAllZeroIsZeroAndOneFigureIsNot(t *testing.T) {
