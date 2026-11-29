@@ -256,3 +256,15 @@ fall-back not zero.
    outside range lies below it), but nothing enforces it beyond the range's check. Low.
 8. `bindholders.md` 10.15's "a run lives 8 frames" for outside tables is not what the image says
    (two buffers, refilled every other frame); it was about their run store. Naming.
+
+## 9. Tests as run (measured, 2026-11-29, through the machine queue; logs in the session's temp folder `logs/suites1`)
+
+Commit `980e91601`, profile `diag`, `--features diagnostics`, `tools/bench/drawbind/suites.sh`:
+victory-gpu 898 passed, 0 failed, 50 ignored (893 on `d9801db46`; the five new `tablesrest` tests
+pass, the adjusted `tablesfill` test passes); victory-loader 108 + 2 + 1; victory-hle 196 + 1 + 1,
+9 ignored; xtask 7 passed, 2 failed, the same two as on the base (`repository_passes_policy`,
+`documented_switches_are_read`), neither names this branch's files or switches; `go test` of
+`tools/bench/portline` ok; `cargo build --profile diag -p victory --features diagnostics --bins`
+exit 0. Not tested: anything in the title, and the bind paths of `draw/rest.rs` (no unit test
+reaches `State::tables` with a sampler heap or the outside range; covered only by type-checking and
+the pure rules).
