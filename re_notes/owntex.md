@@ -187,3 +187,69 @@ region, whether the pool's textures can be taken next.
 **Unit tests** (`owntex::tests`, pure parts): the switch's words; an announcement moves only the
 blocks it covers and never lowers a stamp; memory outside the range is neither kept nor taken; the
 tiled heap is either view wholly; the judgement; the sample's share and stability.
+
+**Tests as run** (tips: this branch `1e8ab62a4` = `fast/combined` `098dba0ca` + `fast/portline`
+`881415349` + the stage): `cargo_slot.py check --locked -p victory-gpu --lib` exit 0, no warning in
+the files changed; `test --locked -p victory-gpu --profile diag --features diagnostics --lib` 874
+passed, 0 failed, 50 ignored (the six `owntex::tests` among them); `test --locked -p victory-gpu
+--lib` (plain profile) 749 passed, 2 failed: `list::tests::pooled_lists_are_reopened_handed_out_and_freed_when_idle`
+and `watch::tests::a_block_just_written_rests`, each passed alone once afterwards (both named as
+flaky under load before this branch); `test --locked -p victory-hle --lib` 196 passed (+1);
+`go test ./...` in `tools/bench/portline` ok. Not built: the application binary. No title run.
+
+## 4. The run proposed (not made)
+
+On `tools/bench/combined/combined5-env.txt` (`fast/combined`), with a binary built from
+`fast/owntex` (`cargo_slot.py build --release -p victory --features diagnostics --bins`), staged
+into a settled folder with its own warmed cache:
+
+- add `VICTORY_OWN_TEXTURES=check`, `VICTORY_OWN_TEXTURES_SAMPLE=16`;
+- keep `VICTORY_OWN_RESOURCES=1` (the tiled heap's words), `VICTORY_TEXWAIT=1`, the full captures
+  (they already hold 98-104, 155-160, 163-168, 172-182 s);
+- take out `VICTORY_AB=8,VICTORY_BIND_SAME` and `VICTORY_BIND_SAME_CHECK` (an alternation beside a
+  texture check mixes two causes of a changed picture), and the read census if the queue's time is
+  short (otherwise point `VICTORY_READ_SITES` at the tiled heap's card view once to answer 1.4).
+
+Read, in this order: the device (no removal); `tex_unannounced` and its log lines (each one's path,
+region, writer, landing flag): zero in the tiled heap is the condition for `=1`, and the count
+outside it says which class is next; `tex_held` against `tex_announced_detiled` (whether the 64 KiB
+grain re-detiles too much); `tex_watch_asks`, `tex_guard_asks`, `tex_hashed_kib`, `tex_looks` against
+run 5's texture lines; the texwait line (due, waiting, late); the pictures at 155-190 s whole and
+full-size just after the cuts at about 100, 157, 165, 177 s against run 5 (textures that stay coarse
+or black would be announcements that never came). If clean: one run with `=1` (no sample) for the
+figures that must read zero.
+
+## 5. Concerns about the existing code
+
+1. *Sure (read).* `descriptor/host.rs` `remapped` and `page_written` keep at most 32,768 ranges and
+   drop them all when more come with no texture pass to take them (counted only, `STALE[2]`,
+   `PAGE_WRITES[1]`): an announcement can be lost, and the slots there are never due again. An
+   announced design needs that not to drop (a block bit set, not a range list).
+2. *Sure (read).* `kernel_writing` makes the slots due at the **start** of a file read (due one frame
+   on); the end (`title_memory_written(.., false)`) made nothing due before this branch (switch on:
+   it does now). A read that takes longer than a frame can be uploaded half-written; only the looks
+   caught that.
+3. *Sure (read).* `texture.rs` reads a partly mapped texture at most every 30 frames because "nothing
+   tells us when pages arrive"; the runtime does tell (`title_memory_remapped`, `_unmapping`, the tile
+   table through `note_pages`).
+4. *Likely (read).* The relay's `watch::landing` is told before the bytes go in, and nothing tells a
+   texture over that memory after; a texture sampled over memory a shader wrote is caught only by
+   the watch or a hash (the check's log now says when a landing was near).
+5. *Sure (read), notes.* `+0x2157654` is zlib `inflate` used for shader bytecode and a data stream
+   (`writers-resources.md` 3.4), not a tile decompressor as `tiles.md`, `mirrorlist.md` G1 and this
+   task's brief say. Its faults on tile pages were heap pages, not texels (derived there).
+6. *Sure (read), notes.* `texwait.md` 8 counts "the runtime's notice of a DirectStorage write" among
+   what makes a slot due; that holds through `filled` with `VICTORY_STREAM_NOTICE` on (default), not
+   through `title_memory_written`, which needs `VICTORY_PAGE_WRITES` bit 2 (off).
+7. *Minor (read).* `texture.rs`'s header says only textures read through tables are brought up to
+   date (the pass for index-picked ones exists); the `hot_textures` comment's "written through
+   another view" for video is an unverified reading of a run; `ownres`'s generation branch hashes at
+   every generation only for its own diagnostics check.
+
+## 6. Not verified
+
+That the switch shows a whole picture; that no title processor code writes texels in the tiled heap
+(read only as far as `writers-resources.md` reaches); that the tile table's pages are always named by
+`shown_at` (read in code, not tested with the table on); whether the title reads texture bytes back
+(1.4); the cost of `with_title` against the old in-place read for large textures; whether the 64 KiB
+grain over-announces in practice.
