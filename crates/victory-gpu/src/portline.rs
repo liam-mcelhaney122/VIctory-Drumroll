@@ -525,6 +525,47 @@ pub(crate) fn presented(drawn: u64) {
         let now = totals();
         KEPT.lock().unwrap_or_else(|e| e.into_inner()).world = Some((now, std::time::Instant::now()));
         tracing::info!(frame, "port conditions: the world began (the first frame of {WORLD_DRAWS} draws or more); totals count from here");
+        #[cfg(windows)]
+        modules_line("at the world's begin");
+    }
+}
+
+/// The process's modules with their bases and ends, one line each (ours,
+/// the system's, the drivers'), so that an address a fault or a guard names
+/// outside the title can be read as `module+offset` after the run: the bases
+/// move from run to run. Printed at the world's begin and at the close
+/// request (a module loaded in between shows in the second).
+#[cfg(windows)]
+pub(crate) fn modules_line(when: &str) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+    use windows_sys::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleInformation, MODULEINFO};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut handles = vec![std::ptr::null_mut(); 4096];
+    let mut needed = 0u32;
+    let mut out = Vec::new();
+    // SAFETY: a buffer of the size given; plain queries of our own process.
+    unsafe {
+        let process = GetCurrentProcess();
+        if K32EnumProcessModules(process, handles.as_mut_ptr(), (handles.len() * 8) as u32, &mut needed) == 0 {
+            tracing::warn!("process modules ({when}): the list could not be read");
+            return;
+        }
+        for &module in &handles[..(needed as usize / 8).min(handles.len())] {
+            let mut info: MODULEINFO = std::mem::zeroed();
+            if K32GetModuleInformation(process, module, &mut info, size_of::<MODULEINFO>() as u32) == 0 {
+                continue;
+            }
+            let mut path = [0u16; 512];
+            let n = GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) as usize;
+            let path = String::from_utf16_lossy(&path[..n.min(path.len())]);
+            let base = module as u64;
+            out.push((base, base + u64::from(info.SizeOfImage), path));
+        }
+    }
+    out.sort();
+    tracing::info!(count = out.len(), "process modules ({when}): base, end, path follow, one a line");
+    for (base, end, path) in out {
+        tracing::info!("process module: base={base:#x} end={end:#x} path={path}");
     }
 }
 
@@ -611,6 +652,8 @@ pub(crate) fn close_requested() {
     ONCE.call_once(|| {
         tracing::info!("port conditions: the window was asked to close (WM_CLOSE); the film ends here");
         line("at the close request");
+        #[cfg(windows)]
+        modules_line("at the close request");
     });
 }
 
