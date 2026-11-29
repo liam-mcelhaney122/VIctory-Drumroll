@@ -207,3 +207,109 @@ store moves the places' epoch (`viewplace::changed`: none of the layer's counts 
 - Line: `view places per frame (VICTORY_VIEW_PLACES now on|off): asked, served by a copy, made and
   placed; missed: empty cell, the same view at another epoch, another view in the cell; not asked;
   places swept; the epoch moved n times; check: compared, bytes, twins, resource, not made`.
+
+Also built (`21ec21efc`): the line `condition (A) per frame, descriptor work for draws' tables`:
+host descriptors made inside `State::tables` (any making a draw's tables asked for: `mirror`,
+`make_listed`, `make_listed_all`, `make_at`), copies from a view's place, tables made afresh in
+dynamic slots, tables hashed by their records (`own_table`, the made-afresh key loop) and the
+records read for it. Condition (A) of `plan.md` P.goal is all four at 0 (binding by holder counts
+in its own line). Counted always; no switch.
+
+## 5. The end form asked for (2026-11-28 about 21:40), read against the title
+
+### 5.1 A record that names its place (possible; one title writer to keep apart)
+
+- Our device writes 12 bytes of a record (`descriptor.rs` `record`: the tag and two words, into a
+  slot "at least 16 bytes"); the title's fillers copy 32 bytes as plain memory (`+0x4d9efd0`,
+  read); the second filler copies through our device's `CopyDescriptorsSimple`
+  (`bindholders.md` 10.3). So the fourth word (bytes 12-15) is free in every record and is copied
+  with it: **a place's index fits there**, written by `record` when the view is created. A reader
+  checks the place's own copy of the two words (one load, no hash).
+- Who else reads or writes record bytes (read): the compute maker `+0x4eeccb0` writes 16 raw bytes
+  of the console's own form into a record on one branch (`bindholders.md` 1.1; never seen in the
+  censuses, where every record was ours). Such a record has no place and keeps the slow path,
+  counted. Our layer reads 12 bytes everywhere (`ownbuf::record_words`) and compares changed
+  records as bytes in `sync_heaps`; a fourth word changes nothing there. **Not verified**: whether
+  any translated program reads the view heap's memory as data. I know of none (the translator
+  turns descriptor loads into host heap handles); check it in the translator before the word is
+  used.
+
+### 5.2 The ring maps by arithmetic only if the title's pool is made smaller (a title patch)
+
+- Measured (`alloc.md` 3.1, census run of 2026-11-26): the ring of per-draw tables **is** the
+  frame allocator's pool: 216 blocks of 128 KiB (4,096 slots each), title slots 360,448 to
+  1,245,183. 87.5-92 blocks are taken a frame (101 at most), and the pool goes round in about 2.5
+  frames. A block is taken again only after the card has passed the fence of the submission that
+  carried its lists (read, `alloc.md` 1.3: `+0x5c280` under the pool's lock, `+0x24749d0` /
+  `+0x1f75eb0` at submit). `tables.md` 15's "once a second" was read from slot parts and is
+  superseded by this.
+- The host's heap holds 1,000,000 views on this card; one to one would need 1,245,184. The ring
+  alone is 884,736 slots. With the title's persistent slots below 360,448 mirrored, there is room
+  for about 156 blocks, or about 148 with 33,000 dynamic slots kept for root views bound as tables.
+- **The form that needs no table of ours**: patch the pool's block count (set in `+0x5c5ff00`:
+  blocks `0x20` unless `[image+0xa943914]`, bytes of a block from `[image+0xa943910]`, read in
+  `alloc.md` 1.1; this title sets 216 blocks of 128 KiB) down to what fits, for example 144 blocks
+  (18 MiB, about 1.6 frames of the 11.2-11.8 MB a frame takes). Then keep host slot = title slot
+  one to one up to the end of the smaller ring. The title's own fence then guarantees that a host
+  slot is not written again before the card has read it, as it already does for its own memory.
+  Cost: the title waits at a block's take whenever the card is more than about 1.6 frames behind
+  (it already waits there, `alloc.md` 1.3). To verify first: that the view heap's slots past the
+  smaller pool are used for nothing else, and how the pool's memory lies in the heap (the pool's
+  base is the third placeholder of `+0x1e86440`).
+- Without the patch: a map of ours from title block to host block, given at the take and given
+  back when the host submission that carried the block's lists has finished. With 216 title blocks
+  and about 150 host blocks, a take finds no host block whenever more than about 150 are in flight
+  (about 1.6 frames). Those tables then go the old way (counted, so condition (A) fails then).
+
+### 5.3 At the filler: the host table written by plain copies (agreed; no store)
+
+At the existing return hooks of the three fill calls (`victory_loader::table_fill`,
+`+0x248c413`, `+0x321d3`, `+0x248c7d3`), per named slot: the holder's record pointer (as
+bindholders' `from_holders` does), the record's fourth word, the place, and one
+`CopyDescriptorsSimple` into the host slot of the table's title slot. A place not ready at this
+epoch gives a null now, and the bind's old path makes it (counted). Derived cost on the title's
+threads: 6.5 copies and 6.5 cache lines a table, about 0.3-0.6 us (to be measured), against
+4.1-9.9 us for bindholders' fill. Bindholders' time went to its hashed store of (holder, 32
+bytes) and the views' lookups; **that store is not needed once a record names its place**, so I
+agree with the coordinator's reading. A slot still needs a hold of its resource until the card has
+read it: per host block, a list of the places' resources copied into it, dropped when the block is
+given back (no lock a slot). Outside tables (`+0x4fd29e0`: about 40 fills a frame, about 170
+distinct tables): our device's copies already see every slot write, and the copy comes from the
+place there. Tables with constant buffers: constants are root views (`VICTORY_ROOT_CONSTANTS=2`);
+their slots are null and need nothing.
+
+### 5.4 The bind
+
+The table's offset is the host slot of its title slot: arithmetic, nothing read. What stays per
+draw is readiness (5.5), not descriptors.
+
+### 5.5 Where (A) meets (B)
+
+- **Which host copies are let go, and why** (read; the 19.5-28.9 a frame of `bh-s5t` are not split
+  by kind in any log I found):
+  1. buffer **windows** of title memory outside buffer objects (`shadow::let_go_idle`, the `LOOSE`
+     table): let go when nothing but the table holds them, no slot views them, and they were idle
+     4 frames and `IDLE_MS` (shorter in the RAM bands Watch and High). These are the copies behind
+     views of placed memory, the largest class of slots (14,900-26,200 a frame, `drawcensus.md`
+     6.3), in the title's heaps (the write-combined heap at `0x948a00000` is `fast/ownheap`'s);
+  2. copies in place of memory that is about to show something else or be given up
+     (`shadow::in_place_let_go`): the title remaps or decommits it (streaming pools);
+  3. texture host copies idle 4 frames with nothing else holding them (`resource::let_go_idle`,
+     `VICTORY_TEXTURE_SWEEP`): the memory policy of lazy textures;
+  4. texture copies replaced by ones with more levels (`REPLACED`: mips streaming in);
+  5. a title texture released (`resource.rs` drop): a real release.
+  Kinds 1 and 2 go with memory owned on the card (B). Kinds 3 and 4 go with owned textures made
+  whole once (ownres, tiles). Kind 5 stays, and is rare (0.5-5.5 a frame, `bh-s5t` "releases of
+  viewed resources").
+- **So (A) can be complete before (B) only if places are made again where a copy goes, not where
+  a draw asks**: keep, per host copy, a list of the places that name it, and remake them on a
+  thread of ours at the let-go (or drop the place and make it at the fill), so that no draw makes
+  one. With (B), places stand for the view's life and the question goes away.
+- **Readiness with every resource owned and its state tracked per resource** (derived from
+  `draw.rs` `readable` and `listcost`): buffer refreshes go (the title's writes land in card
+  memory), and texture uploads go (owned textures are written at the title's moments). What
+  stays is a resource's state where its use changes (render target or depth to shader read,
+  unordered access to read), plus the tested-depth read. That is per resource and per change, not
+  per draw, if the transitions follow the title's own barriers or a per-resource last use. Whether
+  the title's own barriers are enough to drive that is not read here (a question for stages C and
+  B).
