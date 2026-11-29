@@ -14,6 +14,11 @@
 //!   off: that log takes them otherwise);
 //! - read-ahead ([`super::ahead`]) when on: queued, dropped, done, and its
 //!   reads' times;
+//! - file reads issued by the workers (merged reads, [`super::merge`]:
+//!   joined and single), their bytes against the bytes the requests asked
+//!   for, failed joined reads; the submits made with merging on and the
+//!   joins they planned; submit to done of the requests served from a joined
+//!   read and of the others;
 //! - the machine: this process's file reads and writes, the drive's (all
 //!   physical disks) reads and writes with their average times and queue,
 //!   hard faults in and pages written out by the system, processor time of
@@ -165,6 +170,22 @@ struct Second {
     ahead_done: u64,
     ahead_bytes: u64,
     ahead_read: Hist,
+    /// File read commands the workers issued: joined, single; their bytes;
+    /// joined reads that failed (their requests read alone).
+    reads_joined: u64,
+    reads_single: u64,
+    bytes_joined: u64,
+    bytes_single: u64,
+    joined_failed: u64,
+    read_joined: Hist,
+    read_single: Hist,
+    /// Submits with merging on, of all; joins planned, requests in them.
+    submits_merging: u64,
+    joins: u64,
+    joined: u64,
+    /// Submit to done of requests served from a joined read, and the rest.
+    latency_joined: Hist,
+    latency_alone: Hist,
 }
 
 static SECOND: Mutex<Option<Second>> = Mutex::new(None);
@@ -216,6 +237,8 @@ pub(crate) struct Finished {
     pub cycles: u64,
     /// Read, inflate, BCPack nanoseconds.
     pub steps: [u64; 3],
+    /// Its source came from a joined read.
+    pub joined: bool,
 }
 
 pub(crate) fn finished(f: Finished) {
@@ -227,7 +250,13 @@ pub(crate) fn finished(f: Finished) {
         s.bytes_out += f.bytes_out;
         s.bytes_in += f.bytes_in;
         if let Some(t) = f.submitted {
-            s.latency.add(us(now.saturating_duration_since(t)));
+            let latency = us(now.saturating_duration_since(t));
+            s.latency.add(latency);
+            if f.joined {
+                s.latency_joined.add(latency);
+            } else {
+                s.latency_alone.add(latency);
+            }
         }
         s.run.add(us(now.saturating_duration_since(f.started)));
         for k in 0..3 {
@@ -240,6 +269,35 @@ pub(crate) fn finished(f: Finished) {
         }
         s.workers[w].0 += f.wall_ns;
         s.workers[w].1 += f.cycles;
+    });
+}
+
+/// A worker's file read command of `bytes`: a joined read or a single one.
+pub(crate) fn file_read(bytes: u64, joined: bool, took: std::time::Duration, ok: bool) {
+    with(|s| {
+        if joined {
+            s.reads_joined += 1;
+            s.bytes_joined += bytes;
+            s.joined_failed += u64::from(!ok);
+            s.read_joined.add(us(took));
+        } else {
+            s.reads_single += 1;
+            s.bytes_single += bytes;
+            s.read_single.add(us(took));
+        }
+    });
+}
+
+/// A submit: whether merging was on, the joins it planned and the requests
+/// in them.
+pub(crate) fn merging(on: bool, reads: u64, joins: u64, joined: u64) {
+    if reads == 0 {
+        return; // as `submitted`: a submit of no requests is not counted
+    }
+    with(|s| {
+        s.submits_merging += u64::from(on);
+        s.joins += joins;
+        s.joined += joined;
     });
 }
 
@@ -320,6 +378,8 @@ fn line_text(s: &Second, outstanding: i64, seconds: f64, m: &Machine, mapping: O
          submits {} of {} requests, outstanding at a submit {}, now {}; status seen after ms {}; \
          workers s: read {:.2} inflate {:.2} bcpack {:.2} rest {:.2}; by worker (wall/on a processor) [{}]; \
          title mapping (calls/pages/ms/longest ms/ms waiting) {}; read-ahead: {}; \
+         file reads {} ({} joined {:.1} MB, {} single {:.1} MB; {} joined failed), {:.1} MB read for {:.1} MB asked, read ms joined {} single {}; \
+         merging in {} of {} submits, {} joins of {} requests; submit to done ms joined {} alone {}; \
          machine: ours read {:.1} write {:.1} MB/s; disks read {:.1} MB/s at {:.1} ms, write {:.1} MB/s at {:.1} ms, queue {:.1}; \
          hard-fault pages in {:.0}/s, pages written out {:.0}/s; processors busy {:.2}, outside this process {:.2}",
         s.done,
@@ -341,6 +401,22 @@ fn line_text(s: &Second, outstanding: i64, seconds: f64, m: &Machine, mapping: O
         workers.join(" "),
         mapping,
         ahead,
+        s.reads_joined + s.reads_single,
+        s.reads_joined,
+        s.bytes_joined as f64 / 1e6,
+        s.reads_single,
+        s.bytes_single as f64 / 1e6,
+        s.joined_failed,
+        (s.bytes_joined + s.bytes_single) as f64 / 1e6,
+        s.bytes_in as f64 / 1e6,
+        s.read_joined.ms3(),
+        s.read_single.ms3(),
+        s.submits_merging,
+        s.submits,
+        s.joins,
+        s.joined,
+        s.latency_joined.ms3(),
+        s.latency_alone.ms3(),
         m.own_read_mb,
         m.own_write_mb,
         m.disk_read_mb,
@@ -672,6 +748,8 @@ mod tests {
         assert!(text.contains("[1.00s/1%]"), "a worker that ran 1% of its wall: {text}");
         assert!(text.contains("title mapping (calls/pages/ms/longest ms/ms waiting) 3/40/12/5/1;"), "{text}");
         assert!(text.contains("read-ahead: off;"), "{text}");
+        assert!(text.contains("file reads 0 (0 joined 0.0 MB, 0 single 0.0 MB; 0 joined failed), 0.0 MB read for 1.0 MB asked"), "{text}");
+        assert!(text.contains("merging in 0 of 0 submits, 0 joins of 0 requests; submit to done ms joined - alone -;"), "{text}");
         assert!(text.contains("disks read 20.0 MB/s at 150.0 ms"), "{text}");
         assert!(text.contains("outside this process 2.50"), "{text}");
     }
