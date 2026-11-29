@@ -536,3 +536,22 @@ served against made, misses by reason (no place, the epoch moved, its copy went,
 above all: a place that outlived its copy); A2's fall-backs "no place" and "place stale" against
 run 6; the port line's (A) figures; private bytes against run 6 with the same own heap (the
 store logs its bytes at start).
+
+### 9.8 Tests of the revision (measured, through the machine queue)
+
+- `db2d1171a` (the revision before the merges): victory-gpu 897 passed, 0 failed, 50 ignored;
+  victory-loader 108 + 2 + 1; victory-hle 196 + 1 + 1, 9 ignored; xtask the two known failures;
+  build exit 0.
+- `e744fe8de` (with `fast/combined` and A3): victory-gpu 926 passed, 2 failed: the known
+  `timeline::report::tests::real_waits_are_recorded_with_who_ended_them` (alone: failed too) and my
+  `a_fill_copies_a_place_of_the_epoch_now_and_nothing_else` (alone: passed). Cause, mine: the
+  test read the epoch after the making, and the places' device tests move the store's epoch
+  (`changed`) in parallel. Fixed in `7659a4a8d` and `9dbdf1a6f`: epoch and copies gone read before
+  the making, the device tests one at a time behind a lock.
+- `9dbdf1a6f`: victory-gpu 926 passed, 2 failed, 50 ignored:
+  `list::tests::pooled_lists_are_reopened_handed_out_and_freed_when_idle` (known; alone: passed)
+  and `watch::tests::what_the_kernel_writes_through_is_not_guarded_for_another_view` (not mine,
+  neither file is changed by this branch; alone: passed). The `viewplace` tests alone five times:
+  11 passed, 0 failed each time. victory-loader, victory-hle, the Go reader, the build: as above on
+  `e744fe8de` (loader 108 + 2 + 1, hle 196 + 1 + 1, go ok, build exit 0).
+- `git merge-tree` of `fast/combined` `36113bba8` over this branch: no conflict.
