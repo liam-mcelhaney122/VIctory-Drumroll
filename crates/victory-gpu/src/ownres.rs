@@ -303,6 +303,12 @@ fn heap() -> Option<Heap> {
     Some(h)
 }
 
+/// The tiled heap's processor base, size and card base, once the title has
+/// set it up and the launcher has told where its words are (`crate::owntex`).
+pub(crate) fn tiled_heap() -> Option<(u64, u64, u64)> {
+    heap().map(|h| (h.cpu, h.size, h.card))
+}
+
 fn to_card(at: u64) -> u64 {
     heap().map_or(at, |h| h.to_card(at))
 }
@@ -1392,6 +1398,11 @@ extern "system" fn done(kept: *const [usize; 15], stack: usize) {
     let finals: Vec<(u64, u64)> = physical.iter().filter(|c| plausible(c.0, c.1)).map(|&(at, len)| (to_card(at), len)).collect();
     // SAFETY: the thunk's stack pointer as it was: the call's return address.
     let by = if stack >= 0x1_0000 { crate::callers::in_title(unsafe { *(stack as *const usize) }).unwrap_or(0) as u32 } else { 0 };
+    // The title says the chunks final: at both views (`crate::owntex`).
+    for &(at, len) in physical.iter().filter(|c| plausible(c.0, c.1)) {
+        crate::owntex::announce(at as usize, len as usize);
+        crate::owntex::announce(to_card(at) as usize, len as usize);
+    }
     let mut bytes = 0;
     {
         let mut life = life_mut();
@@ -1425,6 +1436,12 @@ extern "system" fn pages(kept: *const [usize; 15], _stack: usize) {
         return;
     }
     count(if writing { N_WRITING } else { N_WRITTEN }, n);
+    // Written: final at both views (`crate::owntex`).
+    if !writing && let Some(h) = heap() {
+        let at = h.cpu + first * PAGE;
+        crate::owntex::announce(at as usize, (n * PAGE) as usize);
+        crate::owntex::announce(h.to_card(at) as usize, (n * PAGE) as usize);
+    }
     let made = life_mut().batch(first, n, writing);
     flush();
     count(N_PAGE_BYTES, made);

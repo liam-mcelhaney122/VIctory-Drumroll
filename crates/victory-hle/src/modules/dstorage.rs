@@ -2258,6 +2258,9 @@ fn into_destination_now(
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        // (Counted where the destination is the own heap's pool in card memory:
+        // `victory_gpu::ownheap`, `VICTORY_OWN_HEAP`.)
+        victory_gpu::ownheap::streamed_into(request.destination as usize, len, request.options & (ZLIB | BCPACK) != 0);
         // After the GPU's page mappings put aside over the destination
         // (`victory_gpu::maps`; pool pages are written by page, below).
         victory_gpu::maps::clear(request.destination as usize, len);

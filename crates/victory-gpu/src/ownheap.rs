@@ -553,6 +553,24 @@ pub(crate) fn texture_read(at: usize, n: usize) {
     }
 }
 
+/// Per frame-rate line: DirectStorage requests written straight into the pool (address
+/// destinations): compressed ones (the inflater reads its own output back for matches, through
+/// the bus) and their bytes, uncompressed ones and their bytes.
+static STREAMED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// DirectStorage is about to write `len` bytes at `at` (an address destination); `compressed`:
+/// decoded there (zlib or BCPack). Counted if that is the pool's memory, the first few said.
+pub fn streamed_into(at: usize, len: usize, compressed: bool) {
+    if !touches(at as u64, len as u64) {
+        return;
+    }
+    let k = if compressed { 0 } else { 2 };
+    STREAMED[k + 1].fetch_add(len as u64, Relaxed);
+    if STREAMED[k].fetch_add(1, Relaxed) < 8 && compressed {
+        tracing::warn!(at = format_args!("{at:#x}"), len, "own heap: a compressed DirectStorage request is decoded straight into the pool (card memory read back through the bus)");
+    }
+}
+
 /// Per frame-rate line: lists of copies sent ahead of submissions, and their copies.
 static BATCHES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -690,6 +708,14 @@ pub(crate) fn log(frames: f64) {
         reads[2] / 1e6,
         reads[3],
         kb(reads[4]),
+    );
+    let streamed = take(&STREAMED);
+    tracing::info!(
+        "own heap, DirectStorage requests written straight into the pool per frame: {:.1} compressed ({:.1} KB, decoded in card memory: the inflater reads its output back through the bus), {:.1} uncompressed ({:.1} KB)",
+        streamed[0],
+        kb(streamed[1]),
+        streamed[2],
+        kb(streamed[3]),
     );
 }
 

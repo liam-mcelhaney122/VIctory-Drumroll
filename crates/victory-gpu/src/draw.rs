@@ -3692,6 +3692,8 @@ impl State {
                     continue;
                 }
                 crate::texwait::lean_count(crate::texwait::LEAN_CHANGED);
+                // `check`: whether anything announced it (`crate::owntex`).
+                crate::owntex::look_changed(at, len);
                 if crate::texwait::lean_would_miss(done, true) && own() {
                     let on = crate::texwait::recheck_lean();
                     crate::texwait::lean_count(if on { crate::texwait::LEAN_MISSED_ON } else { crate::texwait::LEAN_MISSED_OFF });
@@ -3892,12 +3894,16 @@ impl State {
                     at_once();
                 }
                 let again = partly.map(|mapped| (frame + 1, mapped));
-                let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
+                // (Not for a texture whose memory's writes are announced:
+                // `crate::owntex`.)
+                let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None }
+                    .filter(|&(at, len)| crate::owntex::looks_after_upload(at, len));
                 match memory {
                     Some((at, len)) => {
                         #[cfg(feature = "diagnostics")]
                         let printed = std::time::Instant::now();
                         let print = crate::texture::fingerprint(at, len);
+                        crate::owntex::printed(at, len);
                         #[cfg(feature = "diagnostics")]
                         {
                             tex_census(8, 1);
@@ -4030,7 +4036,8 @@ impl State {
                 crate::texture::staged_memory(resource)
             } else {
                 None
-            };
+            }
+            .filter(|&(at, len)| crate::owntex::looks_after_upload(at, len));
             crate::texture::unstage(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
@@ -4048,6 +4055,7 @@ impl State {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
+                    crate::owntex::printed(at, len);
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                 }
                 None => host.texture_slot_done(index, write, again),
@@ -4982,6 +4990,7 @@ impl State {
         let host = heap.host()?;
         let mut hash = RecordHash::default();
         let mut shown = true;
+        let mut hashed = 0u64;
         for u in &group.entries {
             let handle = table + u64::from(u.table_offset_dwords) * 4;
             let index = heap.index(handle)?;
@@ -4989,12 +4998,14 @@ impl State {
             // SAFETY: a descriptor slot of a bound heap, in title memory.
             let words = crate::ownbuf::record_words(handle);
             hash.add(words);
+            hashed += 1;
             shown &= if words[0] == crate::descriptor::VIEW_TAG {
                 host.shows_record(index, u64::from(words[2]) << 32 | u64::from(words[1]))
             } else {
                 host.shows_none(index)
             };
         }
+        crate::viewplace::table_hashed(hashed);
         Some((hash.0, shown))
     }
 
@@ -5281,6 +5292,7 @@ impl State {
         compute: bool,
     ) -> Few<(u8, u32), 16> {
         use crate::tablecosts::Part;
+        let _proof = crate::viewplace::in_tables();
         let mut clock = crate::tablecosts::Clock::start();
         let census = crate::tablecensus::on().then(std::time::Instant::now);
         let (mut census_making, mut census_plain) = (0u64, 0u64);
@@ -5585,6 +5597,7 @@ impl State {
                         h.add(words);
                     }
                 }
+                crate::viewplace::table_hashed(u64::from(n));
                 (if anywhere { 0 } else { table }, n, h.0)
             };
             table_count(TableCount::Asked, 1);
@@ -5934,6 +5947,7 @@ impl State {
                 crate::tablecosts::table_at(index, heap.slots(), host.count());
             }
             table_count(TableCount::Made, 1);
+            crate::viewplace::table_made();
             crate::bindsplit::worked();
             table_count(TableCount::Constants, u64::from(constants));
             table_count(TableCount::Slots, u64::from(n));
@@ -6893,6 +6907,7 @@ pub(crate) fn table_line(frames: f64) {
     crate::indirectcall::line(frames);
     crate::bindsplit::line(frames);
     crate::viewstore::line(frames);
+    crate::viewplace::line(frames);
     crate::tablefill::line(frames);
     crate::bindholders::line(frames);
     #[cfg(feature = "diagnostics")]
