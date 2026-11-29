@@ -340,3 +340,211 @@ the line then holds the waiting part until the writing list has run is the line'
 Concern 8 (added): the list pool's tests read a pool that other tests in the same process take lists
 from; they can fail under parallel tests without a fault in the pool (sure of the race in the test
 code; the code under test is not implicated).
+
+## 7. Run 8's oracle differences (2026-11-29; run `20261129-054523-combined8`, `fast/combined8` `a832743b8`)
+
+### 7.1 What the log gives (read)
+
+- The last line: 8,332 lists compared (221,107 title calls; 316,658 host calls on host lists,
+  303,776 by the stream); 8,114 equal; 218 with differences in 3,080 title calls; 9 expected at
+  pieces' starts; none not compared.
+- **The line printed the counts of only the eight largest kinds** (a limit of mine, now 32), and
+  the first instance of each of the 17 kinds with its pass and the list's place in its job. Counts
+  by pass and place over all cases are not in the log: the oracle now prints them (7.3).
+
+| kind (count where printed) | first instance: pass, list in job | class | whose |
+|---|---|---|---|
+| `execute_indirect`: `ExecuteIndirect` argument 3 has another value (1,437) | `+0x111c540`, 2 (0xe0 against 0x2020) | (a) the offset in our clamped copy of the arguments (`draw.rs` `execute_indirect`: `bounded`, `at` from the batch or the window, whose placement follows the list's own history: `self.window`, `list.first_use`, the batch's places) | the oracle (it compared our copy's layout) |
+| `ExecuteIndirect` argument 2 names something else (590) | `+0x1353d40`, 0 | (a) the same buffers: a scratch buffer of one side met two of the other | the oracle |
+| `SetComputeRootShaderResourceView` argument 1 names something else (510) | `+0x1353d40`, 0 (0x2e0000000 against 0x36d510000) | (a) the host copy that answers for a title address at that moment (`root_view_at`; the own heap, card-only promotions and a table's constant copies decide it, and they change over time) | the oracle; the choice is the other stages', by design |
+| `SetGraphicsRootShaderResourceView` argument 1 names something else (424) | `+0x1353d40`, 0 | (a) as above | the oracle |
+| `execute_indirect` host calls in number (46); `dispatch` ... (45); `dispatch_mesh` ... (4); `draw` ...; `draw_indexed` ... (counts of the last two not printed) | `+0x111c540` 2 and 1 and 0, `+0x1353d40` 0 | (c) mostly our own work at a bind: argument clamps, texture uploads; also the same-state filter `given`, whose checks read global counters (`cardonly::promotions()`) and so can skip a call on one side and not the other | the oracle for our own work; the filter is correct for each list |
+| `ResourceBarrier` argument 6 names something else (6), argument 8 has another value (0x200 against 0) | `+0x1353d40` 0, `+0x111c540` 0 | (a) our scratch buffers' transitions: their state before is what the list's earlier recordings left | the oracle |
+| `close`: `ResourceBarrier` with other arguments (number) | `+0x1353d40`, 0 | (a) our buffers made common at a close (`HostList::close`): which ones follows each side's clamps | the oracle |
+| `ClearDepthStencilView` argument 0 names something else; `OMSetRenderTargets` argument 3 ... | `+0x1353d40`, 0 | (a) a fresh view from the output ring at each call (`host.output_views`): handles differ, and a reused slot breaks the one-to-one matching | the oracle |
+| `dispatch`: `SetComputeRoot32BitConstants` argument 11 has another value | `+0x1353d40`, 6 | (d) **our ambient stand-in's constants** (`ambient.rs` `after`, recorded after the title's `CS_CacheScreenSpaceRadiance` dispatch, which the pre-pass's job records): the 15 words are level 0.8, constant 0, strength 1.0, radius 0.6, 0.1, 0.45, the image's 640 x 360, then word 8 = `follow(Radiance)` (host 0.265, stream 0.113), 4.0, air 0, light probe 0, jump 3.0, fresh 0, word 14 = `frame_ms(Radiance)/1000` (host 0.077 s, stream 0.030 s). Both come from the wall clock at the recording, through global once-a-frame state (`frame_ms`: `LAST`, `DT`). The title's own root constants are copied at its call in both forms (`State::set_constants`; the stream's bytes) and are not involved. | **the oracle's doubling**: the shadow stream recorded the stand-in a second time about 30 ms after the host list and took the frame's keeping again, so the next frame's host list got a shortened time step. Fixed: no stand-in in a shadow stream (`thin::in_shadow`), the host side's stand-in is our own work |
+| `dispatch`: `ResourceBarrier` against `CopyTextureRegion` | `+0x111c540`, 0 | (b) the stream uploaded a texture (a 128 x 72 R32_FLOAT, from a placed footprint) that the host list did not: the title wrote it again between the host form's bind and the stream's (`texture::upload_from` runs at the bind when the texture is title-written) | real: the host form reads a texture's content at the call |
+| the title's calls differ: `allocate_upload` against `allocate_upload (marked)` | `+0x111c540`, 1 | (d) the stream's mark for memory the host list handed out was not read as the same title call | **the oracle's fault: fixed** (`thin.rs` `translate`, test `memory_handed_out_both_ways_is_one_title_call`) |
+
+- **The picture took the host form** for every list of both passes (the oracle's lists too: their
+  host list is submitted, the stream thrown away).
+
+### 7.2 What the oracle compares now (built, tested; not run in the title)
+
+- Our code tells the oracle, just before a host call on a list that may be armed, what the host
+  words it passes stand for (`list/oracle.rs` `name`, `name_at`, `name_word`), and brackets its own
+  work (`own`); the tap applies it to the call it writes down (`oracle::apply`).
+  - Root views: the host address stands for the title address (`draw.rs`, title views and tables'
+    constant buffers).
+  - `ExecuteIndirect`: our copy at its offset stands for the title's argument address, the count
+    buffer at its offset for the title's count address.
+  - Root constants: our words and a table's place made for the draw are names (the one-to-one
+    matching); the title's own constants stay values.
+  - The ambient stand-in after a title dispatch: our own work (not recorded in a shadow stream).
+  - Target and cleared views: the handle stands for the view record's key (the title resource and
+    the view's description).
+  - Own work: the argument clamp (by the title's argument address), a texture upload (by the title
+    resource), our buffers at a close. Compared as sets of what they are for; unlike clamps and
+    closes are counted apart ("our own work unlike"); a texture brought up to date on one side only
+    stays a difference.
+- A second oracle line every five seconds: what was mapped, by kind; our own work unlike, by kind;
+  cases with differences of cases, by pass and the list's place in its job.
+- Not mapped (still compared by the one-to-one matching or by value): root unordered-access views
+  (`draw.rs` about 3062), the fixed layouts' words (`fixed_words`, `send_constants`), our own views
+  of the directory, faults and strides (process-wide, the same on both sides), the second root of a
+  fixed layout.
+
+### 7.3 Real differences, and the host form
+
+- **A texture written by the title between the host form's bind and the list's run**: the host list
+  draws with the texture as it was at its call; the stream would have had it as it was at its later
+  run. On the console the card reads the memory when the list runs. Not a code fault of the host
+  form as written but its timing: textures are brought up to date at the bind
+  (`texture.rs` `upload_from`, called from the bind's texture paths and `list.rs` `copy_resource`),
+  not at submission as buffers' refreshes are (`HostList::defer`, at the submitting thread). The fix
+  belongs to that path (bring title-written textures up to date in the submission's preparation, in
+  list order); I did not change it (texture refreshes are stage B's, `fast/ownheap` / `fast/landread`).
+- No other class reads as a fault of the host form. One reads as a fault of the oracle, fixed.
+
+### 7.4 Could run 8's host lists have drawn wrongly (derived, assumed where said)
+
+- Class (a): no. Each side is right for its own copies; the oracle compared names.
+- Class (c) of our own work and of the same-state filter: no. Each list's own state decides.
+- Class (b), textures: yes, for a list that samples a texture the title rewrote after the list's
+  call and before its run; it samples the earlier content. What it looks like (assumed):
+  - in the local-light shadow faces and the cascades, alpha-tested casters (foliage, fences) with a
+    one-update-old or missing alpha: holes or solid blocks in the shadow, for a frame;
+  - in the depth pre-pass, the same geometry's depth wrong for a frame, then holes or flicker where
+    the G-buffer passes test against it;
+  - the instance seen is a 128 x 72 single-float texture sampled by a dispatch in the cascades'
+    first list: a small parameter map (its use not read); stale by one update, a cascade's
+    fitting or culling a frame late: popping at cascade edges.
+  - Where to look: the captures' shadowed foliage and the cascade edges, in frames where the
+    sun's cascades run (14 % of the census film's frames).
+
+### 7.6 The grading of the sunset beach shot (runs 8 and 8a; read in code and logs, nothing run)
+
+- **Which compute work the two passes record.**
+  - `title+0x4e3cdd0`, in the pre-pass's first call, is flag-gated: `[image+0x78a9b88]` must be
+    set (`re_notes/passkinds.md` 8.1). It records `Dispatch` after `+0x248c2a0`'s compute root
+    bindings.
+  - The draw loop's `+0x139fa0` dispatches when TLS `+0x95c` is 1.
+  - Run 8's timeline names host-form dispatches from `title+0x4e3d1af < +0x27c2363` and
+    `< +0x27c2234` (inside `+0x27c2190`'s work, 0.3 and 0.2 a frame) and from
+    `+0x2951ba < +0x25d8a43` (0.5 a frame, 6 ms each).
+  - The oracle's root-constant difference is at a `dispatch` of the pre-pass's seventh list in its
+    job, and is our own pass: the ambient stand-in after `CS_CacheScreenSpaceRadiance` (7.1). So the
+    pre-pass's job records the title's screen-radiance cache, and our stand-in follows it on the
+    same list.
+- **What the root constants are read from, and when.**
+  - The title's own: copied at its call in both forms.
+  - Our words (`host_word`): at the bind, which in the host form is the title's call.
+  - The stand-in's: from our clock and global once-a-frame state, at the recording, which in the
+    host form is the title's call and in the stream the list thread's run.
+- **What a wrong value would do (read in `ambient.rs`).** The stand-in replaces the indirect light
+  the title's rays cannot find. It averages the screen's radiance into cells and keeps a slow mean
+  of the surroundings' light, moving it by `follow` = 1 - exp(-dt/250 ms) each frame, with a jump
+  factor of 3. A wrong `follow` or time step makes the mean lag or lead; over a long, steady shot it
+  settles to the same value, so it should not tint a whole shot (derived).
+  - A wrong image or a wrong cell average would: the indirect light then takes the colour of
+    whatever it averaged. At sunset, more orange where the sky's blue should light the shadows (the
+    integrator's 147/88/46 against 140/91/66 is that direction).
+  - The oracle compares neither the cells' content nor the image's descriptors (names only).
+- **Candidates in my order (none proven):**
+  1. The doubled keeping of the oracle's lists, now fixed. Small, in my reading: about one Radiance
+     list in 16 sampled, and the step shortened for one frame by about the list threads' delay.
+  2. The stand-in reading its image through a table converted at the title's call (host form)
+     rather than later. If the title writes that table's descriptors after the dispatch call, the
+     host form binds the earlier ones. The oracle is blind to it, since descriptors' contents are
+     not compared.
+  3. A texture the dispatch samples, brought up to date at the bind (7.3) and so older in the host
+     form.
+  - Run 8b (all lists in the stream) decides whether host lists cause it. If they do, the next
+    question is answered by a run with `VICTORY_AMBIENT=0` beside it, or by the oracle on the
+    stand-in's table (not built).
+
+### 7.7 Where the host form's time goes on the title's threads (run 8's census and timeline)
+
+| method | host form (title's threads) | stream (list threads), run 8 |
+|---|---|---|
+| close | 37-40 a frame, 132-246 us a call (5.3-9.1 ms) | 194 a frame, 32 us a call |
+| dispatch | 46 a frame, 117-148 us | 1,384, 13 us |
+| execute_indirect | 99-149, 36-45 us | 3,681, 30 us |
+| reset | 37, 27 us | 194, 28 us |
+| draw | 9, 20 us | 171, 27 us |
+
+The census times a call from its start to its end on its thread (waits and preemption included).
+The two forms do not record the same calls: the stream no longer has these two passes. So only
+like work compares.
+
+- **close: a wait of the form's own placement (removed).** The timeline names it: "a list's close
+  waits for the heap's views", 8.58 ms a frame in 0.8 waits (longest 18.24 ms), on a title thread
+  at `host::HostList::take_coming < host::HostList::close < list::thin::host_close` (3.65 ms a
+  frame), ended by `victory-aside`. That thread was doing "beside: the heap's views" (25.81 ms a
+  frame, longest 56.67), the own heap's work (stage B). The list threads wait the same way
+  (2.64 ms), less because they close later.
+  - Now a host-form close leaves those refreshes to the submission's detach on our thread
+    (`HostList::close_leaving_coming`, `finish_coming` in `list::detach` and `detach_parts`). They
+    are steps for submission time, not commands of the list. Test
+    `a_host_lists_close_leaves_the_refreshes_still_coming_to_its_submission`.
+  - What remains in a close (indirect scratch made common, batched clamps, the card budget, queries)
+    is the same work as the stream's close.
+- **dispatch: the conversion's work at these passes' dispatches, not the form's.**
+  - 0.5 calls a frame from `title+0x2951ba < +0x25d8a43` take 6 ms each (2.99 ms a frame). The
+    timeline shows no wait under them, so they ran or were preempted. I cannot attribute them
+    further from these files.
+  - Candidates by reading:
+    - building the directory of title memory for a shader that reads by address
+      (`State::memory_ready`);
+    - tables and views (stage A's spans on the title's threads: "tables at fill" 5.3-7.7 ms and "a
+      view written into a descriptor slot" 0.4-3.8 ms a thread a frame, though most of that is at
+      the title's fills, outside our list calls);
+    - our ambient stand-in after the radiance dispatch.
+  - Not the form's own: the host form adds a thread-local case check, two time-stamp reads, the
+    census's thread-local add, and the "follows" flag.
+- **execute_indirect: the bind, the same per call in both forms** (36-45 us against 30 us): stage
+  A's tables and the argument clamp, now on the title's threads for these passes. That is the
+  design's own consequence.
+- **reset: the same in both** (27 us): `reset_own`, D3D12's allocator and list reset. The host form
+  adds the pass and fragment reads: three small locked lookups and two thread-local block reads.
+- **The form's own costs removed:** the close's wait for the aside thread. **Kept:** the census
+  (only with `VICTORY_LIST_CENSUS`) and the pass and fragment reads (with `VICTORY_HOST_LISTS`).
+
+### 7.5 Settings for the next run, and what its oracle lines must read
+
+- The same set as run 8 (`VICTORY_HOST_LISTS=pass=0x111c540,pass=0x1353d40`,
+  `VICTORY_HOST_LISTS_ORACLE=16`, `VICTORY_LIST_CENSUS=1`) on this branch's tip, so the two runs
+  compare by kind.
+- The oracle line: differing cases few, all of them in kinds that name a real class: "a texture
+  upload on one side only", or calls in number from the same-state filter. No kind naming
+  `ExecuteIndirect` arguments, root shader-resource views, target or cleared views, barriers of our
+  buffers or `allocate_upload`: any of those left means a mapping is missing or wrong (the
+  "what was mapped" line names how many of each kind were mapped).
+- The second line: "our own work unlike" counts of argument clamps and closes (each side's
+  history, expected), and the differing cases spread by pass and place.
+- The census: the host form's `close` near the stream's per call (run 8: 246 against 32 us); the
+  timeline's "a list's close waits for the heap's views" no longer at
+  `take_coming < close < host_close` on the title's threads. The wait moves to the line's
+  thread, at `finish_coming < detach`: read whether the submitting thread's chain grows by it (run
+  8: "the line: submissions joined" 29.3 ms a frame on `victory-submit`).
+- Read beside run 8b (all lists in the stream) for the sunset shot's grade: if 8b's grade is 7c's,
+  the host lists caused it, and the candidates of 7.6 are next. A run with `VICTORY_AMBIENT=0`
+  under the same set tells whether it is the stand-in's.
+
+### 7.8 Tests as run (tip `33819cb7a`, with `fast/combined8` `18fce2bbf` merged, 2026-11-29)
+
+- `victory-gpu --features diagnostics`: 957 passed, 1 failed, 50 ignored. The failure is the
+  known `writers::tests::the_first_write_to_each_page_is_noted_with_its_callers`.
+- Both list pool tests pass in the parallel run now. Their race with other tests is closed by
+  `list::tests::pool_held`: the pool's tests and the tests that take host lists from the pool run
+  one at a time.
+- New, passing:
+  - `list::thin::tests::memory_handed_out_both_ways_is_one_title_call` (fails without the fix:
+    "the title's calls differ");
+  - `list::oracle::tests::meanings_replace_what_they_name_and_nothing_else`;
+  - `list::oracle::tests::our_own_work_is_compared_by_what_it_is_for`;
+  - `replay::tap::tests::host_words_told_by_their_meaning_compare_by_it` (untold, the same calls
+    differ);
+  - `list::thin::tests::a_host_lists_close_leaves_the_refreshes_still_coming_to_its_submission`
+    (with the old close the close waits for the blocked work);
+  - `list::thin::tests::only_a_shadow_stream_runs_in_the_shadow`.
