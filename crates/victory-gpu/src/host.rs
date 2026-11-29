@@ -7592,16 +7592,42 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.close_with(true);
+    }
+
+    /// [`HostList::close`] without waiting for the refreshes a thread of
+    /// ours is still finding for the list ([`HostList::refreshes_coming`]):
+    /// for a host list closed on the title's thread (`VICTORY_HOST_LISTS`),
+    /// which would wait there for that thread (run 8: "a list's close waits
+    /// for the heap's views" on the title's threads). They are taken by
+    /// [`HostList::finish_coming`] before the submission is prepared; they
+    /// are steps for submission time, not commands of the list.
+    pub(crate) fn close_leaving_coming(&self) {
+        self.close_with(false);
+    }
+
+    /// The refreshes still coming for a closed list are put among its steps
+    /// (when it is detached for its submission, on our thread).
+    pub(crate) fn finish_coming(&self) {
+        self.take_coming();
+    }
+
+    fn close_with(&self, coming: bool) {
         let _closing = crate::timeline::span("closing a host list");
         self.twins_to_depth();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // (Our own buffers, for the oracle.)
+        let own = crate::list::oracle::own(self, "our buffers at a close", 0);
         if let Some((scratch, _)) = scratch {
             self.indirect_common(&scratch);
         }
         self.batches_common();
         self.card_budget_out();
-        self.take_coming();
+        drop(own);
+        if coming {
+            self.take_coming();
+        }
         crate::query::closing(self);
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {

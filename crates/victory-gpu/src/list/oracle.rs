@@ -63,6 +63,188 @@ pub(crate) struct Call {
     pub(crate) slot: u16,
     pub(crate) words: Vec<u64>,
     pub(crate) ids: u64,
+    /// Our own work at the title's call (an argument clamp, a texture brought
+    /// up to date, our buffers at a close): its kind and the title thing it
+    /// is for ([`own`]). Compared by what it is for, not call by call.
+    pub(crate) own: Option<(&'static str, u64)>,
+}
+
+// ---- what host words mean ----------------------------------------------------
+//
+// Each side's host copies, scratch buffers and descriptors are its own: the
+// same title call names other host objects on each side, by design, and with
+// another layout where the two lists' histories differ (a clamp's scratch
+// offset, a view from another slot of a ring). So our code says, right before
+// a host call on a list that may be armed, what the host words it passes stand
+// for in the title's terms ([`name`], [`name_at`], [`name_word`]), and brackets
+// work of its own ([`own`]); the tap applies that to the call it writes down
+// ([`apply`]). A mapped word is then compared by its meaning; what is not named
+// keeps the one-to-one matching of identities.
+
+/// A host word's meaning for the next call on list `list`.
+#[derive(Clone, Copy)]
+struct Meaning {
+    list: usize,
+    what: Named,
+    kind: &'static str,
+}
+
+#[derive(Clone, Copy)]
+enum Named {
+    /// A word naming `host` stands for `title`.
+    Value { host: u64, title: u64 },
+    /// A word naming `host` followed by the value `offset` stands for `title`
+    /// (and the offset for 0).
+    At { host: u64, offset: u64, title: u64 },
+    /// The constant at word `index` names something of the list's own.
+    Word { index: usize },
+}
+
+thread_local! {
+    static MEANINGS: std::cell::RefCell<Vec<Meaning>> = const { std::cell::RefCell::new(Vec::new()) };
+    static OWN: std::cell::RefCell<Vec<(usize, &'static str, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether any list was armed (until then nothing is noted).
+static NAMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether our code tells the oracle what its host words mean.
+#[inline]
+pub(crate) fn naming() -> bool {
+    NAMING.load(Ordering::Relaxed)
+}
+
+fn noted(list: &crate::host::HostList, what: Named, kind: &'static str) {
+    let list = windows::core::Interface::as_raw(list.list.raw()) as usize;
+    MEANINGS.with(|m| {
+        let mut m = m.borrow_mut();
+        // (Meanings for lists no tap reads would pile up.)
+        if m.len() >= 64 {
+            m.clear();
+        }
+        m.push(Meaning { list, what, kind });
+    });
+}
+
+/// The next call on `list` names host object or address `host`, which stands
+/// for `title` (a title address, a title object, a view record's key).
+#[inline]
+pub(crate) fn name(list: &crate::host::HostList, host: u64, title: u64, kind: &'static str) {
+    if naming() {
+        noted(list, Named::Value { host, title }, kind);
+    }
+}
+
+/// The next call on `list` names buffer `host` at `offset`, which stands for
+/// title address `title`.
+#[inline]
+pub(crate) fn name_at(list: &crate::host::HostList, host: u64, offset: u64, title: u64, kind: &'static str) {
+    if naming() {
+        noted(list, Named::At { host, offset, title }, kind);
+    }
+}
+
+/// The next call on `list` carries at word `index` (as the tap writes the
+/// call down) a constant that names something of the list's own.
+#[inline]
+pub(crate) fn name_word(list: &crate::host::HostList, index: usize, kind: &'static str) {
+    if naming() {
+        noted(list, Named::Word { index }, kind);
+    }
+}
+
+/// While the guard lives, the calls on `list` are our own work of `kind` for
+/// title thing `title`.
+pub(crate) struct Own(bool);
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        if self.0 {
+            OWN.with(|o| o.borrow_mut().pop());
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn own(list: &crate::host::HostList, kind: &'static str, title: u64) -> Own {
+    if !naming() {
+        return Own(false);
+    }
+    let list = windows::core::Interface::as_raw(list.list.raw()) as usize;
+    OWN.with(|o| o.borrow_mut().push((list, kind, title)));
+    Own(true)
+}
+
+/// A title thing as one word (a view record's key: the title's resource and
+/// the view's description), the same on both sides.
+pub(crate) fn meaning_of<T: std::hash::Hash>(thing: &T) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::hash::DefaultHasher::new();
+    thing.hash(&mut h);
+    h.finish()
+}
+
+/// What a meaning maps, by kind (since the start).
+static MAPPED: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+
+/// Applies what our code said of the call on list `list` (the tap, for a
+/// call it writes down): named words get their meanings, our own work its
+/// mark. The meanings noted for `list` are used up.
+pub(crate) fn apply(list: usize, call: &mut Call) {
+    if let Some((_, kind, title)) = OWN.with(|o| o.borrow().iter().rev().find(|e| e.0 == list).copied()) {
+        call.own = Some((kind, title));
+    }
+    let meanings: Vec<Meaning> = MEANINGS.with(|m| {
+        let mut m = m.borrow_mut();
+        let (mine, rest): (Vec<Meaning>, Vec<Meaning>) = m.drain(..).partition(|x| x.list == list);
+        *m = rest;
+        mine
+    });
+    if meanings.is_empty() {
+        return;
+    }
+    let mut mapped = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    for m in meanings {
+        if apply_one(call, m.what) {
+            *mapped.entry(m.kind).or_default() += 1;
+        }
+    }
+}
+
+/// One meaning on a call: whether a word took it.
+fn apply_one(call: &mut Call, what: Named) -> bool {
+    let named = |ids: u64, i: usize| i < 64 && ids >> i & 1 != 0;
+    match what {
+        Named::Value { host, title } => {
+            let mut took = false;
+            for i in 0..call.words.len() {
+                if named(call.ids, i) && call.words[i] == host {
+                    call.words[i] = title;
+                    call.ids &= !(1 << i);
+                    took = true;
+                }
+            }
+            took
+        }
+        Named::At { host, offset, title } => {
+            for i in 0..call.words.len().saturating_sub(1) {
+                if named(call.ids, i) && call.words[i] == host && !named(call.ids, i + 1) && call.words[i + 1] == offset {
+                    call.words[i] = title;
+                    call.words[i + 1] = 0;
+                    call.ids &= !(1 << i);
+                    return true;
+                }
+            }
+            false
+        }
+        Named::Word { index } => {
+            if index < call.words.len() && index < 64 {
+                call.ids |= 1 << index;
+                return true;
+            }
+            false
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,6 +363,7 @@ impl Case {
                 return self.abort("a host list could not be armed");
             }
             self.log(side).armed = windows::core::Interface::as_raw(raw) as usize;
+            NAMING.store(true, Ordering::Relaxed);
         }
         #[cfg(not(feature = "diagnostics"))]
         {
@@ -251,6 +434,13 @@ impl Case {
         *self.found.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((outcome.differences.iter().map(|d| d.kind.clone()).collect(), outcome.host_calls));
         stats.compared += 1;
+        let place = (self.pass, self.fragment.map(|f| f.min(3)));
+        let entry = stats.places.entry(place).or_default();
+        entry.0 += 1;
+        entry.1 += u64::from(!outcome.differences.is_empty());
+        for (kind, n) in &outcome.own_unlike {
+            *stats.own_unlike.entry(kind).or_default() += n;
+        }
         stats.title_calls += outcome.title_calls as u64;
         stats.host_calls[0] += outcome.host_calls[0] as u64;
         stats.host_calls[1] += outcome.host_calls[1] as u64;
@@ -315,6 +505,12 @@ struct Stats {
     expected: u64,
     not_compared: BTreeMap<&'static str, u64>,
     kinds: BTreeMap<String, u64>,
+    /// Our own work that differed between the sides, by kind (each side's
+    /// history: not a difference of the title's calls).
+    own_unlike: BTreeMap<&'static str, u64>,
+    /// Cases and cases with differences, by pass and the list's place in its
+    /// job (3: the fourth list or later).
+    places: BTreeMap<(Option<usize>, Option<u32>), (u64, u64)>,
 }
 
 static STATS: Mutex<Stats> = Mutex::new(Stats {
@@ -327,6 +523,8 @@ static STATS: Mutex<Stats> = Mutex::new(Stats {
     expected: 0,
     not_compared: BTreeMap::new(),
     kinds: BTreeMap::new(),
+    own_unlike: BTreeMap::new(),
+    places: BTreeMap::new(),
 });
 
 /// The oracle's line (with the census's), since the start.
@@ -338,7 +536,19 @@ pub(crate) fn line() {
     let not: Vec<String> = stats.not_compared.iter().map(|(why, n)| format!("{why} {n}")).collect();
     let mut kinds: Vec<(&String, &u64)> = stats.kinds.iter().collect();
     kinds.sort_by(|a, b| b.1.cmp(a.1));
-    let kinds: Vec<String> = kinds.iter().take(8).map(|(k, n)| format!("{k} {n}")).collect();
+    let kinds: Vec<String> = kinds.iter().take(32).map(|(k, n)| format!("{k} {n}")).collect();
+    let own: Vec<String> = stats.own_unlike.iter().map(|(k, n)| format!("{k} {n}")).collect();
+    let mapped: Vec<String> = MAPPED.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, n)| format!("{k} {n}")).collect();
+    let places: Vec<String> = stats
+        .places
+        .iter()
+        .map(|((pass, f), (n, d))| {
+            let pass = pass.map_or("none known".to_owned(), |p| format!("title+{p:#x}"));
+            let f = f.map_or("?".to_owned(), |f| if f >= 3 { "3+".to_owned() } else { f.to_string() });
+            format!("{pass} list {f}: {d} of {n}")
+        })
+        .collect();
+    let or_none = |v: Vec<String>| if v.is_empty() { "none".to_owned() } else { v.join(", ") };
     tracing::info!(
         "host lists oracle since the start (VICTORY_HOST_LISTS_ORACLE): lists compared {} ({} title calls, host calls {} on host lists and {} by the stream), equal {}, with differences {} ({} title calls), expected differences at pieces' starts {}; not compared: {}; differences by kind: {}",
         stats.compared,
@@ -352,6 +562,12 @@ pub(crate) fn line() {
         if not.is_empty() { not.join(", ") } else { "none".to_owned() },
         if kinds.is_empty() { "none".to_owned() } else { kinds.join(", ") },
     );
+    tracing::info!(
+        "host lists oracle since the start, what was mapped (VICTORY_HOST_LISTS_ORACLE): host words by meaning: {}; our own work unlike (each side's history) by kind: {}; differing cases by pass and list in the job: {}",
+        or_none(mapped),
+        or_none(own),
+        or_none(places),
+    );
 }
 
 /// A difference: its kind (what is counted) and the first instance's detail.
@@ -363,6 +579,8 @@ pub(crate) struct Difference {
 
 #[derive(Debug, Default)]
 pub(crate) struct Outcome {
+    /// Our own work that differed, by kind (not counted as differences).
+    pub(crate) own_unlike: BTreeMap<&'static str, u64>,
     pub(crate) title_calls: usize,
     pub(crate) host_calls: [usize; 2],
     /// Title calls with a difference, the first difference of each.
@@ -395,25 +613,40 @@ fn compare_tails(host: &Tail, stream: &Tail) -> Option<Difference> {
 
 /// The title's calls of a log, each with the host calls it made (calls before
 /// the first title call under op `u64::MAX`).
-fn groups(entries: &[Entry]) -> Vec<(u64, bool, Vec<&Call>)> {
-    let mut groups: Vec<(u64, bool, Vec<&Call>)> = Vec::new();
+/// A title call of a log: its op, whether the stream began a piece there,
+/// the host calls it made, and our own work at it (kind, what for).
+type Group<'a> = (u64, bool, Vec<&'a Call>, Vec<(&'static str, u64)>);
+
+fn groups(entries: &[Entry]) -> Vec<Group<'_>> {
+    let mut groups: Vec<Group<'_>> = Vec::new();
     for e in entries {
         match e {
-            Entry::Title { op, fresh } => groups.push((*op, *fresh, Vec::new())),
+            Entry::Title { op, fresh } => groups.push((*op, *fresh, Vec::new(), Vec::new())),
             // (Where the parts begin is compared by the tails.)
             Entry::Cut => {}
             Entry::Host(call) => {
                 if groups.is_empty() {
-                    groups.push((u64::MAX, false, Vec::new()));
+                    groups.push((u64::MAX, false, Vec::new(), Vec::new()));
                 }
                 if let Some(last) = groups.last_mut() {
-                    last.2.push(call);
+                    match call.own {
+                        Some(work) => {
+                            if last.3.last() != Some(&work) {
+                                last.3.push(work);
+                            }
+                        }
+                        None => last.2.push(call),
+                    }
                 }
             }
         }
     }
     groups
 }
+
+/// The kinds of our own work whose difference is one of the title's memory
+/// read at another moment, not of each side's history.
+const OWN_TITLE: [&str; 1] = ["texture upload"];
 
 /// Words that name something, taken to name the same on both sides from the
 /// first time they meet (both ways).
@@ -472,7 +705,7 @@ fn compare(host: &[Entry], stream: &[Entry], method: fn(u16) -> &'static str, op
     };
     if a.len() != b.len() || a.iter().zip(&b).any(|(x, y)| x.0 != y.0) {
         let at = a.iter().zip(&b).position(|(x, y)| x.0 != y.0).unwrap_or(a.len().min(b.len()));
-        let name = |g: Option<&(u64, bool, Vec<&Call>)>| g.map_or("(none)", |g| op(g.0));
+        let name = |g: Option<&Group<'_>>| g.map_or("(none)", |g| op(g.0));
         out.differences.push(Difference {
             kind: "the title's calls differ".to_owned(),
             detail: format!(
@@ -488,6 +721,32 @@ fn compare(host: &[Entry], stream: &[Entry], method: fn(u16) -> &'static str, op
     let mut names = Names::default();
     for (n, (x, y)) in a.iter().zip(&b).enumerate() {
         let title = op(x.0);
+        // Our own work: by what it is for, as sets.
+        let set = |w: &[(&'static str, u64)]| {
+            let mut w = w.to_vec();
+            w.sort();
+            w.dedup();
+            w
+        };
+        let (ours, theirs) = (set(&x.3), set(&y.3));
+        if ours != theirs {
+            let differ = |kind: &str| {
+                ours.iter().filter(|w| w.0 == kind).ne(theirs.iter().filter(|w| w.0 == kind))
+            };
+            for kind in ours.iter().chain(&theirs).map(|w| w.0).collect::<std::collections::BTreeSet<_>>() {
+                if !differ(kind) {
+                    continue;
+                }
+                if OWN_TITLE.contains(&kind) {
+                    out.differences.push(Difference {
+                        kind: format!("{title}: a {kind} on one side only"),
+                        detail: format!("title call {n}: host list {ours:?}, stream {theirs:?}"),
+                    });
+                } else {
+                    *out.own_unlike.entry(kind).or_default() += 1;
+                }
+            }
+        }
         let found = if x.2.len() != y.2.len() {
             let at = x.2.iter().zip(&y.2).position(|(p, q)| p.slot != q.slot).unwrap_or(x.2.len().min(y.2.len()));
             let slot = |calls: &Vec<&Call>| calls.get(at).map_or("(none)", |c| method(c.slot));
@@ -519,7 +778,7 @@ mod tests {
     use super::*;
 
     fn call(slot: u16, words: &[u64], ids: u64) -> Entry {
-        Entry::Host(Call { slot, words: words.to_vec(), ids })
+        Entry::Host(Call { slot, words: words.to_vec(), ids, own: None })
     }
     fn title(op: u64) -> Entry {
         Entry::Title { op, fresh: false }
@@ -604,9 +863,9 @@ mod tests {
         let before = STATS.lock().unwrap().compared;
         let case = Case::new(0, None, None);
         case.title(Side::Host, 0, false);
-        case.host(Side::Host, Call { slot: 0, words: vec![1], ids: 0 });
+        case.host(Side::Host, Call { slot: 0, words: vec![1], ids: 0, own: None });
         case.title(Side::Stream, 0, false);
-        case.host(Side::Stream, Call { slot: 0, words: vec![1], ids: 0 });
+        case.host(Side::Stream, Call { slot: 0, words: vec![1], ids: 0, own: None });
         case.side_done(Side::Host, Tail::default());
         assert_eq!(STATS.lock().unwrap().compared, before, "one side is not enough");
         case.side_done(Side::Stream, Tail::default());
@@ -618,5 +877,55 @@ mod tests {
         aborted.side_done(Side::Host, Tail::default());
         aborted.side_done(Side::Stream, Tail::default());
         assert_eq!(STATS.lock().unwrap().not_compared.get("a test's reason"), Some(&1));
+    }
+
+    fn named_call(slot: u16, words: &[u64], ids: u64) -> Call {
+        Call { slot, words: words.to_vec(), ids, own: None }
+    }
+
+    #[test]
+    fn meanings_replace_what_they_name_and_nothing_else() {
+        // A root view: word 1 names the host copy 0x500 of title address 0x9000.
+        let mut c = named_call(39, &[2, 0x500], 2);
+        assert!(apply_one(&mut c, Named::Value { host: 0x500, title: 0x9000 }));
+        assert_eq!((c.words.clone(), c.ids), (vec![2, 0x9000], 0), "mapped and compared by value");
+        assert!(!apply_one(&mut c, Named::Value { host: 0x777, title: 1 }), "nothing names 0x777");
+        // An indirect execution: buffer 0xb0 at offset 0x2020 is the title's arguments 0x4000.
+        let mut c = named_call(59, &[0xa, 1, 0xb0, 0x2020, 0, 0], 0b10101);
+        assert!(apply_one(&mut c, Named::At { host: 0xb0, offset: 0x2020, title: 0x4000 }));
+        assert_eq!(c.words, vec![0xa, 1, 0x4000, 0, 0, 0]);
+        assert_eq!(c.ids, 0b10001);
+        // Not at another offset.
+        let mut c = named_call(59, &[0xa, 1, 0xb0, 0xe0, 0, 0], 0b10101);
+        assert!(!apply_one(&mut c, Named::At { host: 0xb0, offset: 0x2020, title: 0x4000 }));
+        // A constant of ours becomes a name.
+        let mut c = named_call(35, &[0, 2, 0, 7, 0x3e87b92e], 0);
+        assert!(apply_one(&mut c, Named::Word { index: 4 }));
+        assert_eq!(c.ids, 1 << 4);
+        assert!(!apply_one(&mut c, Named::Word { index: 9 }));
+    }
+
+    #[test]
+    fn our_own_work_is_compared_by_what_it_is_for() {
+        let own = |slot: u16, kind: &'static str, title: u64| {
+            Entry::Host(Call { slot, words: vec![slot as u64], ids: 0, own: Some((kind, title)) })
+        };
+        let draw = || call(0, &[3, 1], 0);
+        // A clamp of other calls on each side (each side's scratch history):
+        // no difference, counted apart.
+        let host = [title(2), own(2, "argument clamp", 0x40), own(1, "argument clamp", 0x40), draw()];
+        let stream = [title(2), own(1, "argument clamp", 0x40), draw()];
+        let out = compare(&host, &stream, method, op);
+        assert_eq!(out.differences.len(), 0, "{out:?}");
+        // (The same work for the same thing: alike.)
+        assert_eq!(out.own_unlike.get("argument clamp"), None);
+        let stream = [title(2), own(1, "argument clamp", 0x41), draw()];
+        assert_eq!(compare(&host, &stream, method, op).own_unlike.get("argument clamp"), Some(&1));
+        // A texture brought up to date on one side only: a difference.
+        let host = [title(0), draw()];
+        let stream = [title(0), own(2, "texture upload", 0x77), draw()];
+        let out = compare(&host, &stream, method, op);
+        assert_eq!(out.differences.len(), 1);
+        assert_eq!(out.differences[0].kind, "draw: a texture upload on one side only");
     }
 }

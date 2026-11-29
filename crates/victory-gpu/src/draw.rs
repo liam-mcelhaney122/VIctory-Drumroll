@@ -1177,6 +1177,12 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
 /// Also whether the address lasts for later draws of the list (false: a copy
 /// in upload memory made now).
+thread_local! {
+    /// The title address of the constant buffer `State::table_constant` bound
+    /// last (for the oracle's meaning of the host address it bound).
+    static TABLE_CONSTANT_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn root_view_at(list: &HostList, address: u64, srv: bool) -> Option<(u64, bool)> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
@@ -1803,9 +1809,21 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
+        let named = crate::list::oracle::naming().then(|| {
+            let keys = &self.host_targets.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+            (keys.iter().map(|(_, key)| crate::list::oracle::meaning_of(key)).collect::<Vec<_>>(), dsv.as_ref().map(|(_, r)| crate::list::oracle::meaning_of(&r.key())))
+        });
         host.output_views(|output| {
             let rtvs: Vec<_> = views.iter().map(|(texture, desc)| output.rtv(*texture, desc.as_ref())).collect();
             let dsv = dsv.map(|(texture, record)| output.dsv(texture, record.depth_desc().as_ref()));
+            if let Some((colours, depth)) = &named {
+                for (view, title) in rtvs.iter().zip(colours) {
+                    crate::list::oracle::name(list, view.ptr as u64, *title, "a target's view");
+                }
+                if let (Some(view), Some(title)) = (&dsv, depth) {
+                    crate::list::oracle::name(list, view.ptr as u64, *title, "a target's view");
+                }
+            }
             // SAFETY: an open list; the views live through the call.
             unsafe {
                 list.list.OMSetRenderTargets(
@@ -2500,15 +2518,23 @@ impl State {
                         &mut more
                     }
                 };
+                // (For the oracle: the words that are the list's own.)
+                let mut own_words: Vec<(usize, &'static str)> = Vec::new();
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                        if crate::list::oracle::naming() {
+                            own_words.push((u.index as usize, "our word among root constants"));
+                        }
                         continue;
                     }
                     let fresh = made
                         .iter()
                         .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    if fresh.is_some() && crate::list::oracle::naming() {
+                        own_words.push((u.index as usize, "a table's place made for the draw"));
+                    }
                     values[u.index as usize] = match fresh {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
@@ -2524,6 +2550,12 @@ impl State {
                 if compute || !skip {
                     crate::rootlayout::count(crate::rootlayout::Count::HostConstants, 1);
                     self.seen_words(compute, param, values);
+                }
+                if compute || !skip {
+                    // (The tap writes the call down as parameter, count, offset, values.)
+                    for (index, kind) in own_words {
+                        crate::list::oracle::name_word(list, 3 + index, kind);
+                    }
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
@@ -2556,6 +2588,7 @@ impl State {
                             crate::rootlayout::count(crate::rootlayout::Count::TableViewsInPlace, 1);
                         }
                     }
+                    crate::list::oracle::name(list, gpu, TABLE_CONSTANT_AT.get(), "a table's constant buffer");
                     // Bound in the owned buffer itself: the host list reads these bytes of it
                     // from here on, and the owned buffer puts up what it is told the list reads
                     // ahead of the list's submission. Once for a view the host list is given
@@ -2679,6 +2712,7 @@ impl State {
                     if !self.send_view(compute, param, gpu) {
                         continue;
                     }
+                    crate::list::oracle::name(list, gpu, address, "a root view");
                     // SAFETY: an open list; the address is in live memory.
                     unsafe {
                         match (compute, srv) {
@@ -2802,6 +2836,8 @@ impl State {
     /// else a copy of them in the list's memory, filled when it is submitted.
     fn table_constant(&self, list: &HostList, compute: bool, c: &victory_shader::emit::TableCbv, raw: bool) -> Option<u64> {
         let (address, size) = self.table_constant_at(compute, c);
+        // (For the oracle: what the address bound stands for.)
+        TABLE_CONSTANT_AT.set(address);
         // `VICTORY_CONSTANTS_TABLE`: one of the title's constants tables that lie in a buffer of
         // ours in card memory is bound there; its bytes come by the card's copy at its place
         // in the list (`crate::consttable`).
@@ -4183,7 +4219,14 @@ impl State {
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
-            && self.ambient(list, p, role)
+            // (Not in the stream of a list recorded both ways: it would take
+            // the frame's keeping a second time; on the host side it is our
+            // own work for the oracle.)
+            && !crate::list::thin::in_shadow()
+            && {
+                let _own = crate::list::oracle::own(list, "the stand-in for the indirect light", 0);
+                self.ambient(list, p, role)
+            }
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
@@ -6488,6 +6531,7 @@ impl State {
         clock.lap(Stage::Checks);
         clock.reached();
         let clamp_span = crate::timeline::span("indirect: the clamp");
+        let clamp_own = crate::list::oracle::own(list, "argument clamp", arguments);
         // Splitting a single record with no count buffer preserves its
         // place in the list and does not read a GPU-written count twice.
         let group_base = if kind == DISPATCH && max == 1 && count.is_none() {
@@ -6605,6 +6649,7 @@ impl State {
                 (bounded, 0)
             }
         };
+        drop(clamp_own);
         drop(clamp_span);
         clock.lap(Stage::Clamp);
         // The repeat (`crate::indirectcall`): right after an execution of the
@@ -6653,6 +6698,14 @@ impl State {
         }
         clock.lap(Stage::After);
         let execute_span = crate::timeline::span("indirect: the host's ExecuteIndirect");
+        let name_args = |at: u64| {
+            use windows::core::Interface;
+            crate::list::oracle::name_at(list, bounded.as_raw() as u64, at, arguments, "indirect arguments");
+            if let (Some((s, c)), Some(title)) = (counter.as_ref(), count) {
+                crate::list::oracle::name_at(list, s.buffer.as_raw() as u64, s.offset(*c), title, "an indirect count");
+            }
+        };
+        name_args(at);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -6673,6 +6726,7 @@ impl State {
             // user-data parameter `param` with dword `dword`.
             unsafe {
                 list.list.SetComputeRoot32BitConstant(param, 65535, dword);
+                name_args(at + offset);
                 list.list.ExecuteIndirect(
                     &signature,
                     max,

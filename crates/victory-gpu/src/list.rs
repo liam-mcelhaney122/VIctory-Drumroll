@@ -909,6 +909,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
+        // (A host list closed on the title's thread left them.)
+        host.finish_coming();
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -981,6 +983,8 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             let Some(host) = (*list).host.replace(fresh) else {
                 continue;
             };
+            // (A host list closed on the title's thread left them.)
+            host.finish_coming();
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =
@@ -1289,6 +1293,17 @@ extern "system" fn close(this: This) -> HRESULT {
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
         host.close();
+    }
+    S_OK
+}
+
+/// The close of a host list on the title's thread: as [`close`], leaving the
+/// refreshes still being found to the submission ([`detach`]).
+#[cfg(windows)]
+fn close_host_form(this: This) -> HRESULT {
+    let _called = crate::timeline::span("the title's Close");
+    if let Some(host) = host_list(this) {
+        host.close_leaving_coming();
     }
     S_OK
 }
@@ -2073,6 +2088,7 @@ extern "system" fn clear_rtv(
             }
             host.output_views(|views| {
                 let rtv = views.rtv(Some(texture), record.desc().as_ref());
+                oracle::name(list, rtv.ptr as u64, oracle::meaning_of(&record.key()), "a cleared view");
                 list.list.ClearRenderTargetView(rtv, color, rects);
             });
         }
@@ -2119,6 +2135,7 @@ extern "system" fn clear_dsv(
         }
         host.output_views(|views| {
             let dsv = views.dsv(texture, record.depth_desc().as_ref());
+            oracle::name(list, dsv.ptr as u64, oracle::meaning_of(&record.key()), "a cleared view");
             // SAFETY: an open list, a fresh view of a live texture.
             unsafe {
                 list.list
@@ -3121,6 +3138,14 @@ static NEWER_BOTH_FUNCTIONS: Table<160> = Table(thin::both_table(true));
 mod tests {
     use super::*;
 
+    /// The pool of host lists is the process's: its tests, and tests that take
+    /// lists from it (`thin`'s), run one at a time (a race in the tests, not in
+    /// the pool: one test's look at the pool could miss a list another took).
+    pub(crate) fn pool_held() -> std::sync::MutexGuard<'static, ()> {
+        static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        HELD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The slots of the newer titles' table at the title's call sites the
     /// pass reading names (`re_notes/passkinds.md` 8), by the console
     /// header's count (d3d12_xs.h, lines in the comments of [`METHODS`]).
@@ -3217,6 +3242,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_pool_takes_lists_while_they_fit() {
+        let _pool = pool_held();
         let most = IDLE_MOST.0;
         assert!(fits(most, 0, 0, 0, 0, 1_000));
         assert!(!fits(most, IDLE_MOST.0, 0, 0, 0, 1));
@@ -3236,6 +3262,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn pooled_lists_are_reopened_handed_out_and_freed_when_idle() {
+        let _pool = pool_held();
         use std::sync::atomic::Ordering::Relaxed;
         use windows::core::Interface;
         let Some(host) = crate::host::host() else { return };
@@ -3275,6 +3302,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_list_closed_ahead_is_given_closed_and_reset_like_one_closed_on_the_spot() {
+        let _pool = pool_held();
         use windows::core::Interface;
         let Some(host) = crate::host::host() else { return };
         // An idle list of the pool's: reset, open, nothing recorded.
@@ -3310,6 +3338,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_list_parked_past_the_bound_gives_its_host_list_to_the_pool() {
+        let _pool = pool_held();
         use windows::core::Interface;
         if crate::host::host().is_none() {
             return;
