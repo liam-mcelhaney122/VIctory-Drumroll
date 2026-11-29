@@ -210,3 +210,97 @@ file every 16th frame. [log: scratchpad replay1/replay.tsv]
 reads a second against 3,000 asked; queue wait grows to 45 s by second 60. The drive serves
 cold small random reads with a share of about 150 ms outliers by itself; a writer at the
 capture's rate changes nothing, at three times it makes it worse. Disk queue 6-10.
+
+## 10. Second drive replay (2026-11-28 18:55:47-19:05:16, one --all queue entry, no writes)
+
+`tools/streamlag/replay2` (commit 801d6574a), closed loop (each thread reads back to back), 60 s a phase,
+each phase in its own ninth of every file's offsets (phases never read the same bytes). Request sizes
+and batches: st-base's world 150-175 s (49,432 requests, 1,260 batches = one queue's submit in one
+millisecond). Every figure [log: scratchpad replay2/replay2.tsv]; "under 50 us" = answered by the
+file cache. The process list again came out empty inside the queue entry (tasklist and PowerShell print
+nothing there; fsutil does); the newest bench run had ended at 18:32:41 and the entry held every slot.
+The orchestrator's elevated health read (NVMe admin commands 18:59:20-23) fell on the first seconds of
+the 1 MB sequential phase (its seconds 1-8, 18:59:17-24, the slowest of that phase): left out below.
+
+Drive counters (read by the orchestrator, owner-approved, 18:59): Fanxiang S501Q 1 TB, firmware
+24B5A14J, Healthy, 47 C, wear 0 %; worst latencies it recorded: read 2,760 ms, write 5,772 ms, flush
+2,000 ms. Fragments (fsutil queryextents, no administrator needed): levels.rpf 22,065 extents (76 GB,
+about 3.5 MB each), audio.rpf 10,572, movies.rpf 3,505, navmeshes 2,726, packs 2,119, anim 2,039.
+
+1. Depth (cold small random reads, buffered; means of the seconds):
+
+| in flight | reads/s | MB/s | p50 | p95 | worst | over 100 ms | cache share | disk ms/read |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 868 | 29 | 0.5 ms | 27 ms | 363 ms | 1.9 % | 39 % | 5.1 |
+| 6 | 2,888 | 94 | 0.9 ms | 37 ms | 323 ms | 4.0 % | 18 % | 10.0 |
+| 32 | 522 | 17 | 79 ms | 182 ms | 732 ms | 49.8 % | 5 % | 92.1 |
+
+Slow reads come together, not one at a time: at 6 in flight up to 6 slow reads at once, one or more in
+flight 58 % of the time; at 32, 98 %. Six is near the best; 32 is five times worse (so read-ahead at 32
+in the title run could only hurt).
+
+2. Size and order:
+- Sequential 1 MB and 4 MB pieces (6 in flight, 64 MB runs from random starts): the disk delivered
+  352-366 MB/s at 26-38 ms a command (disk counters), against 83 MB/s for small random reads; commands
+  over 100 ms 0.7 % (4 MB) and 3.2 % (1 MB, with the health-read seconds). Later seconds of both phases
+  were fed by the cache's read-ahead: per byte, sequential is about four times the throughput.
+- The title's batches as asked (each batch moved cold, gaps kept) against the same batches merged
+  (a batch's ranges of one file joined across gaps up to 64 KiB: 49,432 reads -> 30,985, 1,623 MB ->
+  1,703 MB, 4.9 % more read): the whole stretch (25 s of film) read once in about 13 s as asked, 0.43 %
+  of reads over 100 ms, against about 6-7 s merged, 0.13 % (per-second figures; after one pass both
+  phases re-read their list from the cache, so only the first pass counts).
+- So the tail is per command: fewer, longer commands meet it less often and carry more bytes each.
+
+3. Path: unbuffered (FILE_FLAG_NO_BUFFERING, 4 KiB aligned), small random, 6 in flight: 3,702 reads/s,
+p95 117 ms, 9.5 % over 100 ms, 32.5 ms a disk command, against 4.0 % buffered. The tail is the drive's
+commands, not the buffered path's page-in; unbuffered reads are no cure (worse here).
+
+4. Another file (frames-m1\dense.vfr, 1.88 GB, 278 extents): not judged; its 208 MB slice was answered
+from the cache (94 % under 50 us) - the tool's slice was too small. The game files' fragmentation is
+moderate (extents of several MB), not a cause for small random reads.
+
+Between the two replays: the first (18:37, minutes after two title runs) found p95 of 145-178 ms in
+nearly every second; the second (18:56) found 37 ms at the same depth. The drive's tail comes and goes
+by state [derived]; what brings it is not shown (heavy writes before, by the first replay's timing:
+assumed).
+
+## 11. Brief for the fix (for a fresh agent; nothing of it is built)
+
+Problem: the title's streamed sets come late or not at all when package reads stall. The drive (the
+only one, all files on it) answers a share of small cold reads in 100-400 ms, more of them when it is in
+a bad state, at any queue depth, buffered or not; deep queues make it far worse. Our DirectStorage layer
+(crates/victory-hle/src/modules/dstorage.rs) reads each title request with one blocking read on one of
+six workers (`work` -> `execute` -> `read_into_now`), so a few slow commands hold the batch the title
+waits for (status entries are per batch; the title has one batch in flight per queue).
+
+What helps, by the replays: fewer and longer commands at about six in flight. Two ways, in order of
+cost:
+
+A. Merged reads (no disk space, moderate code). When a batch is submitted (`Lanes::submit`), group its
+   file-sourced requests by file, sort by offset, join neighbours whose gap is at most 64 KiB (measured:
+   37 % fewer reads, 4.9 % more bytes, the stretch read in about half the time). Read each joined range
+   once into a buffer (a worker's scratch, or a pool bounded by the 32 MiB staging limit already in
+   `Lanes`), then decode each request from its slice. Keep: status entries written in queue order (the
+   existing `Lane::flush` rule), failures per request, the destination writes as they are. Keep the
+   depth at six; do not raise it (`VICTORY_DSTORAGE_READ_AHEAD` showed no gain and depth 32 is five times
+   worse). Measure with `VICTORY_STREAM_LAG=1` (dstorage_lag.rs) and replay2's `title`/`merged` phases
+   (fix their wrap-round first: stop after one pass).
+
+B. The unpacked store laid out in film order (disk space, more code, the larger gain). Existing code:
+   `dstorage_store.rs` (`VICTORY_UNPACKED_STORE=<folder>`): pieces keyed by file, size, time, offset,
+   sizes and codec; appended to 256 MiB segment files with an index; a stored piece is read straight
+   into the destination with one read; misses are written to `wanted.txt` in the order they are missed
+   (that is film order); `victory condition --store <dir>` fills the store from `wanted.txt` ahead of a
+   run, but sorts the keys by file and offset (dstorage_store.rs, `condition`, the `sort_by` near line
+   503), so the store ends up in file order, not film order. Measured on 2026-11-27 (re_notes of
+   fast/storage, plan.md G4): 20.4 GB for one cutscene run (the 32 GB default cap makes it a cache of
+   what was played lately), conditioned in 68 s, storage threads' processor time halved; filling it
+   during a run (st-fill) gave multi-second waits. Off in every installed run; its folders under
+   bench\storage-exe are gone (clean-up, 2026-11-28). To build: condition in `wanted.txt` order so the
+   film's pieces lie one after the other; at the title's submit, read ahead along the segment (a few MB
+   sequential at most six in flight) instead of piece by piece; memory: the read-ahead window only.
+
+Not to build: deeper queues, unbuffered reads, a back-off queue (the stall is per command at any depth).
+Owner decisions outside this: `VICTORY_TEXTURE_SKIP_MIPS=1` and `VICTORY_WORKING_SET_MAX_MB=12000` in the
+installed settings; the page file becomes a fixed 64 GB at the next restart (real paging is small:
+page-outs 0 in streamlag-1, peak page-file use 3.8 GB).
