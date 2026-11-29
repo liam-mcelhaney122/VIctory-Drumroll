@@ -679,7 +679,8 @@ queue's free `+0xbfaea0` (asks whether a pointer is the pool's).
     `viewplace::tests::a_fill_copies_a_place_of_the_epoch_now_and_nothing_else`
     (`viewplace.rs:781`), a test of the tables' fill, in no file this stage changed. Its
     `placed_bytes` answers nothing once another test moves the epoch; the test allows for that
-    at the fill before it and not at this line. Alone once: see the commit after this one.
+    at the fill before it and not at this line. **Alone once: passed** (1 passed, 844 filtered
+    out, on the same tree).
   - `test --locked -p victory-loader`: 105, 2 and 1 passed, 0 failed.
   - `test --locked -p victory-hle`: 196 passed, 9 ignored, 0 failed (1 and 1 in the other
     targets).
