@@ -264,7 +264,29 @@ every seam asks `ownheap::wanted()` or a span that is empty.
   `texture.rs`, `watch.rs` (counts); `ownbuf.rs` (`card_place`, for a fill behind a copy out of
   the reservation).
 
-Tests and builds as run are in the report of this branch and the commit messages.
+**Tests and builds as run** (2026-11-28, through `tools/bench/cargo_slot.py`; nothing else
+was run, and no title run was made):
+- `check --locked -p victory-gpu --tests` on `886236a50`: no errors.
+- On `a749a1450`, which has `fast/combined` `a75f40287` merged in:
+  - `test --locked -p victory-gpu`: 740 passed, 0 failed, 50 ignored. None of the tests the
+    brief names as flaky failed in this run, so none was run again alone.
+  - `test --locked -p victory-loader`: 102, 2 and 1 passed, 0 failed.
+  - `test --locked -p victory-hle`: 195 passed, 0 failed, 8 ignored; its integration test
+    passed.
+  - `check --locked --profile diag -p victory-gpu --features diagnostics --tests`: no errors.
+    The tests were **not run** with the diagnostics feature, only type-checked.
+  - `build --locked --profile diag -p victory --features diagnostics --bins`: built.
+- This stage's own tests in that run: `cardua::tests::a_buffer_only_the_processor_writes_is_
+  the_pools_whatever_the_title_locked`, `cardua::tests::the_pool_knows_its_buffers_only_the_
+  processor_writes`, `ownheap::tests::` `the_budget_holds_the_pool_beside_the_rest_or_it_is_
+  refused`, `a_read_sees_the_last_copy_that_writes_it`, `a_fill_behind_a_copy_takes_what_the_
+  copy_puts`, `nothing_is_the_pools_without_the_switch`, `the_card_copies_out_of_mapped_card_
+  memory_what_the_processor_wrote_there`, and the pool's span in
+  `descriptor::tests::views_at_new_addresses_add_no_entries`: all passed.
+- The card test run again alone with its output shown (`RUST_TEST_NOCAPTURE=1`; the queue hands the environment on, `cargo_slot.py:208`): passed, and printed none of its three "not run" notes. So it ran on this PC's card: three copies out of a buffer in card memory the processor maps into two buffers both sides write, in one list of `record`'s, executed, the bytes compared.
+- **What no test covers**: the hook at the title's allocation with the switch (it needs the
+  title), the seams in `host.rs`, `host/place.rs` and `shadow.rs` (they need a submission), the
+  order of the batch against the lists of a real submission. A run is their first test.
 
 ## 8. After the first run
 
@@ -347,9 +369,13 @@ buffers that `title+0x6dc20` makes**. What is needed:
 ## 11. The first run (proposed, not made)
 
 One run of the whole film with the newest combined set (`combined5-env.txt`) plus
-`VICTORY_OWN_HEAP=1`, on a build of this branch merged with the combined line, with its own
-warmed cache folder; compared with run 5 (or 4) by film places, not by an alternated switch:
-the pool exists from the start or not at all.
+`VICTORY_OWN_HEAP=1` and `VICTORY_OWN_HEAP_MB=1024`, on a build of this branch merged with the
+combined line, with its own warmed cache folder; compared with run 5 (or 4) by film places,
+not by an alternated switch: the pool exists from the start or not at all. The larger pool is
+for the first run only: how many MB of buffers the film holds at once is not known, a full
+pool would leave buffers in the heap and blur the rows, and the budget holds it (8,400 MB kept
+for the rest plus 1,024 against 11,316, the figures of section 6). `pool_used_kb` then gives
+the size to keep.
 
 Read, in this order:
 1. The start: "own heap (VICTORY_OWN_HEAP): buffers of the title's that only its processor
