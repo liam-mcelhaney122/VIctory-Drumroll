@@ -55,6 +55,17 @@ func TestALineIsReadWithItsTotalsAndMeans(t *testing.T) {
 	if _, ok := ParseLine("some other line"); ok {
 		t.Fatal("not a port line")
 	}
+	// The messages beside the port line share its prefix but are not port
+	// lines (combined8's log; the film is cut at the port line printed with
+	// when=at_the_close_request, not at the message).
+	for _, s := range []string{
+		"2026-11-29T10:49:48.520491Z  INFO victory_gpu::portline: port conditions: the window was asked to close (WM_CLOSE); the film ends here",
+		"2026-11-29T10:46:32.054155Z  INFO victory_gpu::portline: port conditions: the world began (the first frame of 500 draws or more); totals count from here frame=1776",
+	} {
+		if _, ok := ParseLine(s); ok {
+			t.Fatalf("taken for a port line: %s", s)
+		}
+	}
 }
 
 func TestAllZeroIsZeroAndOneFigureIsNot(t *testing.T) {
@@ -150,6 +161,31 @@ func TestOldLinesGiveWhatTheySay(t *testing.T) {
 	}
 }
 
+func TestTheRestOfTheTablesBoundAreNoWorkAndTheirFallBacksAreNotZero(t *testing.T) {
+	zero := map[string]string{"lists_submitted": "50/5", "host_lists_submitted": "50/5", "tables_at_fill": "9000/90",
+		"outside_at_write": "1700/17", "sampler_tables_bound": "300/3", "picked_bound": "40/0.4"}
+	l, ok := ParseLine(lineWith("1", 10, zero))
+	if !ok {
+		t.Fatal("not parsed")
+	}
+	for _, n := range []string{"fell_index", "outside_at_write", "sampler_tables_bound", "picked_bound", "fell_outside", "fell_samplers"} {
+		if _, ok := l.Total[n]; !ok {
+			t.Fatalf("%s not read", n)
+		}
+	}
+	v := func(n string) float64 { return float64(l.Total[n]) }
+	has := func(n string) bool { _, ok := l.Total[n]; return ok }
+	if got := Judge(v, has)[0]; got.State != "zero" {
+		t.Fatalf("tables bound as written or at the title's offset are no (A) work: %+v", got)
+	}
+	// A fall-back of an outside table is in tables_fell_back too.
+	l.Total["fell_outside"] = 3
+	l.Total["tables_fell_back"] = 3
+	if got := Judge(v, has)[0]; got.State != "not zero" {
+		t.Fatalf("%+v", got)
+	}
+}
+
 func TestTablesThatFellBackAreNotZeroAndOldLogsAreNotJudgedOnThem(t *testing.T) {
 	zero := map[string]string{"lists_submitted": "50/5", "host_lists_submitted": "50/5", "tables_at_fill": "9000/90"}
 	l, _ := ParseLine(lineWith("1", 10, zero))
@@ -166,5 +202,19 @@ func TestTablesThatFellBackAreNotZeroAndOldLogsAreNotJudgedOnThem(t *testing.T) 
 	delete(l.Total, "tables_fell_back")
 	if got := Judge(v, has)[0]; got.State != "zero" {
 		t.Fatalf("%+v", got)
+	}
+}
+
+func TestAProofRunsTripKeepsItsConditionFromZero(t *testing.T) {
+	l, _ := ParseLine(lineWith("1", 10, map[string]string{"lists_submitted": "50/5", "host_lists_submitted": "50/5", "proof_asks": "7/0.7", "proof_asks_tripped": "7/0.7"}))
+	v := func(n string) float64 { return float64(l.Total[n]) }
+	has := func(n string) bool { _, ok := l.Total[n]; return ok }
+	got := Judge(v, has)
+	if got[1].State != "not zero" || got[2].State != "zero" {
+		t.Fatalf("askings refused by the trip are still askings: %+v", got)
+	}
+	l.Total["proof_guards"] = 2
+	if Judge(v, has)[2].State != "not zero" {
+		t.Fatal("guards refused by the trip are still guards")
 	}
 }

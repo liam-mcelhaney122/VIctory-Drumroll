@@ -149,3 +149,66 @@ On top of `combined5-env.txt` (or whatever the next combined set is):
    (`VICTORY_READ_SITES=0x948a00000+0x4fd00000`, `VICTORY_READ_SITES_CENSUS=1`): census hits on
    marked pages must be 0 reads; any instruction named is a buffer the rule gets wrong.
 3. Trip, only if 2 names something: `VICTORY_LAND_READ_ONLY=trip` with the same census.
+
+## 8. Run 7's check, read (2026-11-29; `20261129-030510-combined7\run.log`, read-only)
+
+Run 7 carried `VICTORY_LAND_READ_ONLY=check` with the census over the heap. My line said 0.31-0.50
+reads and 0.15-0.21 writes a frame on marked pages, from `title+0x501eb50` x8 and `0x7ffbe50caf42`
+x17 (its per-instruction list did not tell reads from writes: my fault).
+
+- **`0x7ffbe50caf42` is `VCRUNTIME140.dll+0x1af42`** (**read** in the log: `r10=0x7ffbe50b0000` in
+  the census' register dumps, and the census names `VCRUNTIME140.dll+0x1af3e` / `+0x1af42 read`
+  with the same register values). It is the C runtime's `memcpy` the title's import is pointed
+  at through our wrapper: the census' stacks read `VCRUNTIME140.dll+0x1af42 < victory.exe+0x3ce0bb
+  < title+0x82c84f < title+0xcef950 < title+0x43c4591`, copying `0x1908` bytes (`r8`) from the
+  heap (`rdx`/`rsi`) into the general heap (`rdi`, `0x915a84000`). `title+0x82c84f` is the
+  read-back family's reader the inventory named (`readers.md` 4). These are **loads**, by the
+  fault. The census books them under "the layer's own code" because the frame above the faulting
+  instruction is `victory.exe` (`port_descriptors::copied`, the wrapper): that is the wrong
+  owner, and it is why the way's `reads` stayed 0. The census' whose-bytes line for this
+  site: pages whose landings were classed read-back 0.30 a frame and **unknown 0.60 a frame**
+  (first byte of the landing, untranslated address: not exact).
+- **`title+0x501eb50` is a store** (all 12 full records: `wrote`, the address in `rdi`). It lies
+  in `FUN_14501ea20` (588 bytes, reached through the thunk `+0x164470`; read in the decompiled
+  export): a per-frame reset of 128 records of 0x5c0 bytes in a buffer obtained through
+  `thunk_FUN_145121550(DAT_14ab1a5b8)`, the title's rotating lock (`port_locks.rs:6-7`: it goes
+  through `+0x5121690`, which `port_locks` hooks): ids, `0xffffffff`, floats 1.0, and a zeroed
+  0x400 per record. The census's "reads" from it are not reads.
+- **Why pages of locked buffers were marked** (derived from my code): `readsites::landing` marked
+  every page of a landing span when any byte of it was unread, and pages are shared at 4 KiB. A
+  buffer the title locks every frame is excluded by `unread_runs` (its way has locks), so its
+  marks came from neighbours in the same span or page.
+
+What this means for the rule: the stores are not reads (no change to the rule). The memcpy
+loads are reads of shader-written bytes: of the read-back class (excluded by the rule; marked
+through neighbours) and, by the census' own whose-bytes figure, of unknown-class bytes too. That
+the rule let some through is probable: the reads go through `memcpy` with no lock seen for those
+buffers, and the census never counted them for the way (it booked them as the layer's). Which
+of `unread_runs`' conditions let them through cannot be read from run 7: the old report did not
+keep the touched byte's buffer.
+
+## 9. The revision (`fast/landread`)
+
+- Marks only the pages of the unread runs of a landing (`would_leave` returns the runs).
+- Each census hit on a marked page is kept (a ring of 256, lock-free in the handler): address,
+  instruction, the fault's access, the instruction's first bytes, the word at the stack pointer.
+  At the report it is judged by the byte touched: inside a buffer the rule finds unread, or not
+  (a page shared with another buffer), with the buffer's class, card address and way of making.
+  The instruction is decoded (`access_of`: load, store, both, no memory operand, unknown; moves,
+  string moves, ALU forms, SSE and VEX moves; tested). Lines: totals since the start
+  (`loads_inside_unread` is what must be 0 for `=1`), and one line per site (module+offset,
+  access, loads, stores, inside, inside loads, outside, buffers, `returns_to`).
+- The title's `memcpy`/`memmove` wrapper (`port_descriptors::copied`, on with
+  `VICTORY_PORT_DESCRIPTORS`) reports its source (`landread::title_copies`; two loads when nothing
+  is near): with `check` a copy from bytes `=1` would leave is counted and its buffer named; with
+  `=1`/`trip` what is left there comes back first and the way counts as read from then on
+  (`port_classes::title_read`). This is not limited to the census windows or a page's first touch.
+
+## 10. The next combined run
+
+`VICTORY_LAND_READ_ONLY=check` again with the same census
+(`VICTORY_READ_SITES=0x948a00000+0x4fd00000`, `VICTORY_READ_SITES_CENSUS=1`). `=1` needs these at 0:
+`loads_inside_unread` in the totals line, and the per-frame "title copies ... whose source met
+bytes =1 would leave" (and its buffers line empty). If only the copies are not 0, `=1` is still
+correct by construction for those (they are brought back), at the cost of a fetch each, once
+per way; `trip` is the run that shows that cost.

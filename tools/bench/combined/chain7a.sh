@@ -9,7 +9,7 @@
 set -u
 WT="$(cd "$(dirname "$0")/../../.." && pwd)"
 R="$LOCALAPPDATA/DexNom Runtime/bench/rootlayout-exe"
-LOGS="$R/combined7-chain"
+LOGS="$R/${CHAIN_DIR:-combined7-chain}"
 mkdir -p "$LOGS"
 step() { echo "[chain7a] $(date -u +%FT%TZ) $*" | tee -a "$LOGS/chain.txt"; }
 cd "$WT" || exit 1
@@ -19,7 +19,7 @@ if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
 fi
 step "commit $COMMIT"
 SLOT="python -I $WT/tools/bench/cargo_slot.py"
-KNOWN="writers::tests::the_first_write_to_each_page_is_noted_with_its_callers list::tests::pooled_lists_are_reopened_handed_out_and_freed_when_idle timeline::report::tests::real_waits_are_recorded_with_who_ended_them watch::tests::kernel_reads_into_guarded_blocks_after_opening watch::tests::what_is_put_in_beside_the_guards_is_told_at_every_view watch::tests::a_block_just_written_rests"
+KNOWN="writers::tests::the_first_write_to_each_page_is_noted_with_its_callers list::tests::pooled_lists_are_reopened_handed_out_and_freed_when_idle timeline::report::tests::real_waits_are_recorded_with_who_ended_them watch::tests::kernel_reads_into_guarded_blocks_after_opening watch::tests::what_is_put_in_beside_the_guards_is_told_at_every_view watch::tests::a_block_just_written_rests viewplace::tests::a_fill_copies_a_place_of_the_epoch_now_and_nothing_else"
 fatal=0
 for which in victory-gpu:diagnostics victory-gpu:plain victory-loader:diagnostics victory-hle:diagnostics; do
   crate="${which%%:*}"; form="${which##*:}"

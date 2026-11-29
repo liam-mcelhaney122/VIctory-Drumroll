@@ -3539,7 +3539,10 @@ mod checking {
     pub(super) fn now(o: &Owned, present: bool) {
         let e = o.extent;
         CHECKING.with(|c| c.set(true));
-        let asked = crate::watch::writes(e.start as usize, e.end as usize, true);
+        let asked = {
+            let _caller = crate::askcensus::by(crate::askcensus::Caller::Owned);
+            crate::watch::writes(e.start as usize, e.end as usize, true)
+        };
         CHECKING.with(|c| c.set(false));
         let Some((now, pages)) = asked else {
             CHECKS[3].fetch_add(1, Relaxed);

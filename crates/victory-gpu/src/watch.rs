@@ -742,14 +742,24 @@ fn kernel_walk(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     let (start, end) = ((first * PAGE) as u64, (last * PAGE) as u64);
     use crate::portline::{Fig, add};
     let kib = ((last - first) * (PAGE >> 10)) as u64;
+    // The proof switch (`VICTORY_PROOF=trip`, after the world began): the
+    // kernel is not asked and nothing is answered written.
+    if crate::askcensus::proof_refuses(first * PAGE, kib) {
+        return Some(Vec::new());
+    }
+    // Every kernel call counts as an asking; the walk only where the kernel
+    // answered (a refused asking walks nothing: its range is counted apart,
+    // `crate::askcensus`).
     add(Fig::WatchAsks, 1);
-    add(Fig::WatchKibWalked, kib);
-    if crate::upload::ARENA_RANGES.overlap(start, end).is_some() {
-        add(Fig::ArenaKibWalked, kib);
-    }
-    if crate::upload::OURS.overlap(start, end).is_some() {
-        add(Fig::OursKibWalked, kib);
-    }
+    let walked = |kib: u64| {
+        add(Fig::WatchKibWalked, kib);
+        if crate::upload::ARENA_RANGES.overlap(start, end).is_some() {
+            add(Fig::ArenaKibWalked, kib);
+        }
+        if crate::upload::OURS.overlap(start, end).is_some() {
+            add(Fig::OursKibWalked, kib);
+        }
+    };
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
         let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -780,12 +790,14 @@ fn kernel_walk(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         if failed {
             REFUSED_HERE.set(REFUSED_HERE.get() + 1);
         }
+        crate::askcensus::asked(first * PAGE, kib, !failed);
         if failed {
             add(Fig::WatchRefused, 1);
             // (On the timeline: how many askings the kernel refuses.)
             crate::timeline::span("asking refused").end();
             return None;
         }
+        walked(kib);
         if keep {
             reset_found(&found[..count]);
         }
@@ -1077,6 +1089,7 @@ fn note_cut(end: usize, next: usize) {
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    let _caller = crate::askcensus::unless_tagged(crate::askcensus::Caller::Ahead);
     ask_ahead_held(ranges, false);
 }
 
@@ -1367,6 +1380,7 @@ pub(crate) fn once() -> bool {
 /// refresh) as [`ask_ahead`] does, and lets that asking stand until
 /// [`ask_once_end`].
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
+    let _caller = crate::askcensus::unless_tagged(crate::askcensus::Caller::Submission);
     if !once() {
         return;
     }
@@ -1417,7 +1431,9 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
         }
     }
     let mut ahead = held_ahead.take();
+    let caller = crate::askcensus::tag();
     let answers = spread_each(alone_ranges.len(), |r| {
+        let _caller = crate::askcensus::tagged_as(caller);
         let (first, last) = alone_ranges[r];
         #[cfg(feature = "diagnostics")]
         let asking = std::time::Instant::now();
@@ -3575,6 +3591,12 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     }
     // Ahead of the protection.
     PROTECTED.set(block);
+    // The proof switch's trip: noted guarded with no protection, so a write
+    // through it is not seen (`crate::proof`).
+    if crate::proof::refuse_guard(block * BLOCK, 1) {
+        g.protected.insert(block);
+        return true;
+    }
     if crate::tiletable::lazy(block * BLOCK) {
         // No view: read-only as it is ([`protect_here`]).
         crate::portline::add(crate::portline::Fig::GuardBlocksTabled, 1);
@@ -3589,13 +3611,15 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     if done {
         crate::portline::add(crate::portline::Fig::GuardBlocks, 1);
     }
+    let kept = done && matches!(plain(old, block * BLOCK, BLOCK), PAGE_READWRITE | PAGE_READONLY);
+    crate::askcensus::guarded(block * BLOCK, 1, kept);
     #[cfg(feature = "diagnostics")]
     {
         tally(5, 1);
-        crate::ownbuf::account::guarded(block * BLOCK, BLOCK);
+        crate::ownbuf::account::guarded(block * BLOCK, BLOCK, kept);
         tally(8, started.elapsed().as_nanos() as u64);
     }
-    if done && matches!(plain(old, block * BLOCK, BLOCK), PAGE_READWRITE | PAGE_READONLY) {
+    if kept {
         g.protected.insert(block);
         #[cfg(feature = "diagnostics")]
         crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
@@ -3691,10 +3715,11 @@ fn protect_views(g: &Guards, from: usize, to: usize) {
         if done {
             crate::portline::add(crate::portline::Fig::GuardBlocks, (to - from) as u64);
         }
+        crate::askcensus::guarded(from * BLOCK, (to - from) as u64, done);
         #[cfg(feature = "diagnostics")]
         {
             tally(5, (to - from) as u64);
-            crate::ownbuf::account::guarded(from * BLOCK, (to - from) * BLOCK);
+            crate::ownbuf::account::guarded(from * BLOCK, (to - from) * BLOCK, done);
             tally(8, started.elapsed().as_nanos() as u64);
         }
         done
@@ -3705,6 +3730,11 @@ fn protect_views(g: &Guards, from: usize, to: usize) {
     };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
+    // The proof switch's trip: noted guarded and clean with no protection.
+    if crate::proof::refuse_guard(from * BLOCK, (to - from) as u64) {
+        note(g, from, to);
+        return;
+    }
     if set(from, to) {
         note(g, from, to);
         return;
@@ -3878,7 +3908,7 @@ pub fn filled(at: usize, len: usize) {
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
     // Its bytes are there (`crate::owntex`).
-    crate::owntex::announce(at, len);
+    crate::owntex::announce(at, len, crate::owntex::Source::Filled);
 }
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
@@ -3893,8 +3923,6 @@ pub struct KernelWrite(usize, usize);
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     crate::ownres::ours_wrote(at, len);
-    // (Again when the write is done: `KernelWrite`'s drop.)
-    crate::owntex::announce(at, len);
     // As in [`writing`].
     crate::cardonly::kernel_write(at, len);
     crate::tiletable::map_all(at, len);
@@ -3931,8 +3959,9 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
-        // The kernel's bytes are there (`crate::owntex`).
-        crate::owntex::announce(self.0 * BLOCK, (self.1 - self.0) * BLOCK);
+        // The kernel's bytes are there (`crate::owntex`): once, at the end. A
+        // texture read while they were coming is read again after this.
+        crate::owntex::announce(self.0 * BLOCK, (self.1 - self.0) * BLOCK, crate::owntex::Source::KernelEnd);
         let mut g = guards();
         if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
             g.kernel.swap_remove(i);
@@ -3995,10 +4024,10 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     }
     crate::ownres::ours_wrote(at, len);
     // The bytes are there (`crate::owntex`), whatever is done below; with
-    // the switch on, the texture slots there are due again too (taken ones
-    // are not looked at after their upload).
-    crate::owntex::announce(at, len);
-    if crate::owntex::on() {
+    // textures taken, the texture slots there are due again too (taken ones
+    // are not looked at after their upload). Not when only observing.
+    crate::owntex::announce(at, len, crate::owntex::Source::Written);
+    if crate::owntex::acting() {
         crate::descriptor::host::remapped(at, len);
     }
     // Written through another view (or by the kernel): a card-only copy
@@ -4310,7 +4339,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::ownres::remapped(at, len, crate::ownres::side_of(at));
-    crate::owntex::announce(at, len);
+    crate::owntex::announce(at, len, crate::owntex::Source::Remapped);
     crate::cardonly::touch(at, len, "the runtime maps title memory");
     crate::landread::touch(at, len);
     #[cfg(feature = "diagnostics")]
@@ -4327,7 +4356,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::ownres::remapped(at, len, 3);
     // (What the addresses show changes: `crate::owntex`.)
-    crate::owntex::announce(at, len);
+    crate::owntex::announce(at, len, crate::owntex::Source::Unmapping);
     // A card-only copy there gives its bytes back first (`crate::cardonly`):
     // its pages may be mapped again elsewhere.
     crate::cardonly::runtime(at, len, "the runtime unmaps title memory");
@@ -4581,6 +4610,7 @@ pub(crate) fn install() {
             let waited = _waited;
             if opened != 0 {
                 crate::portline::add(crate::portline::Fig::GuardFaults, 1);
+                crate::askcensus::faulted(at);
                 // Renderer port #2's fallback says who wrote a block of the heap.
                 crate::port_descriptors::faulted(at, r.ExceptionAddress as usize);
                 // The writer of a texture's block, for the check (`crate::owntex`).

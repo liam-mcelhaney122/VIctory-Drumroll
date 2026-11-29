@@ -32,9 +32,11 @@ named file), **derived** (from what) or **assumed**. Image offsets are of
 
 ### 1.2 Where tables are written (read)
 
-- **Per draw, `+0x248c2a0`** (and `+0x32130`; compute `+0x248c6b0`): for each of up to three root
-  table classes whose dirty bit is set, it takes `slots * 32` bytes from the frame allocator
-  (`+0x2484aa0` / `+0x248ca60`, bumping down a 256 KiB block, `alloc.md` 1.3) and calls the filler
+- **Per draw, `+0x248c2a0`** (and `+0x32130`; compute `+0x248c6b0`): for each of **four** root
+  table classes (the loop runs `0x8f3c` to `0x8f3f`, read again in the export 2026-11-29; corrected
+  from "three") whose dirty bit is set, it takes `slots * 32` bytes from the frame allocator
+  (`+0x2484aa0` / `+0x248ca60`, bumping down a block of the pool: 128 KiB in this title,
+  `alloc.md` 3.1; corrected from "256 KiB", the default) and calls the filler
   once (`+0x248c413`, `+0x321d3`, `+0x248c7d3`; `tablefill.md` 1). Read again here in the
   decompiled export (`index.tsv`: `+0x4d9efd0` called only from the thunk `+0x4d9efc0`; `+0x248c2a0`
   calls `+0x2484aa0` and `+0x4d9efc0`).
@@ -86,7 +88,7 @@ runs already key on.
 |---|---|---|---|
 | **converting a record into a host descriptor** ("making") | `descriptor/host.rs` `make_twinned` (buffer: `shadow::find`, `view_home`, the description, the driver; texture: `resource::host_copy`, levels on demand, the driver), called from `HostHeap::mirror` (a title slot whose record changed), `make_listed` / `make_listed_all` (a table made afresh: per recording, `ListViews`), `make_at` | per **slot** (mirror) or per **(list, record)** (ListViews) | own entries mirrored 13,950 a frame at 1.69 us (23.6 ms); views of lists' tables made 5,700-6,300 a frame (run 4 log, 02:06:26-29); of a made buffer slot about 2.4-2.8 us, the making about 1.3-1.5 us of it (driver 0.47-0.68, before the driver 0.86), the rest look, note, keep, put (measured, `viewstore.md` 3, `vs-ab1`) |
 | **finding an equal table again** (hashing) | `draw.rs` `State::tables`: own tables by `own_table` (hash of the records), made-afresh tables by `RecordHash` of every record (`draw.rs` 5574-5586), `OwnTables::ready`, `known_ready`, `bindsplit` (`VICTORY_BIND_SAME`) | per bind, per stage | keys 1.6, own checked 4.0, own tables 2.6, again 0.9, own skipped 6.1 ms (11-27 line) |
-| **making views readable** (unified memory) | `readable`, `readable_noted`, `known_ready` (buffer copies refreshed, textures uploaded and put in the read state; `ListViews` / `listed.ready`; the list's epoch throws it away at every texture transition and copy) | per (list, view, epoch) | own entries made readable 18.1, made-afresh made readable 10.8 ms (11-27 line); with binding by holder 20-28 ms of 42 (`bindholders.md` 8) |
+| **making views readable** (unified memory) | `readable`, `readable_noted`, `known_ready` (buffer copies refreshed, textures uploaded and put in the read state; the readiness a list keeps per view is stored beside its `ListViews` entry, `listed.ready`, but `ListViews` itself, and portline's `list_views_made`, count host descriptors made per list, row one; the list's epoch throws it away at every texture transition and copy) | per (list, view, epoch) | own entries made readable 18.1, made-afresh made readable 10.8 ms (11-27 line); with binding by holder 20-28 ms of 42 (`bindholders.md` 8) |
 
 (The 11-27 line is `bench\20261127-114322-vs-store\run.log` 16:45:15, another switch set; run 5's
 split will replace it.)
@@ -399,3 +401,280 @@ Tested tip `e520ee2b5`: `fast/combined` `441269a81` merged (`adbb7a045`), `fast/
 - `cargo build --profile diag -p victory --features diagnostics --bins`: exit 0.
 
 Not tested: anything in the title.
+
+## 9. Revision after run 6 and stage A2 (2026-11-29)
+
+`fast/tablesfill` (A2) at `324a8468c` merged (`c09569763`). Figures are marked as in sections 1-8.
+
+### 9.1 What run 6 says of the places (measured, `bench\20261129-003930-combined6\run.log`, 234 lines of `view places per frame`, means of the lines; `combined6-portline.txt`)
+
+| per frame | mean | share of the askings |
+|---|---|---|
+| makings asked | 16,489 | |
+| served by a copy | 9,684 | 58.7 % |
+| missed, empty cell | 4,119 | 25.0 % |
+| missed, the same view at another epoch | 1,292 | 7.8 % |
+| missed, another view in the cell | 1,240 | 7.5 % |
+| the epoch moved | 34.0 times | |
+
+Check: 0 differences in every line (31,117 compared over the run, the coordinator's sum).
+
+**The epoch's movers by reason (what the log can and cannot tell).** The epoch of run 6 was
+`copies_gone + promotions + answers_moved + forgets + ours`; the line printed only the sum's moves.
+What other lines give: host copies of textures let go 78,579 (6,780 MB) and made again 11,865
+since the start (`copystat`, the last line); windows outside buffers let go **0** for the whole
+run; staging buffers 807; copies closed card-only 0.01 a frame (`card_only_closed`, portline).
+**Derived**: over about 6,000 frames of the whole process (5,063 since the world in 238 s, and
+about 90 s before it), texture copies let go are about 13 a frame of the 34 moves; promotions are
+nearly nothing; the rest (levels shown from another level, other buffer objects over memory,
+resources released, the staging buffers' retires, which also move `copies_gone`) is not split
+in any line of run 6. Not tellable from the log: how many moves each of those made, and how many
+"empty cell" misses were places swept stale (the sweep of run 6 did not count why) rather than
+views never made.
+
+**What validity per copy (9.2) removes, derived:** the 7.8 % "another epoch" misses, as far as
+they were caused by a copy other than the view's own (texture copies let go cannot be the view's
+own copy while its place holds it: a copy is let go only when nothing else holds its resource);
+and the part of the 25 % "empty" that was swept stale for the same reason. Not removed: views new
+to the store (own holders' views made anew per draw at new addresses, part of the 25 %), and moves
+of the remaining global counts. Item 4 (9.3) removes the 7.5 % "another view in the cell" except
+when a set is full. So at most about 15 % of the askings plus the swept share, at least the part
+of the 7.8 % that was not levels or answers; the new line splits it.
+
+### 9.2 Validity per host copy (built)
+
+- A place records the resource its descriptor names (the host copy's buffer or texture; what the
+  making returns as held) and that resource's generation in a table of 2^16 counters by the
+  resource's address; it is served only while that generation stands
+  (`viewplace::Entry::valid`). `viewplace::copy_gone(resource)` moves it, called where a copy stops
+  being what a making finds: a window let go (`shadow::let_go_idle`), an in-place copy taken out
+  (`shadow::in_place_let_go`), a texture copy replaced by one with more levels (`resource.rs`, the
+  `REPLACED` push, and its twin), a texture copy let go idle, a title texture released (and its
+  twin), a texture made whole from the store (`texture.rs`, `prefilled`).
+- What stays one count for every place (`viewplace::epoch`): promotions, other buffer objects over
+  memory, placed textures shown from another level (`viewplace::levels_moved`, from
+  `levels_changed` and `levels_changed_after`). These name memory, not a copy.
+  `crate::descriptor::forgets` is no longer in it: a released resource's views get a new
+  generation, so their records' words differ, and its copy's going is a `copy_gone`.
+- A making during which any copy went (`GONE` read before and after) is not placed.
+- Tests: `a_copy_gone_stales_its_own_places_only` (a copy going stales the places over it and no
+  other; a place made after it stands; the epoch stales all) and
+  `a_place_over_a_copy_stands_until_that_copy_goes` (on the device: served with its resource until
+  `copy_gone` of that resource, then made again; another copy's place stays served; the fill copies
+  the place made again). The check still compares the resource a making names with the place's, so
+  a place that outlived its copy shows as "another resource".
+- **What A2 had to change with it:** `fill_into` and `placed_bytes` now ask the place's own
+  validity, not one epoch; `AtFill::Other` is gone (a set holds every live view, 9.3), so
+  `HostHeap::fill_slot` maps `Empty` alone to `Slot::NoPlace`, and `Epoch` (stale: its copy went or
+  the epoch moved) to `Slot::PlaceStale`. A2's bind rule is unchanged: its own `moves()` check
+  (promotions and answers since the fill) already sends a moved table the old way.
+
+### 9.3 No eviction between live views (built)
+
+Places lie in sets of 4 ways, 2^17 places (32,768 sets) unless `VICTORY_VIEW_PLACES_CELLS`. A new
+place goes to the view's own stale way, an empty one, or one not live (stale, or unused for 4
+frames); when all 4 are live it is not placed and counted "set full". So "no place" at the fill is a
+view not made since its copy came, or a full set, counted apart. Memory: 2^17 places x two
+descriptors x 32 bytes = 8 MiB of a heap the card does not see, and 2^17 entries
+(`size_of::<Option<Entry>>()` is logged at the store's making; about 170-180 bytes **assumed** by
+the largest `View`), about 23 MiB: about 31 MiB in all. Derived load: about 5,000 places made a
+frame live 4 frames, about 20,000-40,000 live places in 131,072 (a load of 0.15-0.3 a way); a set
+is full when more than 4 live views fall into it, under 1 % of sets at that load (Poisson,
+derived). Test: `a_live_place_is_not_put_out`. The record's bytes 12-15 are not used (A2 did not;
+a set by a fixed calculation needs no index there).
+
+### 9.4 The 892 MB (derived; not mine by the figures)
+
+What the places hold, at run 6's size (2^16 cells): 4 MiB of descriptors, 2^16 entries (about 11
+MiB), and the resources they hold for up to 4 frames after their last use. A held resource keeps a
+texture copy from being let go (the layer lets go only copies nothing else holds) for those 4
+frames longer: at about 13 copies let go a frame of 86 KB on average (6,780 MB / 78,579), about 52
+copies, 4-5 MB. Windows were never let go in run 6, so holding them changed nothing. **Bound for
+the places: about 20 MB at 2^16 cells, about 35 MB at 2^17, plus the let-go rate x 4 frames x the
+average copy.** Run 6 also carried `VICTORY_OWN_HEAP=1` with `VICTORY_OWN_HEAP_MB=1024` (its pool
+of 1,024 MB; `re_notes/combined.md` 11) and the texture check: the 892 MB (private median 22,786
+against 21,894 MB) is the size of that pool, not of the places. Not proven: a run with the own heap
+and without the places would say it; or the places' line now logs its own bytes at start.
+
+### 9.5 Concern 2 of A2 (real; fixed)
+
+**Read:** `HostHeap::mirror`'s quick look, `fill_slot`'s, `mirror_buffers`' and `quick_shows`
+compared only the slot's record key; a slot made from a record before a buffer went to the card or
+another buffer object came over memory kept its descriptor (the slow path too: `shown == key`
+made nothing). Bindholders' check measured that such a descriptor can differ from a making after
+the promotion (run `bh-check2`, 4 a frame, commit `33d7c17fa`; the mechanism, which copy
+`shadow::find` gives after a promotion, I did not read to its end). Under A2's layout the slots
+720,001 to 950,271 are title slots and go through that look. **Fixed:** each slot keeps
+`tablesfill::moves()` from when its quick key was set (`quick_at`, 4 bytes a slot, 3.8 MiB for
+the 999,999 slots); the quick look holds only while it stands (`quick_holds`), and a draw's look
+at a buffer view made before a move makes it again. A pass's look leaves it (passes make no buffer
+views). Test: `a_slot_made_before_a_buffer_moved_is_made_again_for_a_draw`. Residual race: a move
+between a making and its quick key is taken for after it (the slot is stamped with the newer
+value); the bind rule of A2 and the checks would see its effect.
+
+### 9.6 Exact interval figures (built)
+
+The places' counts are per thread, each written by its thread alone, and summed at the line (the
+port line's way): exact for the line's interval up to a count being added while the line reads it.
+The line now also prints copies gone, the epoch's movers (promotions, other buffers over memory,
+texture levels) and the old `copies_gone` sum for comparison, and sweeps split stale and unused.
+
+### 9.7 One branch for stage A, and the next combined run
+
+`fast/nativedesc` now holds A2 (`fast/tablesfill` `324a8468c`), A3 (`fast/tablesrest` `5c0203e92`,
+merged `e744fe8de`), `fast/combined` up to `959b163a8` (merged `bf07f1e08`; its only change
+to the places, the sweep's size rule of `a334b29e4`, is kept in the sets, with its size bound per
+place) and this revision. A3's outside tables reach the places only through `HostHeap::fill_slot`,
+so they follow the per-copy validity and the moved-slot rule of 9.2 and 9.5 without a change of
+their own.
+
+Settings for the next combined run (on top of its own set): `VICTORY_VIEW_PLACES=1`,
+`VICTORY_VIEW_PLACES_CHECK=64`, `VICTORY_VIEW_PLACES_CELLS` unset (2^17), `VICTORY_TABLES_AT_FILL`
+and `VICTORY_TABLES_REST` as their notes ask, with their checks. Read: in `view places per frame`,
+served against made, misses by reason (no place, the epoch moved, its copy went, another view),
+"set full", copies gone and the epoch's movers by name; the check (must be 0, "another resource"
+above all: a place that outlived its copy); A2's fall-backs "no place" and "place stale" against
+run 6; the port line's (A) figures; private bytes against run 6 with the same own heap (the
+store logs its bytes at start).
+
+### 9.8 Tests of the revision (measured, through the machine queue)
+
+- `db2d1171a` (the revision before the merges): victory-gpu 897 passed, 0 failed, 50 ignored;
+  victory-loader 108 + 2 + 1; victory-hle 196 + 1 + 1, 9 ignored; xtask the two known failures;
+  build exit 0.
+- `e744fe8de` (with `fast/combined` and A3): victory-gpu 926 passed, 2 failed: the known
+  `timeline::report::tests::real_waits_are_recorded_with_who_ended_them` (alone: failed too) and my
+  `a_fill_copies_a_place_of_the_epoch_now_and_nothing_else` (alone: passed). Cause, mine: the
+  test read the epoch after the making, and the places' device tests move the store's epoch
+  (`changed`) in parallel. Fixed in `7659a4a8d` and `9dbdf1a6f`: epoch and copies gone read before
+  the making, the device tests one at a time behind a lock.
+- `9dbdf1a6f`: victory-gpu 926 passed, 2 failed, 50 ignored:
+  `list::tests::pooled_lists_are_reopened_handed_out_and_freed_when_idle` (known; alone: passed)
+  and `watch::tests::what_the_kernel_writes_through_is_not_guarded_for_another_view` (not mine,
+  neither file is changed by this branch; alone: passed). The `viewplace` tests alone five times:
+  11 passed, 0 failed each time. victory-loader, victory-hle, the Go reader, the build: as above on
+  `e744fe8de` (loader 108 + 2 + 1, hle 196 + 1 + 1, go ok, build exit 0).
+- `git merge-tree` of `fast/combined` `36113bba8` over this branch: no conflict.
+
+## 10. Second revision after run 7 (2026-11-29)
+
+Run 7: `bench\20261129-030510-combined7\run.log` (read-only), the binary of `fast/combined` with A2
+and the places at 2^19 cells and the old global epoch. Figures marked as before.
+
+### 10.1 What the fill's misses are (measured where said; the rest derived or read)
+
+The fill's line of run 7 at 08:08:56 UTC (one line, measured): fills 6,787, slots named 51,880,
+written from a place 11,466 (987 shown already), constant records 11,236, **no place 19,922**,
+place of another epoch 9,257; 28.8 ms of the title's threads; binds 13,655, bound as filled 374.
+The places line at the same place: 9,479 makings asked, 5,200 served, 2,874 made and placed;
+missed: 2,562 empty cell, 1,427 another epoch, 207 another view; the epoch moved 494 times.
+
+**What the log cannot tell**: the kind of a missed view, the memory it names, whether its key was
+seen before, and whether its place was swept. Nothing in run 7 counts them.
+
+**What the code and the image say (read):**
+- The per-draw views of the context's own holders: `+0x4d9f200` (read again in the decompiled
+  export today) takes memory of the frame allocator (`+0x4d9f3e0`), copies the constant's bytes
+  there, and calls our device's `+0x230` (a view of placed memory) with the holder's own fixed
+  record `[ctx+0x12780+0x1fa38+n*0x20]`, then returns the holder `ctx+0x12780+0x1fa20+n*0x20`; the
+  filler `+0x4d9efd0` copies that record into the table right after. The view names memory of
+  the pool at a new address for each draw: its key (address and shape) is new, our device writes
+  its record once, and the first thing that asks for it is the fill. **So it never has a place
+  at the fill**, whatever the store's size or validity. By the draw census of 11-27
+  (`drawcensus.md` 6.3), views of placed memory are 14,900-26,200 slots a frame, two thirds of
+  them not from outside holders: **derived**, this class is most of the 19,922.
+- The rest of "no place": views whose first use in the store is a fill (a holder's view not drawn
+  through the old path since its copy came), and places swept unused (4 frames).
+
+**The census, built** (`VICTORY_VIEW_PLACES_CENSUS=1`, read once, off by default; when off a fill
+miss costs one load of a once-read bool): at each fill-time miss (also at the early stop, 10.4),
+the view's kind (texture, buffer of a resource, unordered texture or buffer, placed texture or
+buffer, gone), its region (the owned buffer's account rows: the moved reservation's parts, among
+them the pool; the tiled heap's two sides; the title's declared regions; below 4 GiB; other; and
+"no address" for views of texture objects), the frames since our device wrote the record (same
+frame, 1-3, 4 or more, not seen written: a table of 2^18 by key written in `descriptor::record`),
+and what became of the key's place before (never placed, placed, let go stale, let go unused, put
+out for another view: a table of 2^18 written by the store). A line `view places census of the
+fills' misses per frame` beside the places line. Tested: the kinds it names without a resource
+(`the_census_names_a_missing_view_and_other_kinds`); the tables are census-only.
+
+### 10.2 Places made where the title creates a view (built, `VICTORY_VIEW_PLACES_AT_CREATE`)
+
+- In our device's record write (`descriptor::record`, every `create_*`, on the title's thread),
+  after the record is written and before the slot's mirror: if the switch is on (and the places),
+  the view's place is made in the form the fill copies (no twin, the thread's staged place,
+  `descriptor::host::place_at_create`). Nothing if a valid place stands already.
+- For which classes the host resource is known then: whatever `make_twinned` can make at that
+  moment. Buffers of any region (the pool, the own heap, the upload arenas, windows: the buffer
+  lookup makes a window on first ask, so the window is made at the view's creation instead of at
+  its first draw); textures that have their host copy. **Not known then**: a texture without its
+  host copy (lazy textures: the copy is made at its first use; `VICTORY_LAZY_TEXTURES=0` makes each
+  at the texture's creation). Such a making returns nothing and is counted "not made"; the view is
+  placed at its first use as before.
+- Lifetime: a place made at creation is valid as the per-copy rule says (9.2), and is kept while it
+  is used, let go after 4 frames unused. How a place learns that its record died: it does not need
+  to. A view's key is never asked again once its record is gone (a released resource's views get
+  a new generation; a view named whole by its record, as these per-draw views are, has its own key,
+  and the holder's record overwritten names another key), so the old place ages out within 4
+  frames, its resource retired. A place is not swept while it is used (each fill and making sets
+  its frame).
+- Cost: one making a view on the title's threads where today the list threads make it per slot or
+  per list (1.3-2.5 us a buffer view, `viewstore.md` 3-4). The line `view places made where the
+  title creates a view per frame` gives asked, placed, there already, not made, and the ms of the
+  title's threads (the processor's cycle counter around each).
+- Not tested on the device here: a making at creation needs a title buffer or texture; the pieces
+  it uses (`made`, `placed_now`) are tested (`a_probe_says_what_a_fill_would_find`).
+
+### 10.3 Views created anew for every draw
+
+As 10.1 reads: the title creates them in its holder's record (ordinary memory of the context), not
+in a table's memory, and the filler copies them into the table. So the form is "a place made at the
+`create_*`, which the fill copies", which is 10.2 for these views: neither the fill nor the bind
+falls back for them once the switch is on, unless their host resource is not known at creation
+(buffers always are). Condition (A) counts our conversion per draw: what remains for these views is
+the title's own per-draw write and one making at it, as a PC port writes a descriptor per draw.
+
+### 10.4 The fill's cost when the bind falls back (read; the early stop built)
+
+Per slot the fill (`HostHeap::fill_slot`) takes the slot's stripe lock, looks at its quick key,
+then the place's set lock and one descriptor copy; for a written slot also a hold of the resource
+(the slot's own mutex, and the previous resource of that ring slot retired: a push on the host's
+retire queue under its lock, at every written slot since a ring slot gets a new view each time
+round), the stride table's word and view address, the buffer sets, the table mark, and a note.
+51,880 slots a frame at 28.8 ms is about 0.55 us a slot. With 95 % of tables falling back, the
+written slots of those tables are not thrown away wholly (their quick keys let the old path skip
+them), but the holds, retires and notes of every written slot of a table that falls back are paid
+twice in effect, and nothing stops a table at its first slot without a place.
+
+**Built** (`VICTORY_TABLES_AT_FILL_STOP`, off by default, `opted!`): before any write, each named
+slot is looked at (`HostHeap::fill_probe`: atomics and the place's set only: not ours, a constant
+buffer, a slot a list has, shown already, a valid place, else no place or stale); at the first that
+cannot be written the table is noted at every named slot with that reason and the fill returns.
+Counted: "fills stopped at their first slot without a place". A table whose unwritable slot its
+shader does not read was taken before and now falls back: the count of tables bound as filled says
+whether that matters. Tested: `a_fill_probe_says_why_a_slot_would_not_be_written`.
+
+### 10.5 What run 8's places line must show, and what the run after it should carry
+
+Run 8 carries `cafebb880` (the integrator's word): per-copy validity and the sets, without 10.1-10.4.
+Its places line must show "missed: its copy went" and "the epoch moved" small beside run 7's 1,427
+"another epoch"; "another view" near 0 and "set full" small; the epoch's movers by name; the check
+0. A2's fill line: "place of another epoch" (run 7: 9,257 slots) well down; "no place" (19,922)
+about as before, since nothing in `cafebb880` places a view before its first fill.
+
+The run after it should carry this branch's tip with `VICTORY_VIEW_PLACES_AT_CREATE` named in
+`VICTORY_AB` (so the fill's "no place" and the title threads' cost of the making are read against
+its off phases in one film), `VICTORY_TABLES_AT_FILL_STOP=1` for the whole run (or in the same
+`VICTORY_AB`), and `VICTORY_VIEW_PLACES_CENSUS=1` (with the places at creation off the census names
+what is missed; with them on, what is still missed). Read: the census line by kind, region, age and
+history; the creation line's ms of the title's threads; the fill's no place, the tables bound as
+filled and the fill's ms; condition (A)'s figures in the port line.
+
+### 10.6 Tests (measured, through the machine queue)
+
+Tested tip `02639c4ff`: `d124e04a8` with `fast/combined8` `7b4824135` merged (it already held
+`cafebb880`). victory-gpu 943 passed, 0 failed, 50 ignored; the places' and the probe's tests alone
+14 passed, 0 failed; victory-loader 108 + 2 + 1; victory-hle 196 + 1 + 1, 9 ignored; `go test` of
+the port line's reader ok; xtask the two failures of the base (the policy check of other branches'
+scripts and data, switches named only in other branches' notes); the diag build exit 0. Not tested:
+anything in the title; the place made at creation on the device (it needs a title resource).

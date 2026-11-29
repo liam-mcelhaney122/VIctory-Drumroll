@@ -804,7 +804,10 @@ impl Seal {
             return refuse(Refused::Memory);
         }
         // 2. What was written before that.
-        let taken = copy.take_asked_now(lo, hi);
+        let taken = {
+            let _caller = crate::askcensus::by(crate::askcensus::Caller::Seal);
+            copy.take_asked_now(lo, hi)
+        };
         // 3. The flag, if no write took the note meanwhile.
         let mut seals = seals();
         if taken.is_none() {

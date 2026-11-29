@@ -4089,6 +4089,7 @@ pub(crate) fn let_go_idle() {
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+        crate::viewplace::copy_gone(&shadow.buffer);
         // Nothing runs now and nothing names it: freed at once unless a
         // submission is running after all.
         crate::host::retire(shadow);
@@ -4741,6 +4742,9 @@ impl Shadow {
         }
         // The pool of unordered-access buffers (`crate::cardua`): card memory itself.
         if crate::cardua::is_pool(self.id) {
+            // (The check of the live read notes what the list reads there,
+            // `crate::ownheap`.)
+            crate::ownheap::read_by(list, address, len);
             return;
         }
         // Another copy of the owned buffer's memory (a view's own bytes,
@@ -7313,6 +7317,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     }
     let n = gone.len() as u64;
     for shadow in gone {
+        crate::viewplace::copy_gone(&shadow.buffer);
         crate::host::retire(shadow);
     }
     n

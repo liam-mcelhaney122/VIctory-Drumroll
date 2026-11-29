@@ -115,6 +115,8 @@ pub mod tablefill;
 #[cfg(windows)]
 pub mod tablesfill;
 #[cfg(windows)]
+mod tablesrest;
+#[cfg(windows)]
 mod bindholders;
 #[cfg(windows)]
 mod tablereads;
@@ -215,6 +217,10 @@ pub mod titlewrite;
 mod upload;
 #[cfg(windows)]
 mod portline;
+/// Who asks the write watch and who guards, by region (`re_notes/heapbufs.md`).
+mod askcensus;
+/// The proof switch of condition (B) (`VICTORY_PROOF`).
+mod proof;
 #[cfg(windows)]
 mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]

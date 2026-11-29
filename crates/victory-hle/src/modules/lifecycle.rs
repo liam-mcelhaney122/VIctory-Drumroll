@@ -252,11 +252,6 @@ extern "system" fn window_proc(
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
-    // A close posted to the window (the bench harness's): said, with the
-    // port-conditions line, and handed on as before (the title draws on).
-    if message == wm::WM_CLOSE {
-        victory_gpu::window_close_requested();
-    }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
     // loop on the thread that owns the window, which is the title's. The
     // title then stops (no frames, no input) until a key ends the loop, and
@@ -265,6 +260,14 @@ extern "system" fn window_proc(
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
+    }
+    // A WM_CLOSE from outside (the bench harness): said, with the
+    // port-conditions line, and handed on as before (the title draws on
+    // until the process is ended from outside, without `end`); with
+    // `VICTORY_SAVE_AT_CLOSE=1` what `end` would save is saved first.
+    if message == wm::WM_CLOSE {
+        victory_gpu::window_close_requested();
+        victory_gpu::pipeline::save_at_close();
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {

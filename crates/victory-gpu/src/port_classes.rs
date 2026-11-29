@@ -1423,6 +1423,29 @@ pub(crate) fn ways_unordered() -> Vec<(Made, u64, u64, u64)> {
     .unwrap_or_default()
 }
 
+/// The title's processor reads `[at, at + n)` (the processor's addresses):
+/// the ways of making of the buffers there count as read from now on
+/// (`crate::landread`: a title copy from bytes it leaves, or would leave).
+pub(crate) fn title_read(at: usize, n: usize) {
+    if !ANY.load(Relaxed) || n == 0 {
+        return;
+    }
+    let t = translation();
+    let (from, to) = (card_address(at as u64, t), card_address((at + n - 1) as u64, t) + 1);
+    with(|table| {
+        for start in table.over(from, to.max(from + 1)) {
+            if let Some(entry) = table.by_start.get(&start) {
+                table.kinds[entry.kind as usize].reads.fetch_add(1, Relaxed);
+            }
+        }
+    });
+}
+
+/// [`way_at`] of the processor's address `at` (translated to the card's).
+pub(crate) fn way_at_processor(at: usize) -> Option<(String, &'static str, u64, u64)> {
+    way_at(card_address(at as u64, translation()))
+}
+
 pub(crate) fn way_at(at: u64) -> Option<(String, &'static str, u64, u64)> {
     if !WORKING.load(Relaxed) {
         return None;

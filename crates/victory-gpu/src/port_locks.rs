@@ -89,11 +89,22 @@ pub extern "system" fn locked(record: *const Record, ok: u8) {
         // SAFETY: as below.
         crate::ownres::locked(unsafe { record.read_unaligned() }.description);
     }
+    // Tiled-heap memory the title locks it writes on the processor: it stays
+    // on the old path (`crate::owntex`; Bink's video planes are locked once,
+    // at title+0x442f760, before it writes them every frame).
+    #[cfg(windows)]
+    if ok != 0 && !record.is_null() && crate::owntex::on() {
+        // SAFETY: as below.
+        let r = unsafe { record.read_unaligned() };
+        crate::owntex::locked(r.at, r.size as usize, r.description);
+    }
     // A lock of the pool of unordered-access buffers is a touch (`crate::cardua`).
     if ok != 0 && !record.is_null() && crate::cardua::wanted() {
         // SAFETY: as below.
         let r = unsafe { record.read_unaligned() };
         crate::cardua::locked(r.at, r.size as usize);
+        // (The check of the pool's live read, `crate::ownheap`: a lock is a write to come.)
+        crate::ownheap::locked(r.at as u64, u64::from(r.size), r.kind);
     }
     // A buffer the title locks is one it writes (`crate::port_classes`).
     if ok != 0 && !record.is_null() && crate::port_classes::any() {

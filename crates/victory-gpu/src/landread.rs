@@ -135,23 +135,26 @@ mod stat {
     pub(super) const NOT_ALONE: usize = 3;
     pub(super) const NO_ROOM: usize = 4;
     pub(super) const NEVER: usize = 5;
-    /// Bring-backs by cause: a title write found, the title's lock, another
-    /// copy, the buffer released, a touch of the layer's, a tripwire hit;
-    /// bytes, microseconds, fetches that failed.
+    /// Bring-backs by cause ([`super::Why`], seven); bytes, microseconds,
+    /// fetches that failed.
     pub(super) const BACK: usize = 6;
-    pub(super) const BACK_BYTES: usize = 12;
-    pub(super) const BACK_US: usize = 13;
-    pub(super) const BACK_FAILED: usize = 14;
+    pub(super) const BACK_BYTES: usize = 13;
+    pub(super) const BACK_US: usize = 14;
+    pub(super) const BACK_FAILED: usize = 15;
     /// Bytes of sends cut.
-    pub(super) const CUT: usize = 15;
+    pub(super) const CUT: usize = 16;
     /// Bytes landed into buffers no code of the title is known to read.
-    pub(super) const LANDED_UNREAD: usize = 16;
+    pub(super) const LANDED_UNREAD: usize = 17;
     /// Fences told before the landing of their batch.
-    pub(super) const EARLY: usize = 17;
+    pub(super) const EARLY: usize = 18;
     /// Census hits on marked pages: reads, writes.
-    pub(super) const HIT_READ: usize = 18;
-    pub(super) const HIT_WRITE: usize = 19;
-    pub(super) const COUNT: usize = 20;
+    pub(super) const HIT_READ: usize = 19;
+    pub(super) const HIT_WRITE: usize = 20;
+    /// Title copies (`memcpy`, `memmove` through the layer's wrapper) whose
+    /// source met what is left (or, `check`, would be): count, bytes.
+    pub(super) const COPIES: usize = 21;
+    pub(super) const COPY_BYTES: usize = 22;
+    pub(super) const COUNT: usize = 23;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -169,9 +172,34 @@ pub(crate) enum Why {
     Released = 3,
     Touched = 4,
     Tripped = 5,
+    TitleCopy = 6,
 }
 
-const WHY: [&str; 6] = ["a title write found", "the title's lock", "another host copy given to a list", "the buffer released", "a reader of the layer's", "a tripwire hit"];
+const WHY: [&str; 7] = [
+    "a title write found",
+    "the title's lock",
+    "another host copy given to a list",
+    "the buffer released",
+    "a reader of the layer's",
+    "a tripwire hit",
+    "a title memcpy from it",
+];
+
+/// The lowest and highest address of what is left (or, `check`, would be):
+/// a first look for the title's copies ([`title_copies`]). They only grow.
+static LOW: AtomicUsize = AtomicUsize::new(usize::MAX);
+static HIGH: AtomicUsize = AtomicUsize::new(0);
+
+fn bounds(at: usize, end: usize) {
+    LOW.fetch_min(at, Relaxed);
+    HIGH.fetch_max(end, Relaxed);
+}
+
+/// With `check`: the runs a landing would have left out, by start (joined
+/// where they touch), at most [`MOST_WOULD`]: what the title's copies are
+/// held against.
+static WOULD: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+const MOST_WOULD: usize = 1 << 16;
 
 // ---------------------------------------------------------------------------
 // Pure parts.
@@ -306,6 +334,7 @@ pub(crate) fn to_fetch(copy: &Arc<Shadow>, from: usize, to: usize) -> Vec<(usize
             }
             HELD.fetch_add(b - a, Relaxed);
             left.insert(a, Left { end: b, copy: Arc::downgrade(copy), id: copy.id(), why, snapshot });
+            bounds(a, b);
             ACTIVE.fetch_add(1, Relaxed);
             count(stat::LEFT + why as usize, (b - a) as u64);
             left_now.push((a, b));
@@ -449,6 +478,84 @@ pub(crate) fn touch(at: usize, len: usize) {
     bring_back_over(at, len, Why::Touched, None);
 }
 
+/// The title's `memcpy` or `memmove` (through the layer's wrapper,
+/// `crate::port_descriptors::copied`) is about to read `[from, from + n)`:
+/// what is left there comes back first and its way of making counts as read
+/// from now on (`1`, `trip`); with `check`, a copy from what `1` would leave
+/// is counted and named. One load of each bound when it meets nothing.
+#[inline]
+pub(crate) fn title_copies(from: usize, n: usize) {
+    if n == 0 || from >= HIGH.load(Relaxed) || from.saturating_add(n) <= LOW.load(Relaxed) || HERE.get() {
+        return;
+    }
+    title_copies_slow(from, n);
+}
+
+#[cold]
+fn title_copies_slow(from: usize, n: usize) {
+    let end = from.saturating_add(n);
+    match mode() {
+        Mode::Off => {}
+        Mode::Check => {
+            let meets = {
+                let would = WOULD.read().unwrap_or_else(|e| e.into_inner());
+                let first = would.range(..=from).next_back().map_or(from, |(&a, _)| a);
+                would.range(first..end).any(|(_, &b)| b > from)
+            };
+            if meets {
+                // (By the table as it is now: the bytes may have changed hands.)
+                let unread = crate::port_classes::unread_runs(from, end);
+                if !unread.is_empty() {
+                    count(stat::COPIES, 1);
+                    count(stat::COPY_BYTES, unread.iter().map(|r| (r.1 - r.0) as u64).sum());
+                    copy_noted(unread[0].0);
+                    crate::port_classes::title_read(from, n);
+                }
+            }
+        }
+        Mode::On | Mode::Trip => {
+            let meets = {
+                let left = LEFT.read().unwrap_or_else(|e| e.into_inner());
+                meeting(&left, from, end).next().is_some()
+            };
+            if meets {
+                count(stat::COPIES, 1);
+                count(stat::COPY_BYTES, n as u64);
+                crate::port_classes::title_read(from, n);
+                bring_back_over(from, n, Why::TitleCopy, None);
+            }
+        }
+    }
+}
+
+/// The buffers title copies read that `1` would leave: a few, by way, for
+/// the report.
+static COPIED: std::sync::Mutex<BTreeMap<String, u64>> = std::sync::Mutex::new(BTreeMap::new());
+
+fn copy_noted(at: usize) {
+    let buffer = crate::port_classes::way_at_processor(at)
+        .map_or_else(|| "no buffer object".to_owned(), |(way, class, start, len)| format!("{class} {start:#x}+{len:#x} made {way}"));
+    note(&mut COPIED.lock().unwrap_or_else(|e| e.into_inner()), buffer);
+}
+
+/// With `check`: a landing would have left `runs` out (`crate::readsites`'s
+/// marks); kept for the title's copies.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn would_note(runs: &[(usize, usize)]) {
+    if runs.is_empty() {
+        return;
+    }
+    let mut would = WOULD.write().unwrap_or_else(|e| e.into_inner());
+    for &(a, b) in runs {
+        if would.len() >= MOST_WOULD {
+            break;
+        }
+        let end = would.get(&a).copied().unwrap_or(a).max(b);
+        would.insert(a, end);
+        bounds(a, end);
+    }
+}
+
 /// The title locked `[at, at + len)` (its own lock, as it returns).
 pub(crate) fn locked(at: usize, len: usize) {
     bring_back_over(at, len, Why::Locked, None);
@@ -474,34 +581,303 @@ pub(crate) fn released(copy: &Shadow) {
 // ---------------------------------------------------------------------------
 // Check and trip: the read census's hits.
 
-/// Of the census hits on marked pages, the instructions (0: none), a few.
-static HITS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
-static HIT_COUNTS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
-/// The pages hit, for the frame's end (trip): a few.
-static HIT_PAGES: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
-static HIT_NEXT: AtomicUsize = AtomicUsize::new(0);
+/// One census hit on a marked page, kept for the report ([`drain`]): written
+/// by the fault handler, field by field, `ready` last.
+struct Hit {
+    ready: AtomicBool,
+    at: AtomicUsize,
+    instruction: AtomicUsize,
+    write: AtomicBool,
+    /// The instruction's first bytes (as many of 16 as its page holds).
+    bytes: [AtomicU64; 2],
+    /// The word at the faulting thread's stack pointer: for a leaf copy
+    /// routine (the C runtime's `memcpy`), the place it returns to.
+    top: AtomicUsize,
+}
 
-/// Whether a landing of `[at, at + len)` is one `1` would leave out (by
-/// class: whether its copy would be the only one is not asked here).
+const RING: usize = 256;
+static HITS: [Hit; RING] = [const {
+    Hit {
+        ready: AtomicBool::new(false),
+        at: AtomicUsize::new(0),
+        instruction: AtomicUsize::new(0),
+        write: AtomicBool::new(false),
+        bytes: [const { AtomicU64::new(0) }; 2],
+        top: AtomicUsize::new(0),
+    }
+}; RING];
+static HIT_NEXT: AtomicUsize = AtomicUsize::new(0);
+/// Hits the ring had no room for since the last report.
+static HIT_LOST: AtomicU64 = AtomicU64::new(0);
+/// The addresses hit, for the frame's end (trip): a few.
+static HIT_PAGES: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
+static HIT_PAGES_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Of a landing of `[at, at + len)`, the runs `1` would leave out (by class:
+/// whether its copy would be the only one is not asked here); none unless
+/// `check`.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn would_leave(at: usize, len: usize) -> bool {
-    mode() == Mode::Check && !crate::port_classes::unread_runs(at, at.saturating_add(len)).is_empty()
+pub(crate) fn would_leave(at: usize, len: usize) -> Vec<(usize, usize)> {
+    if mode() != Mode::Check {
+        return Vec::new();
+    }
+    let runs: Vec<(usize, usize)> = crate::port_classes::unread_runs(at, at.saturating_add(len)).into_iter().map(|r| (r.0, r.1)).collect();
+    would_note(&runs);
+    runs
 }
 
 /// From the read census's fault handler: the title's `instruction` read
-/// (`write`: wrote) the page at `at` first in a frame, and the page is
-/// marked. No lock, no allocation.
+/// (`write`: wrote) `at` first in its page in a frame, and the page is
+/// marked; `rsp` the thread's stack pointer then. No lock, no allocation;
+/// reads only the instruction's own page and the stack's word.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn hit(at: usize, instruction: usize, write: bool) {
+pub(crate) fn hit(at: usize, instruction: usize, write: bool, rsp: usize) {
     count(if write { stat::HIT_WRITE } else { stat::HIT_READ }, 1);
-    let slot = (instruction as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize >> 59;
-    let _ = HITS[slot].compare_exchange(0, instruction as u64, Relaxed, Relaxed);
-    if HITS[slot].load(Relaxed) == instruction as u64 {
-        HIT_COUNTS[slot].fetch_add(1, Relaxed);
+    let i = HIT_NEXT.fetch_add(1, Relaxed) % RING;
+    let h = &HITS[i];
+    if h.ready.load(Acquire) {
+        HIT_LOST.fetch_add(1, Relaxed);
+    } else {
+        let mut bytes = [0u8; 16];
+        let n = 16.min(4096 - instruction % 4096);
+        // SAFETY: the instruction's own page, which it was fetched from.
+        unsafe { std::ptr::copy_nonoverlapping(instruction as *const u8, bytes.as_mut_ptr(), n) };
+        let top = if rsp != 0 && rsp.is_multiple_of(8) {
+            // SAFETY: the faulting thread's stack, at its stack pointer.
+            unsafe { (rsp as *const usize).read() }
+        } else {
+            0
+        };
+        let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or_default());
+        h.at.store(at, Relaxed);
+        h.instruction.store(instruction, Relaxed);
+        h.write.store(write, Relaxed);
+        h.bytes[0].store(word(&bytes[..8]), Relaxed);
+        h.bytes[1].store(word(&bytes[8..]), Relaxed);
+        h.top.store(top, Relaxed);
+        h.ready.store(true, Release);
     }
-    let i = HIT_NEXT.fetch_add(1, Relaxed);
-    if i < HIT_PAGES.len() {
-        HIT_PAGES[i].store(at, Relaxed);
+    let p = HIT_PAGES_NEXT.fetch_add(1, Relaxed);
+    if p < HIT_PAGES.len() {
+        HIT_PAGES[p].store(at, Relaxed);
+    }
+}
+
+/// What an instruction does with its memory operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Access {
+    Load,
+    Store,
+    /// Reads and writes it (read-modify-write, or a string move: the source
+    /// is read, the destination written).
+    Both,
+    /// No memory operand by its encoding (the fault was elsewhere).
+    NoMemory,
+    /// Not one this decoder knows.
+    Unknown,
+}
+
+/// The access of the x86-64 instruction that begins `code`, by its
+/// encoding: the common moves, string moves, ALU forms, SSE/AVX moves (VEX).
+/// EVEX and the rarer forms are [`Access::Unknown`].
+pub(crate) fn access_of(code: &[u8]) -> Access {
+    let mut i = 0;
+    let mut f3 = false;
+    while let Some(&b) = code.get(i) {
+        match b {
+            0xf3 => f3 = true,
+            0x66 | 0xf2 | 0x67 | 0x2e | 0x36 | 0x3e | 0x26 | 0x64 | 0x65 | 0xf0 => {}
+            _ => break,
+        }
+        i += 1;
+    }
+    if code.get(i).is_some_and(|b| b & 0xf0 == 0x40) {
+        i += 1;
+    }
+    let Some(&op) = code.get(i) else {
+        return Access::Unknown;
+    };
+    let reg = |at: usize| code.get(at).map(|m| (m >> 3) & 7);
+    let with = |at: usize, access: Access| match code.get(at) {
+        Some(m) if m >> 6 != 3 => access,
+        Some(_) => Access::NoMemory,
+        None => Access::Unknown,
+    };
+    match op {
+        0xa4 | 0xa5 => Access::Both,
+        0xaa | 0xab => Access::Store,
+        0xa6 | 0xa7 | 0xac..=0xaf => Access::Load,
+        0x88 | 0x89 | 0xc6 | 0xc7 => with(i + 1, Access::Store),
+        0x8a | 0x8b | 0x84 | 0x85 => with(i + 1, Access::Load),
+        0x86 | 0x87 | 0xc0 | 0xc1 | 0xd0..=0xd3 => with(i + 1, Access::Both),
+        0x00..=0x3f if op & 7 <= 3 && op != 0x0f => {
+            // add, or, adc, sbb, and, sub, xor, cmp: with the register as the
+            // destination (bit 1) a load, else read-modify-write; cmp reads.
+            let cmp = op & 0xf8 == 0x38;
+            with(i + 1, if op & 2 != 0 || cmp { Access::Load } else { Access::Both })
+        }
+        0x80 | 0x81 | 0x83 => with(i + 1, if reg(i + 1) == Some(7) { Access::Load } else { Access::Both }),
+        0xf6 | 0xf7 => with(i + 1, if matches!(reg(i + 1), Some(2 | 3)) { Access::Both } else { Access::Load }),
+        0xfe | 0xff => with(i + 1, if matches!(reg(i + 1), Some(0 | 1)) { Access::Both } else { Access::Load }),
+        0x0f => match code.get(i + 1) {
+            Some(&op2) => map1(op2, f3, |a| with(i + 2, a)),
+            None => Access::Unknown,
+        },
+        0xc5 => match (code.get(i + 1), code.get(i + 2)) {
+            // Two-byte VEX: R vvvv L pp, then an opcode of map 0F.
+            (Some(&v), Some(&op2)) => map1(op2, v & 3 == 2, |a| with(i + 3, a)),
+            _ => Access::Unknown,
+        },
+        0xc4 => match (code.get(i + 1), code.get(i + 2), code.get(i + 3)) {
+            // Three-byte VEX: RXB m-mmmm, W vvvv L pp, the opcode.
+            (Some(&m), Some(&v), Some(&op2)) => match m & 0x1f {
+                1 => map1(op2, v & 3 == 2, |a| with(i + 4, a)),
+                2 => with(i + 4, if matches!(op2, 0x2e | 0x2f | 0x8e) { Access::Store } else { Access::Load }),
+                3 => with(i + 4, if matches!(op2, 0x14..=0x17 | 0x19 | 0x1d | 0x39) { Access::Store } else { Access::Load }),
+                _ => Access::Unknown,
+            },
+            _ => Access::Unknown,
+        },
+        _ => Access::Unknown,
+    }
+}
+
+/// [`access_of`] for an opcode of map 0F (`f3`: that prefix, or VEX's pp 2).
+fn map1(op: u8, f3: bool, with: impl Fn(Access) -> Access) -> Access {
+    match op {
+        0x11 | 0x13 | 0x17 | 0x29 | 0x2b | 0x7f | 0xe7 | 0xc3 | 0xd6 => with(Access::Store),
+        0x7e if f3 => with(Access::Load),
+        0x7e => with(Access::Store),
+        0xb0 | 0xb1 | 0xc0 | 0xc1 => with(Access::Both),
+        0x10 | 0x12 | 0x14 | 0x15 | 0x16 | 0x28 | 0x2a | 0x2c..=0x2f | 0x40..=0x4f | 0x51..=0x6f | 0xaf | 0xb6 | 0xb7 | 0xbe | 0xbf => {
+            with(Access::Load)
+        }
+        _ => Access::Unknown,
+    }
+}
+
+/// What the report keeps of a site.
+#[derive(Default)]
+struct Site {
+    loads: u64,
+    stores: u64,
+    access: Option<Access>,
+    /// Hits whose byte lay inside a buffer the rule finds unread, and of
+    /// them loads; hits outside one (the 4 KiB page is shared with another
+    /// buffer, or memory with no object).
+    inside: u64,
+    inside_loads: u64,
+    outside: u64,
+    /// The buffers hit (class, card address, way of making), a few, counted.
+    buffers: BTreeMap<String, u64>,
+    /// The words at the stack pointer seen (named), a few.
+    tops: BTreeMap<String, u64>,
+}
+
+static SITES: std::sync::Mutex<BTreeMap<usize, Site>> = std::sync::Mutex::new(BTreeMap::new());
+/// Since the start: hits; loads inside unread buffers (what must be 0 for
+/// `1`); stores inside; hits outside.
+static TOTALS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A few of a site's things, counted.
+fn note(map: &mut BTreeMap<String, u64>, key: String) {
+    let n = map.len();
+    match map.get_mut(&key) {
+        Some(c) => *c += 1,
+        None if n < 4 => {
+            map.insert(key, 1);
+        }
+        None => {}
+    }
+}
+
+/// Takes the ring's hits into [`SITES`], each judged by the byte it touched
+/// (now, by the table as it is now). Whether there were any.
+fn drain() -> bool {
+    let mut any = false;
+    let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+    for h in &HITS {
+        if !h.ready.load(Acquire) {
+            continue;
+        }
+        let (at, instruction, write, top) = (h.at.load(Relaxed), h.instruction.load(Relaxed), h.write.load(Relaxed), h.top.load(Relaxed));
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&h.bytes[0].load(Relaxed).to_le_bytes());
+        bytes[8..].copy_from_slice(&h.bytes[1].load(Relaxed).to_le_bytes());
+        h.ready.store(false, Release);
+        any = true;
+        let inside = !crate::port_classes::unread_runs(at, at + 1).is_empty();
+        let buffer = crate::port_classes::way_at_processor(at)
+            .map_or_else(|| "no buffer object".to_owned(), |(way, class, start, len)| format!("{class} {start:#x}+{len:#x} made {way}"));
+        let site = sites.entry(instruction).or_default();
+        site.access.get_or_insert_with(|| access_of(&bytes));
+        if write {
+            site.stores += 1;
+        } else {
+            site.loads += 1;
+        }
+        TOTALS[0].fetch_add(1, Relaxed);
+        if inside {
+            site.inside += 1;
+            if write {
+                TOTALS[2].fetch_add(1, Relaxed);
+            } else {
+                site.inside_loads += 1;
+                TOTALS[1].fetch_add(1, Relaxed);
+            }
+        } else {
+            site.outside += 1;
+            TOTALS[3].fetch_add(1, Relaxed);
+        }
+        note(&mut site.buffers, buffer);
+        if top != 0 && crate::callers::in_title(instruction).is_none() {
+            note(&mut site.tops, crate::cardonly::name_of(top));
+        }
+    }
+    any
+}
+
+/// The report's lines: the totals, and one line per site when new hits came.
+fn report() {
+    let changed = drain();
+    let t: Vec<u64> = TOTALS.iter().map(|t| t.load(Relaxed)).collect();
+    if t[0] == 0 && COPIED.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return;
+    }
+    tracing::info!(
+        hits = t[0],
+        loads_inside_unread = t[1],
+        stores_inside_unread = t[2],
+        outside_unread = t[3],
+        lost = HIT_LOST.swap(0, Relaxed),
+        "landed only where read (VICTORY_LAND_READ_ONLY): census hits on marked pages since the start; for =1 to be safe, loads inside buffers the rule finds unread must be 0 (outside one: a page shared with another buffer; a store is not a read)"
+    );
+    let copied = COPIED.lock().unwrap_or_else(|e| e.into_inner());
+    if !copied.is_empty() {
+        tracing::info!(
+            buffers = %copied.iter().map(|(k, v)| format!("{k} x{v}")).collect::<Vec<_>>().join("; "),
+            "landed only where read (VICTORY_LAND_READ_ONLY): buffers title copies (memcpy, memmove) read that =1 would leave on the card, since the start (a few)"
+        );
+    }
+    drop(copied);
+    if !changed {
+        return;
+    }
+    let sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+    let join = |m: &BTreeMap<String, u64>| m.iter().map(|(k, v)| format!("{k} x{v}")).collect::<Vec<_>>().join("; ");
+    for (&instruction, s) in sites.iter() {
+        tracing::info!(
+            site = %crate::cardonly::name_of(instruction),
+            access = ?s.access.unwrap_or(Access::Unknown),
+            loads = s.loads,
+            stores = s.stores,
+            inside_unread = s.inside,
+            inside_unread_loads = s.inside_loads,
+            outside_unread = s.outside,
+            buffers = %join(&s.buffers),
+            returns_to = %join(&s.tops),
+            "landed only where read (VICTORY_LAND_READ_ONLY): a site of census hits on marked pages since the start (access: by the instruction's encoding; loads and stores: by the fault; returns_to: the word at the stack pointer, for a routine outside the title)"
+        );
     }
 }
 
@@ -511,11 +887,11 @@ pub(crate) fn frame() {
     if mode() == Mode::Off {
         return;
     }
-    let n = HIT_NEXT.swap(0, Relaxed).min(HIT_PAGES.len());
+    let n = HIT_PAGES_NEXT.swap(0, Relaxed).min(HIT_PAGES.len());
     if mode() == Mode::Trip {
+        // (The byte hit: a range that only shares its page is not brought back.)
         for page in HIT_PAGES.iter().take(n) {
-            let at = page.swap(0, Relaxed) / 4096 * 4096;
-            bring_back_over(at, 4096, Why::Tripped, None);
+            bring_back_over(page.swap(0, Relaxed), 1, Why::Tripped, None);
         }
     }
     if ACTIVE.load(Relaxed) != 0 {
@@ -604,23 +980,13 @@ pub(crate) fn log(frames: f64) {
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     let kb = |v: f64| v / 1024.0;
-    let hits: Vec<String> = HITS
-        .iter()
-        .zip(&HIT_COUNTS)
-        .filter(|(h, _)| h.load(Relaxed) != 0)
-        .map(|(h, c)| {
-            let at = h.load(Relaxed) as usize;
-            let name = crate::callers::in_title(at).map_or_else(|| format!("{at:#x}"), |o| format!("title+{o:#x}"));
-            format!("{name} x{}", c.load(Relaxed))
-        })
-        .collect();
     tracing::info!(
         "landed only where read (VICTORY_LAND_READ_ONLY={:?}) per frame: bytes landed into buffers no title code is known to read {:.1} KB; \
          left on the card {:.1} KB card-only, {:.1} KB written once, {:.1} KB unknown (now {} ranges, {:.1} MB of snapshots); not left out: \
          {:.1} KB not the only copy, {:.1} KB no room, {:.1} KB brought back before; sends cut {:.1} KB; brought back {:.2} times ({:.2} a title \
-         write, {:.2} the title's lock, {:.2} another copy, {:.2} released, {:.2} a reader of ours, {:.2} a tripwire), {:.1} KB, {:.2} ms, \
-         {:.2} failed; fences told before their batch's landing {:.1}; census hits on marked pages {:.2} reads, {:.2} writes; by \
-         instruction since the start: {}",
+         write, {:.2} the title's lock, {:.2} another copy, {:.2} released, {:.2} a reader of ours, {:.2} a tripwire, {:.2} a title memcpy), {:.1} KB, {:.2} ms, \
+         {:.2} failed; fences told before their batch's landing {:.1}; census hits on marked pages {:.2} reads, {:.2} writes (the sites: the lines \
+         after this one)",
         mode(),
         kb(s[stat::LANDED_UNREAD]),
         kb(s[stat::LEFT]),
@@ -632,21 +998,31 @@ pub(crate) fn log(frames: f64) {
         kb(s[stat::NO_ROOM]),
         kb(s[stat::NEVER]),
         kb(s[stat::CUT]),
-        (0..6).map(|i| s[stat::BACK + i]).sum::<f64>(),
+        (0..7).map(|i| s[stat::BACK + i]).sum::<f64>(),
         s[stat::BACK],
         s[stat::BACK + 1],
         s[stat::BACK + 2],
         s[stat::BACK + 3],
         s[stat::BACK + 4],
         s[stat::BACK + 5],
+        s[stat::BACK + 6],
         kb(s[stat::BACK_BYTES]),
         s[stat::BACK_US] / 1000.0,
         s[stat::BACK_FAILED],
         s[stat::EARLY],
         s[stat::HIT_READ],
         s[stat::HIT_WRITE],
-        if hits.is_empty() { "none".to_owned() } else { hits.join(", ") },
     );
+    if s[stat::COPIES] > 0.0 {
+        tracing::info!(
+            "landed only where read (VICTORY_LAND_READ_ONLY={:?}) per frame: title copies (memcpy, memmove) whose source met bytes {} {:.2}, {:.1} KB",
+            mode(),
+            if mode() == Mode::Check { "=1 would leave on the card" } else { "left on the card (brought back first)" },
+            s[stat::COPIES],
+            kb(s[stat::COPY_BYTES]),
+        );
+    }
+    report();
 }
 
 #[cfg(test)]
@@ -701,12 +1077,47 @@ pub(crate) mod tests {
         assert_eq!(refused, 0x100);
     }
 
+    /// The decoder tells loads from stores from read-modify-writes.
+    #[test]
+    fn the_access_of_an_instruction_is_read_from_its_encoding() {
+        use Access::*;
+        let cases: &[(&[u8], Access)] = &[
+            (&[0x48, 0x89, 0x07], Store),             // mov [rdi], rax
+            (&[0x8b, 0x07], Load),                    // mov eax, [rdi]
+            (&[0x48, 0x8b, 0xc1], NoMemory),          // mov rax, rcx
+            (&[0xf3, 0xa4], Both),                    // rep movsb
+            (&[0xf3, 0x48, 0xab], Store),             // rep stosq
+            (&[0x01, 0x07], Both),                    // add [rdi], eax
+            (&[0x03, 0x07], Load),                    // add eax, [rdi]
+            (&[0x39, 0x07], Load),                    // cmp [rdi], eax
+            (&[0x83, 0x07, 0x01], Both),              // add dword [rdi], 1
+            (&[0x83, 0x3f, 0x00], Load),              // cmp dword [rdi], 0
+            (&[0xc7, 0x07, 1, 0, 0, 0], Store),       // mov dword [rdi], 1
+            (&[0x0f, 0x11, 0x07], Store),             // movups [rdi], xmm0
+            (&[0x0f, 0x10, 0x07], Load),              // movups xmm0, [rdi]
+            (&[0x66, 0x0f, 0x7f, 0x07], Store),       // movdqa [rdi], xmm0
+            (&[0xf3, 0x0f, 0x7e, 0x07], Load),        // movq xmm0, [rdi]
+            (&[0x66, 0x0f, 0x7e, 0x07], Store),       // movd [rdi], xmm0
+            (&[0xc5, 0xf8, 0x11, 0x07], Store),       // vmovups [rdi], xmm0
+            (&[0xc5, 0xfc, 0x10, 0x07], Load),        // vmovups ymm0, [rdi]
+            (&[0xc5, 0xfe, 0x7f, 0x07], Store),       // vmovdqu [rdi], ymm0
+            (&[0xc5, 0xfe, 0x6f, 0x07], Load),        // vmovdqu ymm0, [rdi]
+            (&[0xc4, 0xc1, 0x7c, 0x11, 0x07], Store), // vmovups [r15], ymm0
+            (&[0xf0, 0x0f, 0xc1, 0x07], Both),        // lock xadd [rdi], eax
+            (&[0x62, 0xf1, 0x7c, 0x48, 0x11, 0x07], Unknown),
+            (&[], Unknown),
+        ];
+        for (code, want) in cases {
+            assert_eq!(access_of(code), *want, "{code:02x?}");
+        }
+    }
+
     /// Off by default: nothing is cut, nothing is counted.
     #[test]
     fn off_by_default() {
         if std::env::var_os("VICTORY_LAND_READ_ONLY").is_none() {
             assert!(!leaving() && !early_fences());
-            assert!(!would_leave(0x1000, 0x10));
+            assert!(would_leave(0x1000, 0x10).is_empty());
         }
     }
 

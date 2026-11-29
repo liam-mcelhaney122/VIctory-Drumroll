@@ -52,6 +52,19 @@ struct Table {
 
 static TABLE: RwLock<Table> = RwLock::new(Table { regions: Vec::new(), names: Vec::new(), big_given: 0 });
 
+/// Each row's kind ([`KIND`] number; `u8::MAX`: no region yet), for lookups
+/// without the table's lock (`crate::askcensus`).
+static ROW_KIND: [std::sync::atomic::AtomicU8; ROWS] = [const { std::sync::atomic::AtomicU8::new(u8::MAX) }; ROWS];
+
+/// The kind of row `row`'s region ([`KIND`] number), if it has one.
+pub(crate) fn row_kind(row: usize) -> Option<usize> {
+    if row >= BIG_ROWS {
+        return (row < ROWS).then_some(row - BIG_ROWS);
+    }
+    let k = ROW_KIND[row].load(std::sync::atomic::Ordering::Relaxed);
+    (k != u8::MAX).then_some(k as usize)
+}
+
 /// The title declared `[at, at + size)` with `flags` and `protect` (xmem, after its own call
 /// succeeded).
 pub fn title_memory_declared(at: usize, size: usize, flags: u64, protect: u32) {
@@ -72,6 +85,7 @@ fn insert(t: &mut Table, start: u64, size: u64, kind: usize) {
         let r = t.big_given;
         t.big_given += 1;
         t.names[r] = format!("x{start:x}-{}", KIND[kind]);
+        ROW_KIND[r].store(kind as u8, std::sync::atomic::Ordering::Relaxed);
         r
     } else {
         BIG_ROWS + kind
