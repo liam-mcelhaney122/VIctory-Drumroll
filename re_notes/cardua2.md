@@ -284,7 +284,23 @@ check (differences seeable). Then `=1`.
 
 ## 8. Tests run (through `tools/bench/cargo_slot.py`)
 
-See the commit message of the tested tip; filled in after the suites.
+Logs in the session's scratch folder (not kept).
+- On `9f7b0aeef` (the form before the order fix): victory-gpu with diagnostics 957 passed, 0
+  failed; plain 828 passed, 2 failed that pass alone
+  (`list::tests::a_list_parked_past_the_bound_gives_its_host_list_to_the_pool`,
+  `watch::tests::what_is_put_in_beside_the_guards_is_told_at_every_view`); victory-loader 108 + 2
+  + 1; victory-hle 196 + 1 + 1 (9 ignored); xtask the two known failures (policy, switches: it
+  names `VICTORY_BIND`, `VICTORY_HELPER_NORMAL`, `VICTORY_WARM`, not this stage's switch); the
+  reader's `go test` ok. The build of that chain was stopped by the task's time limit while it
+  waited in the queue (nothing built).
+- On `6bc00c4fb` (the order fix, `fast/combined8` `c1214d289` merged): victory-gpu with
+  diagnostics 957 passed, 0 failed; plain 830 passed, 0 failed; `build --profile diag -p victory
+  --features diagnostics --bins` exit 0; the reader's `go test` ok. Loader and hle were not
+  run again: the fix and the merge touch no file of theirs.
+- The known `writers` failure did not show in either diagnostics run.
+- **Not run: the title.** The creation seam, the made hook's table, the lock kinds, the wrapper's
+  streaming copy on the mapped pool and `Shadow::pending_over` at a real flight are read, not
+  exercised.
 
 ## 9. Concerns about the existing code and notes
 
