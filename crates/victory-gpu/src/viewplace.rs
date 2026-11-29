@@ -173,6 +173,12 @@ static LEVELS: AtomicU64 = AtomicU64::new(0);
 /// What only tests and the rare whole-store change move ([`changed`]).
 static OURS: AtomicU64 = AtomicU64::new(0);
 
+/// The generation of `resource` now (tests).
+#[cfg(test)]
+pub(crate) fn generation(resource: &ID3D12Resource) -> u32 {
+    generation_of(resource.as_raw() as usize).load(Relaxed)
+}
+
 fn generation_of(resource: usize) -> &'static AtomicU32 {
     &GENS[mix(resource as u64) as usize & (GENERATIONS - 1)]
 }
@@ -225,6 +231,10 @@ struct Entry {
     seen: u64,
     view: View,
     kept: Kept,
+    /// Where it was made, and [`stamps_now`] then (the check names a
+    /// difference's case by them).
+    path: Path,
+    stamps: [u16; 4],
 }
 
 impl Entry {
@@ -435,8 +445,9 @@ pub(crate) fn made(
                 let e = held[way].as_mut().expect("found");
                 if check {
                     let placed = (bytes_at(store.place(set, way, 0)), bytes_at(store.place(set, way, 1)), e.kept.as_ref().map(|k| k.as_raw() as usize));
+                    let case = (e.path, e.stamps);
                     drop(held);
-                    return checked(placed, at, twin, make);
+                    return checked(placed, at, twin, view, case, make);
                 }
                 copy(at, store.place(set, way, 0));
                 if let Some(twin) = twin {
@@ -467,6 +478,7 @@ pub(crate) fn made(
     };
     count(missed, 1);
     let gone_before = GONE.load(Relaxed);
+    let stamps_before = stamps_now();
     let made = make();
     if let Some(kept) = &made {
         let copy_at = kept.as_ref().map_or(0, |k| k.as_raw() as usize);
@@ -486,7 +498,8 @@ pub(crate) fn made(
                     }
                     // (At the epoch read before the making: a change during it
                     // leaves the place unserved.)
-                    let entry = Entry { key, form, epoch, copy: copy_at, generation, seen: frame, view: view.clone(), kept: kept.clone() };
+                    let path = if CREATING.get() { Path::Creation } else { Path::Making };
+                    let entry = Entry { key, form, epoch, copy: copy_at, generation, seen: frame, view: view.clone(), kept: kept.clone(), path, stamps: stamps_before };
                     if let Some(old) = held[way].as_ref().filter(|e| e.key != key) {
                         history_now(old.key, Became::PutOut);
                     }
@@ -587,6 +600,8 @@ fn checked(
     (view_bytes, twin_bytes, kept): ([u8; 32], [u8; 32], Option<usize>),
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    view: &View,
+    (path, stamps): (Path, [u16; 4]),
     make: impl FnOnce() -> Option<Kept>,
 ) -> Option<Kept> {
     count(Count::Checked, 1);
@@ -610,6 +625,9 @@ fn checked(
     if made_kept != kept {
         count(Count::CheckKept, 1);
         once!("VICTORY_VIEW_PLACES_CHECK: a placed view names another resource than the old making (a place that outlived its copy)");
+    }
+    if now != view_bytes || made_kept != kept || twin_now.is_some_and(|t| t != twin_bytes) {
+        note_case(0, view, path, stamps);
     }
     made
 }
@@ -835,6 +853,118 @@ fn census_line(frames: f64) {
 }
 
 // ---------------------------------------------------------------------------
+// The check's differences by case (both checks: the places' and the fill's).
+
+/// What may have moved since a place was made that no validity rule of its
+/// own saw (to name the mover of a difference): host copies let go in all
+/// (`crate::host::copies_gone`), resources released
+/// (`crate::descriptor::forgets`), buffers registered over a window, buffers
+/// released with their copy (`crate::shadow::answer_movers`).
+fn stamps_now() -> [u16; 4] {
+    let [covered, released] = crate::shadow::answer_movers();
+    // (Their low 16 bits: a difference within a place's life of a few frames
+    // is all the check asks of them.)
+    [crate::host::copies_gone() as u16, crate::descriptor::forgets() as u16, covered as u16, released as u16]
+}
+
+const MOVERS: [&str; 4] = ["a host copy let go", "a resource released", "a buffer over a window", "a buffer released with its copy"];
+
+/// Where a place was made.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+enum Path {
+    Making = 0,
+    Creation = 1,
+}
+
+thread_local! {
+    /// Inside `crate::descriptor::host::place_at_create`.
+    static CREATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, makings on this thread are made at a view's creation.
+pub(crate) struct Creating(bool);
+
+impl Drop for Creating {
+    fn drop(&mut self) {
+        CREATING.set(self.0);
+    }
+}
+
+pub(crate) fn creating() -> Creating {
+    Creating(CREATING.replace(true))
+}
+
+/// A case of a difference: the check (0 places, 1 fill), the view's kind, its
+/// region, the path that made the place, the movers since (a bit each).
+type Case = (u8, usize, usize, u8, u8);
+
+struct Cases {
+    /// Since the start, and since the world began.
+    by: std::collections::BTreeMap<Case, (u64, u64)>,
+}
+
+static CASES: Mutex<Cases> = Mutex::new(Cases { by: std::collections::BTreeMap::new() });
+
+fn region_of(view: &View) -> usize {
+    crate::descriptor::host::view_address(view).filter(|&a| a != 0).map_or(REGIONS - 1, |a| crate::ownbuf::account::region(a as usize).min(REGIONS - 2))
+}
+
+fn mover_bits(then: [u16; 4]) -> u8 {
+    let now = stamps_now();
+    (0..4).fold(0u8, |bits, i| bits | (u8::from(now[i] != then[i]) << i))
+}
+
+fn note_case(check: u8, view: &View, path: Path, then: [u16; 4]) {
+    let case = (check, kind_of(Some(view)), region_of(view), path as u8, mover_bits(then));
+    let world = crate::capture::world_began().is_some();
+    let mut c = CASES.lock().unwrap_or_else(|e| e.into_inner());
+    let e = c.by.entry(case).or_default();
+    e.0 += 1;
+    e.1 += u64::from(world);
+}
+
+/// For the fill's check (`crate::descriptor::host` `fill_checked`): a slot
+/// written at the fill from the place of `words` differs from the old making;
+/// counted by its case.
+pub(crate) fn fill_differed(words: [u32; 3], view: &View) {
+    let (Some(key), Some(store)) = (key_of(words), store()) else { return };
+    let set = set_of(key, 0, store.sets.len());
+    let found = {
+        let held = store.lock(set);
+        find(&held, key, 0, epoch()).and_then(|(way, _)| held[way].as_ref().map(|e| (e.path, e.stamps)))
+    };
+    let (path, stamps) = found.unwrap_or((Path::Making, stamps_now()));
+    note_case(1, view, path, stamps);
+}
+
+fn cases_text() -> Option<String> {
+    let c = CASES.lock().unwrap_or_else(|e| e.into_inner());
+    if c.by.is_empty() {
+        return None;
+    }
+    let mut all: Vec<(&Case, &(u64, u64))> = c.by.iter().collect();
+    all.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    Some(
+        all.iter()
+            .take(16)
+            .map(|&(&(check, kind, region, path, movers), &(total, world))| {
+                let region = if region == REGIONS - 1 { "no address".to_owned() } else { crate::ownbuf::account::region_name(region) };
+                let movers: Vec<&str> = (0..4).filter(|i| movers >> i & 1 != 0).map(|i| MOVERS[i]).collect();
+                format!(
+                    "[{} check, {}, {region}, place made at {}, moved since: {}] {total} ({world} since the world)",
+                    if check == 0 { "places'" } else { "fill's" },
+                    KINDS[kind],
+                    if path == Path::Creation as u8 { "creation" } else { "a making" },
+                    if movers.is_empty() { "none of these".to_owned() } else { movers.join(", ") },
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Counts: per thread, each cell written by its thread only, summed at the
 // line (exact for the line's interval, up to a count being added while the
 // line reads it).
@@ -953,17 +1083,18 @@ fn totals() -> [u64; COUNTS] {
 }
 
 /// The totals and the other counts at the last line.
-static LAST: Mutex<([u64; COUNTS], [u64; 4])> = Mutex::new(([0; COUNTS], [0; 4]));
+static LAST: Mutex<([u64; COUNTS], [u64; 6])> = Mutex::new(([0; COUNTS], [0; 6]));
 
 /// With the frame line: the places per frame over `frames`. Nothing while
 /// none was asked for.
 pub(crate) fn line(frames: f64) {
     let now = totals();
-    let others = [crate::cardonly::promotions(), crate::shadow::answers_moved(), LEVELS.load(Relaxed), crate::host::copies_gone()];
+    let [covered, released] = crate::shadow::answer_movers();
+    let others = [crate::cardonly::promotions(), crate::shadow::answers_moved(), LEVELS.load(Relaxed), crate::host::copies_gone(), covered, released];
     let (c, o) = {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let c: [f64; COUNTS] = std::array::from_fn(|i| now[i].wrapping_sub(last.0[i]) as f64 / frames);
-        let o: [f64; 4] = std::array::from_fn(|i| others[i].wrapping_sub(last.1[i]) as f64 / frames);
+        let o: [f64; 6] = std::array::from_fn(|i| others[i].wrapping_sub(last.1[i]) as f64 / frames);
         *last = (now, others);
         (c, o)
     };
@@ -981,6 +1112,9 @@ pub(crate) fn line(frames: f64) {
         );
     }
     census_line(frames);
+    if let Some(cases) = cases_text() {
+        tracing::info!("view places: the checks' differences by case since the start (and since the world began): {cases}");
+    }
     if at(Count::CreateAsked) > 0.0 {
         tracing::info!(
             "view places made where the title creates a view per frame (VICTORY_VIEW_PLACES_AT_CREATE now {}): {:.0} asked, {:.0} placed, \
@@ -1000,7 +1134,7 @@ pub(crate) fn line(frames: f64) {
         "view places per frame (VICTORY_VIEW_PLACES now {}): {:.0} makings asked, {:.0} served by a copy, {:.0} made and placed; missed: {:.0} no place, \
          {:.0} the epoch moved, {:.0} its copy went, {:.0} another view; not placed: {:.0} set full, {:.0} a copy went while it was made; {:.0} not asked \
          (no heap of ours the card does not see); swept {:.0} stale, {:.0} unused; copies gone (each stales its own places) {:.1}; the epoch's movers: \
-         promotions {:.1}, other buffers over memory {:.1}, texture levels {:.1} (host copies let go, all kinds: {:.1}); check: {:.1} compared, \
+         promotions {:.1}, other buffers over memory {:.1} (of them buffers over a window {:.1}, buffers released with their copy {:.1}), texture levels {:.1} (host copies let go, all kinds: {:.1}); check: {:.1} compared, \
          {:.1} bytes differed, {:.1} twins differed, {:.1} another resource, {:.1} not made the old way",
         if on() { "on" } else { "off" },
         at(Count::Asked),
@@ -1018,6 +1152,8 @@ pub(crate) fn line(frames: f64) {
         at(Count::CopiesGone),
         o[0],
         o[1],
+        o[4],
+        o[5],
         o[2],
         o[3],
         at(Count::Checked),
@@ -1131,7 +1267,7 @@ mod tests {
     }
 
     fn entry(key: u64, copy: usize, epoch: u64, seen: u64) -> Entry {
-        Entry { key, form: 0, epoch, copy, generation: generation_of(copy).load(Relaxed), seen, view: View::Shader(key as usize, None), kept: None }
+        Entry { key, form: 0, epoch, copy, generation: generation_of(copy).load(Relaxed), seen, view: View::Shader(key as usize, None), kept: None, path: Path::Making, stamps: [0; 4] }
     }
 
     /// A copy going stales the places over it and no other; the epoch stales

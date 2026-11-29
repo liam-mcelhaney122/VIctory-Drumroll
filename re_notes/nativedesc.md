@@ -721,3 +721,114 @@ no place 37 %, place stale 9 %; the fill 28.5 ms of the title's threads): sectio
 - Tests: victory-gpu 943 passed, 0 failed, 50 ignored with this change (on `3d56507d2` plus it).
   The wrapper itself is not unit-tested (it needs the patched import and the marks set up).
 - Suites on `f1043bb30`: victory-gpu 942 passed, 1 failed, 50 ignored: `watch::tests::askings_are_cut_where_one_was_refused` (alone: passed; `watch.rs` is not changed by this branch, a test of the watch family the brief names flaky); victory-loader 108 + 2 + 1, victory-hle 196 + 1 + 1, xtask the two failures of the base, the diag build exit 0. `fast/combined8` at `a832743b8` merges over this branch without a conflict (`git merge-tree`).
+
+## 12. Run 8's failed checks: places that outlived their copy (2026-11-29)
+
+Run 8 (`bench\20261129-054523-combined8`, binary `fast/combined8` `a832743b8`, this branch's
+`3d56507d2` with `VICTORY_VIEW_PLACES_AT_CREATE=1`, `VICTORY_TABLES_AT_FILL_STOP=1`,
+`VICTORY_VIEW_PLACES_CENSUS=1`): places check "another resource" in 150 of 228 lines (20.5 a frame
+in the world's first second, then 0.1-1.4); fill check 53 a frame in the first second only (the
+integrator's figures, `re_notes/combined.md` 14.1). Run 8a (the same without the creation path,
+`20261129-063326-combined8a`): both checks 0 in every line (14.2). The one logged example of each
+(read in run 8's log at 10:46:27): a buffer view of placed memory (`Placed(false, ..)`, shape words
+`[39, 1, 5768, ...]`, address `0x7_31ac_5e10`), the place's descriptor and the old making's
+differing in the GPU address only: two different host buffers.
+
+### 12.1 The cause (read in `shadow.rs`; the fix's test shows the mechanism, not the run)
+
+The buffer lookup (`shadow::lookup`) answers in this order: the owned graphics buffer, the card
+pool of unordered buffers, the innermost title buffer object (its copy, made at its first ask),
+else a window (`loose`). Two events change what answers for a memory range without any count
+moving:
+
+- **A title buffer object registered over memory a window already holds** (`shadow::register`):
+  it moved `answers_moved` only when another *buffer object* with a copy shared the memory
+  (`shares(.., with_copy)`), never for a window. From then on the lookup gives the object's copy;
+  a descriptor made on the window names a copy nothing brings up to date for that range.
+- **A title buffer object released while it had a copy** (`shadow::unregister`): its copy left the
+  tables without `viewplace::copy_gone`, and `answers_moved` moved only if another object shared
+  the memory.
+
+**Why only with the creation path** (derived; it fits 8a): a place made where our device writes
+the record runs the lookup at the view's creation. For a view of placed memory (the census:
+placed buffers, the tiled heap's card side) the title creates the view before it registers the
+buffer object over that memory, so the lookup makes a window; when the object is registered the
+window is not what answers any more, and nothing said so. Made at the first draw instead (run 8a),
+the lookup runs after the registration and gives the object's copy. The world's first second is
+when most buffers are registered. Not found by reading: another path that changes the answer.
+
+**The other candidates, one by one:**
+- A window made at creation let go or replaced before the draw: windows are only let go
+  (`let_go_idle`, `in_place_let_go`), both call `copy_gone`, and a window a place holds is not let
+  go (`references == 1` fails). Not it.
+- A buffer taken into the own heap's pool or promoted between creation and fill: the owned
+  buffer and the card pool are fixed ranges looked at first, and promotions move the epoch. Not it.
+- The holder's record rewritten for the next draw: the key is the record's content (a placed
+  view's address and shape), so the next draw's view is another key, and the fill reads the record
+  as it is when it fills. Not it.
+- A mover `copy_gone` does not cover: the five reasons of 9.2 checked against every place a copy
+  leaves the tables (`LOOSE` removals at `let_go_idle` and `in_place_let_go`; the buffers' entries
+  at `in_place_let_go` and `unregister`; texture copies at their release, idle let-go and
+  replacement): **`unregister` was the one not covered** (above).
+- The three global movers racing with a making: they are read before the making, so a move during
+  it leaves the place stale, never valid. Not it.
+- The refresh of a submission changing the answering copy: the refresh brings a copy up to date;
+  it does not change which copy answers. Not it.
+
+### 12.2 The fix (built)
+
+- `register`: when a window holds some of the new buffer's memory, `answers_moved` moves, the
+  windows concerned are `copy_gone`, and a count (`shadow::answer_movers`, "buffers over a
+  window").
+- `unregister`: when the buffer had a copy, `answers_moved` moves and its copy is `copy_gone`
+  ("buffers released with their copy").
+- `answers_moved` is what the slots' quick keys (`tablesfill::moves`, 9.5), A2's bind rule and the
+  places' epoch read, so the mirrored slots get the same correction (they had the same fault
+  before this branch, less often: their makings ran at draws).
+- Test `shares_tests::a_buffer_over_a_window_and_a_buffer_let_go_move_the_answers`: fails on the
+  code before (neither case moved anything), passes after.
+
+### 12.3 The checks name what they find (built)
+
+Each difference of the places' check and of the fill's check is counted by case: which check,
+the view's kind, its region (the census's rows), where its place was made (at creation, at a
+making), and which of four movers moved since it was made that no validity rule of the place saw
+(host copies let go in all, resources released, buffers over a window, buffers released with
+their copy); totals since the start and since the world began, one entry a case, at the places
+line: `view places: the checks' differences by case since the start (and since the world began)`.
+
+### 12.4 Could run 8 have drawn with a wrong descriptor? Yes (derived)
+
+The check makes the old way only for every n-th hit (64 in run 8). The others copy the place's
+descriptor into the slot or the list's view, and the draw's readiness then brings up to date the
+copy the lookup gives now (the object's), not the window the descriptor names: those draws read the
+window's bytes as they were when it was last brought up to date. At about 64 times the counted
+differences that is of the order of 1,300 views a frame in the world's first second and 6 to 90 a
+frame after (derived from the integrator's 20.5 and 0.1-1.4). So run 8's picture is not a picture
+result where such views were drawn, above all at the world's start; run 8a's is unaffected by this
+(its checks read 0). The same fault existed for mirrored title slots before this branch.
+
+### 12.5 The figures the coordinator asked about
+
+- **"Not seen written" 88 % of the misses' ages:** the census's table of record writes holds 2^18
+  keys by a hash, written at every record write of our device (7,000-9,000 a frame): an entry is
+  overwritten by other keys after about 30 frames on average. So "not seen written" means written
+  more than about 30 frames ago (persistent views: holders outside the context, textures), or never
+  by our device's record write (a record our `CopyDescriptorsSimple` or the title's own copy put
+  there carries the key of a record written earlier). It is not a defect; a key-exact age would need
+  a table as large as the live keys.
+- **The epoch moved for 3,407 askings a frame with promotions at 0:** the epoch's movers in run 8
+  were other buffers over memory 1.4 and texture levels 2.1 a frame (the places line); each move
+  stales every place, and a place made before it is missed once at its next ask. 3.5 moves a frame
+  times the views asked again after each is the 3,407. The fix of 12.2 adds two movers to it (their
+  rate is in the new line); texture levels, the larger, could be made per copy (`levels_changed`
+  names the texture's memory: the places over that texture's copy could be staled alone).
+
+### 12.6 What the next run should carry
+
+`VICTORY_VIEW_PLACES_AT_CREATE` stays off by default. The next run takes it, named in `VICTORY_AB`
+with this branch's fix, and `VICTORY_VIEW_PLACES_CHECK=64`, `VICTORY_TABLES_AT_FILL_CHECK` as before,
+`VICTORY_VIEW_PLACES_CENSUS=1`. Read: the cases line (it must have no case in the on phases; if it
+has, it names the kind, region, path and mover), the places line's new movers ("buffers over a
+window", "buffers released with their copy") and the epoch's moves, the fill's fall-backs by reason
+and bound as filled by phase, the creation line's ms of the title's threads.
