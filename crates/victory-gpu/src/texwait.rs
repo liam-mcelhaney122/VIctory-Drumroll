@@ -9,8 +9,8 @@
 //! neutral texture or an older level while their upload runs, what the pass
 //! uploaded and why it stopped.
 //!
-//! And the one change of its own: `VICTORY_FLIP_AT_LANDING=1` (A/B-able)
-//! makes the slots whose upload has run as soon as the landing thread has
+//! And the one change of its own: `VICTORY_FLIP_AT_LANDING` (on by default,
+//! `=0` turns it off; A/B-able) makes the slots whose upload has run as soon as the landing thread has
 //! seen its submission finish (on a thread of their own, [`kick_flips`]),
 //! rather than at the next texture pass.
 
@@ -22,16 +22,12 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXWAIT").is_some_and(|v| v == "1"))
 }
 
-/// Whether slots whose upload has run are made at the landing
-/// (`VICTORY_FLIP_AT_LANDING=1`; off: at the next texture pass, as before).
-/// May be named in `VICTORY_AB`.
+/// Whether slots whose upload has run are made at the landing (on by
+/// default; `VICTORY_FLIP_AT_LANDING=0`: at the next texture pass, as
+/// before). Read once; with `VICTORY_AB` naming it (diagnostics), at every
+/// call, so that it can alternate.
 pub(crate) fn flip_at_landing() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_FLIP_AT_LANDING") {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FLIP_AT_LANDING").is_some_and(|v| v == "1"))
+    crate::toggled!("VICTORY_FLIP_AT_LANDING")
 }
 
 /// Wakes the thread that makes the slots whose upload has run

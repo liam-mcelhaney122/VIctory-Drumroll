@@ -90,6 +90,9 @@ func main() {
 	procs := flag.String("procs", "", "file for the process lists")
 	dry := flag.Bool("dry", false, "plan only")
 	sizesPath := flag.String("sizes", "", "with -log: write the stretch's sizes here and exit; without: read the sizes from here instead of a log")
+	refOnly := flag.Bool("refonly", false, "a read probe: one reference phase of -ref seconds in band -band, no write; exit 0 if it passes (cold seconds: p95 under 10 ms, no read over 100 ms), 3 if not")
+	bandK := flag.Int("band", 0, "with -refonly: the band read")
+	bandsN := flag.Int("bands", 0, "the number of bands of the last 22 % of each file (0: one per phase)")
 	flag.Parse()
 
 	var after []float64
@@ -101,6 +104,12 @@ func main() {
 		after = append(after, v)
 	}
 	bands = len(after) + 1
+	if *bandsN > 0 {
+		bands = *bandsN
+	}
+	if *refOnly && (*bandK < 0 || *bandK >= bands) {
+		fail("-band outside the bands")
+	}
 	var reads []rng
 	var pieces []int
 	if *sizesPath != "" && *logPath == "" {
@@ -147,10 +156,10 @@ func main() {
 	}
 	gameAbs, _ := filepath.Abs(*game)
 	dirAbs, _ := filepath.Abs(*dir)
-	if *dir == "" || strings.HasPrefix(strings.ToLower(dirAbs), strings.ToLower(gameAbs)) || strings.Contains(strings.ToLower(dirAbs), `dexnom runtime\cache`) {
+	if !*refOnly && (*dir == "" || strings.HasPrefix(strings.ToLower(dirAbs), strings.ToLower(gameAbs)) || strings.Contains(strings.ToLower(dirAbs), `dexnom runtime\cache`)) {
 		fail("-dir must be named, outside the game folder and the installed cache")
 	}
-	if _, err := os.Stat(dirAbs); err == nil {
+	if _, err := os.Stat(dirAbs); err == nil && !*refOnly {
 		fail("-dir exists already: " + dirAbs)
 	}
 	var total int64
@@ -160,7 +169,7 @@ func main() {
 	fmt.Printf("# %d read sizes (p50 %d B) and %d piece sizes (mean %.0f B) from the stretch, %d files, %d bands of %.1f %% of each file from %.0f %%\n",
 		len(reads), median(reads), len(pieces), float64(total)/float64(len(pieces)), len(sizeOf), bands, 100*(1-regionLo)/float64(bands), 100*regionLo)
 	fmt.Printf("# plan: reference %d s; write %.1f GiB into %s (at most %d s); reference %d s at %s min after the write\n", *refSecs, *gib, dirAbs, *writeCap, *refSecs, *afterList)
-	free0 := freeBytes(filepath.Dir(dirAbs))
+	free0 := freeBytes(filepath.VolumeName(dirAbs) + string(filepath.Separator))
 	fmt.Printf("# free before: %.1f GB\n", float64(free0)/1e9)
 	if running := processes(*procs, "start"); running["victory.exe"] {
 		fail("a victory.exe runs: no test")
@@ -170,6 +179,20 @@ func main() {
 		return
 	}
 
+	if *refOnly {
+		disk := newDisk()
+		fmt.Println("phase\tt\treads\tMB/s\tms p50/p95/max\tover50%\tover100%\tunder50us%\tdisk read MB/s\tdisk read ms\tdisk write MB/s\tdisk write ms\tqueue")
+		lo, hi := band(firstFile(), *bandK)
+		fmt.Printf("# probe band %d of %d: [%.4f, %.4f) of each file (first file bytes %d-%d)\n", *bandK, bands,
+			regionLo+(1-regionLo)*float64(*bandK)/float64(bands), regionLo+(1-regionLo)*float64(*bandK+1)/float64(bands), lo, hi)
+		cold, p95, worst := readPhase("probe", *bandK, reads, *refSecs, disk, *procs)
+		pass := cold > 0 && p95 < 10 && worst <= 100
+		fmt.Printf("# probe verdict: %v (cold seconds %d, p95 %.1f ms, worst %.1f ms; passes at p95 under 10 ms and no read over 100 ms)\n", pass, cold, p95, worst)
+		if !pass {
+			os.Exit(3)
+		}
+		return
+	}
 	disk := newDisk()
 	fmt.Println("phase\tt\treads\tMB/s\tms p50/p95/max\tover50%\tover100%\tunder50us%\tdisk read MB/s\tdisk read ms\tdisk write MB/s\tdisk write ms\tqueue")
 	readPhase("ref-before", 0, reads, *refSecs, disk, *procs)
@@ -183,7 +206,7 @@ func main() {
 		} else {
 			fmt.Printf("# scratch deleted: %s\n", dirAbs)
 		}
-		fmt.Printf("# free after: %.1f GB (before %.1f GB)\n", float64(freeBytes(filepath.Dir(dirAbs)))/1e9, float64(free0)/1e9)
+		fmt.Printf("# free after: %.1f GB (before %.1f GB)\n", float64(freeBytes(filepath.VolumeName(dirAbs)+string(filepath.Separator)))/1e9, float64(free0)/1e9)
 	}
 	defer cleanup()
 	processes(*procs, "write")
@@ -203,7 +226,7 @@ func main() {
 }
 
 // readPhase: six readers, closed loop, for secs, in band k.
-func readPhase(name string, k int, reads []rng, secs int, disk *diskCounters, procs string) {
+func readPhase(name string, k int, reads []rng, secs int, disk *diskCounters, procs string) (int, float64, float64) {
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	started := time.Now()
@@ -219,6 +242,7 @@ func readPhase(name string, k int, reads []rng, secs int, disk *diskCounters, pr
 		}(w)
 	}
 	all := &stat{}
+	cold := 0
 	var dr, dw, dq []float64
 	for t := 1; t <= secs; t++ {
 		time.Sleep(time.Second)
@@ -230,6 +254,13 @@ func readPhase(name string, k int, reads []rng, secs int, disk *diskCounters, pr
 		a, b, c := quant(s.us)
 		fmt.Printf("%s\t%d\t%d\t%.1f\t%.1f/%.1f/%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\n", name, t, s.n, float64(s.bytes)/1e6,
 			a/1e3, b/1e3, c/1e3, pct(s.over50, s.n), pct(s.over100, s.n), pct(s.fast, s.n), d[0]/1e6, d[2]*1e3, d[1]/1e6, d[3]*1e3, d[4])
+		// The summary takes cold seconds only: once the file cache holds
+		// the band (at the drive's good speed within seconds), a second
+		// measures memory, not the drive.
+		if pct(s.fast, s.n) >= 10 {
+			continue
+		}
+		cold++
 		all.n += s.n
 		all.fast += s.fast
 		all.over50 += s.over50
@@ -243,9 +274,21 @@ func readPhase(name string, k int, reads []rng, secs int, disk *diskCounters, pr
 	close(stop)
 	wg.Wait()
 	a, b, c := quant(all.us)
-	el := time.Since(started).Seconds()
-	fmt.Printf("# %s (band %d): %.0f reads/s, read p50 %.2f ms p95 %.1f ms worst %.1f ms, over 100 ms %.2f %%, under 50 us %.1f %%, disk ms a read (mean of seconds) %.1f, disk write MB/s (mean) %.1f, queue (mean) %.1f\n",
-		name, k, float64(all.n)/el, a/1e3, b/1e3, c/1e3, pct(all.over100, all.n), pct(all.fast, all.n), mean(dr), mean(dw), mean(dq))
+	el := float64(cold)
+	_ = started
+	fmt.Printf("# %s (band %d), %d cold seconds (under 10 %% from the cache): %.0f reads/s, read p50 %.2f ms p95 %.1f ms worst %.1f ms, over 100 ms %.2f %%, under 50 us %.1f %%, disk ms a read (mean of seconds) %.1f, disk write MB/s (mean) %.1f, queue (mean) %.1f\n",
+		name, k, cold, float64(all.n)/el, a/1e3, b/1e3, c/1e3, pct(all.over100, all.n), pct(all.fast, all.n), mean(dr), mean(dw), mean(dq))
+	return cold, b / 1e3, c / 1e3
+}
+
+// firstFile: the first package by name (for printing a band's bytes).
+func firstFile() string {
+	names := make([]string, 0, len(sizeOf))
+	for n := range sizeOf {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names[0]
 }
 
 func reader(reads []rng, k int, seed int64, stop chan struct{}) {

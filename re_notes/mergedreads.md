@@ -176,6 +176,59 @@ First measurement:
 3. Then a 20 GB write followed by the small reference phase every few minutes, to see whether and
    how long heavy writes put the drive into its bad state.
 
+## 6a. Does a heavy write bring the slow tail? (2026-11-28 20:01:00-20:36:55, one `--all` entry, no title)
+
+`tools/streamlag/writetail` (`b61a658a4`), results in
+`mergedreads-data/writetail-20261128-200100/` [log]. The test:
+- A 60 s reference phase: cold small random reads of st-base's sizes, six in flight.
+- Then 21.47 GB written as the store's conditioning writes them.
+- Then the reference phase again at 0, 2, 5, 10, 20 and 30 minutes after the last write call.
+- Each phase reads its own band (3.1 % of every package, in the last 22 % of each file).
+
+Context: combined run 3 had ended at 19:54:43, and nothing else ran (process lists at every phase:
+only the queue's python). Free space was 253.1 GB before (df, 20:01:15; the tool's own "0.0" was a
+bug, now fixed) and 254.1 GB after (df, 20:37); the scratch folder was deleted.
+
+The phase summaries printed by this run are not valid. At the drive's good speed the six readers
+read a 2.4 GB band of levels.rpf so fast that within 5-10 s most reads came from the file cache
+(the before phase: 95 % under 50 us). Only seconds with under 10 % cache hits ("cold seconds")
+measure the drive. The tool now summarises only those.
+
+The write [log, write rows]:
+- First 8.3 GB in 5 s: disk write about 1.8 GB/s.
+- From 12.8 GB (our buffered count): one write call waited 30.0 s. After that the disk wrote at
+  38-70 MB/s with 54-122 ms a write, until the end at 229.9 s.
+- So the drive's fast write region is about 10-13 GB [derived]; past it, about 50 MB/s.
+
+Cold seconds by phase (reads a second, read p95):
+
+| phase | cold seconds | of them with p95 over 100 ms | reads/s and p95 in cold seconds |
+|---|---|---|---|
+| before | first 1-3 | 0 | 4,241-6,213/s, p95 2.0-3.6 ms, nothing over 100 ms |
+| +0 min | 57 | 55 | 6-665/s, p95 142-1,170 ms; worst 1,171 ms |
+| +2 min | 51 | 51 | 112-215/s, p95 145-190 ms |
+| +5 min | 59 | 58 | 6-535/s, p95 147-684 ms |
+| +10 min | 12 | 9 | first 4 s 18-38/s at p95 430-600 ms, then 2,546-30,000/s good |
+| +20 min | 2 | 0 | 1,801-6,648/s, p95 2-7 ms (as before) |
+| +30 min | 12 | 9 | first 9 s 17-47/s at p95 285-670 ms, then 1,184-8,957/s good |
+
+Idle seconds between phases (only the system's own reads), read time per minute after the write:
+- Minutes 1-11: 6-39 of every ~55 s over 50 ms, worst 168-866 ms.
+- Minutes 12-19: none over 50 ms, worst 1-36 ms.
+- Minutes 21-29: 6-24 a minute over 50 ms, worst 130-7,325 ms (minute 25).
+- In minutes 16-19 something other than this tool wrote 5.7-8.3 MB/s on average (peaks 38-50 MB/s,
+  about 1.7 GB in all [derived]). Writer not identified: no build or title could run, and the
+  process lists show nothing new.
+
+Reading:
+- The 20 GB write brings the slow tail at once, with the title's signature: reads stuck near 145-150
+  ms and runs of 300-750 ms. Before the write, nothing was over 100 ms.
+- It lasted about 11-12 minutes with the drive left idle.
+- It came back from minute 21 to past minute 30, after only about 1.7 GB written by someone else in
+  minutes 16-19, possibly the drive's own background work instead (one occurrence, cause not shown).
+- Episodes come and go within a phase (10 s bad, 30 s good), so a single 60 s sample can catch
+  either.
+
 ## 7. Concerns about the existing code
 
 See the report of this date; the same list.
