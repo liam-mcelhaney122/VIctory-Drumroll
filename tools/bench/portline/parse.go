@@ -48,6 +48,13 @@ var Figs = []Fig{
 	{"arena_kib_walked", "B", "KiB walked by askings touching our upload arenas", ""},
 	{"arena_refreshes", "B", "refreshes of copies of our upload arenas", ""},
 	{"arena_refresh_bytes", "B", "bytes they copied", ""},
+	{"announced_answers", "B", "askings of memory.rs's directory and arenas answered from their writers' announcements, no kernel (VICTORY_MEMORY_ANNOUNCED=1)", "a write nobody announced: only =check sees it"},
+	{"announced_kib", "B", "KiB of them", ""},
+	{"announced_partial", "B", "askings crossing announced memory and other memory, refused", ""},
+	{"announced_writes", "B", "writes announced by memory.rs", ""},
+	{"announced_checks", "B", "=check: askings whose kernel answer was compared with the announcements", ""},
+	{"announced_misses", "B", "=check: 4 KiB parts the kernel found written that nothing announced (named in the log)", "the writer: the kernel names none"},
+	{"announced_extra", "B", "=check: announced pages the kernel did not find written (harmless)", ""},
 	{"ours_kib_walked", "B", "KiB walked by askings touching any memory of ours from upload::reserve (arenas, the directory by address and its arenas)", ""},
 	{"lists_submitted", "C", "lists the title submitted", ""},
 	{"lists_replayed", "C", "recordings our list threads replayed to the end", "lists replayed only in part"},
@@ -156,7 +163,7 @@ func Judge(v func(string) float64, has func(string) bool) []Verdict {
 		return out
 	}
 	a := check("A tables for draws", []string{"fresh_asked", "tables_made", "root_tables_made", "own_tables_read", "runs_bound", "slots_mirrored", "list_views_made"}, nil)
-	bw := check("B1 write watch asked", []string{"watch_asks", "unwatched_asks"}, nil)
+	bw := check("B1 write watch asked", []string{"watch_asks", "unwatched_asks", "announced_partial", "announced_misses"}, nil)
 	bg := check("B2 title pages guarded", []string{"guard_blocks", "guard_blocks_tabled", "guard_faults", "seals_made", "card_only_closed"}, nil)
 	bl := check("B3 copied back unread", []string{"landed_card_only", "landed_written_once"}, []string{"landed_unknown", "landed_dynamic"})
 	c := Verdict{Cond: "C host lists, no second pass", State: "zero"}

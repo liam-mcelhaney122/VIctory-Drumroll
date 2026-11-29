@@ -135,6 +135,18 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
     reserve_with(len, true)
 }
 
+/// [`reserve`] for memory every writer of which announces its writes
+/// (`crate::watch::announce`; `crate::memory`'s): not watched with
+/// `VICTORY_MEMORY_ANNOUNCED=1`, and noted as announced memory with it on.
+pub(crate) fn reserve_announced(len: usize) -> Option<usize> {
+    let mode = crate::watch::announced_mode();
+    let at = reserve_with(len, mode != 1)?;
+    if mode != 0 {
+        crate::watch::ANNOUNCED.insert(at as u64, (at + len) as u64);
+    }
+    Some(at)
+}
+
 /// [`reserve`], write-watched if `watched`.
 fn reserve_with(len: usize, watched: bool) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
