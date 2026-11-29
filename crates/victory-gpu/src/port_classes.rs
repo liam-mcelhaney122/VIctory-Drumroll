@@ -1538,6 +1538,35 @@ pub(crate) fn way_at(at: u64) -> Option<(String, &'static str, u64, u64)> {
     .flatten()
 }
 
+/// The buffer object over a byte of title memory, for `crate::ownheap`'s table of what its
+/// pool did not take: its way of making, where it starts as the card reads it, its bytes,
+/// and of its way so far the buffers made, the buffers the title locked and the reads by
+/// the title's processor that were seen.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MadeAt {
+    pub(crate) made: Made,
+    pub(crate) start: u64,
+    pub(crate) len: u64,
+    pub(crate) count: u64,
+    pub(crate) locks: u64,
+    pub(crate) reads: u64,
+}
+
+/// [`MadeAt`] of the processor's address `at`, if the table holds a buffer there. Nothing is
+/// formatted (it is asked at every refresh the table books).
+pub(crate) fn made_at_processor(at: usize) -> Option<MadeAt> {
+    if !WORKING.load(Relaxed) {
+        return None;
+    }
+    let card = card_address(at as u64, translation());
+    with(|table| {
+        let (start, entry) = table.at(card)?;
+        let kind = &table.kinds[entry.kind as usize];
+        Some(MadeAt { made: kind.made, start, len: u64::from(entry.len), count: kind.count.load(Relaxed), locks: kind.locks.load(Relaxed), reads: kind.reads.load(Relaxed) })
+    })
+    .flatten()
+}
+
 /// Diagnostics: what a refresh of `[from, to)` was, for the census of the
 /// copy-changes windows.
 #[cfg(feature = "diagnostics")]
