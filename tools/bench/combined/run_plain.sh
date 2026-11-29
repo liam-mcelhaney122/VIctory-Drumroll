@@ -64,7 +64,7 @@ done
 step "quiet: nothing compiling or running; the run starts"
 EXE="$(cygpath -w "$R")\\victory.exe"
 ENVF="$(cygpath -w "$WT/tools/bench/combined/combined-plain1-env.txt")"
-"$LOGS/drvsample.exe" -exe "$EXE" -out "$(cygpath -w "$LOGS/drvsample.tsv")" -wait 600 > "$LOGS/drvsample.out" 2>&1 &
+"$LOGS/drvsample.exe" -exe "$EXE" -out "$(cygpath -w "$LOGS/drvsample.tsv")" -captions "$(cygpath -w "$LOGS/captions.tsv")" -wait 600 > "$LOGS/drvsample.out" 2>&1 &
 SAMPLER=$!
 NOTE="combined plain run 1: fast/combined $COMMIT built without the diagnostics feature (profile diag); run 5's set without its instruments (combined-plain1-env.txt), no capture (a plain build has none); cache-place; after a 15 min rest and read probes (combined-plain1-chain/probe-*.tsv); driver threads sampled from outside (drvsample.tsv)"
 python -I "$WT/tools/bench/combined/run3.py" run "$EXE" "$ENVF" combined-plain1 "$NOTE" > "$LOGS/bench.txt" 2>&1

@@ -7,6 +7,9 @@
 //
 //	drvsample -exe <full path of victory.exe> -out <tsv> [-wait 3600]
 //
+// With -captions, the runtime's frame-rate caption (fps, ms/frame, draws/frame of the last
+// second, set in every build) is read 4 times a second and each change written with its time.
+//
 // Waits up to -wait seconds for a process with that image path, then writes one line a second
 // until it ends: unix_ms, process user+kernel ms since its start, driver threads' user+kernel ms
 // (sum since first seen), driver threads found. The thread list is refreshed every 5 s (a system
@@ -40,7 +43,36 @@ var (
 	pGetExitCodeProcess   = k32.NewProc("GetExitCodeProcess")
 	pLocalFree            = k32.NewProc("LocalFree")
 	pCloseHandle          = k32.NewProc("CloseHandle")
+	u32                   = syscall.NewLazyDLL("user32.dll")
+	pEnumWindows          = u32.NewProc("EnumWindows")
+	pGetWindowPid         = u32.NewProc("GetWindowThreadProcessId")
+	pInternalGetText      = u32.NewProc("InternalGetWindowText")
 )
+
+// captions: the texts of the top-level windows of pid holding the runtime's frame-rate caption
+// (victory-gpu host.rs: " | VIctory <fps> fps <ms> ms/frame <draws> draws/frame", set once a
+// second in every build). InternalGetWindowText reads the stored text: no message is sent.
+var capPid uint32
+var capTexts []string
+var enumCallback = syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
+	var owner uint32
+	pGetWindowPid.Call(hwnd, uintptr(unsafe.Pointer(&owner)))
+	if owner != capPid {
+		return 1
+	}
+	buf := make([]uint16, 1024)
+	n, _, _ := pInternalGetText.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if t := syscall.UTF16ToString(buf[:n]); strings.Contains(t, " | VIctory ") {
+		capTexts = append(capTexts, t)
+	}
+	return 1
+})
+
+func captions(pid uint32) []string {
+	capPid, capTexts = pid, capTexts[:0]
+	pEnumWindows.Call(enumCallback, 0)
+	return capTexts
+}
 
 const (
 	snapProcess       = 0x2
@@ -177,6 +209,7 @@ func refresh(pid uint32, known map[uint32]*thread) {
 func main() {
 	exe := flag.String("exe", "", "full image path of the process")
 	out := flag.String("out", "", "tsv written")
+	capOut := flag.String("captions", "", "tsv of the frame-rate caption's changes (read 4 times a second)")
 	wait := flag.Int("wait", 3600, "seconds to wait for the process")
 	testPid := flag.Int("pid", 0, "a self-test: sample this process instead, and count threads whose name starts with -prefix")
 	flag.StringVar(&prefix, "prefix", "D3D Background Thread", "thread name prefix of the driver threads")
@@ -210,10 +243,45 @@ func main() {
 	}
 	w := bufio.NewWriter(f)
 	fmt.Fprintf(w, "# pid %d image %s\nunix_ms\tprocess_cpu_ms\tdriver_cpu_ms\tdriver_threads\n", pid, *exe)
+	var cw *bufio.Writer
+	if *capOut != "" {
+		cf, err := os.Create(*capOut)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		defer cf.Close()
+		cw = bufio.NewWriter(cf)
+		fmt.Fprintf(cw, "# pid %d: the caption's text at each change, the part after the last ' | VIctory '\nunix_ms\tcaption\n", pid)
+		defer cw.Flush()
+	}
+	last := ""
 	known := map[uint32]*thread{}
 	next := time.Now()
 	for tick := 0; ; tick++ {
-		if tick%5 == 0 {
+		if cw != nil {
+			for _, t := range captions(pid) {
+				i := strings.LastIndex(t, " | VIctory ")
+				t = t[i+len(" | VIctory "):]
+				if t != last {
+					last = t
+					fmt.Fprintf(cw, "%d\t%s\n", time.Now().UnixMilli(), t)
+					cw.Flush()
+				}
+				break
+			}
+		}
+		var code uint32
+		pGetExitCodeProcess.Call(ph, uintptr(unsafe.Pointer(&code)))
+		if code != stillActive {
+			break
+		}
+		next = next.Add(250 * time.Millisecond)
+		time.Sleep(time.Until(next))
+		if tick%4 != 0 {
+			continue
+		}
+		if tick%20 == 0 {
 			refresh(pid, known)
 		}
 		var c, x, k, u filetime
@@ -232,13 +300,6 @@ func main() {
 		}
 		fmt.Fprintf(w, "%d\t%.0f\t%.0f\t%d\n", time.Now().UnixMilli(), process, driver, n)
 		w.Flush()
-		var code uint32
-		pGetExitCodeProcess.Call(ph, uintptr(unsafe.Pointer(&code)))
-		if code != stillActive {
-			break
-		}
-		next = next.Add(time.Second)
-		time.Sleep(time.Until(next))
 	}
 	w.Flush()
 	f.Close()
