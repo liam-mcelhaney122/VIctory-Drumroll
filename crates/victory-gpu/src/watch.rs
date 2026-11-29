@@ -742,6 +742,11 @@ fn kernel_walk(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     let (start, end) = ((first * PAGE) as u64, (last * PAGE) as u64);
     use crate::portline::{Fig, add};
     let kib = ((last - first) * (PAGE >> 10)) as u64;
+    // The proof switch (`VICTORY_PROOF=trip`, after the world began): the
+    // kernel is not asked and nothing is answered written.
+    if crate::askcensus::proof_refuses(first * PAGE, kib) {
+        return Some(Vec::new());
+    }
     // Every kernel call counts as an asking; the walk only where the kernel
     // answered (a refused asking walks nothing: its range is counted apart,
     // `crate::askcensus`).
@@ -3586,6 +3591,12 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     }
     // Ahead of the protection.
     PROTECTED.set(block);
+    // The proof switch's trip: noted guarded with no protection, so a write
+    // through it is not seen (`crate::proof`).
+    if crate::proof::refuse_guard(block * BLOCK, 1) {
+        g.protected.insert(block);
+        return true;
+    }
     if crate::tiletable::lazy(block * BLOCK) {
         // No view: read-only as it is ([`protect_here`]).
         crate::portline::add(crate::portline::Fig::GuardBlocksTabled, 1);
@@ -3719,6 +3730,11 @@ fn protect_views(g: &Guards, from: usize, to: usize) {
     };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
+    // The proof switch's trip: noted guarded and clean with no protection.
+    if crate::proof::refuse_guard(from * BLOCK, (to - from) as u64) {
+        note(g, from, to);
+        return;
+    }
     if set(from, to) {
         note(g, from, to);
         return;

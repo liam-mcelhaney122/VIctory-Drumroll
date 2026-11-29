@@ -252,6 +252,16 @@ pub(crate) enum Fig {
     GuardTriedViewHeap,
     GuardTriedGfxCached,
     GuardTriedOther,
+    // ---- (B) the proof switch (`crate::proof`, `VICTORY_PROOF`).
+    /// Kernel askings of the write watch after the world began, counted by
+    /// the switch (with `=trip` refused: not in `watch_asks`).
+    ProofAsks,
+    /// 64 KiB blocks guards were to make read-only after the world began.
+    ProofGuards,
+    /// Of the askings, refused (`=trip`).
+    ProofAsksTripped,
+    /// Of the blocks, noted guarded with no protection (`=trip`).
+    ProofGuardsTripped,
     // ---- (B) textures (`crate::owntex`, `VICTORY_OWN_TEXTURES`).
     /// Announcements kept for textures (`crate::owntex::announce`; switch on).
     TexAnnounced,
@@ -401,6 +411,10 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("guard_tried_view_heap", 'B'),
     ("guard_tried_gfx_cached", 'B'),
     ("guard_tried_other", 'B'),
+    ("proof_asks", 'B'),
+    ("proof_guards", 'B'),
+    ("proof_asks_tripped", 'B'),
+    ("proof_guards_tripped", 'B'),
     ("tex_announced", 'B'),
     ("tex_announced_detiled", 'B'),
     ("tex_announced_kib", 'B'),

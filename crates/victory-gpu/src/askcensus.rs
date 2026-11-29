@@ -54,7 +54,9 @@ pub(crate) enum Caller {
     Seal,
     /// A texture refresh (`crate::texture`).
     Texture,
-    /// The owned buffer's placing (`crate::ownbuf`).
+    /// The owned buffer's placing (`crate::ownbuf`; its asking is a
+    /// diagnostics path).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     Owned,
     /// A diagnostics check (`host::upcheck`).
     Check,
@@ -277,6 +279,13 @@ static ASKS: [[[AtomicU64; 4]; PLACES]; CALLERS] = [const { [const { [const { At
 /// By place: guard attempts, guards kept, guard faults.
 static GUARDS: [[AtomicU64; 3]; PLACES] = [const { [const { AtomicU64::new(0) }; 3] }; PLACES];
 
+/// Whether the proof switch refuses a kernel asking of `[at, at + kib KiB)`
+/// about to be made on this thread (`crate::proof`, `=trip` after the world
+/// began); counted there either way.
+pub(crate) fn proof_refuses(at: usize, kib: u64) -> bool {
+    crate::proof::refuse_asking(caller_now(), place(at), at, kib)
+}
+
 /// A kernel asking of `[at, at + kib KiB)` was made on this thread;
 /// `answered`: the kernel answered (else it refused).
 pub(crate) fn asked(at: usize, kib: u64, answered: bool) {
@@ -343,10 +352,12 @@ static AT_WORLD: Mutex<Option<Vec<u64>>> = Mutex::new(None);
 /// The world began (`crate::portline::presented`).
 pub(crate) fn world_began() {
     *AT_WORLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot());
+    crate::proof::world_began();
 }
 
 /// The census lines (with the port line, `when` as it says), if on.
 pub(crate) fn line(when: &str) {
+    crate::proof::line(when);
     if !on() {
         return;
     }

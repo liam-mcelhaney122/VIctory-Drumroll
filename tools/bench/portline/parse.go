@@ -144,6 +144,10 @@ var Figs = []Fig{
 	{"guard_tried_view_heap", "B", "blocks tried in the reservation's first part (descriptor view heap)", ""},
 	{"guard_tried_gfx_cached", "B", "blocks tried in cached graphics regions (0x9b6000000)", ""},
 	{"guard_tried_other", "B", "blocks tried in other memory", ""},
+	{"proof_asks", "B", "write-watch askings after the world began, counted by VICTORY_PROOF (with =trip refused, so not in watch_asks)", "askings while the switch is off"},
+	{"proof_guards", "B", "blocks guards were to make read-only after the world began (VICTORY_PROOF)", "guards while the switch is off"},
+	{"proof_asks_tripped", "B", "of the askings, refused by VICTORY_PROOF=trip (answered nothing written)", ""},
+	{"proof_guards_tripped", "B", "of the blocks, noted guarded with no protection by VICTORY_PROOF=trip", ""},
 	{"tex_announced", "B", "announcements kept for textures (VICTORY_OWN_TEXTURES)", ""},
 	{"tex_announced_detiled", "B", "taken textures detiled because their memory was announced", ""},
 	{"tex_announced_kib", "B", "KiB they read", ""},
@@ -288,6 +292,16 @@ func Judge(v func(string) float64, has func(string) bool) []Verdict {
 	}
 	bw := check("B1 write watch asked", []string{"watch_asks", "unwatched_asks", "announced_partial", "announced_misses", "tex_unannounced"}, nil)
 	bg := check("B2 title pages guarded", []string{"guard_blocks", "guard_blocks_tabled", "guard_faults", "seals_made", "card_only_closed"}, nil)
+	// (A proof run's trip keeps the old means from acting, not from being
+	// asked for: what it refused keeps its condition from zero.)
+	if has("proof_asks") && v("proof_asks") > 0 {
+		bw.State = "not zero"
+		bw.Why = append(bw.Why, "proof_asks")
+	}
+	if has("proof_guards") && v("proof_guards") > 0 {
+		bg.State = "not zero"
+		bg.Why = append(bg.Why, "proof_guards")
+	}
 	// (With crate::landread's figure in the log, the bytes it finds unread count too.)
 	b3 := []string{"landed_card_only", "landed_written_once"}
 	if has("landed_unread") {

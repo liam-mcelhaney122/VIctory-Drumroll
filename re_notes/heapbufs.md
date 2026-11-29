@@ -254,3 +254,50 @@ kernel asking and per guard (about 150 and 100 a frame); the detailed lines only
   maker table's seconds are wall seconds from the first frame (`cardua.rs` `census_seconds`): a
   way read only outside the windows is listed. For the write-combined heap that does not matter
   (its rule does not use the list); for other memory it does. A concern, not changed.
+
+## 10. The proof switch (built, `crate::proof`, `VICTORY_PROOF=1|trip`, off by default)
+
+- **What it does (read, my code)**: after the world began (`askcensus::world_began`, from the
+  port line's first frame of 500 draws), every kernel asking (`watch::kernel_walk`, before the
+  call) and every guard (`protect_alias` and `protect_views`, before `VirtualProtect`) is counted
+  (`proof_asks`, `proof_guards` on the port line) and named: one warning line per (caller or
+  `guard`, region, first page's 64 KiB block) the first time it is seen, with the whole table and
+  a count per entry at the run's end (at most 65,536 entries, the rest counted in one line).
+- **`=1`**: the old means still act. **`=trip`**: the kernel is not asked and the asking is
+  answered "nothing written"; the block is not made read-only but noted guarded (and clean, in
+  `protect_views`, as the tile table's lazy path does), so a later write through it is not seen.
+  `proof_asks_tripped` and `proof_guards_tripped` count them. Before the world nothing is counted
+  or refused (pure `proof::decide`, tested).
+- **What it extends rather than doubles**: `VICTORY_UNWATCHED_CPU`'s tripwire (askings of memory
+  allocated without the watch, answered every page written, `unwatched_asks`) is untouched and
+  read beside it; landings are `VICTORY_LAND_READ_ONLY=trip`'s. A proof run sets both trips plus
+  `VICTORY_ASK_CENSUS=1`.
+- **The reader**: B1 is "not zero" while `proof_asks` is above 0, B2 while `proof_guards` is (a
+  trip keeps the old means from acting, not from being asked for); tested.
+- **What a trip run is for**: the picture with the old means refused. A wrong picture names a
+  class the old means still carried; the warning lines say which caller and region. It is a
+  picture run, never a time.
+- **Not covered**: seals and card-only closings protect pages of their own (`crate::seal`,
+  `crate::cardonly`); they have their own port-line figures (`seals_made`, `card_only_closed`)
+  and are not refused by the trip.
+
+## 11. Pool 0 (`0x900000000`), the rest of the reading
+
+- **Where the kinds 2 and 3 makers write later (read, partial)**: `title+0x5836440` (from
+  `title+0x1b4d9f0`) makes a 0x20000-byte vertex buffer of kind 3 inside a per-context object
+  (`+0x12698`), with a slot index from a lock-free bit mask kept at `+0x12300`: a per-context
+  ring for vertices the processor writes as it draws (derived from its shape; who writes into it
+  is **not read**). `title+0xb69130` (from `title+0xb69070`) makes one of stride 4 with an
+  initialiser (bytes copied by the creation's `memcpy`). The ray-tracing builder's kind-2 buffers
+  (`title+0x75480` through `title+0x2477fe0`) are its instance and input data; their later
+  writes are **not read**.
+- **The 56 small read-back buffers** (`readers.md` 4) land 6.3 times a frame (192 KB, measured)
+  and the title reads them: landing them is what a PC renderer does too (a read-back copy before
+  the fence), so they are not against (B)'s third clause. Their refreshes and askings are.
+- **My assessment**: at 18.5 askings and about 60 refreshes a frame (run 6), a form for pool 0
+  is not worth building before the census of a run says which callers they are. If the census
+  shows them as `submission` askings over buffers whose bytes come only from the creation's
+  initialiser, an announcement at our `memcpy` wrapper (`port_descriptors::copied`, which sees
+  every title `memcpy`) for destinations inside a pool-0 buffer object covers them without a new
+  hook. The per-context vertex ring needs the bind's range copied into an upload arena of ours,
+  as `VICTORY_PORT_CONSTANTS` does for constants. Neither is built.
