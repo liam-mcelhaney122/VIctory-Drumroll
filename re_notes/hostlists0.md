@@ -548,3 +548,5 @@ like work compares.
   - `list::thin::tests::a_host_lists_close_leaves_the_refreshes_still_coming_to_its_submission`
     (with the old close the close waits for the blocked work);
   - `list::thin::tests::only_a_shadow_stream_runs_in_the_shadow`.
+- The `writers::` test alone: fails too. `victory-loader`, `victory-hle`: pass. `cargo check -p
+  victory --bins` and the plain `cargo check -p victory-gpu --tests`: pass.
