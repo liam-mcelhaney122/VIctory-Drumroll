@@ -340,4 +340,20 @@ For a time form: `VICTORY_TABLE_MOVES=1` alone.
 
 ## 7. Tests as run
 
-(Filled in below when the queue has run them.)
+Through the machine queue (measured, 2026-11-29), on `116e64690`:
+
+- victory-gpu `--features diagnostics`: 995 passed, 1 failed, 50 ignored; the failure is the known
+  `writers::tests::the_first_write_to_each_page_is_noted_with_its_callers`. The eight new tests
+  (`tablemoves` 4, `viewplace` 2, `descriptor::host` 2) pass.
+- victory-gpu plain: 867 passed, 0 failed, 50 ignored.
+- An earlier round on `e075cd7ef` (before the places' epoch) had, beside the known `writers`
+  failure, `shadow::card_touched_tests::the_touched_list_gives_what_the_walk_gives` failing in the
+  diagnostics suite (`shadow.rs:803`, an equality) and `watch::tests::a_write_is_reported_at_every_checked_view`
+  failing in the plain one; each passed in the other build's suite, both pass alone in both
+  builds (`--test-threads=1`), and neither failed in the round above: timing or test interference
+  (assumed), not this branch's code (they do not reach it: read).
+- `go test` of `tools/bench/portline`: ok (with `TestTheTableMovesFiguresAreReadAndJudgeNoCondition`).
+- `cargo build --release -p victory --features diagnostics --bins`: exit 0.
+- victory-loader, victory-hle, xtask: not run (not touched).
+
+Not tested: anything in the title.
