@@ -7216,6 +7216,25 @@ fn answer_said(came: bool, (start, resource): (u64, usize), len: u64, (other, ot
     );
 }
 
+/// The two movers of [`ANSWERS_MOVED`] that it did not count before
+/// (`re_notes/nativedesc.md` 12): a title buffer registered over memory a
+/// window holds, and a title buffer released while it had a copy. Since the
+/// start.
+static WINDOWS_COVERED: AtomicU64 = AtomicU64::new(0);
+static RELEASED_WITH_COPY: AtomicU64 = AtomicU64::new(0);
+
+/// [`WINDOWS_COVERED`] and [`RELEASED_WITH_COPY`].
+pub(crate) fn answer_movers() -> [u64; 2] {
+    [WINDOWS_COVERED.load(Ordering::Relaxed), RELEASED_WITH_COPY.load(Ordering::Relaxed)]
+}
+
+/// The windows (copies of memory outside buffer objects) that hold some of
+/// `[start, end)`.
+fn windows_over(start: u64, end: u64) -> Vec<Arc<Shadow>> {
+    let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    map.range(..(end, 0)).rev().take_while(|((s, _), _)| s.saturating_add(WINDOW.max(1 << 30)) > start).filter(|((s, l), _)| s + l > start && *s < end).map(|(_, w)| w.clone()).collect()
+}
+
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let mut map = buffers();
@@ -7235,6 +7254,21 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
     if let Some(other) = other {
         answer_said(true, (start, resource), len, other);
     }
+    // A window held some of this memory: from here on a view of it inside
+    // the buffer is made on the buffer's copy (`lookup` takes buffer objects
+    // before windows), so what was made on the window names another copy
+    // than a making now would (`crate::viewplace`'s places, the host slots'
+    // quick keys). Found by run 8's places check.
+    let covered = windows_over(start, start + len);
+    if !covered.is_empty() {
+        WINDOWS_COVERED.fetch_add(1, Ordering::Relaxed);
+        if other.is_none() {
+            ANSWERS_MOVED.fetch_add(1, Ordering::AcqRel);
+        }
+        for window in &covered {
+            crate::viewplace::copy_gone(&window.buffer);
+        }
+    }
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
@@ -7244,8 +7278,16 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         buffer_changed(start);
         let gone = map.remove(&(start, resource));
         let other = gone.as_ref().filter(|e| e.shadow.is_some()).and_then(|e| Some((e.end, shares(&map, start, e.end, resource, false)?)));
-        if other.is_some() {
+        // Its copy goes from the tables: whatever answers for the memory
+        // now (another object, a window, nothing yet), it is not that copy,
+        // so a view made on it names another copy than a making now would.
+        let copy = gone.as_ref().and_then(|e| e.shadow.as_ref());
+        if other.is_some() || copy.is_some() {
             ANSWERS_MOVED.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Some(copy) = copy {
+            RELEASED_WITH_COPY.fetch_add(1, Ordering::Relaxed);
+            crate::viewplace::copy_gone(&copy.buffer);
         }
         (gone, other)
     };
@@ -7263,6 +7305,52 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 #[cfg(test)]
 mod shares_tests {
     use super::*;
+
+    /// A host copy of `len` bytes standing for title memory at `start` (no
+    /// title memory behind it: only its buffer is looked at).
+    fn standing(start: u64, len: u64) -> Option<Arc<Shadow>> {
+        let (buffer, data) = crate::host::host()?.shared_buffer(len)?;
+        Some(Arc::new(Shadow::new(buffer, data, 0, start, len)))
+    }
+
+    /// Run 8's places check: a buffer object registered over a window's
+    /// memory, and one released while it had a copy, are movers of what a
+    /// view of that memory is made on: both count, and both stale the copy
+    /// concerned. (Before: neither counted unless another buffer object
+    /// shared the memory.)
+    #[test]
+    fn a_buffer_over_a_window_and_a_buffer_let_go_move_the_answers() {
+        // (Addresses no other test uses.)
+        let (start, len) = (0x7e5a_0000_0000u64, 0x1_0000u64);
+        let Some(window) = standing(start, len) else {
+            return; // no host GPU
+        };
+        LOOSE.write().unwrap().insert((start, len), window.clone());
+        let (answers, movers, window_gen) = (answers_moved(), answer_movers(), crate::viewplace::generation(&window.buffer));
+        let resource = 0x7e5a_dead_0001usize;
+        register(resource, start + 0x100, 0x200);
+        assert!(answers_moved() > answers, "a buffer over a window moves the answers");
+        assert!(answer_movers()[0] > movers[0]);
+        assert_ne!(crate::viewplace::generation(&window.buffer), window_gen, "the window's views are stale");
+        LOOSE.write().unwrap().remove(&(start, len));
+        // The buffer gets its copy, then is released.
+        let Some(copy) = standing(start + 0x100, 0x200) else {
+            unregister(resource, start + 0x100);
+            return;
+        };
+        buffers().get_mut(&(start + 0x100, resource)).unwrap().shadow = Some(copy.clone());
+        let (answers, movers, copy_gen) = (answers_moved(), answer_movers(), crate::viewplace::generation(&copy.buffer));
+        unregister(resource, start + 0x100);
+        assert!(answers_moved() > answers, "a buffer let go with its copy moves the answers");
+        assert!(answer_movers()[1] > movers[1]);
+        assert_ne!(crate::viewplace::generation(&copy.buffer), copy_gen, "its copy's views are stale");
+        // A buffer over memory no window holds, released before it had a copy:
+        // nothing moves.
+        let answers = answers_moved();
+        register(resource + 1, start + 0x8000, 0x100);
+        unregister(resource + 1, start + 0x8000);
+        assert_eq!(answers_moved(), answers);
+    }
 
     #[test]
     fn another_object_over_the_same_memory_is_found() {

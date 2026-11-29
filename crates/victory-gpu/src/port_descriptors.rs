@@ -550,7 +550,7 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
 static REAL: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 /// Since the last line: the title's copies into the marked heap, records they marked.
-static COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static COPIES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// What the title's import of `name` (bound to `address`) is bound to: with
 /// the switch, its `memcpy` and `memmove` mark the view records they copy
@@ -612,8 +612,28 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
             // SAFETY: the copy just read `from`.
             unsafe { side_copied(to as u64, from, n) };
             let side = MARKS.side.load(Relaxed);
+            // Outside the pool (the view heap's slots below the frame
+            // allocator's ring, `crate::tablesfill::pool_first_slot`): every
+            // slot the copy touches, whatever it holds now. A copy that
+            // writes part of a record (not its first word) or turns a record
+            // into something else changes what the slot shows too; such
+            // copies are few there (the pool is where the title's constants
+            // are copied), and the heaps' sync compares and makes only what
+            // changed. In the pool, as before: slots whose first word the
+            // copy wrote and is a view's.
+            let pool = crate::tablesfill::pool_first_slot().map_or(u64::MAX, |p| start + u64::from(p) * 32);
+            if lo < pool {
+                let below = hi.min(pool);
+                let (first, last) = ((lo - start) / 32, (below - 1 - start) / 32);
+                for slot in first..=last {
+                    mark_slot(slot as usize);
+                }
+                COPIES[2].fetch_add(last - first + 1, Relaxed);
+                #[cfg(feature = "diagnostics")]
+                copier(to as u64, n);
+            }
             // Each slot whose first word now lies in the copy and is a view's.
-            let mut slot = (lo - start).div_ceil(32);
+            let mut slot = (lo.max(pool).min(hi) - start).div_ceil(32);
             let mut marked = 0;
             while start + slot * 32 + 4 <= hi {
                 let at = if side.is_null() { start + slot * 32 } else { side as u64 + slot * 32 };
@@ -629,6 +649,41 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
         }
     }
     out
+}
+
+/// Who copies into the view heap outside the pool, by the title's caller of
+/// the copy (`VICTORY_PORT_DESCRIPTORS_COPIERS=1`, diagnostics builds, read
+/// once): calls and bytes, since the start, named at the port's line. The
+/// fallback names only the last writer that faulted on a block, and a block
+/// that faulted once is open to every writer after it: this names the copies
+/// themselves, by call.
+#[cfg(feature = "diagnostics")]
+fn copier(to: u64, n: usize) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("VICTORY_PORT_DESCRIPTORS_COPIERS")) {
+        return;
+    }
+    let _ = to;
+    let [caller] = crate::callers::outside::<1>();
+    let mut by = COPIERS.lock().unwrap_or_else(|e| e.into_inner());
+    let e = by.entry(caller).or_default();
+    e.0 += 1;
+    e.1 += n as u64;
+}
+
+#[cfg(feature = "diagnostics")]
+static COPIERS: std::sync::Mutex<std::collections::BTreeMap<usize, (u64, u64)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The copiers of [`copier`], most calls first (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn copiers_text() -> Option<String> {
+    let by = COPIERS.lock().unwrap_or_else(|e| e.into_inner());
+    if by.is_empty() {
+        return None;
+    }
+    let mut all: Vec<(usize, (u64, u64))> = by.iter().map(|(&k, &v)| (k, v)).collect();
+    all.sort_unstable_by(|a, b| b.1.0.cmp(&a.1.0));
+    Some(all.iter().take(12).map(|(at, (calls, bytes))| format!("{} {calls} calls {bytes} bytes", crate::callers::name(*at))).collect::<Vec<_>>().join("; "))
 }
 
 /// Marks slot `slot` of the marked heap (in it: checked by the caller).
@@ -702,6 +757,19 @@ pub(crate) fn line(frames: f64) {
         MISSED_ALL.load(Relaxed),
         if writers.is_empty() { "none".into() } else { writers }
     );
+    let outside = COPIES[2].swap(0, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    let copiers = copiers_text();
+    #[cfg(not(feature = "diagnostics"))]
+    let copiers: Option<String> = None;
+    if outside > 0 || copiers.is_some() {
+        tracing::info!(
+            "renderer port 2 per frame: {:.0} slots outside the pool marked because the title's memcpy/memmove wrote any of their bytes (not only a view's first word); \
+             the fallback's writers are the last to fault on a block, which a fault leaves open to all writers after it; copies into the heap outside the pool by the title's caller since the start: {}",
+            outside as f64 / frames,
+            copiers.unwrap_or_else(|| "not counted (VICTORY_PORT_DESCRIPTORS_COPIERS=1, diagnostics)".into()),
+        );
+    }
 }
 
 #[cfg(test)]
