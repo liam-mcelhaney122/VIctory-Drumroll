@@ -26,7 +26,7 @@
 //! nothing lost. Tables are bounded; they are said at the close request and at
 //! the run's end ([`report`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -57,7 +57,7 @@ pub(super) struct MissRow {
 /// What the check keeps between askings.
 pub(super) struct State {
     /// Per region (its start), the frame it was last asked in.
-    asked: Mutex<HashMap<u64, u64>>,
+    asked: Mutex<BTreeMap<u64, u64>>,
     /// Missed parts not announced yet: page, (parts, frame of the asking).
     missed: Mutex<BTreeMap<usize, (u16, u64)>>,
     /// Parts `=1` answered that the kernel did not find: page, (parts, frame).
@@ -72,7 +72,7 @@ pub(super) struct State {
 impl State {
     pub(super) const fn new() -> State {
         State {
-            asked: Mutex::new(HashMap::new()),
+            asked: Mutex::new(BTreeMap::new()),
             missed: Mutex::new(BTreeMap::new()),
             extra: Mutex::new(BTreeMap::new()),
             rows: Mutex::new(Vec::new()),
@@ -345,10 +345,10 @@ pub(super) fn trap(at: usize, instruction: usize) -> bool {
     unsafe { VirtualProtect(part as *const _, KERNEL_PAGE, back, &mut old) };
     crate::portline::add(crate::portline::Fig::AnnouncedWritersCaught, 1);
     let mut caught = CAUGHT.lock().unwrap_or_else(|e| e.into_inner());
-    match caught.iter_mut().find(|w| w.instruction == instruction) {
-        Some(w) => w.times += 1,
-        None if caught.len() < WRITERS => caught.push(Writer { instruction, stack, at, times: 1 }),
-        None => {}
+    if let Some(i) = caught.iter().position(|w| w.instruction == instruction) {
+        caught[i].times += 1;
+    } else if caught.len() < WRITERS {
+        caught.push(Writer { instruction, stack, at, times: 1 });
     }
     true
 }
@@ -418,18 +418,26 @@ mod tests {
     /// after it), `len` bytes each, or none if the address after the first
     /// was taken meanwhile.
     fn side_by_side(len: usize) -> Option<(usize, usize)> {
-        for _ in 0..16 {
-            // SAFETY: fresh memory of the test's.
-            let a = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
-            assert_ne!(a, 0);
+        for _ in 0..64 {
+            // A span of both, reserved and let go, then both at its start
+            // (another thread may take it in between: tried again).
+            // SAFETY: fresh address space of the test's.
+            let span = unsafe { VirtualAlloc(std::ptr::null(), 2 * len, MEM_RESERVE, PAGE_READWRITE) } as usize;
+            assert_ne!(span, 0);
+            // SAFETY: ours.
+            unsafe { VirtualFree(span as *mut _, 0, MEM_RELEASE) };
+            // SAFETY: fresh memory at an address just free.
+            let a = unsafe { VirtualAlloc(span as *const _, len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
             // SAFETY: as above, at the address after it.
-            let b = unsafe { VirtualAlloc((a + len) as *const _, len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
-            if b == a + len {
+            let b = unsafe { VirtualAlloc((span + len) as *const _, len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+            if a == span && b == span + len {
                 return Some((a, b));
             }
-            // SAFETY: ours.
+            // SAFETY: ours, where made.
             unsafe {
-                VirtualFree(a as *mut _, 0, MEM_RELEASE);
+                if a != 0 {
+                    VirtualFree(a as *mut _, 0, MEM_RELEASE);
+                }
                 if b != 0 {
                     VirtualFree(b as *mut _, 0, MEM_RELEASE);
                 }
@@ -441,10 +449,7 @@ mod tests {
     #[test]
     fn an_unannounced_write_under_a_joined_asking_is_a_miss_named_by_region_and_asker() {
         let len = 1 << 20;
-        let Some((a, b)) = side_by_side(len) else {
-            eprintln!("no two allocations side by side; not checked");
-            return;
-        };
+        let (a, b) = side_by_side(len).expect("two allocations side by side");
         let ranges = Ranges::new();
         assert!(ranges.insert(a as u64, (a + len) as u64) && ranges.insert(b as u64, (b + len) as u64));
         let parts = Mutex::new(BTreeMap::new());

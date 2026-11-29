@@ -935,9 +935,6 @@ fn take_announced(first: usize, last: usize) -> Vec<(usize, u16)> {
     take_between(&ANNOUNCED_PARTS, first, last)
 }
 
-fn take_landed_ours(first: usize, last: usize) -> Vec<(usize, u16)> {
-    take_between(&LANDED_OURS, first, last)
-}
 
 /// `a` and `b` (pages in order, each once) as one, parts joined.
 fn merge_parts(a: &[(usize, u16)], b: &[(usize, u16)]) -> Vec<(usize, u16)> {
