@@ -33,13 +33,18 @@ Both switches read the A/B bit at every use: `VICTORY_HEAP_NOTES` through `crate
 The A/B phases count from the first present `ab::presented` sees (`ab.rs:101` to `ab.rs:115`).
 The timeline's moments count from the first read of its variable (`timeline/record.rs` `asked()`,
 `started`), early in the process. **Measured** in `20261128-164921-bh-l1\run.log` (an A/B run
-with the timeline): phase lines at 21:49:30.852 + 8 k s, so the first present at 21:49:22.852; the
-window asked at 200 s began at 21:52:42.711, 0.14 s before first present + 200 s. So the two
-clocks agree within some tenths of a second, and a window asked at `8k + 4` s falls in the middle
-of A/B phase `k`. Note: the second number of `VICTORY_TIMELINE=<s>+..,<n>,<file>` is frames, not
-seconds (`timeline.rs:4`): each window is 8 frames (about half a second), not 8 s.
+with the timeline asked at `200+208+216+224`), read with `ab3.py`: the four windows began 7.85,
+6.53, 6.80 and 6.84 s into A/B phases 24, 25, 26 and 27. So for the second to fourth window the
+timeline's clock runs about 1.1 to 1.5 s ahead of the phases' (a window asked at `8k` s begins
+about 6.5 to 6.9 s into phase `k - 1`), and the first window begins about a second later than the
+others (its first use makes the recording's buffers, `make_room`, and waits two frames).
+Phase boundaries also move by up to a frame (a phase of 8.4 s and one of 7.7 s there). Note: the
+second number of `VICTORY_TIMELINE=<s>+..,<n>,<file>` is frames, not seconds (`timeline.rs:4`):
+each window is 8 frames (about half a second), not 8 s. `200+208+216+224` would have put each
+window in the last 1.5 s of a phase, close to the switch.
 
-The windows are therefore `196+204+212+220,8`: phases 24 to 27, bits 0, 1, 2, 3 (every
+The windows are therefore `196+204+212+220,8`: expected (**derived** from bh-l1's offsets) about
+3.9 s into phase 24 and 2.5 to 2.9 s into phases 25, 26 and 27, bits 0, 1, 2, 3 (every
 combination once, the order off, heap notes, repeat, both). In this folder's earlier runs the
 world began 76 to 95 s after the first present (17.15 and 17.16 of `rootlayout.md`), so the
 windows should fall between about 101 and 144 s of the film, in the close-up. Where they fell is
