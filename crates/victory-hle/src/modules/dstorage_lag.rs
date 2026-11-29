@@ -251,6 +251,7 @@ pub(crate) struct Totals {
     pub fast_reads: u64,
     pub read_bytes: u64,
     pub failed: u64,
+    pub all: Hist,
 }
 
 static TOTALS: Mutex<Option<Totals>> = Mutex::new(None);
@@ -275,6 +276,7 @@ pub(crate) fn finished(f: Finished) {
                 s.alone.add(latency);
             }
             s.failed += u64::from(f.failed);
+            s.all.add(latency);
         });
     }
     let now = Instant::now();

@@ -3232,7 +3232,7 @@ mod tests {
             files.insert(row.2.clone(), open(&game.join(rest)) as usize);
         }
         println!("# {} requests in the windows, {} files", rows.len(), files.len());
-        println!("window\tmode\trequests\tbatches\twall s\tlate batches\tfile reads\tunder 50 us %\tMB read\tjoined n\tjoined ms p50/p95/max\talone n\talone ms p50/p95/max\tfailed");
+        println!("window\tmode\trequests\tbatches\twall s\tlate batches\tfile reads\tunder 50 us %\tMB read\tjoined n\tjoined ms p50/p95/max\talone n\talone ms p50/p95/max\tall ms p50/p95/p99/max\tbatch ms p50/p95/p99/max\tfailed");
         for (from, to, mode) in &windows {
             merge::SERIAL_FOR_TEST.store(if mode == "serial" { 1 } else { 2 }, Ordering::Relaxed);
             let merging = mode != "off";
@@ -3271,9 +3271,11 @@ mod tests {
             let _ = lag::take_totals();
             let started = Instant::now();
             let late = std::sync::atomic::AtomicU64::new(0);
+            let batch_times = Mutex::new(lag::Hist::default());
             std::thread::scope(|scope| {
                 for batches in lanes.values() {
                     let late = &late;
+                    let batch_times = &batch_times;
                     scope.spawn(move || {
                         let _forced = merging.then(merge::Forced::on);
                         let (queue, array) = (new_queue(0), status_array(1));
@@ -3300,6 +3302,7 @@ mod tests {
                                 assert!(waited.elapsed() < Duration::from_secs(120), "a batch never completed");
                                 std::thread::sleep(Duration::from_millis(1));
                             }
+                            batch_times.lock().unwrap().add(waited.elapsed().as_micros() as u64);
                             drop(outs);
                         }
                         void(queue, 0x40);
@@ -3308,9 +3311,11 @@ mod tests {
             });
             let wall = started.elapsed().as_secs_f64();
             let t = lag::take_totals();
+            let batch_times = batch_times.into_inner().unwrap();
+            let ms4 = |h: &lag::Hist| format!("{:.1}/{:.1}/{:.1}/{:.1}", h.quantile(0.5) as f64 / 1e3, h.quantile(0.95) as f64 / 1e3, h.quantile(0.99) as f64 / 1e3, h.max() as f64 / 1e3);
             let ms = |h: &lag::Hist| format!("{:.1}/{:.1}/{:.1}", h.quantile(0.5) as f64 / 1e3, h.quantile(0.95) as f64 / 1e3, h.max() as f64 / 1e3);
             println!(
-                "{from}-{to}\t{mode}\t{}\t{batches}\t{wall:.1}\t{}\t{}\t{:.1}\t{:.1}\t{}\t{}\t{}\t{}\t{}",
+                "{from}-{to}\t{mode}\t{}\t{batches}\t{wall:.1}\t{}\t{}\t{:.1}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 mine.len(),
                 late.load(Ordering::Relaxed),
                 t.reads,
@@ -3320,6 +3325,8 @@ mod tests {
                 ms(&t.joined),
                 t.alone.len(),
                 ms(&t.alone),
+                ms4(&t.all),
+                ms4(&batch_times),
                 t.failed,
             );
         }
