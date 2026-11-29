@@ -701,6 +701,24 @@ fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    // The tripwire of memory allocated without the write watch
+    // (`VICTORY_UNWATCHED_CPU`): an asking of it is counted and named, and
+    // answered "every page written", never "nothing" (one that also covers
+    // watched memory crosses allocations: the kernel would refuse it).
+    let (start, end) = ((first * PAGE) as u64, (last * PAGE) as u64);
+    if let Some((region, whole)) = UNWATCHED.overlap(start, end) {
+        return unwatched_asked(first, last, region, whole);
+    }
+    use crate::portline::{Fig, add};
+    let kib = ((last - first) * (PAGE >> 10)) as u64;
+    add(Fig::WatchAsks, 1);
+    add(Fig::WatchKibWalked, kib);
+    if crate::upload::ARENA_RANGES.overlap(start, end).is_some() {
+        add(Fig::ArenaKibWalked, kib);
+    }
+    if crate::upload::OURS.overlap(start, end).is_some() {
+        add(Fig::OursKibWalked, kib);
+    }
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
         let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -732,6 +750,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             REFUSED_HERE.set(REFUSED_HERE.get() + 1);
         }
         if failed {
+            add(Fig::WatchRefused, 1);
             // (On the timeline: how many askings the kernel refuses.)
             crate::timeline::span("asking refused").end();
             return None;
@@ -762,6 +781,40 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         }
         Some(pages)
     })
+}
+
+/// Regions the layer allocated without the write watch
+/// (`victory_hle`'s `XMemVirtualAlloc`, `VICTORY_UNWATCHED_CPU`; our upload
+/// arenas, `VICTORY_UPLOAD_OWN`).
+pub(crate) static UNWATCHED: crate::portline::Ranges = crate::portline::Ranges::new();
+
+/// The runtime allocated title memory `[at, at + len)` without the write
+/// watch: an asking of it is the tripwire's ([`kernel_written`]).
+pub fn title_memory_unwatched(at: usize, len: usize) {
+    if !UNWATCHED.insert(at as u64, (at + len) as u64) {
+        tracing::warn!(at = format_args!("{at:#x}"), len, "unwatched memory: the set is full, this region's askings are not told apart");
+    }
+}
+
+/// [`kernel_written`] of pages `[first, last)`, which overlap the unwatched
+/// `region` (`whole`: lie in it): counted, named the first times and at
+/// powers of two, answered every page written if whole, refused if not.
+fn unwatched_asked(first: usize, last: usize, region: (u64, u64), whole: bool) -> Option<Vec<(usize, u16)>> {
+    use crate::portline::{Fig, add};
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    add(Fig::UnwatchedAsks, 1);
+    add(Fig::UnwatchedKib, ((last - first) * (PAGE >> 10)) as u64);
+    let n = TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::warn!(
+            asked = format_args!("{:#x}+{:#x}", first * PAGE, (last - first) * PAGE),
+            region = format_args!("{:#x}+{:#x}", region.0, region.1 - region.0),
+            whole,
+            n,
+            "unwatched memory asked about (tripwire): answered every page written",
+        );
+    }
+    whole.then(|| (first..last).map(|page| (page, WHOLE)).collect())
 }
 
 /// Ranges of one submission closer than this are asked about together:
@@ -2843,6 +2896,7 @@ impl std::hash::Hasher for PageHash {
 pub(crate) fn landing(at: usize, len: usize) {
     crate::ownbuf::beside(crate::ownbuf::Beside::Landing, at as u64, 0, len as u64);
     crate::ownbuf::account::landed(at, len);
+    crate::portline::add(crate::portline::landed_fig(crate::port_classes::class_at(at as u64).map(|c| c as u8)), len as u64);
     #[cfg(feature = "diagnostics")]
     crate::readsites::landing(at, len);
     {
@@ -3326,6 +3380,7 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     PROTECTED.set(block);
     if crate::tiletable::lazy(block * BLOCK) {
         // No view: read-only as it is ([`protect_here`]).
+        crate::portline::add(crate::portline::Fig::GuardBlocksTabled, 1);
         g.protected.insert(block);
         return true;
     }
@@ -3334,6 +3389,9 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     let started = std::time::Instant::now();
     // SAFETY: title view memory; only its protection changes.
     let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
+    if done {
+        crate::portline::add(crate::portline::Fig::GuardBlocks, 1);
+    }
     #[cfg(feature = "diagnostics")]
     {
         tally(5, 1);
@@ -3371,6 +3429,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             end += 1;
         }
         if lazy {
+            crate::portline::add(crate::portline::Fig::GuardBlocksTabled, (end - at) as u64);
             (at..end).for_each(|block| PROTECTED.set(block));
             g.protected.insert_all(at..end);
             g.clean.insert_all(at..end);
@@ -3431,6 +3490,9 @@ fn protect_views(g: &Guards, from: usize, to: usize) {
             // SAFETY: as above.
             unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old) };
             done = false;
+        }
+        if done {
+            crate::portline::add(crate::portline::Fig::GuardBlocks, (to - from) as u64);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -4079,6 +4141,10 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // (A whole allocation released: no longer ours to leave unwatched.)
+    if len == 0 {
+        UNWATCHED.remove_at(at as u64);
+    }
     // A card-only copy there is opened, with its bytes, and forgotten
     // (`crate::cardonly`); a free of the whole allocation names no length.
     if crate::cardonly::any() {
@@ -4299,6 +4365,7 @@ pub(crate) fn install() {
             #[cfg(feature = "diagnostics")]
             let waited = _waited;
             if opened != 0 {
+                crate::portline::add(crate::portline::Fig::GuardFaults, 1);
                 // Renderer port #2's fallback says who wrote a block of the heap.
                 crate::port_descriptors::faulted(at, r.ExceptionAddress as usize);
                 #[cfg(feature = "diagnostics")]

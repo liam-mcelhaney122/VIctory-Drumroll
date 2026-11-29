@@ -272,7 +272,7 @@ HEADLINE = [
     ("list_call_us", "microseconds per list call"),
     ("console_traps", "console instruction traps per frame"),
     ("watches_ms", "write-watch ms per frame"),
-    ("watched_mb", "write-watch MB checked per frame"),
+    ("watched_mb", "MB of refresh ranges checked per frame (not the kernel walk: see port conditions watch_kib_walked)"),
     ("page_faults", "page faults per frame"),
     ("guards_ms", "guards ms per frame"),
     ("relay_wait_card_ms", "copy-back thread waiting for the card, ms"),

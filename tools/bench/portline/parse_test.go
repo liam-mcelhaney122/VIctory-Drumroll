@@ -1,0 +1,130 @@
+package main
+
+import (
+	"bufio"
+	"strings"
+	"testing"
+)
+
+// A line as crates/victory-gpu/src/portline.rs writes it (its test
+// `the_line_has_a_total_and_a_mean_per_figure_by_condition` holds the form).
+func lineWith(world string, frames int, set map[string]string) string {
+	var b strings.Builder
+	b.WriteString("2026-11-29T02:07:30.505101Z  INFO victory_gpu::portline: port conditions: world=" + world + " frames=")
+	b.WriteString(strings.TrimSpace(strings.Repeat(" ", 0)) + itoa(frames) + " since_world_s=42.0 interval_frames=100 thin=1")
+	part := ""
+	for _, f := range Figs {
+		if f.Cond != part {
+			part = f.Cond
+			b.WriteString(" | " + part)
+		}
+		v, ok := set[f.Name]
+		if !ok {
+			v = "0/0"
+		}
+		b.WriteString(" " + f.Name + "=" + v)
+	}
+	b.WriteString(" | when=every_five_seconds")
+	return b.String()
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	s := ""
+	for n > 0 {
+		s = string(rune('0'+n%10)) + s
+		n /= 10
+	}
+	return s
+}
+
+func TestALineIsReadWithItsTotalsAndMeans(t *testing.T) {
+	l, ok := ParseLine(lineWith("1", 1000, map[string]string{"tables_made": "12345/4.50", "watch_asks": "7/0.0300"}))
+	if !ok || !l.World || l.Frames != 1000 || l.Since != 42.0 || l.IntervalFrame != 100 || l.When != "every_five_seconds" {
+		t.Fatalf("%+v", l)
+	}
+	if l.Total["tables_made"] != 12345 || l.Mean["tables_made"] != 4.5 || l.Total["watch_asks"] != 7 {
+		t.Fatalf("%+v", l.Total)
+	}
+	if len(l.Total) != len(Figs) {
+		t.Fatalf("%d figures, want %d", len(l.Total), len(Figs))
+	}
+	if _, ok := ParseLine("some other line"); ok {
+		t.Fatal("not a port line")
+	}
+}
+
+func TestAllZeroIsZeroAndOneFigureIsNot(t *testing.T) {
+	l, _ := ParseLine(lineWith("1", 10, map[string]string{"lists_submitted": "50/5", "host_lists_submitted": "50/5"}))
+	v := func(n string) float64 { return float64(l.Total[n]) }
+	has := func(n string) bool { _, ok := l.Total[n]; return ok }
+	for _, x := range Judge(v, has) {
+		if x.State != "zero" {
+			t.Fatalf("%+v", x)
+		}
+	}
+	l.Total["slots_mirrored"] = 3
+	l.Total["landed_unknown"] = 100
+	l.Total["host_lists_submitted"] = 49
+	got := Judge(v, has)
+	if got[0].State != "not zero" || got[3].State != "not known" || got[4].State != "not zero" {
+		t.Fatalf("%+v", got)
+	}
+	l.Total["landed_card_only"] = 1
+	if Judge(v, has)[3].State != "not zero" {
+		t.Fatal("a landing into card-only memory is one nobody reads")
+	}
+}
+
+func TestTheLastWorldLineIsTheEndFigure(t *testing.T) {
+	log := strings.Join([]string{
+		lineWith("0", 100, nil),
+		"\x1b[2m2026-11-29T02:06:01Z\x1b[0m INFO victory_gpu::capture: the first frame of 500 draws or more: frames 1797",
+		lineWith("1", 200, map[string]string{"tables_made": "10/1"}),
+		lineWith("1", 300, map[string]string{"tables_made": "30/1"}),
+		lineWith("0", 5, nil),
+	}, "\n") + "\n"
+	r := Read(bufio.NewReader(strings.NewReader(log)))
+	if r.PortSeen != 4 || r.Last == nil || r.Last.Frames != 300 || r.Last.Total["tables_made"] != 30 {
+		t.Fatalf("%+v", r.Last)
+	}
+}
+
+func TestOldLinesGiveWhatTheySay(t *testing.T) {
+	log := strings.Join([]string{
+		"2026-11-29T02:06:00Z INFO victory_gpu::draw: views of lists' tables per frame: 9999 made, 0 kept",
+		"2026-11-29T02:06:01Z INFO victory_gpu::capture: the first frame of 500 draws or more: frames 1797 and 1801 are captured frame=1795",
+		"2026-11-29T02:06:02Z INFO victory_gpu::draw: descriptor tables per frame: 4458 tables made afresh asked by draws, 981 of them the list's own again, 3477 made (0 holding a constant buffer) with 18464 slots, 18014 of those copied from views the list made before; 2369 root views bound as tables, 2058 made",
+		"2026-11-29T02:06:02Z INFO victory_gpu::draw: views of lists' tables per frame: 5574 made, 0 kept from an earlier list",
+		"2026-11-29T02:06:03Z INFO victory_gpu::draw: views of lists' tables per frame: 5576 made, 0 kept from an earlier list",
+		"2026-11-29T02:04:53Z INFO victory_gpu::host: asking about title memory per frame, all threads: 197 kernel askings over 800 MB (2.3 ms, 2103 pages of 4 KiB found written, 13 askings refused); 0 questions about holes; view ranges: 0 answered by their bits, 0 by the guards whole, 0 block by block; 84 blocks made read-only, 0 opened by ourselves",
+		"2026-11-29T02:04:53Z INFO victory_gpu::list::thin: list calls translated by threads of ours per frame (VICTORY_THIN): 50000 in 54.8 ms (all threads), 29.3 lists, 29.3 pieces; left in the middle 0.00",
+		"2026-11-29T02:07:30Z INFO victory_gpu::ownbuf::account: own buffer account [land] per frame (landings into title memory, count/KB by region and the title buffer's class there): x900000000-gfx-coherent.read-back=6.53/193.69; x948a00000-gfx-wc.unknown=138.20/885.05; x948a00000-gfx-wc.card-only=7.20/142.90",
+		"2026-11-29T02:07:30Z INFO victory_gpu::ownbuf::account: own buffer account [watch] per frame (write watch): res-low.none.other=0.13/1.467/0.00/0.000; other.card-copy.other=0.47/29.867/0.00/0.000; other.none.other=0.00/0.000/8.00/320.000; x900000000-gfx-coherent.none.other=1.67/0.053/22.20/26.163",
+	}, "\n") + "\n"
+	r := Read(bufio.NewReader(strings.NewReader(log)))
+	if !r.World || r.Last != nil {
+		t.Fatal("old lines, with a world")
+	}
+	mean := func(n string) float64 { return r.OldSum[n] / float64(r.OldN[n]) }
+	if mean("list_views_made") != 5575 {
+		t.Fatalf("views %v: the line before the world is left out", mean("list_views_made"))
+	}
+	if mean("fresh_asked") != 4458 || mean("tables_made") != 3477 || mean("root_tables_made") != 2058 {
+		t.Fatal("tables")
+	}
+	if mean("watch_asks") != 197 || mean("watch_kib_walked") != 800*1024 || mean("guard_blocks") != 84 || mean("watch_refused") != 13 {
+		t.Fatal("asking")
+	}
+	if mean("calls_replayed") != 50000 || mean("lists_replayed") != 29.3 {
+		t.Fatal("thin")
+	}
+	if mean("landed_card_only") != 142.90*1024 || mean("landed_read_back") != 193.69*1024 || mean("landed_unknown") != 885.05*1024 {
+		t.Fatal("land")
+	}
+	if mean("other_region_kib_walked") != 320*1024 {
+		t.Fatalf("other %v", mean("other_region_kib_walked"))
+	}
+}
