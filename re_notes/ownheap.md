@@ -611,3 +611,92 @@ follow refreshes in proportion. By class, from what is read and measured:
 So the heap's row reaches 0 only if the read-back and locked classes get an answer of their own
 (the title reads them, or writes them under a lock: the PC form is a lock on staging memory and
 an ordered copy, 12.2), and the census of 12.6 shows no window left.
+
+### 12.8 The other takers, read further (replaces 12.5 where the two differ)
+
+The export names the pool by its getter with constants, `title+0x4fc99c0(0, 2)`, in seven
+functions (calls whose arguments the decompiler shows as variables are not counted): the
+allocation `+0x221ad20`, the free `+0x2472ef0`, the direct free `+0x2482c60`, a destructor's free
+`+0x56a6db0`, the texture taker `+0x5b67c80`, a statistics reader `+0x88b8a0` (sizes only) and the
+queue's free `+0xbfaea0` (asks whether a pointer is the pool's).
+
+- **`title+0x5b67c80`: texture memory.** Sizes a texture description of the screen
+  (`+0x51fbd80`), takes the bytes from the pool, hands them to the texture factory (`+0xcc24a0`).
+  Its memory goes back by the direct free `+0x2482c60`, not through `+0x1086b0`: the callers
+  (`+0x327bf90`, `+0xcc1a70`, `+0x2607990`) are teardowns that walk global tables from
+  `title+0x849ce60` on, and the routines that fill those tables (`+0xf7d7c0`, `+0x327d180`) size
+  textures with the same `+0x51fbd80`. **Not followed**: the allocation of each table entry.
+- **`title+0x248e070`: one block read from a file. Correction: `title+0x51d2260(file,
+  destination, bytes)` is a read, not a clear.** `+0x248f400` opens the file and checks an
+  0x80-byte header (a version, two names, a 64-bit value). Six sections follow: records of 0x70
+  and of 0x18 bytes, two tables of 8-byte (offset, length) entries and a blob go into ordinary
+  memory; the sixth, of the bytes at object `+0x5b4`, goes into one block of the heap aligned to
+  256 and kept at `+0x50`. `+0x248f680` then resolves, for every 0x70-byte record, seven pairs of
+  pieces: one in that block and one in the ordinary blob (`+0x248feb0`). The block is freed at
+  teardown (`+0x248bf00`, the pool's free directly). What the pieces are is **not read to the
+  end**. **Assumed**: prebuilt ray-tracing structures (the alignment is the structures'; the
+  teardown `+0x248b570` that frees the block also ends the console's BVH builder). Written once
+  by the processor from the file.
+- **`title+0x75440(bytes, which)`: ray-tracing structure memory.** With `which = 1` it takes
+  `bytes` of the pool aligned to 256. With `which = 0` it takes from a **sub-allocator kept at
+  `title+0x8420808`**, whose memory is itself one block of the pool: `title+0x5b1a6e0(bytes)`
+  takes that block (through the wrapper `+0x56abf90`, which is `+0x75440(bytes, 1)` and traps on
+  none), keeps it at `title+0x75a47e8` and builds the allocator over it (`+0x5b1a7d0`, the routine
+  the nine pools are made with). It is called by the ray-tracing set-up `title+0xbfb0b0` when the
+  size at `title+0x84207e0` changes. The wrapper's other callers: `+0x5c0c3b0` calls the structure
+  builder `+0x75480` (it imports `GetRaytracingAccelerationStructurePrebuildInfo`) and takes the
+  bytes its result names; `+0x22c990` takes one block per entry of a table. Three direct calls
+  with `which = 0` are **not read**. The free is `+0xbfafb0` (the sub-allocator if the memory is
+  its own, else the pool's free); `+0xbfaea0(slot)` frees a queue of 0x30-byte entries that way.
+  None of it goes through `+0x1086b0`.
+
+**So none of the three is a buffer of the pool's kind, and no hook was built.**
+
+- A structure is bytes in the console's own form that the console's card reads by address. The
+  host's card cannot read them, whoever wrote them: the layer has to build its own
+  (`memory.rs`, an earlier agent's reading, not mine). In card memory the layer's own reads of
+  them would go through the bus, with nothing gained.
+- What each needs instead: the texture taker is the texture stage's. The structure memory (the
+  sub-allocator's block at `+0x5b1a6e0`, the blocks of `+0x5c0c3b0` and `+0x22c990`, the file's
+  block of `+0x248e070`) needs to be **announced** to the layer as structure memory where it is
+  taken, so that no window is made over it and the watch is never asked about it. Whether
+  windows are made over it today is what the census's two window classes say in the next run
+  (12.6): proposed, not built.
+- **Derived, not shown**: the heap holds three things by size: the buffers (63 MB in use in the
+  pool in run 6, **measured**), the textures, and the ray-tracing block, whose size
+  (`title+0x84207e0`) was not read at run time.
+
+### 12.9 The revision as built and tested (2026-11-29)
+
+- **Run 6a** (run 6's set without the texture switch, `VICTORY_OWN_HEAP=1` still on) showed the
+  credit cards whole (`re_notes/combined.md` 12 on `fast/combined`): run 6's picture fault was
+  not this stage's. 12.1 stays as a reading of the log; it names no cause. The window of 12.2
+  is still real by the code and still unmeasured: the check is what counts it.
+- **Tested tip `5004daeea`**: the merge of `fast/combined` at `959b163a8`. (The merge's message
+  names `31fddbdc2`, that commit's parent: the tip moved between reading it and merging.)
+- **As run through the queue** (outputs in the session's scratch folder, not kept):
+  - `test --locked -p victory-gpu`: 794 passed, 1 failed, 50 ignored. The failure is
+    `viewplace::tests::a_fill_copies_a_place_of_the_epoch_now_and_nothing_else`
+    (`viewplace.rs:781`), a test of the tables' fill, in no file this stage changed. Its
+    `placed_bytes` answers nothing once another test moves the epoch; the test allows for that
+    at the fill before it and not at this line. Alone once: see the commit after this one.
+  - `test --locked -p victory-loader`: 105, 2 and 1 passed, 0 failed.
+  - `test --locked -p victory-hle`: 196 passed, 9 ignored, 0 failed (1 and 1 in the other
+    targets).
+  - `test --locked -p xtask`: 7 passed, 2 failed, the same two that failed in run 6's chain
+    (`combined6-chain/test-xtask.txt`): the policy test (152 files of types not on the
+    allowlist, all under `tools/`; 143 then, the nine more are the integration branch's tools)
+    and the switches test (`VICTORY_BIND`, `VICTORY_HELPER_NORMAL`, `VICTORY_WARM`, named in
+    other stages' notes). Neither names a file or a switch of this stage.
+  - `check --locked --profile diag -p victory-gpu --features diagnostics --tests`: finished.
+  - `go test ./...` in `tools/bench/portline` (a whole-queue entry, as `chain7a.sh` does it): ok.
+  - `build --locked --profile diag -p victory --features diagnostics --bins`: finished.
+- **New tests**: four of the check (`ownheap/check.rs`), one of the census (`ownheap.rs`); all
+  five ran and passed in the suite above.
+- **Not run: the title.** Nothing of the check has run in a title process. Its pure parts are
+  tested; its seams are read, not exercised: the lock record's kinds at the lock hook, the
+  submission numbers at the three places a submission is known to have run, the lists' keys,
+  and that a fill's room is not used again before the compare.
+- **For the next combined run**: `VICTORY_OWN_HEAP_CHECK=1` beside `VICTORY_OWN_HEAP=1` (no read
+  of card memory). A level of 8 to 16 for the byte compares is a second run's, and no timing
+  run.
