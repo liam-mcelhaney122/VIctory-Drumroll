@@ -920,6 +920,7 @@ pub fn save_pipeline_cache() {
     known::flush();
     library_counts("at the end of the run");
     crate::portline::line("at the run's end");
+    crate::watch::announced_report("at the run's end");
 }
 
 /// `VICTORY_SAVE_AT_CLOSE=1`: a `WM_CLOSE` to the title's window (the bench

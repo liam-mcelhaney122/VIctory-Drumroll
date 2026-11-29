@@ -182,3 +182,85 @@ announcements. With `=1` nothing asks the kernel about this memory at all: the f
 take what was announced (their zero pages need nothing: the card side starts zeroed), a joined
 one likewise. The port line's counting of refused askings (`watch.rs` about 742) is
 `fast/heapbufs`'s change; not made here.
+
+## 8. The sunset grade and the check that tests `=1` (2026-11-29, after combined8b and 8c)
+
+The integrator measured (`re_notes/combined.md` 14.1-14.4 on `fast/combined8`): the sunset beach
+shot (film 160-163 s) is graded more orange in runs 8, 8a, 8b (`=1`) than in 6, 6a, 7, 7w, 7c,
+8c (`check`); 8b and 8c are one binary and one set but this switch; runs 2 and 4 (no switch) are
+orange too.
+
+**What can differ between `=1` and the old check, read in code (`watch.rs`, `memory.rs`):**
+1. Joined askings over the directory and the arena after it: `=1` answers them whole in
+   `ask_ahead_held`. The old check let the kernel refuse them; `ask_run`'s halves of one piece
+   are not asked ("a piece alone is left to `writes`"), so no cut is ever noted
+   (`whole == (true, true)` is never reached) and the same joined asking is refused at every
+   submission that refreshes this memory; `ask_rest` then asks each region alone (compared there)
+   under a later asking number. Same pages, same submission, no frame between.
+2. The answers: old check = kernel's joined with the announcements; `=1` = announcements. Equal
+   while no write goes unannounced; 8c `announced_misses` 0 since the start.
+3. Seals: our copies are sealable in both forms (`seal::try_seal` takes the copy's state through
+   `ask_now`, which `=1` answers from the announcements, so it is not refused as unwatched).
+4. Landings into this memory: none possible without stores by address (0 builds, run 6's and 8's
+   by-address lines); with one, `=1` would not send the landed bytes back up (they are on the card
+   already) where the old check did.
+5. `upload::settle` (check only, since `a7ef3beb6`): about 80 MB touched and made resident at
+   reservation, before the world. Runs 6 and 6a had no settle and were not orange.
+6. Timing on the submitting thread: the check walks 160 MiB a frame of this memory (8c
+   `ours_kib_walked` 163,840 KiB a frame; 8b 0) and makes one more refused asking (8.55 against
+   7.46 a frame).
+
+**What this memory did in the films (measured, `run.log` of 8b and 8c):** `memory.rs`'s
+by-address lines say 6 pages held in one arena, 4-6 looked at a frame, and bytes changed only in
+the first window around the world's start (7.4 KB in 8b, 9.8 KB in 8c), 0.0 KB in every window
+after it. `announced_writes` 0 since the world in both (the integrator's "announced no writes at
+all" is that since-world figure; the writes there were at the world's start). So during the
+film neither form had anything of this memory to send: the bytes it gives the card are the same
+in both, and the frame times by five seconds at the shot are the same (160-166 s: 49 frames at
+108-109 ms in both). **By the code and these counts, the switch cannot change the grade through
+this memory's content; it changes timing (items 1, 5, 6).** A grade that follows timing fits runs
+2 and 4 too. Not proven: no figure shows the grade's input.
+
+**Point 3 (a later or an earlier answer under `=1`):** a write made before an asking and
+announced after it would reach the card one submission later under `=1` than under the watch.
+Every writer announces right after its write, on the same thread, under `memory.rs`'s lock; the
+lists that read the bytes are submitted after that. No such path was found; the new check counts
+it (`announced_late`), and its opposite (`announced_early`), instead of assuming it.
+
+**The new check (`watch/oneform.rs`, `=check`):** the memory stays watched; every asking that
+touches announced memory is answered as `=1` answers it, cut as `=1` cuts (whole inside one region
+or inside regions side by side: the announcements; crossing into other memory: refused and counted
+`announced_partial`). For the same range the kernel is asked allocation by allocation and the
+answers are compared by 4 KiB part:
+- a part the kernel found and the announcements (and landings) do not hold is a miss: counted on
+  the line, in a table by region and asker (`crate::askcensus`'s tag) with the frames since that
+  region was asked before (the write lies in them), and the part is made read-only (16 at once, 64
+  in all) so that its next writer faults into `oneform::trap`, which notes the instruction and the
+  return addresses and gives the part back (read-only again if a seal took it meanwhile);
+- a missed part announced later is late (frames between, by 0/1/2/3+);
+- an announced part the kernel finds written only at a later asking, no announcement between, is
+  early (sent before the write, or a second write unannounced: the kernel cannot tell).
+The caller gets both answers joined, so the run goes `=1`'s way (joined askings answered) and loses
+nothing. Line: `announced_checks`, `announced_joined_checks`, `announced_misses`, `announced_late`,
+`announced_early`, `announced_extra`, `announced_partial`, `announced_writers_caught`; the zero-
+over-the-run figures in the ` | S` section. The tables at the close request and the run's end
+("announced memory, the check of =1's answers ..."). Tests: an unannounced write under a joined
+asking over two allocations side by side is a miss of the second region by its asker with its
+window, its later announcement late by two frames; a range crossing into other memory refused; an
+announced part written after its answer early; a guarded part's write caught with its address and
+let through.
+
+**What the next run's lines must show (with `=check`):** `announced_joined_checks` above 0 (the
+joined askings are now compared); `announced_misses`, `announced_late`, `announced_early`,
+`announced_partial` 0 since the start; `watch_refused` lower than 8c's by about one a frame (the
+joined asking no longer refused). If the grade then is orange with `=check`, the timing account
+weakens and the check's own flow is the suspect; if it stays as 7c's, timing remains the account.
+
+**Point 4:** the logs on disk cannot name the grade's input: the capture folders hold per-draw
+ops (tables, views, constants) only for frames 2, 6, 30 and 80 after the world's first. One figure
+in the next run would: `VICTORY_CAPTURE_WORLD_ALSO` with two frames inside the beach shot (frames
+since the world's first at film 160-163 s: about 2,780-2,810 in 8b's port lines, 2,685-2,700 in
+8c's, so no one pair hits both: four, `2690,2700,2785,2800`, and the two whose pictures show the
+beach are compared), and in a run of each form; the last
+full-screen pass before the present names its tables (a 3D texture would be the lookup table),
+constants and buffers, and the two runs' ops say which of them differ.

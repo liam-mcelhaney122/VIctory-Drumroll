@@ -9,7 +9,7 @@ import (
 
 // RunRule are the figures whose rule is zero over the run, not over the film
 // (the line's ` | S name_since_start=N` section; crate::portline::RUN_RULE).
-var RunRule = []string{"unwatched_asks", "announced_partial", "announced_misses", "tex_unannounced", "struct_misses"}
+var RunRule = []string{"unwatched_asks", "announced_partial", "announced_misses", "tex_unannounced", "struct_misses", "announced_late", "announced_early"}
 
 // IsRunRule says whether `name` is one of RunRule.
 func IsRunRule(name string) bool {
@@ -117,6 +117,10 @@ var Figs = []Fig{
 	{"announced_checks", "B", "=check: askings whose kernel answer was compared with the announcements", ""},
 	{"announced_misses", "B", "=check: 4 KiB parts the kernel found written that nothing announced (named in the log)", "the writer: the kernel names none"},
 	{"announced_extra", "B", "=check: announced pages the kernel did not find written (harmless)", ""},
+	{"announced_joined_checks", "B", "=check: of the askings compared, those over regions side by side (=1 answers them whole)", ""},
+	{"announced_late", "B", "=check: missed parts announced later (=1 sends them late; by frames in the close line)", ""},
+	{"announced_early", "B", "=check: parts =1 sent that the kernel found written only at a later asking (early, or a second write unannounced)", "which of the two"},
+	{"announced_writers_caught", "B", "=check: writers caught at guarded missed parts (named in the close line)", "writes after the first to a part (it is guarded once)"},
 	{"ours_kib_walked", "B", "KiB walked by askings touching any memory of ours from upload::reserve (arenas, the directory by address and its arenas)", ""},
 	{"watch_refused_kib", "B", "KiB named by refused askings (not walked)", ""},
 	{"submissions_asking", "B", "submissions whose own asking had any range (those with nothing to refresh by asking are not counted)", ""},
@@ -311,7 +315,7 @@ func Judge(v func(string) float64, has func(string) bool) []Verdict {
 		a.State = "not zero"
 		a.Why = append(a.Why, "tables_fell_back")
 	}
-	bw := check("B1 write watch asked", []string{"watch_asks", "unwatched_asks", "announced_partial", "announced_misses", "tex_unannounced", "struct_misses"}, nil)
+	bw := check("B1 write watch asked", []string{"watch_asks", "unwatched_asks", "announced_partial", "announced_misses", "tex_unannounced", "struct_misses", "announced_late", "announced_early"}, nil)
 	bg := check("B2 title pages guarded", []string{"guard_blocks", "guard_blocks_tabled", "guard_faults", "seals_made", "card_only_closed"}, nil)
 	// (A proof run's trip keeps the old means from acting, not from being
 	// asked for: what it refused keeps its condition from zero.)
