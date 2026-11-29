@@ -3284,9 +3284,44 @@ impl HostHeap {
                 }
                 Slot::Written
             }
-            AtFill::Epoch => Slot::PlaceStale,
-            AtFill::Empty => Slot::NoPlace,
+            AtFill::Epoch => {
+                crate::viewplace::fill_missed(words, true);
+                Slot::PlaceStale
+            }
+            AtFill::Empty => {
+                crate::viewplace::fill_missed(words, false);
+                Slot::NoPlace
+            }
             AtFill::Unplaced => Slot::NotOurs,
+        }
+    }
+
+    /// What [`HostHeap::fill_slot`] would make of slot `index` and the record
+    /// `words`, without doing it: `None` it would write it (or it needs no
+    /// writing: shown already, a constant buffer), else why not. Reads only
+    /// atomics and the place's set.
+    pub(crate) fn fill_probe(&self, index: u32, words: [u32; 3]) -> Option<crate::tablesfill::Slot> {
+        use crate::tablesfill::Slot;
+        if self.sampler || index >= self.count || self.raw != 0 {
+            return Some(Slot::Outside);
+        }
+        if words[0] != VIEW_TAG {
+            return Some(Slot::NotOurs);
+        }
+        if super::constant_record(words).is_some() {
+            return None;
+        }
+        if self.claims.holder(index) != 0 {
+            return Some(Slot::Claimed);
+        }
+        let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+        if self.quick_holds(index, key) {
+            return None;
+        }
+        match crate::viewplace::probe(words) {
+            None => None,
+            Some(true) => Some(Slot::PlaceStale),
+            Some(false) => Some(Slot::NoPlace),
         }
     }
 
@@ -5818,6 +5853,21 @@ pub(crate) fn make_beside(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> (Kept
 /// (`crate::bindholders`).
 pub(crate) fn null_beside(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     null_view(at);
+}
+
+/// The place of `view` (named by the record `words`) made where our device
+/// writes the record, on the title's thread (`crate::viewplace::at_create`):
+/// in the form a table's fill copies (no twin), from this thread's staged
+/// place. Nothing if one stands already, or if no host resource answers for
+/// the view yet (a texture without its host copy: made at its first use).
+pub(crate) fn place_at_create(view: &View, words: [u32; 3]) {
+    let began = crate::tablesfill::cycles();
+    let Some(at) = staged(false, 0) else {
+        return;
+    };
+    let there = crate::viewplace::placed_now(words);
+    let placed = there || make_placed(view, words, at, None, false, true).is_some() && crate::viewplace::placed_now(words);
+    crate::viewplace::created(placed, there, crate::tablesfill::cycles().wrapping_sub(began));
 }
 
 /// [`make_twinned`], by a copy of the view's place where one stands for it
@@ -8492,6 +8542,33 @@ void main() {
         assert!(claims.take(8, 3, 9));
         // Past the title's slots there is nothing to take.
         assert!(!claims.take(8, 8, 7));
+    }
+
+    /// What the fill would make of a slot, said without doing it: not ours, a
+    /// constant buffer (nothing to write), a slot a list has, shown already,
+    /// no place for its view.
+    #[test]
+    fn a_fill_probe_says_why_a_slot_would_not_be_written() {
+        use crate::tablesfill::Slot;
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        assert_eq!(heap.fill_probe(1, [0, 1, 2]), Some(Slot::NotOurs));
+        let [i, generation] = crate::descriptor::constant_words(0x3700_0000, 256).unwrap();
+        assert_eq!(heap.fill_probe(1, [VIEW_TAG, i, generation]), None);
+        // A view's record no place stands for (a key no test places).
+        let words = [VIEW_TAG, 0x7ffb_0001, 0x0bbb_0001];
+        assert_eq!(heap.fill_probe(1, words), Some(Slot::NoPlace));
+        // Shown already from that record (its quick key holds): nothing to write.
+        let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+        heap.quick_is(1, key);
+        assert_eq!(heap.fill_probe(1, words), None);
+        // A slot a list has for itself.
+        assert!(heap.claim(2, 7));
+        assert_eq!(heap.fill_probe(2, words), Some(Slot::Claimed));
+        heap.unclaim(2, 7);
+        // Past the heap.
+        assert_eq!(heap.fill_probe(100, words), Some(Slot::Outside));
     }
 
     /// A slot made from a record before a buffer went to the card or another

@@ -1726,6 +1726,9 @@ fn record(handle: u64, view: View) {
     let kept = crate::bindholders::outside_slot(handle).then(|| view.clone());
     #[cfg(feature = "diagnostics")]
     let looked_at = round_trip_now().then(|| view.clone());
+    // (Its place made right after the write, `crate::viewplace::at_create`.)
+    #[cfg(windows)]
+    let to_place = (crate::viewplace::at_create() && crate::viewplace::placeable(&view)).then(|| view.clone());
     let [i, generation] = words_for(view);
     #[cfg(feature = "diagnostics")]
     if let Some(written) = &looked_at {
@@ -1758,6 +1761,14 @@ fn record(handle: u64, view: View) {
     // (After the write: answers kept by this record's address end here.)
     #[cfg(windows)]
     crate::bindholders::record_made(handle, words);
+    #[cfg(windows)]
+    crate::viewplace::created_now(words);
+    // The view's host descriptor made once, here, where the title creates it
+    // (the fill then copies it, `crate::tablesfill`).
+    #[cfg(windows)]
+    if let Some(view) = to_place {
+        host::place_at_create(&view, words);
+    }
     // (A slot of a table given from outside: its host slot written now,
     // `crate::tablesrest`.)
     #[cfg(windows)]
