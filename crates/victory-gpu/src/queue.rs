@@ -1025,6 +1025,7 @@ extern "system" fn present(
         );
         called.end();
         crate::cardonly::frame();
+        crate::landread::frame();
         #[cfg(feature = "diagnostics")]
         frame_ends();
         return S_OK;
@@ -1071,6 +1072,8 @@ extern "system" fn present(
     called.end();
     #[cfg(windows)]
     crate::cardonly::frame();
+    #[cfg(windows)]
+    crate::landread::frame();
     #[cfg(all(windows, feature = "diagnostics"))]
     frame_ends();
     S_OK

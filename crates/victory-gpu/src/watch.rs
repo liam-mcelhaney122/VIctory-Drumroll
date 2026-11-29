@@ -3770,6 +3770,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     if crate::cardonly::any() {
         for (at, n) in crate::inplace::views_of_section(section, offset, len) {
             crate::cardonly::touch(at, n, "a second view of its pages was mapped");
+            crate::landread::touch(at, n);
         }
     }
     if !view_guard() {
@@ -4038,6 +4039,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::ownres::remapped(at, len, crate::ownres::side_of(at));
     crate::cardonly::touch(at, len, "the runtime maps title memory");
+    crate::landread::touch(at, len);
     #[cfg(feature = "diagnostics")]
     crate::bufmap::remapped(at, len);
     crate::texback::remapped(at, len);
