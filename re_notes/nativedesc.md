@@ -32,9 +32,11 @@ named file), **derived** (from what) or **assumed**. Image offsets are of
 
 ### 1.2 Where tables are written (read)
 
-- **Per draw, `+0x248c2a0`** (and `+0x32130`; compute `+0x248c6b0`): for each of up to three root
-  table classes whose dirty bit is set, it takes `slots * 32` bytes from the frame allocator
-  (`+0x2484aa0` / `+0x248ca60`, bumping down a 256 KiB block, `alloc.md` 1.3) and calls the filler
+- **Per draw, `+0x248c2a0`** (and `+0x32130`; compute `+0x248c6b0`): for each of **four** root
+  table classes (the loop runs `0x8f3c` to `0x8f3f`, read again in the export 2026-11-29; corrected
+  from "three") whose dirty bit is set, it takes `slots * 32` bytes from the frame allocator
+  (`+0x2484aa0` / `+0x248ca60`, bumping down a block of the pool: 128 KiB in this title,
+  `alloc.md` 3.1; corrected from "256 KiB", the default) and calls the filler
   once (`+0x248c413`, `+0x321d3`, `+0x248c7d3`; `tablefill.md` 1). Read again here in the
   decompiled export (`index.tsv`: `+0x4d9efd0` called only from the thunk `+0x4d9efc0`; `+0x248c2a0`
   calls `+0x2484aa0` and `+0x4d9efc0`).
@@ -86,7 +88,7 @@ runs already key on.
 |---|---|---|---|
 | **converting a record into a host descriptor** ("making") | `descriptor/host.rs` `make_twinned` (buffer: `shadow::find`, `view_home`, the description, the driver; texture: `resource::host_copy`, levels on demand, the driver), called from `HostHeap::mirror` (a title slot whose record changed), `make_listed` / `make_listed_all` (a table made afresh: per recording, `ListViews`), `make_at` | per **slot** (mirror) or per **(list, record)** (ListViews) | own entries mirrored 13,950 a frame at 1.69 us (23.6 ms); views of lists' tables made 5,700-6,300 a frame (run 4 log, 02:06:26-29); of a made buffer slot about 2.4-2.8 us, the making about 1.3-1.5 us of it (driver 0.47-0.68, before the driver 0.86), the rest look, note, keep, put (measured, `viewstore.md` 3, `vs-ab1`) |
 | **finding an equal table again** (hashing) | `draw.rs` `State::tables`: own tables by `own_table` (hash of the records), made-afresh tables by `RecordHash` of every record (`draw.rs` 5574-5586), `OwnTables::ready`, `known_ready`, `bindsplit` (`VICTORY_BIND_SAME`) | per bind, per stage | keys 1.6, own checked 4.0, own tables 2.6, again 0.9, own skipped 6.1 ms (11-27 line) |
-| **making views readable** (unified memory) | `readable`, `readable_noted`, `known_ready` (buffer copies refreshed, textures uploaded and put in the read state; `ListViews` / `listed.ready`; the list's epoch throws it away at every texture transition and copy) | per (list, view, epoch) | own entries made readable 18.1, made-afresh made readable 10.8 ms (11-27 line); with binding by holder 20-28 ms of 42 (`bindholders.md` 8) |
+| **making views readable** (unified memory) | `readable`, `readable_noted`, `known_ready` (buffer copies refreshed, textures uploaded and put in the read state; the readiness a list keeps per view is stored beside its `ListViews` entry, `listed.ready`, but `ListViews` itself, and portline's `list_views_made`, count host descriptors made per list, row one; the list's epoch throws it away at every texture transition and copy) | per (list, view, epoch) | own entries made readable 18.1, made-afresh made readable 10.8 ms (11-27 line); with binding by holder 20-28 ms of 42 (`bindholders.md` 8) |
 
 (The 11-27 line is `bench\20261127-114322-vs-store\run.log` 16:45:15, another switch set; run 5's
 split will replace it.)
