@@ -69,16 +69,37 @@ pub(super) fn on() -> bool {
 /// The limits for a batch submitted now, `None` while off.
 pub(super) fn now() -> Option<Limits> {
     #[cfg(test)]
-    if FORCE.load(Ordering::Relaxed) {
+    if FORCE.with(std::cell::Cell::get) {
         return Some(limits());
     }
     on().then(limits)
 }
 
-/// Tests: merged reads on whatever the variable says (never turned off
-/// again: every test must give the same results either way).
 #[cfg(test)]
-pub(super) static FORCE: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Tests: merged reads on for batches submitted from this thread (the
+    /// title's submit runs on the caller's thread), while a [`Forced`] lives.
+    static FORCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests: merged reads on for this thread's submits until dropped.
+#[cfg(test)]
+pub(super) struct Forced;
+
+#[cfg(test)]
+impl Forced {
+    pub(super) fn on() -> Forced {
+        FORCE.with(|f| f.set(true));
+        Forced
+    }
+}
+
+#[cfg(test)]
+impl Drop for Forced {
+    fn drop(&mut self) {
+        FORCE.with(|f| f.set(false));
+    }
+}
 /// Tests: joined reads of this file object fail.
 #[cfg(test)]
 pub(super) static FAIL_FILE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -210,33 +231,43 @@ pub(super) struct Span {
     pub len: u64,
 }
 
-/// What a worker serves its requests' sources from while it runs a join.
-struct Joined {
+/// A join's read: its range and bytes (`None` once the read failed: then
+/// nothing is served and every request of it reads alone). Shared by the
+/// workers that decode the join's requests; freed with the last of them.
+pub(super) struct Joined {
     file: usize,
     offset: u64,
-    /// The bytes, or `None` once the read failed (then nothing is served).
     bytes: Option<Vec<u8>>,
 }
 
-thread_local! {
-    static JOINED: RefCell<Option<Joined>> = const { RefCell::new(None) };
+impl Joined {
+    /// Whether the read succeeded (its requests are served from it).
+    pub(super) fn read(&self) -> bool {
+        self.bytes.is_some()
+    }
 }
 
-/// Reads `span` (one read, no retries) into this worker's buffer and runs
-/// `f` with its requests' sources served from it; on a failed read `f` runs
-/// with nothing served (every request reads alone). `f` is told whether the
-/// joined read succeeded.
-pub(super) fn with_span<R>(span: Span, f: impl FnOnce(bool) -> R) -> R {
+#[cfg(test)]
+impl Joined {
+    pub(super) fn for_test(file: usize, offset: u64, bytes: Vec<u8>) -> std::sync::Arc<Joined> {
+        std::sync::Arc::new(Joined { file, offset, bytes: Some(bytes) })
+    }
+}
+
+thread_local! {
+    /// The join whose request this worker runs now.
+    static JOINED: RefCell<Option<std::sync::Arc<Joined>>> = const { RefCell::new(None) };
+}
+
+/// Reads `span` once (no retries) into a buffer of its own.
+pub(super) fn read_span(span: Span) -> std::sync::Arc<Joined> {
     // SAFETY: a file object we created, which the title keeps open while
     // its requests are queued.
     let files = &unsafe { &*(span.file as *const Instance<File>) }.state.files;
-    let mut buffer = BUFFER.with(|b| b.take());
     let len = span.len as usize;
-    if buffer.len() < len {
-        buffer = vec![0; len];
-    }
+    let mut buffer = vec![0u8; len];
     let started = std::time::Instant::now();
-    let read = steps::timed(steps::READ, || read_all(files, &mut buffer[..len], span.offset));
+    let read = steps::timed(steps::READ, || read_all(files, &mut buffer, span.offset));
     #[cfg(test)]
     let read = if FAIL_FILE.load(Ordering::Relaxed) == span.file { Err(std::io::Error::other("a test's failed joined read")) } else { read };
     JOINED_READS.fetch_add(1, Ordering::Relaxed);
@@ -245,27 +276,33 @@ pub(super) fn with_span<R>(span: Span, f: impl FnOnce(bool) -> R) -> R {
     }
     let took = started.elapsed();
     super::READING.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+    // The read's step time is not any request's (it is not in a `T` line).
+    let _ = steps::take();
     if lag::on() {
         lag::file_read(span.len, true, took, read.is_ok());
     }
     if let Err(error) = &read {
         tracing::debug!(%error, offset = span.offset, len, "dstorage: a joined read failed; its requests read alone");
     }
-    let ok = read.is_ok();
-    JOINED.with(|j| {
-        *j.borrow_mut() = Some(Joined { file: span.file, offset: span.offset, bytes: ok.then_some(buffer) });
-    });
-    let done = f(ok);
-    let back = JOINED.with(|j| j.borrow_mut().take()).and_then(|j| j.bytes);
-    if let Some(buffer) = back.filter(|b| b.len() <= super::SCRATCH_KEPT) {
-        BUFFER.with(|b| *b.borrow_mut() = buffer);
+    std::sync::Arc::new(Joined { file: span.file, offset: span.offset, bytes: read.is_ok().then_some(buffer) })
+}
+
+/// Runs `f` (a request's `execute`) with its source served from `joined`.
+pub(super) fn serving<R>(joined: Option<std::sync::Arc<Joined>>, f: impl FnOnce() -> R) -> R {
+    if joined.is_none() {
+        return f();
     }
+    JOINED.with(|j| *j.borrow_mut() = joined);
+    let done = f();
+    JOINED.with(|j| j.borrow_mut().take());
     done
 }
 
-thread_local! {
-    /// The joined-read buffer a worker keeps (up to `SCRATCH_KEPT`).
-    static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+/// `VICTORY_DSTORAGE_MERGE_SERIAL=1`: a join's requests are decoded on the
+/// worker that read it, one after another (the first form, kept to compare).
+pub(super) fn serial() -> bool {
+    static ONCE: OnceLock<bool> = OnceLock::new();
+    super::opted("VICTORY_DSTORAGE_MERGE_SERIAL", &ONCE)
 }
 
 /// Fills `out` from `offset` with one read after another until it is full;
@@ -286,7 +323,7 @@ fn read_all(files: &Files, out: &mut [u8], offset: u64) -> std::io::Result<()> {
 pub(super) fn serve(file: usize, offset: u64, out: &mut [u8]) -> bool {
     JOINED.with(|j| {
         let j = j.borrow();
-        let Some(Joined { file: f, offset: start, bytes: Some(bytes) }) = j.as_ref() else {
+        let Some(Joined { file: f, offset: start, bytes: Some(bytes) }) = j.as_deref() else {
             return false;
         };
         let Some(at) = offset.checked_sub(*start) else {
@@ -337,7 +374,7 @@ pub(super) mod check {
         if !SERVED.fetch_add(1, Relaxed).is_multiple_of(every) {
             return;
         }
-        // SAFETY: as in `with_span`.
+        // SAFETY: as in `read_span`.
         let files = &unsafe { &*(file as *const Instance<File>) }.state.files;
         let result = compare(files, offset, served);
         let n = COMPARED.fetch_add(1, Relaxed) + 1;
@@ -355,7 +392,18 @@ pub(super) mod check {
                 tracing::warn!(offset, len = served.len(), "dstorage merge check: the request's own read failed where the joined read did not");
             }
         }
-        if result != Some(true) || n.is_multiple_of(2000) {
+        // A line on every difference, every 2,000 comparisons, and at least
+        // every 10 s while comparisons come (so a short run shows its count).
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let due = {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let due = last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10));
+            if due {
+                *last = Some(std::time::Instant::now());
+            }
+            due
+        };
+        if result != Some(true) || n.is_multiple_of(2000) || due {
             tracing::info!(compared = n, bytes, differed, failed, "dstorage merge check (VICTORY_DSTORAGE_MERGE_CHECK): joined slices compared with single reads");
         }
     }

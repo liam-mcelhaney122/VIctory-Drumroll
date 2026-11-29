@@ -604,6 +604,9 @@ struct Lanes {
     /// The joining limits for a batch submitted now, `None` while merged
     /// reads are off ([`merge::now`]; tests set their own).
     merge: fn() -> Option<merge::Limits>,
+    /// Joins read and not yet all decoded, by queue and first request: the
+    /// staging their buffer holds, and how many requests are left.
+    joins: HashMap<(u64, u64), (u64, usize)>,
 }
 
 /// A queue's requests in the scheduler.
@@ -625,6 +628,9 @@ struct Lane {
     /// requests, which start with it; `following` counts those others.
     followers: HashMap<u64, (merge::Span, Vec<(u64, Read)>)>,
     following: usize,
+    /// Requests of joins already read, waiting for a worker to decode them
+    /// (each as a single request would be); taken before any new read.
+    ready: VecDeque<Job>,
     closed: bool,
 }
 
@@ -644,6 +650,10 @@ struct Job {
     /// other requests (their `staging` 0: the first holds the buffer's).
     span: Option<merge::Span>,
     members: Vec<Job>,
+    /// A request of a join that has been read: the bytes (or the failed
+    /// read) its source comes from, and the join it belongs to.
+    joined: Option<std::sync::Arc<merge::Joined>>,
+    join: Option<(u64, u64)>,
 }
 
 // SAFETY: as for `Lane`.
@@ -672,6 +682,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     bcpack: Default::default(),
                     since: None,
                     merge: merge::now,
+                    joins: HashMap::new(),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -953,9 +964,12 @@ mod steps {
     }
 }
 
-/// A worker: runs the next read of the most deserving queue (with merged
-/// reads, a join: its range read once, then each of its requests in queue
-/// order).
+/// A worker: runs the next request of the most deserving queue. With
+/// merged reads a join's first start is its read: the range read once, its
+/// requests then go back to the scheduler and are decoded by whichever
+/// workers come first, each as a single request (`Lanes::joined_read`);
+/// `VICTORY_DSTORAGE_MERGE_SERIAL=1` decodes them all on the reading worker
+/// instead, as before 2026-11-28 evening (for comparison).
 fn work(scheduler: &'static Scheduler, number: usize) {
     let mut lanes = scheduler.lock();
     loop {
@@ -964,28 +978,33 @@ fn work(scheduler: &'static Scheduler, number: usize) {
             continue;
         };
         drop(lanes);
-        let started = std::time::Instant::now();
         let done: Vec<(Job, Result<(), HRESULT>, std::time::Instant)> = match job.span.take() {
             None => {
-                let result = run(&job, number, started, started, false);
+                let started = std::time::Instant::now();
+                let result = run(&job, number, started);
                 vec![(job, result, started)]
             }
             Some(span) => {
-                let members = std::mem::take(&mut job.members);
-                let joined = victory_gpu::timeline::span("streaming: a joined read");
-                merge::with_span(span, |served| {
-                    joined.end();
-                    let mut done = Vec::with_capacity(members.len() + 1);
-                    // The first counts the joined read in its busy time.
-                    let result = run(&job, number, started, started, served);
-                    done.push((job, result, started));
-                    for member in members {
-                        let own = std::time::Instant::now();
-                        let result = run(&member, number, started, own, served);
-                        done.push((member, result, own));
-                    }
-                    done
-                })
+                let reading = victory_gpu::timeline::span("streaming: a joined read");
+                let joined = merge::read_span(span);
+                reading.end();
+                if merge::serial() {
+                    let members = std::mem::take(&mut job.members);
+                    std::iter::once(job)
+                        .chain(members)
+                        .map(|mut member| {
+                            member.joined = Some(joined.clone());
+                            let started = std::time::Instant::now();
+                            let result = run(&member, number, started);
+                            (member, result, started)
+                        })
+                        .collect()
+                } else {
+                    lanes = scheduler.lock();
+                    lanes.joined_read(job, joined);
+                    scheduler.work.notify_all();
+                    continue;
+                }
             }
         };
         lanes = scheduler.lock();
@@ -1000,17 +1019,18 @@ fn work(scheduler: &'static Scheduler, number: usize) {
     }
 }
 
-/// Runs one request on this worker, with its logs and counts: `group` is
-/// when its join's read began (or its own start), `started` its own start;
-/// `joined` whether its source is served from a joined read.
-fn run(job: &Job, number: usize, group: std::time::Instant, started: std::time::Instant, joined: bool) -> Result<(), HRESULT> {
+/// Runs one request on this worker, with its logs and counts; a request of
+/// a join has its source served from the join's bytes while it runs.
+fn run(job: &Job, number: usize, started: std::time::Instant) -> Result<(), HRESULT> {
+    let group = started;
+    let joined = job.joined.as_ref().is_some_and(|j| j.read());
     if lag::on() {
         lag::started(job.note.submitted, group);
     }
     let traced = Traced::start(job);
     let cycles = steps::cycles();
     let reading = victory_gpu::timeline::span("streaming: a request");
-    let result = execute(&job.request);
+    let result = merge::serving(job.joined.clone(), || execute(&job.request));
     reading.end();
     if steps::on() {
         let wall = started.elapsed();
@@ -1097,6 +1117,11 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
+        // Requests of joins already read first: their staging is held, and
+        // they are the oldest work there is.
+        if let Some(id) = self.lanes.iter().filter_map(|(&id, l)| Some((l.ready.front()?.seq, id))).min().map(|(_, id)| id) {
+            return self.lanes.get_mut(&id)?.ready.pop_front();
+        }
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
         let (_, _, id) = busy()
@@ -1122,7 +1147,7 @@ impl Lanes {
                     .into_iter()
                     .map(|(seq, Read { request, note })| {
                         lane.running.insert(seq);
-                        Job { lane: id, seq, request, note, staging: 0, span: None, members: Vec::new() }
+                        Job { lane: id, seq, request, note, staging: 0, span: None, members: Vec::new(), joined: None, join: None }
                     })
                     .collect();
                 (Some(span), members)
@@ -1145,11 +1170,42 @@ impl Lanes {
             staging,
             span,
             members,
+            joined: None,
+            join: None,
         })
+    }
+
+    /// A join's range has been read (`joined`: its bytes, or the failed
+    /// read): its requests go to the workers one by one, in queue order, as
+    /// single requests; the buffer's staging stays held until the last of
+    /// them has finished.
+    fn joined_read(&mut self, mut job: Job, joined: std::sync::Arc<merge::Joined>) {
+        let members = std::mem::take(&mut job.members);
+        let key = (job.lane, job.seq);
+        self.joins.insert(key, (std::mem::take(&mut job.staging), members.len() + 1));
+        job.span = None;
+        let Some(lane) = self.lanes.get_mut(&job.lane) else {
+            return;
+        };
+        for mut member in std::iter::once(job).chain(members) {
+            member.joined = Some(joined.clone());
+            member.join = Some(key);
+            lane.ready.push_back(member);
+        }
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
+        if let Some(key) = job.join
+            && let Some((staging, left)) = self.joins.get_mut(&key)
+        {
+            *left -= 1;
+            if *left == 0 {
+                self.staged -= *staging;
+                self.joins.remove(&key);
+                self.starved = true; // staging freed: a waiting start may go
+            }
+        }
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
@@ -1252,6 +1308,7 @@ impl Lane {
             failures: BTreeMap::new(),
             followers: HashMap::new(),
             following: 0,
+            ready: VecDeque::new(),
             closed: false,
         }
     }
@@ -2832,6 +2889,7 @@ mod tests {
             bcpack: Default::default(),
             since: None,
             merge: || None,
+            joins: HashMap::new(),
         }
     }
 
@@ -2959,17 +3017,30 @@ mod tests {
         let alone: Vec<Job> = (0..3).map(|_| l.start().unwrap()).collect();
         assert_eq!(alone.iter().map(|j| (j.seq, j.span.is_some())).collect::<Vec<_>>(), vec![(2, false), (4, false), (5, false)]);
         assert!(l.start().is_none());
+        assert_eq!(l.staged, 400, "the join's 300 and the compressed single read's 100");
+
+        // The join's read is done: its two requests come back as single
+        // jobs, before any new read, each served from the shared bytes.
+        l.joined_read(join, merge::Joined::for_test(a, 0, vec![7; 300]));
+        let first = l.start().unwrap();
+        let second = l.start().unwrap();
+        assert!(l.start().is_none());
+        assert_eq!((first.seq, second.seq), (0, 1));
+        assert!(first.span.is_none() && first.members.is_empty() && first.joined.as_ref().is_some_and(|j| j.read()));
+        assert_eq!((first.staging, second.staging, l.staged), (0, 0, 400), "the buffer's staging stays with the join");
 
         let results = || (result(array.cast(), 0), result(array.cast(), 1));
         l.finish(&alone[0], Ok(()));
         l.finish(&alone[1], Ok(()));
         l.finish(&alone[2], Ok(()));
         assert_eq!(results(), (E_PENDING, E_PENDING), "both wait for the join (every earlier read)");
-        l.finish(&join, Ok(()));
-        assert_eq!(results(), (E_PENDING, E_PENDING), "the join's other request still runs");
-        l.finish(&join.members[0], Err(INVALID_DATA));
+        // Its requests finish in either order, on any worker.
+        l.finish(&second, Err(INVALID_DATA));
+        assert_eq!(results(), (E_PENDING, E_PENDING), "the join's first request still runs");
+        assert_eq!(l.staged, 300);
+        l.finish(&first, Ok(()));
         assert_eq!(results(), (INVALID_DATA, S_OK));
-        assert_eq!((l.staged, l.lanes[&0].entries()), (0, 0));
+        assert_eq!((l.staged, l.lanes[&0].entries(), l.joins.len()), (0, 0, 0), "the last request frees the buffer's staging");
     }
 
     #[test]
@@ -3010,7 +3081,7 @@ mod tests {
 
     #[test]
     fn merged_reads_give_the_title_the_same_bytes_and_statuses() {
-        merge::FORCE.store(true, Ordering::Relaxed);
+        let _forced = merge::Forced::on();
         let plain = pattern(600_000);
         let (first, second) = (compress_zlib(&plain[..200_000]), compress_zlib(&plain[200_000..300_000]));
         let mut contents = plain.clone();
@@ -3039,7 +3110,7 @@ mod tests {
 
     #[test]
     fn a_failed_joined_read_falls_back_to_single_reads_with_their_own_errors() {
-        merge::FORCE.store(true, Ordering::Relaxed);
+        let _forced = merge::Forced::on();
         let contents = pattern(4096);
         let (_dir, file) = file_with(&contents);
         merge::FAIL_FILE.store(file as usize, Ordering::Relaxed);
