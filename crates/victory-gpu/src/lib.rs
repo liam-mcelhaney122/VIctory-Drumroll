@@ -118,6 +118,11 @@ mod tablereads;
 pub mod port_alloc;
 #[cfg(windows)]
 pub mod ownbuf;
+/// The buffers of the title's write-combined general heap in the pool in card
+/// memory, and the layer's own steps for them in the queue's order
+/// (`VICTORY_OWN_HEAP`).
+#[cfg(windows)]
+pub mod ownheap;
 #[cfg(windows)]
 mod pool_cpu;
 mod refreshcut;
