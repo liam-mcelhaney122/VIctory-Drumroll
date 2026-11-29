@@ -19,6 +19,10 @@ use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
+pub(crate) mod forms;
+#[cfg(windows)]
+pub(crate) mod oracle;
+#[cfg(windows)]
 pub(crate) mod thin;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
@@ -134,6 +138,18 @@ struct List {
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,
+    /// Which methods it has now ([`forms`]).
+    #[cfg(windows)]
+    form: forms::Form,
+    /// The title's last call on it in the host form (`thin::host_call`).
+    #[cfg(windows)]
+    last_op: u64,
+    /// The census's place of the pass its recording is made in.
+    #[cfg(windows)]
+    pass: u8,
+    /// Of a list recorded both ways: the oracle's case ([`oracle`]).
+    #[cfg(windows)]
+    case: Option<std::sync::Arc<oracle::Case>>,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -1010,8 +1026,19 @@ fn new_list(
     tracing::debug!(kind, "command list");
     #[cfg(windows)]
     if thin::on() {
+        // A host list from the start where one is chosen (lists start open,
+        // as after a reset; never both ways).
+        if forms::active() && forms::choose(kind, forms::pass_now()) != forms::Form::Stream {
+            let mut list = boxed(kind, pipeline, false);
+            if list.host.is_some() {
+                list.pass = forms::pass_place(forms::pass_now());
+                set_form(&mut list, forms::Form::Host);
+                return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
+            }
+            drop(list);
+        }
         let mut list = boxed(kind, pipeline, true);
-        list.thin.begin(kind, pipeline);
+        list.thin.begin(forms::Who::now(kind), pipeline);
         return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     }
     object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
@@ -1063,10 +1090,131 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         gate: Vec::new(),
         #[cfg(windows)]
         thin: Default::default(),
+        #[cfg(windows)]
+        form: if thin { forms::Form::Stream } else { forms::Form::Direct },
+        #[cfg(windows)]
+        last_op: u64::MAX,
+        #[cfg(windows)]
+        pass: 0,
+        #[cfg(windows)]
+        case: None,
     });
     #[cfg(not(windows))]
     let _ = pipeline;
     list
+}
+
+/// The table of `form` for this title's lists.
+#[cfg(windows)]
+fn table_of(form: forms::Form) -> &'static Table<160> {
+    let newer = crate::device::newer();
+    match (form, newer) {
+        (forms::Form::Direct, false) => &LIST_FUNCTIONS,
+        (forms::Form::Direct, true) => &NEWER_LIST_FUNCTIONS,
+        (forms::Form::Stream, false) => &THIN_FUNCTIONS,
+        (forms::Form::Stream, true) => &NEWER_THIN_FUNCTIONS,
+        (forms::Form::Host, false) => &HOST_FUNCTIONS,
+        (forms::Form::Host, true) => &NEWER_HOST_FUNCTIONS,
+        (forms::Form::Both, false) => &BOTH_FUNCTIONS,
+        (forms::Form::Both, true) => &NEWER_BOTH_FUNCTIONS,
+    }
+}
+
+/// Gives title list `list` the methods of `form`.
+#[cfg(windows)]
+fn set_form(list: &mut List, form: forms::Form) {
+    list.form = form;
+    // SAFETY: the title's thread that resets or makes the list is the only
+    // one calling it now.
+    unsafe { Object::set_table(std::ptr::from_ref(&list.object), table_of(form)) };
+}
+
+/// The title resets list `this` with the stream on and `VICTORY_HOST_LISTS`
+/// set: the form of the recording it begins is chosen ([`forms::choose`])
+/// by its kind and the pass it is made in, and the list gets that form's
+/// methods. A host list needs a host list (one from the pool, closed, if it
+/// has none: one made for the stream has none); without one it stays in the
+/// stream.
+#[cfg(windows)]
+fn reset_title(this: This, allocator: This, pipeline: This) -> HRESULT {
+    use forms::{Form, Who};
+    // SAFETY: the title passes one of our lists, and neither records into it
+    // nor submits it during its reset.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let kind = list.kind;
+    let pass = forms::pass_now();
+    let place = forms::pass_place(pass);
+    let mut form = forms::choose(kind, pass);
+    if form != Form::Stream && list.host.is_none() {
+        match fresh_closed() {
+            Some(host) => list.host = Some(host),
+            None => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("no host list for a list chosen to be one: it stays in the stream"));
+                form = Form::Stream;
+            }
+        }
+    }
+    // What the stream had of the list goes, as at any reset (a case of the
+    // oracle with it).
+    thin::leave(this);
+    list.case = None;
+    list.pass = place;
+    list.last_op = u64::MAX;
+    let census = forms::census_on();
+    let began = if census { forms::tick() } else { 0 };
+    let result = match form {
+        Form::Stream | Form::Direct => {
+            set_form(list, Form::Stream);
+            thin::begin(this, Who { kind, pass: place, case: None }, pipeline);
+            S_OK
+        }
+        Form::Host => {
+            set_form(list, Form::Host);
+            reset_own(this, allocator, pipeline)
+        }
+        Form::Both => {
+            let result = reset_own(this, allocator, pipeline);
+            let case = oracle::Case::new(kind, pass);
+            set_form(list, Form::Both);
+            list.case = Some(case.clone());
+            thin::begin(this, Who { kind, pass: place, case: Some(case.clone()) }, pipeline);
+            case.arm(forms::Side::Host, this);
+            result
+        }
+    };
+    if census && form != Form::Stream {
+        forms::counted(forms::HOST, thin::RESET_OP, kind, place, forms::tick().wrapping_sub(began));
+    }
+    result
+}
+
+/// Takes what host list `this` recorded (its host list and the parts it was
+/// cut into, the upload memory and the draw state its commands name) onto a
+/// list of ours (`thin::back_list`), which goes into the line of submissions
+/// as a finished recording; `this` gets that list's host list, closed, for
+/// its next reset. None if `this` has no host list.
+#[cfg(windows)]
+pub(crate) fn hand_to_back(this: This) -> Option<This> {
+    // SAFETY: one of our lists, closed and submitted: nothing records into
+    // it until the title resets it.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.host.as_ref()?;
+    let back_at = thin::back_list(list.kind);
+    // SAFETY: a list of ours nobody uses (from `back_list`), not `this`.
+    let back = unsafe { &mut *back_at.cast_mut().cast::<List>() };
+    std::mem::swap(&mut list.host, &mut back.host);
+    std::mem::swap(&mut list.earlier, &mut back.earlier);
+    std::mem::swap(&mut list.gate, &mut back.gate);
+    std::mem::swap(
+        list.uploads.get_mut().unwrap_or_else(|e| e.into_inner()),
+        back.uploads.get_mut().unwrap_or_else(|e| e.into_inner()),
+    );
+    std::mem::swap(
+        list.state.get_mut().unwrap_or_else(|e| e.into_inner()),
+        back.state.get_mut().unwrap_or_else(|e| e.into_inner()),
+    );
+    Some(back_at)
 }
 
 extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -1100,6 +1248,18 @@ extern "system" fn close(this: This) -> HRESULT {
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    // A form chosen at each reset (`VICTORY_HOST_LISTS`; a list made before
+    // the stream was on is chosen one at its first reset too).
+    #[cfg(windows)]
+    if !allocator.is_null() && forms::active() {
+        return reset_title(this, allocator, pipeline);
+    }
+    reset_own(this, allocator, pipeline)
+}
+
+/// The direct form's reset: of a title list, and of lists of ours (the
+/// stream's `RESET`).
+fn reset_own(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
@@ -2891,6 +3051,16 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 #[cfg(windows)]
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
+/// Of host lists recorded on the title's threads ([`forms`]).
+#[cfg(windows)]
+static HOST_FUNCTIONS: Table<160> = Table(thin::host_table(false));
+#[cfg(windows)]
+static NEWER_HOST_FUNCTIONS: Table<160> = Table(thin::host_table(true));
+/// Of lists recorded both ways ([`oracle`]).
+#[cfg(windows)]
+static BOTH_FUNCTIONS: Table<160> = Table(thin::both_table(false));
+#[cfg(windows)]
+static NEWER_BOTH_FUNCTIONS: Table<160> = Table(thin::both_table(true));
 
 #[cfg(test)]
 mod tests {

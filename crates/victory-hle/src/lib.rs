@@ -43,6 +43,7 @@ pub use victory_gpu::fencewait;
 /// place in the title that called it.
 #[cfg(windows)]
 pub use victory_gpu::callers::title_image;
+pub use victory_gpu::callers::title_tls;
 /// The buffer port's switch and table, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_buffers;

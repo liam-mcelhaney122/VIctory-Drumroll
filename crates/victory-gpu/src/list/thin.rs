@@ -32,6 +32,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+use super::forms::{self, Form, Who};
 use crate::descriptor::RtvRecord;
 use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
@@ -82,14 +83,19 @@ impl Front {
             && !self.submitted
         {
             recording.abandoned.store(true, Release);
+            // (A list recorded both ways whose stream is not run to its end
+            // is not compared.)
+            if let Some(case) = &recording.who.case {
+                case.abort("its stream was let go of before it was run");
+            }
         }
         self.words.clear();
     }
 
     /// Begins a recording, with `pipeline` bound.
-    pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
+    pub(super) fn begin(&mut self, who: Who, pipeline: This) {
         self.leave();
-        self.recording = Some(Arc::new(Recording::new(kind)));
+        self.recording = Some(Arc::new(Recording::new(who)));
         self.closed = false;
         self.submitted = false;
         self.put(RESET, &[pipeline as u64]);
@@ -179,7 +185,9 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// One recording of a title list: what was written of it and not translated
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
-    kind: u32,
+    /// Its list's kind, its pass's place in the census, and the case of the
+    /// oracle it is the stream of (`forms`).
+    who: Who,
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
@@ -201,14 +209,28 @@ struct Inner {
 }
 
 impl Recording {
-    fn new(kind: u32) -> Self {
+    fn new(who: Who) -> Self {
         Recording {
-            kind,
+            who,
             inner: Mutex::default(),
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
         }
+    }
+
+    /// The recording of a host list submitted: finished, on list `back` of
+    /// ours, which holds what the title's list recorded
+    /// ([`super::hand_to_back`]).
+    pub(crate) fn finished(kind: u32, back: This) -> Arc<Recording> {
+        let inner = Inner { back: back as usize, closed: true, ..Default::default() };
+        Arc::new(Recording {
+            who: Who { kind, ..Default::default() },
+            inner: Mutex::new(inner),
+            done: AtomicBool::new(true),
+            moved: Condvar::new(),
+            abandoned: AtomicBool::new(false),
+        })
     }
 
     pub(crate) fn done(&self) -> bool {
@@ -238,12 +260,12 @@ impl Recording {
                     return;
                 };
                 if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
+                    inner.back = back_list(self.who.kind) as usize;
                 }
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire), &self.who);
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             crate::portline::add(crate::portline::Fig::CallsReplayed, calls);
@@ -311,7 +333,7 @@ fn parked_most() -> usize {
 }
 
 /// A list of ours, closed.
-fn back_list(kind: u32) -> This {
+pub(super) fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
@@ -378,20 +400,57 @@ fn start() {
     tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
 }
 
-/// The recordings of submitted lists, in order (one that was not begun is left
-/// out).
+/// The recordings of submitted lists, in the title's order: of a list in the
+/// stream its recording; of a host list (`VICTORY_HOST_LISTS`) one that is
+/// finished, holding what the list recorded ([`super::hand_to_back`]); a
+/// list with neither is left out, as before, and counted and named
+/// ([`forms::missing`]).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
-    lists
-        .iter()
-        .filter(|l| !l.is_null())
-        .filter_map(|&l| {
-            // SAFETY: the title passes its lists, which nobody records into now.
-            let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
-            front.close();
-            front.submitted = true;
-            front.recording.clone()
-        })
-        .collect()
+    let mut recordings = Vec::with_capacity(lists.len());
+    for &l in lists.iter().filter(|l| !l.is_null()) {
+        // SAFETY: the title passes its lists, which nobody records into now.
+        let list = unsafe { &mut *l.cast_mut().cast::<List>() };
+        let kind = list.kind;
+        match list.form {
+            Form::Stream => {
+                let front = &mut list.thin;
+                front.close();
+                front.submitted = true;
+                match front.recording.clone() {
+                    Some(r) => {
+                        forms::submitted_stream();
+                        recordings.push(r);
+                    }
+                    None => forms::missing(l, kind, "a list in the stream has no recording (it was not begun)"),
+                }
+            }
+            Form::Host | Form::Both => {
+                // (The stream of one recorded both ways is run to its end all
+                // the same, and thrown away: `forms`.)
+                list.thin.submitted = true;
+                match super::hand_to_back(l) {
+                    Some(back) => {
+                        forms::submitted_host();
+                        recordings.push(Recording::finished(kind, back));
+                    }
+                    None => forms::missing(l, kind, "a host list has no host list to submit"),
+                }
+            }
+            Form::Direct if forms::active() => match super::hand_to_back(l) {
+                Some(back) => {
+                    forms::submitted_host();
+                    recordings.push(Recording::finished(kind, back));
+                }
+                None => forms::missing(l, kind, "a list recorded directly has no host list to submit"),
+            },
+            Form::Direct => forms::missing(
+                l,
+                kind,
+                "a list recorded directly (made before the stream was on) while the stream is on: its work is dropped",
+            ),
+        }
+    }
+    recordings.into()
 }
 
 /// For the frame-rate line.
@@ -443,7 +502,8 @@ impl Word for f32 {
 }
 
 /// The methods whose arguments are all plain values: the one the title calls,
-/// and the call made of it later.
+/// and the call made of it later. (Rows of [`plain_rows`]; the same rows make
+/// the host form's and the both-ways form's methods, [`host`] and [`both`].)
 macro_rules! plain {
     ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*);)*) => {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
@@ -466,46 +526,61 @@ macro_rules! plain {
             }
             true
         }
+        /// Their names, by op.
+        const PLAIN_NAMES: &[&str] = &[$(stringify!($name)),*];
+        /// The method each one's call is made with, by its name (tests).
+        #[cfg(test)]
+        const PLAIN_WAS: &[(&str, *const ())] = &[$((stringify!($name), $was as *const ())),*];
     };
 }
 
-plain! {
-    TOPOLOGY topology = state::topology, (v: u32);
-    STENCIL_REF stencil_ref = state::stencil_ref, (v: u32);
-    DEPTH_BOUNDS depth_bounds = state::depth_bounds, (min: f32, max: f32);
-    COMPUTE_TABLE compute_table = state::compute_table, (slot: u32, handle: u64);
-    GRAPHICS_TABLE graphics_table = state::graphics_table, (slot: u32, handle: u64);
-    COMPUTE_CONSTANT compute_constant = state::compute_constant, (slot: u32, value: u32, offset: u32);
-    GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
-    COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
-    GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
-    SET_PIPELINE set_pipeline = super::set_pipeline, (pipeline: This);
-    DRAW draw = state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
-    DRAW_INDEXED draw_indexed = state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
-    DISPATCH dispatch = state::dispatch, (x: u32, y: u32, z: u32);
-    DISPATCH_X dispatch_x = super::dispatch_x, (x: u32, y: u32, z: u32, flags: u32);
-    DISPATCH_MESH dispatch_mesh = state::dispatch_mesh, (x: u32, y: u32, z: u32);
-    DISPATCH_MESH_X dispatch_mesh_x = state::dispatch_mesh_x, (x: u32, flags: u64, indirect: u64, payload: u64);
-    COPY_BUFFER copy_buffer_region = super::copy_buffer_region, (dst: This, dst_offset: u64, src: This, src_offset: u64, len: u64);
-    COPY_RESOURCE copy_resource = super::copy_resource, (dst: This, src: This);
-    COPY_RESOURCE_X copy_resource_x = super::copy_resource_x, (dst: This, src: This, flags: u32);
-    COPY_MEMORY copy_memory = super::copy_memory, (dst: u64, src: u64, len: u64, flags: u32);
-    RESOLVE resolve = super::resolve, (dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32);
-    RESOLVE_QUERIES resolve_queries = super::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
-    BEGIN_QUERY begin_query = super::begin_query, (heap: This, kind: u32, index: u32);
-    END_QUERY end_query = super::end_query, (heap: This, kind: u32, index: u32);
-    EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
-    WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
-    WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
-    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
-    WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
-    SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
+/// The rows of [`plain`], handed to `$m` (paths from the crate's root: they
+/// are read in modules of this one too).
+macro_rules! plain_rows {
+    ($m:ident) => {
+        $m! {
+            TOPOLOGY topology = crate::list::state::topology, (v: u32);
+            STENCIL_REF stencil_ref = crate::list::state::stencil_ref, (v: u32);
+            DEPTH_BOUNDS depth_bounds = crate::list::state::depth_bounds, (min: f32, max: f32);
+            COMPUTE_TABLE compute_table = crate::list::state::compute_table, (slot: u32, handle: u64);
+            GRAPHICS_TABLE graphics_table = crate::list::state::graphics_table, (slot: u32, handle: u64);
+            COMPUTE_CONSTANT compute_constant = crate::list::state::compute_constant, (slot: u32, value: u32, offset: u32);
+            GRAPHICS_CONSTANT graphics_constant = crate::list::state::graphics_constant, (slot: u32, value: u32, offset: u32);
+            COMPUTE_VIEW compute_view = crate::list::state::compute_view, (slot: u32, address: u64);
+            GRAPHICS_VIEW graphics_view = crate::list::state::graphics_view, (slot: u32, address: u64);
+            SET_PIPELINE set_pipeline = crate::list::set_pipeline, (pipeline: This);
+            DRAW draw = crate::list::state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
+            DRAW_INDEXED draw_indexed = crate::list::state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
+            DISPATCH dispatch = crate::list::state::dispatch, (x: u32, y: u32, z: u32);
+            DISPATCH_X dispatch_x = crate::list::dispatch_x, (x: u32, y: u32, z: u32, flags: u32);
+            DISPATCH_MESH dispatch_mesh = crate::list::state::dispatch_mesh, (x: u32, y: u32, z: u32);
+            DISPATCH_MESH_X dispatch_mesh_x = crate::list::state::dispatch_mesh_x, (x: u32, flags: u64, indirect: u64, payload: u64);
+            COPY_BUFFER copy_buffer_region = crate::list::copy_buffer_region, (dst: This, dst_offset: u64, src: This, src_offset: u64, len: u64);
+            COPY_RESOURCE copy_resource = crate::list::copy_resource, (dst: This, src: This);
+            COPY_RESOURCE_X copy_resource_x = crate::list::copy_resource_x, (dst: This, src: This, flags: u32);
+            COPY_MEMORY copy_memory = crate::list::copy_memory, (dst: u64, src: u64, len: u64, flags: u32);
+            RESOLVE resolve = crate::list::resolve, (dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32);
+            RESOLVE_QUERIES resolve_queries = crate::list::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
+            BEGIN_QUERY begin_query = crate::list::begin_query, (heap: This, kind: u32, index: u32);
+            END_QUERY end_query = crate::list::end_query, (heap: This, kind: u32, index: u32);
+            EXECUTE_INDIRECT execute_indirect = crate::list::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
+            WRITE32 write32 = crate::list::write32, (address: u64, value: u32, flush: u32, flags: u32);
+            WRITE64 write64 = crate::list::write64, (address: u64, value: u64, flush: u32, flags: u32);
+            WAIT_VALUE wait_value = crate::list::wait_value, (address: u64, comparison: u32, reference: u64);
+            WAIT_VALUE64 wait_value64 = crate::list::wait_value64, (address: u64, comparison: u32, reference: u64);
+            SYNC sync = crate::list::sync, (flags: u32, control: u32, address: u64, size: u64);
+        }
+    };
 }
+
+plain_rows!(plain);
 
 const fn after(n: u64) -> u64 {
     Plain::END as u64 + n
 }
 const RESET: u64 = after(0);
+/// The op of a reset (the census counts the host form's).
+pub(super) const RESET_OP: u64 = RESET;
 const CLOSE: u64 = after(1);
 const UPLOAD: u64 = after(2);
 const BARRIER: u64 = after(3);
@@ -522,6 +597,78 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+/// A call made on the host list of a list recorded both ways and only marked
+/// in its stream (memory handed out: it is the host list's): nothing is done
+/// with it, but it stands between the calls around it ([`follows_indirect`]).
+const MARK: u64 = after(17);
+/// How many ops there are.
+pub(crate) const OPS: usize = after(18) as usize;
+
+/// The title's method an op stands for.
+pub(crate) fn op_name(op: u64) -> &'static str {
+    const AFTER: [&str; 18] = [
+        "reset",
+        "close",
+        "allocate_upload",
+        "barrier",
+        "barrier_groups",
+        "viewports",
+        "scissors",
+        "blend_factor",
+        "heaps",
+        "compute_constants",
+        "graphics_constants",
+        "index_buffer",
+        "vertex_buffers",
+        "targets",
+        "clear_rtv",
+        "clear_dsv",
+        "copy_texture_region",
+        "allocate_upload (marked)",
+    ];
+    let op = op as usize;
+    match op.checked_sub(Plain::END as usize) {
+        None => PLAIN_NAMES.get(op).copied().unwrap_or("?"),
+        Some(n) => AFTER.get(n).copied().unwrap_or("?"),
+    }
+}
+
+/// The rows of the methods with arrays, structures or results, handed to
+/// `$m`: the op, the stream's method of that name in this module, the call
+/// made of it, its arguments (for the host and both-ways forms; the stream's
+/// methods are written out below).
+macro_rules! more_rows {
+    ($m:ident) => {
+        $m! {
+            BARRIER barrier = crate::list::barrier, (count: u32, barriers: *const Barrier) -> u32;
+            BARRIER_GROUPS barrier_groups = crate::list::barrier_groups, (count: u32, groups: *const u8);
+            VIEWPORTS viewports = crate::list::state::viewports, (count: u32, items: *const D3D12_VIEWPORT);
+            SCISSORS scissors = crate::list::state::scissors, (count: u32, items: *const RECT);
+            BLEND_FACTOR blend_factor = crate::list::state::blend_factor, (factor: *const [f32; 4]);
+            HEAPS heaps = crate::list::state::heaps, (count: u32, items: *const This);
+            COMPUTE_CONSTANTS compute_constants = crate::list::state::compute_constants, (slot: u32, count: u32, values: *const u32, offset: u32);
+            GRAPHICS_CONSTANTS graphics_constants = crate::list::state::graphics_constants, (slot: u32, count: u32, values: *const u32, offset: u32);
+            INDEX_BUFFER index_buffer = crate::list::state::index_buffer, (view: *const IndexView);
+            VERTEX_BUFFERS vertex_buffers = crate::list::state::vertex_buffers, (start: u32, count: u32, views: *const VertexView);
+            TARGETS targets = crate::list::state::targets, (count: u32, handles: *const u64, one_range: i32, depth: *const u64);
+            CLEAR_RTV clear_rtv = crate::list::clear_rtv, (handle: u64, color: *const [f32; 4], count: u32, rects: *const Rect);
+            CLEAR_DSV clear_dsv = crate::list::clear_dsv, (handle: u64, flags: u32, depth: f32, stencil: u8, count: u32, rects: *const Rect);
+            COPY_TEXTURE copy_texture_region = crate::list::copy_texture_region, (dst: *const CopyLocation, x: u32, y: u32, z: u32, src: *const CopyLocation, source_box: *const [u32; 6]);
+            COPY_TEXTURE copy_texture_region_x = crate::list::copy_texture_region_x, (dst: *const CopyLocation, x: u32, y: u32, z: u32, src: *const CopyLocation, source_box: *const [u32; 6], flags: u32);
+            UPLOAD allocate_upload = crate::list::allocate_upload, (size: u64, alignment: u64) -> *mut u8;
+        }
+    };
+}
+
+/// The method each of [`more_rows`]' calls is made with, by its name (tests).
+#[cfg(test)]
+macro_rules! more_was {
+    ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*) $(-> $r:ty)?;)*) => {
+        const MORE_WAS: &[(&str, *const ())] = &[$((stringify!($name), $was as *const ())),*];
+    };
+}
+#[cfg(test)]
+more_rows!(more_was);
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -565,10 +712,24 @@ extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HR
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    // A form chosen at each reset (`VICTORY_HOST_LISTS`).
+    if forms::active() {
+        return super::reset_title(this, allocator, pipeline);
+    }
     // SAFETY: the title passes one of our lists.
     let kind = unsafe { (*this.cast::<List>()).kind };
-    front(this).begin(kind, pipeline);
+    front(this).begin(Who::now(kind), pipeline);
     S_OK
+}
+
+/// Begins the stream's recording of title list `this` (`forms`).
+pub(super) fn begin(this: This, who: Who, pipeline: This) {
+    front(this).begin(who, pipeline);
+}
+
+/// Lets go of the stream's recording of title list `this`, as a reset does.
+pub(super) fn leave(this: This) {
+    front(this).leave();
 }
 extern "system" fn list_reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
     list_reset(this, allocator, pipeline)
@@ -746,8 +907,9 @@ pub(crate) fn follows_indirect() -> bool {
 }
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
-/// closed it. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+/// closed it. Once `left` says so only what must not be lost is done. `who`
+/// is the recording's, for the census of calls and the oracle (`forms`).
+fn translate(list: This, stream: &[u64], left: impl Fn() -> bool, who: &Who) -> (u64, bool) {
     #[cfg(feature = "diagnostics")]
     crate::burn::list();
     let (mut i, mut calls, mut closed) = (0, 0, false);
@@ -755,6 +917,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     // The call before on this stream (`follows_indirect`); none at a
     // chunk's start, so nothing repeats across one.
     let mut before = u64::MAX;
+    let census = forms::census_on();
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -765,173 +928,390 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         let indirect = op == Plain::EXECUTE_INDIRECT as u64;
         FOLLOWS_INDIRECT.set(indirect && before == op && !skip);
+        if let Some(case) = &who.case {
+            case.title(forms::Side::Stream, op, calls == 1);
+        }
         before = if skip { u64::MAX } else { op };
-        if op == UPLOAD {
-            // SAFETY: made by `allocate_upload`, named once.
-            let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
-            // SAFETY: a list of ours.
-            let uploads = unsafe { &(*list.cast::<List>()).uploads };
-            held(uploads).push(block);
-            continue;
-        }
-        if skip && op != CLOSE && op != RESET {
-            continue;
-        }
-        if run_plain(op, list, w) {
-            continue;
-        }
-        let n = w.first().map_or(0, |&n| n as usize);
-        match op {
-            RESET => {
-                // (Only whether there is an allocator is looked at.)
-                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
+        let began = if census { forms::tick() } else { 0 };
+        'call: {
+            if op == UPLOAD {
+                // SAFETY: made by `allocate_upload`, named once.
+                let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
+                // SAFETY: a list of ours.
+                let uploads = unsafe { &(*list.cast::<List>()).uploads };
+                held(uploads).push(block);
+                break 'call;
             }
-            CLOSE => {
-                super::close(list);
-                closed = true;
+            if skip && op != CLOSE && op != RESET {
+                break 'call;
             }
-            BARRIER => {
-                super::barrier(list, n as u32, at_or(w, 1));
+            if run_plain(op, list, w) {
+                break 'call;
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
-            VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
-            SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
-            BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
-            HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
-            COMPUTE_CONSTANTS => {
-                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            GRAPHICS_CONSTANTS => {
-                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
-            VERTEX_BUFFERS => {
-                let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
-                state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
-            }
-            TARGETS => {
-                let mut handles = [0u64; 8];
-                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
-                for (k, h) in handles.iter_mut().enumerate().take(n) {
-                    if w[1] >> k & 1 != 0 {
-                        *h = place(k);
+            let n = w.first().map_or(0, |&n| n as usize);
+            match op {
+                RESET => {
+                    // (Only whether there is an allocator is looked at.)
+                    let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+                    super::reset_own(list, allocator, w[0] as This);
+                    if let Some(case) = &who.case {
+                        case.arm(forms::Side::Stream, list);
                     }
                 }
-                let depth = if w[2] != 0 { place(n) } else { 0 };
-                state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+                CLOSE => {
+                    super::close(list);
+                    closed = true;
+                }
+                BARRIER => {
+                    super::barrier(list, n as u32, at_or(w, 1));
+                }
+                BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+                VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
+                SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
+                BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
+                HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
+                COMPUTE_CONSTANTS => {
+                    state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                }
+                GRAPHICS_CONSTANTS => {
+                    state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
+                }
+                INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
+                VERTEX_BUFFERS => {
+                    let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
+                    state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
+                }
+                TARGETS => {
+                    let mut handles = [0u64; 8];
+                    let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+                    for (k, h) in handles.iter_mut().enumerate().take(n) {
+                        if w[1] >> k & 1 != 0 {
+                            *h = place(k);
+                        }
+                    }
+                    let depth = if w[2] != 0 { place(n) } else { 0 };
+                    state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
+                }
+                CLEAR_RTV => {
+                    super::clear_rtv(
+                        list,
+                        w[1..].as_ptr() as u64,
+                        at_or(w, 1 + RECORD),
+                        n as u32,
+                        at(w, 1 + RECORD + 2, n),
+                    );
+                }
+                CLEAR_DSV => {
+                    super::clear_dsv(
+                        list,
+                        w[3..].as_ptr() as u64,
+                        w[1] as u32,
+                        Word::unword(w[2]),
+                        (w[1] >> 32) as u8,
+                        n as u32,
+                        at(w, 3 + RECORD, n),
+                    );
+                }
+                COPY_TEXTURE => {
+                    let step = size_of::<CopyLocation>().div_ceil(8);
+                    let boxed = (w[1] >> 32) as usize;
+                    super::copy_texture_region(
+                        list,
+                        at_or(w, 2),
+                        w[0] as u32,
+                        (w[0] >> 32) as u32,
+                        w[1] as u32,
+                        at_or(w, 2 + step),
+                        at(w, 2 + 2 * step, boxed),
+                    );
+                }
+                _ => {}
             }
-            CLEAR_RTV => {
-                super::clear_rtv(
-                    list,
-                    w[1..].as_ptr() as u64,
-                    at_or(w, 1 + RECORD),
-                    n as u32,
-                    at(w, 1 + RECORD + 2, n),
-                );
-            }
-            CLEAR_DSV => {
-                super::clear_dsv(
-                    list,
-                    w[3..].as_ptr() as u64,
-                    w[1] as u32,
-                    Word::unword(w[2]),
-                    (w[1] >> 32) as u8,
-                    n as u32,
-                    at(w, 3 + RECORD, n),
-                );
-            }
-            COPY_TEXTURE => {
-                let step = size_of::<CopyLocation>().div_ceil(8);
-                let boxed = (w[1] >> 32) as usize;
-                super::copy_texture_region(
-                    list,
-                    at_or(w, 2),
-                    w[0] as u32,
-                    (w[0] >> 32) as u32,
-                    w[1] as u32,
-                    at_or(w, 2 + step),
-                    at(w, 2 + 2 * step, boxed),
-                );
-            }
-            _ => {}
+        }
+        if census {
+            forms::counted(forms::STREAM, op, who.kind, who.pass, forms::tick().wrapping_sub(began));
         }
     }
     FOLLOWS_INDIRECT.set(false);
+    if census {
+        forms::flush();
+    }
+    if closed && let Some(case) = &who.case {
+        case.side_done(forms::Side::Stream);
+    }
     (calls, closed)
 }
 
 /// The table of a list whose calls are written down: that of the others with
 /// the methods that record replaced (slots as in [`super::METHODS`]).
 pub(super) const fn table(newer: bool) -> [*const (); 160] {
+    build(newer, &MINE, barrier_groups as *const (), allocate_upload as *const ())
+}
+
+/// The table of a host list recorded on the title's thread
+/// (`VICTORY_HOST_LISTS`): the direct methods, each through [`host_call`].
+pub(super) const fn host_table(newer: bool) -> [*const (); 160] {
+    build(newer, &host::MINE, host::barrier_groups as *const (), host::allocate_upload as *const ())
+}
+
+/// The table of a list recorded both ways for the oracle: each method writes
+/// the stream ([`shadow_takes`] permitting) and then records the host list.
+pub(super) const fn both_table(newer: bool) -> [*const (); 160] {
+    build(newer, &both::MINE, both::barrier_groups as *const (), both::allocate_upload as *const ())
+}
+
+const fn build(newer: bool, mine: &[(usize, *const ()); 52], groups: *const (), upload: *const ()) -> [*const (); 160] {
     let mut f = super::list_table(newer);
     let mut i = 0;
-    while i < MINE.len() {
-        let (slot, method) = MINE[i];
+    while i < mine.len() {
+        let (slot, method) = mine[i];
         f[if newer { newer_slot(slot) } else { slot }] = method;
         i += 1;
     }
     if newer {
-        f[146] = barrier_groups as *const ();
-        f[148] = allocate_upload as *const ();
+        f[146] = groups;
+        f[148] = upload;
     }
     f
 }
 
-const MINE: [(usize, *const ()); 52] = [
-    (9, list_close as *const ()),
-    (10, list_reset as *const ()),
-    (12, draw as *const ()),
-    (13, draw_indexed as *const ()),
-    (14, dispatch as *const ()),
-    (15, copy_buffer_region as *const ()),
-    (16, copy_texture_region as *const ()),
-    (17, copy_resource as *const ()),
-    (19, resolve as *const ()),
-    (20, topology as *const ()),
-    (21, viewports as *const ()),
-    (22, scissors as *const ()),
-    (23, blend_factor as *const ()),
-    (24, stencil_ref as *const ()),
-    (25, set_pipeline as *const ()),
-    (26, barrier as *const ()),
-    (28, begin_query as *const ()),
-    (29, end_query as *const ()),
-    (30, resolve_queries as *const ()),
-    (32, heaps as *const ()),
-    (35, compute_table as *const ()),
-    (36, graphics_table as *const ()),
-    (37, compute_constant as *const ()),
-    (38, graphics_constant as *const ()),
-    (39, compute_constants as *const ()),
-    (40, graphics_constants as *const ()),
-    (41, compute_view as *const ()),
-    (42, graphics_view as *const ()),
-    (43, compute_view as *const ()),
-    (44, graphics_view as *const ()),
-    (45, compute_view as *const ()),
-    (46, graphics_view as *const ()),
-    (47, index_buffer as *const ()),
-    (48, vertex_buffers as *const ()),
-    (50, targets as *const ()),
-    (51, clear_dsv as *const ()),
-    (52, clear_rtv as *const ()),
-    (59, execute_indirect as *const ()),
-    (60, copy_memory as *const ()),
-    (68, depth_bounds as *const ()),
-    (69, write32 as *const ()),
-    (70, write64 as *const ()),
-    (71, wait_value as *const ()),
-    (72, wait_value64 as *const ()),
-    (78, dispatch_x as *const ()),
-    (83, copy_texture_region_x as *const ()),
-    (84, copy_resource_x as *const ()),
-    (98, dispatch_mesh_x as *const ()),
-    (127, dispatch_mesh as *const ()),
-    (129, sync as *const ()),
-    (130, sync as *const ()),
-    (137, list_reset_x as *const ()),
-];
+/// The slots of the methods that record, and the method of the module the
+/// rows are read in (this one's, [`host`]'s or [`both`]'s).
+macro_rules! mine_rows {
+    () => {
+        [
+            (9, list_close as *const ()),
+            (10, list_reset as *const ()),
+            (12, draw as *const ()),
+            (13, draw_indexed as *const ()),
+            (14, dispatch as *const ()),
+            (15, copy_buffer_region as *const ()),
+            (16, copy_texture_region as *const ()),
+            (17, copy_resource as *const ()),
+            (19, resolve as *const ()),
+            (20, topology as *const ()),
+            (21, viewports as *const ()),
+            (22, scissors as *const ()),
+            (23, blend_factor as *const ()),
+            (24, stencil_ref as *const ()),
+            (25, set_pipeline as *const ()),
+            (26, barrier as *const ()),
+            (28, begin_query as *const ()),
+            (29, end_query as *const ()),
+            (30, resolve_queries as *const ()),
+            (32, heaps as *const ()),
+            (35, compute_table as *const ()),
+            (36, graphics_table as *const ()),
+            (37, compute_constant as *const ()),
+            (38, graphics_constant as *const ()),
+            (39, compute_constants as *const ()),
+            (40, graphics_constants as *const ()),
+            (41, compute_view as *const ()),
+            (42, graphics_view as *const ()),
+            (43, compute_view as *const ()),
+            (44, graphics_view as *const ()),
+            (45, compute_view as *const ()),
+            (46, graphics_view as *const ()),
+            (47, index_buffer as *const ()),
+            (48, vertex_buffers as *const ()),
+            (50, targets as *const ()),
+            (51, clear_dsv as *const ()),
+            (52, clear_rtv as *const ()),
+            (59, execute_indirect as *const ()),
+            (60, copy_memory as *const ()),
+            (68, depth_bounds as *const ()),
+            (69, write32 as *const ()),
+            (70, write64 as *const ()),
+            (71, wait_value as *const ()),
+            (72, wait_value64 as *const ()),
+            (78, dispatch_x as *const ()),
+            (83, copy_texture_region_x as *const ()),
+            (84, copy_resource_x as *const ()),
+            (98, dispatch_mesh_x as *const ()),
+            (127, dispatch_mesh as *const ()),
+            (129, sync as *const ()),
+            (130, sync as *const ()),
+            (137, list_reset_x as *const ()),
+        ]
+    };
+}
+
+const MINE: [(usize, *const ()); 52] = mine_rows!();
+
+/// The names of [`MINE`]'s methods, by slot (tests).
+#[cfg(test)]
+const MINE_NAMES: [(usize, &str); 52] = {
+    macro_rules! names {
+        ($(($slot:expr, $name:ident)),*) => { [$(($slot, stringify!($name))),*] };
+    }
+    names!(
+        (9, list_close), (10, list_reset), (12, draw), (13, draw_indexed), (14, dispatch),
+        (15, copy_buffer_region), (16, copy_texture_region), (17, copy_resource), (19, resolve),
+        (20, topology), (21, viewports), (22, scissors), (23, blend_factor), (24, stencil_ref),
+        (25, set_pipeline), (26, barrier), (28, begin_query), (29, end_query), (30, resolve_queries),
+        (32, heaps), (35, compute_table), (36, graphics_table), (37, compute_constant),
+        (38, graphics_constant), (39, compute_constants), (40, graphics_constants), (41, compute_view),
+        (42, graphics_view), (43, compute_view), (44, graphics_view), (45, compute_view),
+        (46, graphics_view), (47, index_buffer), (48, vertex_buffers), (50, targets), (51, clear_dsv),
+        (52, clear_rtv), (59, execute_indirect), (60, copy_memory), (68, depth_bounds), (69, write32),
+        (70, write64), (71, wait_value), (72, wait_value64), (78, dispatch_x),
+        (83, copy_texture_region_x), (84, copy_resource_x), (98, dispatch_mesh_x), (127, dispatch_mesh),
+        (129, sync), (130, sync), (137, list_reset_x)
+    )
+};
+
+/// A title call `op` on host list `this`, made by `call` on the title's
+/// thread: what the stream's run tells the methods it calls is told here too
+/// ([`follows_indirect`], from the list's own last call, so also across what
+/// would be the stream's pieces), the oracle is told the call, and the census
+/// counts it.
+#[inline]
+fn host_call<R>(this: This, op: u64, call: impl FnOnce() -> R) -> R {
+    let list = this.cast_mut().cast::<List>();
+    // SAFETY: the title passes one of our lists, recorded by one thread at a
+    // time; no reference to it is held across `call`.
+    let (follows, kind, pass) = unsafe {
+        let follows = op == Plain::EXECUTE_INDIRECT as u64 && (*list).last_op == op;
+        (*list).last_op = op;
+        if let Some(case) = &(*list).case {
+            case.title(forms::Side::Host, op, false);
+        }
+        (follows, (*list).kind, (*list).pass)
+    };
+    let census = forms::census_on();
+    let began = if census { forms::tick() } else { 0 };
+    FOLLOWS_INDIRECT.set(follows);
+    let result = call();
+    FOLLOWS_INDIRECT.set(false);
+    if census {
+        forms::counted(forms::HOST, op, kind, pass, forms::tick().wrapping_sub(began));
+    }
+    result
+}
+
+/// The close of a host list on the title's thread (the host form's and the
+/// both-ways form's).
+fn host_close(this: This) -> HRESULT {
+    let closed = host_call(this, CLOSE, || super::close(this));
+    if forms::census_on() {
+        forms::flush();
+        forms::list_closed(forms::HOST);
+    }
+    // SAFETY: as in `host_call`.
+    if let Some(case) = unsafe { &(*this.cast::<List>()).case } {
+        case.side_done(forms::Side::Host);
+    }
+    closed
+}
+
+/// Whether the stream of a list recorded both ways is to be written with call
+/// `op` too. Not for what the stream would do a second time outside its own
+/// list (queries, waits, writes at the bottom of the pipe, syncs, copies: the
+/// host list has done it, and its stream is never submitted): there the
+/// stream is closed and the list is not compared (named by `op`). Memory
+/// handed out is the host list's: the stream has a mark in its place.
+fn shadow_takes(this: This, op: u64) -> bool {
+    const ELSEWHERE: [u64; 15] = [
+        Plain::BEGIN_QUERY as u64,
+        Plain::END_QUERY as u64,
+        Plain::RESOLVE_QUERIES as u64,
+        Plain::WAIT_VALUE as u64,
+        Plain::WAIT_VALUE64 as u64,
+        Plain::WRITE32 as u64,
+        Plain::WRITE64 as u64,
+        Plain::SYNC as u64,
+        Plain::COPY_BUFFER as u64,
+        Plain::COPY_RESOURCE as u64,
+        Plain::COPY_RESOURCE_X as u64,
+        Plain::COPY_MEMORY as u64,
+        Plain::RESOLVE as u64,
+        COPY_TEXTURE,
+    ];
+    let front = front(this);
+    if op == UPLOAD {
+        front.put(MARK, &[]);
+        return false;
+    }
+    if ELSEWHERE.contains(&op) {
+        // SAFETY: as in `host_call`.
+        if let Some(case) = unsafe { &(*this.cast::<List>()).case } {
+            case.abort(op_name(op));
+        }
+        front.close();
+        return false;
+    }
+    true
+}
+
+/// The methods of host lists: the direct ones, each through [`host_call`].
+mod host {
+    use super::*;
+    pub(super) use super::{list_reset, list_reset_x};
+
+    macro_rules! host_plain {
+        ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*);)*) => {
+            $(pub(super) extern "system" fn $name(this: This $(, $a: $t)*) {
+                host_call(this, Plain::$op as u64, || $was(this $(, $a)*))
+            })*
+        };
+    }
+    plain_rows!(host_plain);
+
+    macro_rules! host_more {
+        ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*) $(-> $r:ty)?;)*) => {
+            $(pub(super) extern "system" fn $name(this: This $(, $a: $t)*) $(-> $r)? {
+                host_call(this, $op, || $was(this $(, $a)*))
+            })*
+        };
+    }
+    more_rows!(host_more);
+
+    pub(super) extern "system" fn list_close(this: This) -> HRESULT {
+        host_close(this)
+    }
+
+    pub(super) const MINE: [(usize, *const ()); 52] = mine_rows!();
+}
+
+/// The methods of lists recorded both ways: into the stream, then onto the
+/// host list.
+mod both {
+    use super::*;
+    pub(super) use super::{list_reset, list_reset_x};
+
+    macro_rules! both_plain {
+        ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*);)*) => {
+            $(pub(super) extern "system" fn $name(this: This $(, $a: $t)*) {
+                if shadow_takes(this, Plain::$op as u64) {
+                    super::$name(this $(, $a)*);
+                }
+                super::host::$name(this $(, $a)*)
+            })*
+        };
+    }
+    plain_rows!(both_plain);
+
+    macro_rules! both_more {
+        ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*) $(-> $r:ty)?;)*) => {
+            $(pub(super) extern "system" fn $name(this: This $(, $a: $t)*) $(-> $r)? {
+                if shadow_takes(this, $op) {
+                    let _ = super::$name(this $(, $a)*);
+                }
+                super::host::$name(this $(, $a)*)
+            })*
+        };
+    }
+    more_rows!(both_more);
+
+    pub(super) extern "system" fn list_close(this: This) -> HRESULT {
+        let _ = super::list_close(this);
+        // (Run to its end though it is never submitted.)
+        front(this).submitted = true;
+        host_close(this)
+    }
+
+    pub(super) const MINE: [(usize, *const ()); 52] = mine_rows!();
+}
 
 #[cfg(test)]
 mod tests {
