@@ -178,6 +178,8 @@ mod tablecosts;
 #[cfg(windows)]
 mod indirectcall;
 #[cfg(windows)]
+mod bindsplit;
+#[cfg(windows)]
 mod viewstore;
 #[cfg(windows)]
 mod tiles;
