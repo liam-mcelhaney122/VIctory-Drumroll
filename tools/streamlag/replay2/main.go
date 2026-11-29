@@ -16,6 +16,14 @@
 //	        gap between them is at most -near bytes
 //	direct  as small, unbuffered (FILE_FLAG_NO_BUFFERING), 4 KiB aligned
 //	other   as small, in -other (one file outside the game's folder)
+//	plan    the read commands of -plan (written by the emulator's own joining
+//	        code, dstorage_merge.rs plan_a_streaming_log), each batch moved
+//	        as in title
+//	alone   the same for -alone (the same batches, every request alone)
+//
+// title, merged, plan and alone read their list once and stop (before
+// 2026-11-28 they went round again, from the file cache); the phase line
+// "# ... first pass" gives the time it took.
 //
 // Per second: reads, MB/s, read time p50/p95/max, share over 50 and 100 ms,
 // share under 50 us, the disks' counters. Per phase: the most slow reads
@@ -74,6 +82,8 @@ func main() {
 	from := flag.Int64("from", 0, "first R line done time, Unix ms")
 	to := flag.Int64("to", math.MaxInt64, "last, Unix ms")
 	near := flag.Int64("near", 64<<10, "merged: join ranges whose gap is at most this")
+	planPath := flag.String("plan", "", "plan: read commands, path<TAB>offset<TAB>bytes<TAB>batch<TAB>requests")
+	alonePath := flag.String("alone", "", "alone: as -plan")
 	phases := flag.String("phases", "small:1:60,small:6:60,small:32:60,seq1048576:6:60,seq4194304:6:60,title:6:60,merged:6:60,direct:6:60,other:6:60", "kind:depth:seconds,...")
 	flag.Parse()
 
@@ -101,6 +111,27 @@ func main() {
 		}
 	}
 	sort.Strings(big)
+	planBatches := readPlan(*planPath, *game)
+	aloneBatches := readPlan(*alonePath, *game)
+	for _, bs := range [][][]rng{planBatches, aloneBatches} {
+		for _, b := range bs {
+			for _, r := range b {
+				if _, ok := sizeOf[r.file]; !ok {
+					st, err := os.Stat(r.file)
+					if err != nil {
+						fail(err.Error())
+					}
+					sizeOf[r.file] = st.Size()
+				}
+			}
+		}
+	}
+	if planBatches != nil {
+		fmt.Printf("# plan %s: %d reads in %d batches, %.1f MB\n", *planPath, count(planBatches), len(planBatches), float64(sumBytes(planBatches))/1e6)
+	}
+	if aloneBatches != nil {
+		fmt.Printf("# alone %s: %d reads in %d batches, %.1f MB\n", *alonePath, count(aloneBatches), len(aloneBatches), float64(sumBytes(aloneBatches))/1e6)
+	}
 	mergedBatches, before, after, extra := merge(batches, *near)
 	fmt.Printf("# %d requests in %d batches over %d files; merged (gap <= %d B): %d ranges -> %d, %.1f MB -> %.1f MB (%.1f %% more read)\n",
 		len(reqs), len(batches), len(sizeOf), *near, before, after, float64(sumBytes(batches))/1e6, float64(sumBytes(mergedBatches))/1e6, 100*float64(extra)/float64(sumBytes(batches)))
@@ -141,10 +172,10 @@ func main() {
 				c.off += int64(piece)
 				return out
 			}
-		case kind == "title" || kind == "merged":
-			src := batches
-			if kind == "merged" {
-				src = mergedBatches
+		case kind == "title" || kind == "merged" || kind == "plan" || kind == "alone":
+			src := map[string][][]rng{"title": batches, "merged": mergedBatches, "plan": planBatches, "alone": aloneBatches}[kind]
+			if len(src) == 0 {
+				fail(kind + ": no batches (-plan / -alone not given?)")
 			}
 			r0 := rand.New(rand.NewSource(int64(1000 + k)))
 			var flat []rng
@@ -152,10 +183,14 @@ func main() {
 				flat = append(flat, moved(r0, b, k)...)
 			}
 			i := 0
+			// Once through, then the readers stop (size -1).
 			next = func(_ *rand.Rand, _ int) rng {
 				mu2.Lock()
 				defer mu2.Unlock()
-				x := flat[i%len(flat)]
+				if i >= len(flat) {
+					return rng{size: -1}
+				}
+				x := flat[i]
 				i++
 				return x
 			}
@@ -173,9 +208,25 @@ func main() {
 				reader(kind == "direct", next, w, int64(k*100+w), stop)
 			}(w)
 		}
+		finished := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(finished)
+		}()
+		var passed time.Duration
+		var passReads int
+		var passBytes int64
 		for t := 1; t <= secs; t++ {
-			time.Sleep(time.Second)
+			last := false
+			select {
+			case <-time.After(time.Second):
+			case <-finished:
+				last = true
+				passed = time.Since(started)
+			}
 			mu.Lock()
+			passReads += cur.n
+			passBytes += cur.bytes
 			s := cur
 			cur = &stat{}
 			mu.Unlock()
@@ -183,9 +234,17 @@ func main() {
 			a, b, c := quant(s.us)
 			fmt.Printf("%s\t%d\t%d\t%d\t%.1f\t%.1f/%.1f/%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\n", kind, depth, t, s.n, float64(s.bytes)/1e6,
 				a/1e3, b/1e3, c/1e3, pct(s.over50, s.n), pct(s.over100, s.n), pct(s.fast, s.n), d[0]/1e6, d[2]*1e3, d[4])
+			if last {
+				break
+			}
 		}
 		close(stop)
-		wg.Wait()
+		<-finished
+		if passed > 0 {
+			fmt.Printf("# %s depth %d: first pass done, %d reads, %.1f MB in %.2f s\n", kind, depth, passReads, float64(passBytes)/1e6, passed.Seconds())
+		} else if kind == "title" || kind == "merged" || kind == "plan" || kind == "alone" {
+			fmt.Printf("# %s depth %d: first pass not done in %d s (%d reads, %.1f MB)\n", kind, depth, secs, passReads, float64(passBytes)/1e6)
+		}
 		mu.Lock()
 		cur = &stat{}
 		most, busy := overlap(slows, started, time.Now())
@@ -212,6 +271,9 @@ func reader(direct bool, next func(*rand.Rand, int) rng, w int, seed int64, stop
 		default:
 		}
 		x := next(r, w)
+		if x.size < 0 {
+			return
+		}
 		h := handles[x.file]
 		if h == nil {
 			h = open(x.file, direct)
@@ -346,6 +408,47 @@ func merge(batches [][]rng, near int64) ([][]rng, int, int, int64) {
 		out = append(out, m)
 	}
 	return out, before, after, extra
+}
+
+func count(bs [][]rng) int {
+	n := 0
+	for _, b := range bs {
+		n += len(b)
+	}
+	return n
+}
+
+// readPlan: read commands by batch from a plan file (path as the title
+// names it, mapped into game as readLog does); nil without a path.
+func readPlan(path, game string) [][]rng {
+	if path == "" {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		fail(err.Error())
+	}
+	defer f.Close()
+	var out [][]rng
+	index := map[string]int{}
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		p := strings.Split(sc.Text(), "\t")
+		if len(p) != 5 {
+			continue
+		}
+		off, _ := strconv.ParseInt(p[1], 10, 64)
+		size, _ := strconv.Atoi(p[2])
+		name := filepath.Join(game, strings.TrimPrefix(strings.TrimPrefix(p[0], "G:\\"), ".\\"))
+		k, ok := index[p[3]]
+		if !ok {
+			k = len(out)
+			index[p[3]] = k
+			out = append(out, nil)
+		}
+		out[k] = append(out[k], rng{name, off, size})
+	}
+	return out
 }
 
 func sumBytes(bs [][]rng) int64 {

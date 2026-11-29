@@ -439,6 +439,143 @@ mod tests {
         assert_eq!(plan(&pieces, L), vec![j(1, top, 100, &[0, 1])]);
     }
 
+    /// The planner over a streaming log's requests (`VICTORY_DSTORAGE_LOG`):
+    /// `VICTORY_MERGE_LOG=<log> VICTORY_MERGE_FROM=<ms> VICTORY_MERGE_TO=<ms>
+    /// [VICTORY_MERGE_PLAN=<out>] cargo test ... plan_a_streaming_log -- --ignored --nocapture`.
+    /// Batches are runs of a queue's requests with consecutive numbers
+    /// submitted within a millisecond, in queue order; a status entry between
+    /// two requests (a gap in the numbers) cuts it, as `roles` does;
+    /// requests done in [from, to]. Prints reads and
+    /// bytes for several limits; with `VICTORY_MERGE_PLAN` writes the read
+    /// commands of the default limits (file path, offset, bytes, batch) in
+    /// the order of the batches' submits, for `tools/streamlag/replay2 -plan`.
+    #[test]
+    #[ignore = "reads a streaming log named by VICTORY_MERGE_LOG"]
+    fn plan_a_streaming_log() {
+        use std::collections::{BTreeMap, HashMap};
+        use std::io::{BufRead, Write};
+        let path = std::env::var("VICTORY_MERGE_LOG").expect("VICTORY_MERGE_LOG");
+        let ms = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+        let (from, to) = (ms("VICTORY_MERGE_FROM", 0), ms("VICTORY_MERGE_TO", u64::MAX));
+        let mut names: HashMap<usize, String> = HashMap::new();
+        // By lane: (seq, submitted, request).
+        let mut lanes: BTreeMap<u64, Vec<(u64, u64, Request)>> = BTreeMap::new();
+        let reader = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(&path).unwrap());
+        for line in reader.lines() {
+            let line = line.unwrap();
+            let p: Vec<&str> = line.split('\t').collect();
+            match p.as_slice() {
+                ["F", addr, name] => {
+                    names.insert(usize::from_str_radix(addr, 16).unwrap(), name.to_string());
+                }
+                ["R", lane, seq, file, offset, source, destination, options, _, submitted, _, done, _] => {
+                    let done: u64 = done.parse().unwrap();
+                    if done < from || done > to {
+                        continue;
+                    }
+                    let request = Request {
+                        options: u64::from_str_radix(options, 16).unwrap(),
+                        destination: 0x1000 as *mut c_void,
+                        page_offset: 0,
+                        destination_size: destination.parse().unwrap(),
+                        source: usize::from_str_radix(file, 16).unwrap() as *const c_void,
+                        offset: offset.parse().unwrap(),
+                        source_size: source.parse().unwrap(),
+                        intermediate_size: 0,
+                        tag: 0,
+                        name: std::ptr::null(),
+                    };
+                    lanes.entry(lane.parse().unwrap()).or_default().push((seq.parse().unwrap(), submitted.parse().unwrap(), request));
+                }
+                _ => {}
+            }
+        }
+        // Stretches: (submitted, first seq, pieces in queue order).
+        let mut stretches: Vec<(u64, u64, Vec<Option<Piece>>)> = Vec::new();
+        for requests in lanes.values_mut() {
+            requests.sort_by_key(|r| r.0);
+            let mut last: Option<(u64, u64)> = None;
+            for &(seq, submitted, request) in requests.iter() {
+                let cut = match last {
+                    None => true,
+                    // The log's submit times are rounded per request (a
+                    // millisecond either way): a batch is a run of numbers
+                    // with nothing between them, submitted within 1 ms.
+                    Some((prev, at)) => at.abs_diff(submitted) > 1 || seq != prev + 1,
+                };
+                if cut {
+                    stretches.push((submitted, seq, Vec::new()));
+                }
+                stretches.last_mut().unwrap().2.push(piece(&request));
+                last = Some((seq, submitted));
+            }
+        }
+        stretches.sort_by_key(|s| (s.0, s.1));
+        let requests: usize = stretches.iter().map(|s| s.2.iter().flatten().count()).sum();
+        let asked: u64 = stretches.iter().flat_map(|s| s.2.iter().flatten()).map(|p| u64::from(p.size)).sum();
+        println!("# {path}: {requests} requests from files in {} stretches, {:.1} MB asked", stretches.len(), asked as f64 / 1e6);
+        println!("gap\tmost\treads\tfewer %\tMB read\tmore read %\tin joins %\tjoin p50 KB\tp95 KB\tmax KB\trequests a join p50/p95/max");
+        let quant = |v: &mut Vec<u64>, q: f64| if v.is_empty() { 0 } else { v.sort_unstable(); v[((q * v.len() as f64).ceil() as usize).clamp(1, v.len()) - 1] };
+        let plan_all = |limits: Limits| {
+            let mut out = Vec::new();
+            for (k, (_, _, pieces)) in stretches.iter().enumerate() {
+                let joins = plan(pieces, limits);
+                let mut joined = vec![false; pieces.len()];
+                for join in &joins {
+                    for &m in &join.members {
+                        joined[m] = true;
+                    }
+                }
+                // In queue order of each read's first request.
+                let mut reads: Vec<(usize, usize, u64, u64, usize)> = joins.iter().map(|j| (j.members[0], j.file, j.offset, j.len, j.members.len())).collect();
+                for (i, p) in pieces.iter().enumerate() {
+                    if let (Some(p), false) = (p, joined[i]) {
+                        reads.push((i, p.file, p.offset, u64::from(p.size), 1));
+                    }
+                }
+                reads.sort_unstable();
+                out.extend(reads.into_iter().map(|(_, file, offset, len, n)| (k, file, offset, len, n)));
+            }
+            out
+        };
+        for gap in [0u64, 4 << 10, 16 << 10, 64 << 10, 256 << 10, 1 << 20] {
+            for most in [256u64 << 10, 1 << 20, 4 << 20, 32 << 20] {
+                let reads = plan_all(Limits { gap, most });
+                let bytes: u64 = reads.iter().map(|r| r.3).sum();
+                let in_joins: usize = reads.iter().filter(|r| r.4 > 1).map(|r| r.4).sum();
+                let mut lens: Vec<u64> = reads.iter().filter(|r| r.4 > 1).map(|r| r.3).collect();
+                let mut counts: Vec<u64> = reads.iter().filter(|r| r.4 > 1).map(|r| r.4 as u64).collect();
+                println!(
+                    "{}\t{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.0}\t{:.0}\t{:.0}\t{}/{}/{}",
+                    gap,
+                    most,
+                    reads.len(),
+                    100.0 * (1.0 - reads.len() as f64 / requests as f64),
+                    bytes as f64 / 1e6,
+                    100.0 * (bytes as f64 / asked as f64 - 1.0),
+                    100.0 * in_joins as f64 / requests as f64,
+                    quant(&mut lens, 0.5) as f64 / 1024.0,
+                    quant(&mut lens, 0.95) as f64 / 1024.0,
+                    quant(&mut lens, 1.0) as f64 / 1024.0,
+                    quant(&mut counts, 0.5),
+                    quant(&mut counts, 0.95),
+                    quant(&mut counts, 1.0),
+                );
+            }
+        }
+        // The default limits, and none (every request alone, same batches
+        // and order) for the replay's comparison.
+        for (name, limits) in [("VICTORY_MERGE_PLAN", Limits { gap: GAP, most: MOST }), ("VICTORY_MERGE_ALONE", Limits { gap: 0, most: 0 })] {
+            let Ok(out) = std::env::var(name) else {
+                continue;
+            };
+            let mut w = std::io::BufWriter::new(std::fs::File::create(out).unwrap());
+            for (k, file, offset, len, n) in plan_all(limits) {
+                writeln!(w, "{}\t{offset}\t{len}\t{k}\t{n}", names.get(&file).map_or("?", String::as_str)).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn every_request_of_a_join_lies_inside_it() {
         // A pseudo-random batch over three files; every member's range must
