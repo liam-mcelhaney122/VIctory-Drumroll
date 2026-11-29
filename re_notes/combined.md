@@ -1261,3 +1261,38 @@ it needs the read census, which run 9 keeps. 9t takes `=1`. `land=1` on the comm
 - My own change: a marker whose process id now belongs to a process whose creation time cannot be
   read (another user's, protected) counts as alive until that process ends (rare: the id must be
   reused in between).
+
+### 15.4 Phase 2, first part: four merges (no suites, no staging, no title run)
+
+On the coordinator's two messages, in this order, each `--no-ff`, **no conflicts in any**:
+
+| merge commit | tip | note |
+|---|---|---|
+| `24832fce7` | `fast/owntex` `e7bee5898` | the texture path's revision; run 9 `VICTORY_OWN_TEXTURES=observe` |
+| `a0fe4effd` | `fast/hostlists0` `5f069db16` | the oracle's classes and fixes; host lists for the two passes in both runs |
+| `dc79b3f12` | `fast/cardua2` `2fabf55a6` | the code of `6bc00c4fb`; `2fabf55a6` adds only `re_notes/cardua2.md` (its suites), so the tip was merged |
+| `368ff7b81` | `fast/tablesrest` `449038fb2` | A3's range fix (it carries `fast/combined8` `2f632a1e0`, already in this branch) |
+
+**Hunks git merged by itself (read):** `portline.rs` (owntex's `TexWriterTraps`, cardua2's three
+`UaHeap*`, tablesrest's four `Rest*`), `tools/bench/portline/parse.go` (the same figures), `host.rs`
+(hostlists0's `close_with` and cardua2's `uaheap::refreshed` call, in different functions). The
+`Fig` enum and `NAMES` were compared name by name after the four merges: 126 and 126, in the same
+order (a scratchpad script); `FIGS` is `HostListsSubmitted + 1`, so it follows. Nothing built yet.
+
+**`VICTORY_CARD_UA_HEAP=check`'s needs, against 8b's set (read):** `VICTORY_PORT_DESCRIPTORS=1`,
+`VICTORY_PORT_CLASSES=1`, `VICTORY_READ_SITES=0x948a00000+0x4fd00000` (the write-combined heap),
+`VICTORY_OWN_HEAP=1`: all present, none missing. `make_env9.py`'s `cardua` stage now asserts them and
+adds `VICTORY_CARD_UA=1`, `VICTORY_CARD_UA_MB=64` (both forms) and `VICTORY_CARD_UA_HEAP=check`
+(judged only). `VICTORY_CARD_UA=1` reads the table at its first lookup whether the census is on or
+not (`cardua.rs` `makers()`), so 9t keeps the 270 ways.
+
+**The census table (measured, files read):** the cache's `cache-place\card-ua\makers.txt` is no
+longer run 8's alone: header `seconds 1183 runs 4` (runs 8, 8a, 8b, 8c), written 13:17 UTC at 8c's
+end, against run 8's copy in `combined8-readings\card-ua-makers.txt` (`seconds 291 runs 1`). Both
+list the same 281 ways, the same 11 with locks (all of `+0x6ebb35` from `+0x226c559`, `+0x236eeb5`,
+`+0x35dda04`) and the same one read way (92 reads in 8, 379 over the four); only counts grew. So the
+270 never-locked, never-read ways hold over four runs; the file is left as it is (the code reads that
+one; nothing is copied into the cache).
+
+**`VICTORY_TABLES_REST_CHECK`:** `re_notes/tablesrest.md` section 10 names no value; line 219 defines
+it as every n-th outside slot made the old way too. Run 9 keeps 8b's 64.

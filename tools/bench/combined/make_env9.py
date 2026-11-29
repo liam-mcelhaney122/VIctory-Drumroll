@@ -111,7 +111,16 @@ put("VICTORY_OWN_TEXTURES", textures)
 if "proof" in stages:
     put("VICTORY_PROOF", "1")
 if "cardua" in stages:
+    # fast/cardua2 6bc00c4fb, heapbufs notes 12.2: the 270 ways by the census table kept in the
+    # cache folder (card-ua\makers.txt), 64 MB; beside it the read-back family's heap form in its
+    # check form (judged only: it keeps the old path and counts). Its needs, all in 8b's set:
     put("VICTORY_CARD_UA", "1")
+    put("VICTORY_CARD_UA_MB", "64")
+    keep("VICTORY_PORT_DESCRIPTORS", "1")
+    keep("VICTORY_PORT_CLASSES", "1")
+    keep("VICTORY_READ_SITES", "0x948a00000+0x4fd00000")
+    keep("VICTORY_OWN_HEAP", "1")
+    put("VICTORY_CARD_UA_HEAP", "check")
 keep("VICTORY_CARD_UA_CENSUS", "1")
 keep("VICTORY_ASK_CENSUS", "1")
 
@@ -146,6 +155,7 @@ if not judged:
     drop("VICTORY_CARD_COPIES_CHECK", check)
     drop("VICTORY_HOST_LISTS_ORACLE", check)
     drop("VICTORY_PROOF", "the proof: counts the askings and guards it would refuse")
+    drop("VICTORY_CARD_UA_HEAP", "=check keeps the old path and counts: a check")
     if env.get("VICTORY_OWN_TEXTURES") == "observe":
         drop("VICTORY_OWN_TEXTURES", "observe stamps and digests: a check")
     # VICTORY_LIST_CENSUS: off in either case (host lists read the pass themselves when a
