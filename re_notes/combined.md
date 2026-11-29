@@ -156,3 +156,46 @@ fills 0xd0 at 0x9967bfe10 (988 ms-lines), 0xb0 at 0x97cb5f8e0 (169), 0x230 at 0x
 0x220 at 0x961a8fb00 (81). Fences set by the relay (bits 0): 20.75 a frame behind flights with
 something to land, 8.96 ms a frame from the landing's start to the set (0.41 each); 1.75 behind
 nothing (0.01 each). Capture aside: 710 saved frames written aside, 4 on the submitting thread.
+
+## 8. Combined run 4 (`combined4`, 2026-11-28 evening; run `20261128-210448-combined4`)
+
+Figures are marked as in sections 1-7. Readings beside the staged binary in `bench\rootlayout-exe\`:
+`combined4-ab4.txt`, `combined4-texwait.txt`, `combined4-timeline-rank.txt`,
+`combined4-timeline-rank-under50.txt`, `sheets-combined4\`, chain logs `combined4-chain\`.
+
+**Commits:** `bea309b5c` (`VICTORY_HEAP_NOTES` on by default through `toggled!`), `d56fe7c7e`
+(the library counts line, every five seconds and at a run's end), `78d206d87` (notes.rs `post`:
+the word-before-mark case), merges `4d4daf476` (`fast/texwait` `747e82cfc`), `e5d9805d3`
+(`fast/mergedreads` `b61a658a4`), `8b5d2c353` (`fast/mergedreads` `8fff23ac5`, notes and the Go
+tool only), `d9a3f7936` (writetail `-refonly`, the read probe), tools `cb8a53deb`, `3cbacc9b6`,
+analysis scripts after the run.
+
+**Why the library line could not be at the end alone (read, measured):** a bench run ends by a
+posted `WM_CLOSE` that the title's own window procedure takes (`lifecycle.rs` `window_proc` only
+catches `SC_CLOSE`); run 3's log has no "suspending the title" line and the exit code is 1, so
+`end()` and its save never run in a bench run. The counts are therefore in the five-second
+report; the last such line is the run's end figure.
+
+**Suites (measured, `combined4-chain\`, code = `cb8a53deb` = `3cbacc9b6` in crates and apps):**
+victory-gpu 849 + 1 passed, 49 ignored (the writers test passed); victory-loader 105 + 2 + 1;
+victory-hle 195 + 1 + 1 (+1 filtered run), 8 ignored; xtask: the two known failures. Build:
+diag + diagnostics, exit 0; the word's build compiled nothing. Staged `victory.exe` sha256
+`e2ff691090b428071868ca63be5a105fdb05ead6629e88580ec77a4693194f45`; keep-copies
+`victory-52d48490a.*` and `victory-cb8a53deb.*`, each checked. Plan: 83,619 known, 3,273 made
+before, 0 bad, 0 to make, 0 to put in the library: no warm.
+
+**The chain (measured):** rest 01:49:14-02:04:15 UTC; probe 1 (band 9 of 16 of the last 22 % of
+every package, bytes [0.9038, 0.9175) of each file): 1 cold second, 4,060 reads/s, p95 4.1 ms,
+worst 72.0 ms: passed; ended 02:04:48; first present 02:04:52.6 (4.6 s later); world 02:06:01.6.
+Only one cold second: the drive filled the file cache with the band within a second.
+
+**Kind of result:** device kept; no draw dropped "being made" (0, and 0 since the start); library
+`made=0 loaded=3267`; driver background quiet (0-3 ms a frame) at film 20.8-155.4 s and
+196.7-237.4 s, busy at 5.5-15.6 s and 160.8-191.6 s (18-148 ms); film whole at 155-190 s by
+sheets against run 3; capture 429 MB frames + 72 MB timeline + 21 MB run folder. A read-bound
+stretch at film 150.5-154.5 s (submit-to-done p95 up to 3,804 ms, workers on a processor 0-23 %,
+disk 122 ms a read), inside phase 27 (both switches on), plus single seconds at 102, 106, 114,
+124, 128, 133, 160 s.
+
+The sections of the report to the owner hold the rest (merged reads, texture switches, frame,
+census, recommendations, concerns).
