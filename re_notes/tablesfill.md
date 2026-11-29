@@ -191,6 +191,99 @@ with it off the fill writes nothing and binds go the old way; the pool and the l
   ring slot from the whole heap; the stride and address words are written all the same).
 - `root_tables_made` (root views bound as one-view tables) is not of the title's tables and stays.
 
-## 4. Tests and checks as run
+## 4. Tests and checks as run (measured, through the machine queue; logs in the session's temp folder `logs/suites1`)
 
-(Filled in below as they run.)
+Tested tip `d9801db46` (`fast/tablesfill` with `fast/combined` `674661b2a` merged). Profile `diag`,
+`--features diagnostics`, `tools/bench/drawbind/suites.sh`:
+
+- victory-gpu: 893 passed, 0 failed, 50 ignored (869 on `e520ee2b5`). The six new tests pass: five in
+  `tablesfill::tests` (slot arithmetic, a table on a slot and inside the heap, the layout entry's
+  slot, the notes, the fall-back rule) and `viewplace::tests::a_fill_copies_a_place_of_the_epoch_now_and_nothing_else`
+  (a device test: it returns early without a host device, and the log does not say which it did).
+  None of the known flaky tests failed in this pass, so none was run alone.
+- victory-loader: 108 + 2 + 1 passed (105 before): the three `pool_blocks` tests, among them the
+  stub run as code (lowered and stored back only for 128 KiB blocks above N; `rcx` kept) and a
+  window of another build left untouched.
+- victory-hle: 196 + 1 + 1 passed, 9 ignored.
+- xtask: 7 passed, 2 failed, the same two as on the base (`policy::tests::repository_passes_policy`,
+  `switches::documented_switches_are_read`); neither names this branch's files or switches.
+- `go test` of `tools/bench/portline` (with the new figures and a test that a fall-back makes (A)
+  "not zero" and that old logs are judged as before): ok.
+- `cargo build --profile diag -p victory --features diagnostics --bins`: exit 0.
+
+Not tested: anything in the title. The fill, the bind's fast path, the check, the pool's patch on
+the real image and the heap's layout have run only as far as the unit tests above reach.
+
+## 5. The proposed run (one; not made)
+
+- **Set**: `tools/bench/combined/combined6-env.txt` (`fast/combined`) as it is (it has
+  `VICTORY_VIEW_PLACES=1`, `VICTORY_VIEW_PLACES_CHECK=64`, `VICTORY_ROOT_CONSTANTS=2`,
+  `VICTORY_READS_ONCE=1`, `VICTORY_TABLE_SLOT_WORDS=1`, `VICTORY_PORT_DESCRIPTORS=1`,
+  `VICTORY_OWN_BUFFER_REDIRECT=1`) plus `VICTORY_TABLES_AT_FILL=1` and
+  `VICTORY_TABLES_AT_FILL_CHECK=64`, the whole film, a cache folder of its own warmed with this
+  binary. **Not** alternated in `VICTORY_AB`: the pool and the heap's layout are set at start, so an
+  off phase is the old path over a smaller pool and a moved heap, not run 6.
+- **Read, in this order:**
+  1. The start: "pool blocks: ... at most 144" and "tables at fill: the title's view heap is the
+     host's slot for slot" with `asked_blocks=216 block_bytes=131072 blocks=144`,
+     `count_is_views_plus_pool=true`, `count=950272`. Anything else: stop there.
+  2. The device: removed or not (DRED if it was); "no free dynamic descriptor slots" and copystat's
+     dynamic refusals. With 49,727 dynamic slots this is the first risk; if it shows, the next run
+     sets `VICTORY_TABLES_AT_FILL_BLOCKS=128` (115,263 dynamic, a ring of about 1.4 frames).
+  3. The check: fills checked, slots, bytes, resource, not made; binds checked, records. **Every one
+     must be 0.** A difference is a wrong picture; the first is logged with its view.
+  4. `tables at fill per frame` and the port line: `tables_at_fill` against `tables_fell_back` and
+     its parts; slots by outcome at the fill. (A)'s own figures are 0 for the tables that took the
+     path by construction (they skip every counting site); what stays is what fell back.
+  5. Running time: the fill's ms on the title's threads, the binds' ms, the list threads
+     (`list::thin`) and the title's recording threads in the timeline windows; the title's own
+     fence waits (`fencewait`; a smaller ring waits sooner).
+  6. The film whole at 155 to 190 s by the captures, against run 6's.
+  7. The frame, as measured.
+- **What each outcome means:**
+  - check 0, fall-backs mostly "place stale": the global epoch throws places away faster than views
+    repeat (concern 1); the stage is right, (A) waits for stage B or a validity per host copy.
+  - check 0, mostly "no place": too few cells or first uses; next `VICTORY_VIEW_PLACES_CELLS=1048576`.
+  - check 0, "moved since the fill" large: promotions or answers moving between fill and bind (B).
+  - "not ours" or "changed" above 0: a writer or rewrite this reading did not find; the first
+    logged names the slot.
+  - check not 0: off until the first difference is understood.
+  - the frame down and the title's fence waits up: the ring is too small for how far the card lags;
+    more blocks cost dynamic slots one for one.
+
+## 6. Concerns about the existing code (separate from the result)
+
+1. **Places go stale on any host copy let go anywhere** (`viewplace::epoch`, `host::copies_gone`,
+   nativedesc concern 2): the fill can copy only a place made at the epoch now. What the run shows
+   as "place stale" is this. Sure of the rule, not of its size.
+2. **The old path never remakes a title slot when a copy moves** (`HostHeap::mirror`'s quick path
+   checks the record's key only): a slot made before a buffer promotion keeps naming the old copy
+   until its record changes; bindholders checked promotions at its bind for this reason, the
+   own-slot path does not. Under the layout this path also covers slots 720,001 to 950,271, which
+   were tables made afresh before. Medium: I read no remaking by resource for promotions beyond
+   `descriptor.rs` about 1620.
+3. **The fill trusts the title's fence for our host slots** (my premise, read in `queue.rs` 1-2 and
+   `host.rs` 2930-2935, not measured). Nothing checks it; the bind check would show a rewrite, not a
+   card that read late. A cheap guard (host submissions finished at the block's take against those
+   of its last binding list) is not built.
+4. **Dynamic slots shrink from 279,998 to 49,727** under the layout; root views bound as one-view
+   tables (about 2,000 made a frame by an old line) and the constants' rest tables still take them,
+   and a refusal makes a draw read slots never made for it (`DYNAMIC`'s comment: the card stopped).
+   Sure of the shrink, not of the demand.
+5. **The heap pass and port 2 still mirror the filler's marked slots** (`sync_heaps`): they find a
+   filled slot made and return, but read every marked record; per-slot work the port line's
+   `slots_mirrored` does not see (`for_draw=false`). Sure (read).
+6. **`TITLE_REACH`** (720,000, "the highest view slot the title's own heap reaches") is the measured
+   end of mirrored slots, not of the title's heap (the ring reaches 1,245,183). Naming; sure.
+7. **`suites.sh` knows three flaky tests, the brief six**: the other three would be reported as
+   "UNEXPECTED" and run alone; nothing failed this time. Naming.
+
+## 7. What I could not verify
+
+- Anything in the title (no run granted): the patch on the real image, the heap's count, the fill's
+  cost, the fall-backs' sizes, the check.
+- Who sets `[image+0xa943914]` to 216, and the second writer of `[image+0x6cee310]` (`+0x43c38a0`).
+- That our fences are set only after the card ran the work in every mode of the combined set.
+- That no shader picks a ring slot from the whole heap by an index (assumed; the fill writes the
+  stride and address words, not the texture queue).
+- Whether the viewplace device test reached the card in the test process.
