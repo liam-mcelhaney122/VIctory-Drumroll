@@ -17,13 +17,22 @@
 //!   compare equal when they are used alike; what they hold is not compared
 //!   (a table's descriptors, a constant buffer's bytes, upload memory).
 //! - Methods `crate::replay::tap` does not encode (named there).
-//! - Host lists other than the list itself: a part after a wait is recorded
-//!   onto another one (lists that wait are not compared, below), and the
-//!   prelude of transitions made at submission is not part of a recording.
-//! - Lists whose title calls do work outside the list (queries, waits for
-//!   memory values, writes at the bottom of the pipe, syncs, copies): the
+//! - The prelude of transitions made at submission (not part of a recording).
+//!   A part after a wait is recorded onto another host list: the case follows
+//!   it there (`rearm`, a mark in the log), and at each side's end the parts
+//!   are compared by the waits each stands at and the writes at the bottom of
+//!   the pipe each holds for after its run ([`Tail`]; values as recorded, not
+//!   what the card then stores).
+//! - Lists whose title calls do work outside the list (queries, copies): the
 //!   stream would do it a second time; it is closed there instead, and the
-//!   list is counted as not compared, by that call.
+//!   list is counted as not compared, by that call. Waits, bottom-of-pipe
+//!   writes and syncs stay in their list (with the queue's cuts on, as the
+//!   line of submissions has them) and are compared.
+//! - Every list is a case of its own, also each of the several lists one job
+//!   of the title closes and takes (at tag changes and size flushes,
+//!   `re_notes/passkinds.md` 8.3): the every-n-th choice counts lists, not
+//!   jobs, and a list that holds only a wait is a case with no host call. Its
+//!   report names the pass and the list's place in its job.
 //! - Work the host side did first that the stream then finds done (a
 //!   texture's first upload): the stream lacks those calls. Shown as
 //!   differences of the title call that bound it.
@@ -61,6 +70,23 @@ enum Entry {
     /// The title's call `op` begins; `fresh`: at a piece of stream's start.
     Title { op: u64, fresh: bool },
     Host(Call),
+    /// The list's host list was cut here (at a wait or a write) and the case
+    /// goes on on the next one.
+    Cut,
+}
+
+/// What a side leaves besides its calls: its parts, in order.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) struct Tail {
+    pub(crate) parts: Vec<Part>,
+}
+
+/// A part: the waits it stands at (address, comparison, reference, 64 bits)
+/// and the writes it holds for after its run (address, what, bytes).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) struct Part {
+    pub(crate) waits: Vec<(u64, u32, u64, bool)>,
+    pub(crate) writes: Vec<(u64, String, usize)>,
 }
 
 #[derive(Default)]
@@ -69,12 +95,17 @@ struct Log {
     /// The D3D12 list armed for this side (0: none).
     armed: usize,
     done: bool,
+    tail: Tail,
 }
 
 /// One list recorded both ways.
 pub(crate) struct Case {
     kind: u32,
     pass: Option<usize>,
+    /// Its place among the lists of its job (0: the first).
+    fragment: Option<u32>,
+    /// What the comparison found (kinds of difference), once compared.
+    found: Mutex<Option<(Vec<String>, [usize; 2])>>,
     sides: [Mutex<Log>; 2],
     /// Sides not done.
     left: AtomicU8,
@@ -86,10 +117,12 @@ pub(crate) struct Case {
 const ENTRIES_MOST: usize = 1 << 20;
 
 impl Case {
-    pub(crate) fn new(kind: u32, pass: Option<usize>) -> Arc<Case> {
+    pub(crate) fn new(kind: u32, pass: Option<usize>, fragment: Option<u32>) -> Arc<Case> {
         Arc::new(Case {
             kind,
             pass,
+            fragment,
+            found: Mutex::new(None),
             sides: Default::default(),
             left: AtomicU8::new(2),
             aborted: Mutex::new(None),
@@ -156,15 +189,35 @@ impl Case {
         }
     }
 
-    /// `side` recorded its last call: its list is armed no more; with both
-    /// sides done the case is compared.
-    pub(crate) fn side_done(self: &Arc<Self>, side: Side) {
+    /// `side`'s list was cut: its calls go on on the host list `list` has now.
+    pub(crate) fn rearm(self: &Arc<Self>, side: Side, list: This) {
+        let armed = {
+            let mut log = self.log(side);
+            if log.done {
+                return;
+            }
+            log.entries.push(Entry::Cut);
+            std::mem::take(&mut log.armed)
+        };
+        #[cfg(feature = "diagnostics")]
+        if armed != 0 {
+            crate::replay::tap::disarm(armed as *mut std::ffi::c_void, self);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = armed;
+        self.arm(side, list);
+    }
+
+    /// `side` recorded its last call and leaves `tail`: its list is armed no
+    /// more; with both sides done the case is compared.
+    pub(crate) fn side_done(self: &Arc<Self>, side: Side, tail: Tail) {
         {
             let mut log = self.log(side);
             if log.done {
                 return;
             }
             log.done = true;
+            log.tail = tail;
             #[cfg(feature = "diagnostics")]
             if log.armed != 0 {
                 crate::replay::tap::disarm(log.armed as *mut std::ffi::c_void, self);
@@ -183,9 +236,20 @@ impl Case {
             *stats.not_compared.entry(why).or_default() += 1;
             return;
         }
-        let host = std::mem::take(&mut self.log(Side::Host).entries);
-        let stream = std::mem::take(&mut self.log(Side::Stream).entries);
-        let outcome = compare(&host, &stream, method_name, super::thin::op_name);
+        let (host, host_tail) = {
+            let mut log = self.log(Side::Host);
+            (std::mem::take(&mut log.entries), std::mem::take(&mut log.tail))
+        };
+        let (stream, stream_tail) = {
+            let mut log = self.log(Side::Stream);
+            (std::mem::take(&mut log.entries), std::mem::take(&mut log.tail))
+        };
+        let mut outcome = compare(&host, &stream, method_name, super::thin::op_name);
+        if let Some(d) = compare_tails(&host_tail, &stream_tail) {
+            outcome.differences.push(d);
+        }
+        *self.found.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((outcome.differences.iter().map(|d| d.kind.clone()).collect(), outcome.host_calls));
         stats.compared += 1;
         stats.title_calls += outcome.title_calls as u64;
         stats.host_calls[0] += outcome.host_calls[0] as u64;
@@ -208,12 +272,22 @@ impl Case {
                 tracing::warn!(
                     kind = self.kind,
                     pass = ?self.pass.map(|p| format!("title+{p:#x}")),
+                    list_in_job = ?self.fragment,
                     "host lists oracle: a new kind of difference, {}: {}",
                     d.kind,
                     d.detail
                 );
             }
         }
+    }
+}
+
+impl Case {
+    /// What the comparison found (kinds of difference, host calls of each
+    /// side): none before it (tests).
+    #[cfg(test)]
+    pub(crate) fn found(&self) -> Option<(Vec<String>, [usize; 2])> {
+        self.found.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -297,6 +371,28 @@ pub(crate) struct Outcome {
     pub(crate) expected: usize,
 }
 
+/// How two sides' parts differ, if they do.
+fn compare_tails(host: &Tail, stream: &Tail) -> Option<Difference> {
+    if host.parts.len() != stream.parts.len() {
+        return Some(Difference {
+            kind: "parts in number".to_owned(),
+            detail: format!("{} parts on the host list, {} by the stream: {host:?} against {stream:?}", host.parts.len(), stream.parts.len()),
+        });
+    }
+    for (n, (a, b)) in host.parts.iter().zip(&stream.parts).enumerate() {
+        if a.waits != b.waits {
+            return Some(Difference { kind: "a part's waits".to_owned(), detail: format!("part {n}: {:?} against {:?}", a.waits, b.waits) });
+        }
+        if a.writes != b.writes {
+            return Some(Difference {
+                kind: "a part's writes at the bottom of the pipe".to_owned(),
+                detail: format!("part {n}: {:?} against {:?}", a.writes, b.writes),
+            });
+        }
+    }
+    None
+}
+
 /// The title's calls of a log, each with the host calls it made (calls before
 /// the first title call under op `u64::MAX`).
 fn groups(entries: &[Entry]) -> Vec<(u64, bool, Vec<&Call>)> {
@@ -304,6 +400,8 @@ fn groups(entries: &[Entry]) -> Vec<(u64, bool, Vec<&Call>)> {
     for e in entries {
         match e {
             Entry::Title { op, fresh } => groups.push((*op, *fresh, Vec::new())),
+            // (Where the parts begin is compared by the tails.)
+            Entry::Cut => {}
             Entry::Host(call) => {
                 if groups.is_empty() {
                     groups.push((u64::MAX, false, Vec::new()));
@@ -488,23 +586,37 @@ mod tests {
     }
 
     #[test]
+    fn parts_are_compared_by_their_waits_and_writes() {
+        let part = |waits: Vec<(u64, u32, u64, bool)>, writes: Vec<(u64, String, usize)>| Part { waits, writes };
+        let a = Tail { parts: vec![part(vec![], vec![]), part(vec![(0x10, 7, 1, true)], vec![(0x20, "Value(3)".into(), 8)])] };
+        assert_eq!(compare_tails(&a, &a.clone()), None);
+        let mut b = a.clone();
+        b.parts[1].writes[0].1 = "Value(4)".into();
+        assert_eq!(compare_tails(&a, &b).map(|d| d.kind), Some("a part's writes at the bottom of the pipe".to_owned()));
+        let mut c = a.clone();
+        c.parts[1].waits.clear();
+        assert_eq!(compare_tails(&a, &c).map(|d| d.kind), Some("a part's waits".to_owned()));
+        assert_eq!(compare_tails(&a, &Tail::default()).map(|d| d.kind), Some("parts in number".to_owned()));
+    }
+
+    #[test]
     fn a_case_is_compared_when_both_sides_are_done_and_not_when_aborted() {
         let before = STATS.lock().unwrap().compared;
-        let case = Case::new(0, None);
+        let case = Case::new(0, None, None);
         case.title(Side::Host, 0, false);
         case.host(Side::Host, Call { slot: 0, words: vec![1], ids: 0 });
         case.title(Side::Stream, 0, false);
         case.host(Side::Stream, Call { slot: 0, words: vec![1], ids: 0 });
-        case.side_done(Side::Host);
+        case.side_done(Side::Host, Tail::default());
         assert_eq!(STATS.lock().unwrap().compared, before, "one side is not enough");
-        case.side_done(Side::Stream);
-        case.side_done(Side::Stream);
+        case.side_done(Side::Stream, Tail::default());
+        case.side_done(Side::Stream, Tail::default());
         assert!(STATS.lock().unwrap().compared > before);
-        let aborted = Case::new(0, None);
+        let aborted = Case::new(0, None, None);
         aborted.abort("a test's reason");
         aborted.abort("another");
-        aborted.side_done(Side::Host);
-        aborted.side_done(Side::Stream);
+        aborted.side_done(Side::Host, Tail::default());
+        aborted.side_done(Side::Stream, Tail::default());
         assert_eq!(STATS.lock().unwrap().not_compared.get("a test's reason"), Some(&1));
     }
 }

@@ -560,3 +560,150 @@ out, film 160.00-171.85 s; the capture's own cost: those 12 s ran at 71 ms a fra
 - Frame (port line intervals, quiet driver, up to the close; a picture run, not compared): 21-113 s
   48.8 ms, 113-155 s 43.9 ms, 178-195 s 34.2 ms (2 intervals); the dense window's interval 161-166 s
   88.5 ms.
+
+## 13. Combined run 7 (`combined7`, 2026-11-29; run `20261129-030510-combined7`)
+
+Marks as in sections 1-12. Chain log `bench\rootlayout-exe\combined7-chain\chain.txt`.
+
+**Merges (no conflicts; the hunks git merged by itself read):** `d4502213a` `fast/tablesfill`
+`324a8468c`, `7e6e018b4` `fast/hostlists0` `4132a09c1`, `9854ad002` `fast/landread` `a449b4505`,
+`2e694fd39` `fast/ownheap` `fba035ab8` (taken before the build on the coordinator's word; the merge
+differs from its tested tree `5004daeea` in `re_notes/ownheap.md` alone). Own commits: `a334b29e4`
+(`VICTORY_TIMELINE_WORLD=1`: the timeline's seconds from the world's first frame; the view places'
+sweep covers a 256th of a store above 2^16 cells), `c8014e705` (port line reader `-close`), tools
+`bd92e180c`, `a8b2b6b1d`, `959b163a8`, `7babb6c70` (`make_env7.py`, `chain7a.sh`, `stage7.sh`,
+`run7.sh`, `combined7-env.txt`, 112 switches: run 6's + `VICTORY_TABLES_AT_FILL=1` (check 64),
+`VICTORY_VIEW_PLACES_CELLS=524288`, `VICTORY_LIST_CENSUS=1`, `VICTORY_LAND_READ_ONLY=check`,
+`VICTORY_READ_SITES=0x948a00000+0x4fd00000`, `VICTORY_OWN_HEAP_CHECK=1`, timeline at film 135 s x 8
+(`VICTORY_TIMELINE_WORLD=1`), `VICTORY_CAPTURE_DENSE=160-172` at full size; without
+`VICTORY_OWN_TEXTURES` and its sample, on the coordinator's word after 6a).
+
+**Suites (measured, diag profile):** on `bd92e180c`: victory-gpu with diagnostics 913 passed, 1
+failed (`timeline::report::tests::real_waits_are_recorded_with_who_ended_them`, which failed alone
+too: its assertion at `report.rs:1235` wants a stack site named after the test and the recorded
+frames show only the test runner's, the test function inlined, derived from the frames);
+without diagnostics 790 passed; victory-loader 108 + 2 + 1; victory-hle 196 + 1 + 1, 9 ignored;
+xtask the two known failures; `go test` of the reader ok; build exit 0 (07:13-07:15 UTC, the
+ownheap merge already in the tree). On `2e694fd39`'s tree: victory-gpu without diagnostics 794
+passed, 1 failed (`viewplace::tests::a_fill_copies_a_place_of_the_epoch_now_and_nothing_else`,
+passed alone); the other suites are the ownheap agent's on `5004daeea`. `tested-commit.txt` was set
+to `7babb6c70` by hand on that ground (noted in `chain.txt`).
+
+**Machine turn (measured):** one `--all` entry from 07:27:04 UTC; build check 0 crates; run 6's
+binaries kept as `victory-674661b2a.exe/.pdb`, `victory-warm-674661b2a.exe`,
+`victory-play-674661b2a.exe` (`staged-commit.txt` said `674661b2a`, a notes commit over `281b04967`'s
+crates), each checked by sha256 (exe `c75b8ed7...cd419`); staged `7babb6c70` = sha256
+`cf37b7cb316a95d59751a4310d62664aca055602ec2b750de07e773d4e76464b`, diagnostics text present; plan
+0 to make, 0 to put in; rest 07:27:11-07:42:12; probes bands 10-14: cold seconds 8 (p95 15.0 ms,
+worst 561.6: fail), 1, 3 (p95 17.2, worst 172.0: fail), 1, 1: none passed; run from 08:05:09,
+world 08:06:21.0, 319.1 s in all. Written: frames 1,356 MB, timeline 20 MB, log 21.9 MB.
+
+**Read in the brief's order, stopped at item 3 (measured, `run.log`):**
+1. Pool patch: "at most 144 blocks of 128 KiB" at +0x5c5ff62; "the title's view heap is the host's
+   slot for slot" with `count=950272 dynamic=49727 asked_blocks=216 block_bytes=131072 blocks=144
+   views_below_pool=360448 count_is_views_plus_pool=true`. As asked.
+2. Device kept (no removal, panic or ERROR line); "no free dynamic descriptor slots" 0 times;
+   copystat's dynamic slots "0 refused" at 08:08:21.
+3. **Library: `made=0 loaded=3268 dropped_being_made=1`, the drop inside the film**: "dropped
+   while being made: 1" first in the pipeline line of 08:08:26.8 (0 at 08:08:21.8), film about
+   120.8-125.8 s. In that interval a mesh pipeline new to the title's run was translated and made
+   (`host mesh pipeline shaders=[mesh dd7a65a2d5c70fe4, pixel 737a5586bc79fabb]`, 08:08:23.13,
+   first bind frame 3973). Neither hash is in run 6's or 6a's log. The plan after the run still
+   reads 83,619 known and 0 to make (the book does not hold it; a bench run never saves the
+   library: `last_save_bytes=0`), so a repeat as it is would make it again in the film. Under the
+   rule the run is neither a time nor a picture result; items 4 on were not read.
+- Beside it (read, not a fault of this run): every world frame line drops 80-2,262 draws "without
+  a host pipeline", 132.7 a frame of them the ray-tracing structure builder (off) and three refused
+  compute pipelines at 1.1 a frame each; runs 6 and 6a alike (9,915 and 10,595 over their world
+  lines).
+
+### 13.1 Run 7's warm (`combined7w`, run `20261129-033050-combined7w`; chain `combined7b-chain\chain.txt`)
+
+**Why the drop (read):** the library counts of run 7 say `made=0 loaded=3268`: the mesh pipeline was
+in the library and loaded at its first draw; it is not in `early-pipelines.txt` (3,272 lines), so it
+was not started at load, and one draw was dropped while it loaded. The early list is written only by
+`library::save`, which a bench run never reaches with anything new (the workers' `save(false)` after
+the early batch, then `end()`, which the harness's WM_CLOSE never reaches). So `victory warm --used
+--plan` cannot count it: it plans library entries for early-list keys only.
+
+**Change:** `f3d5a261f` `VICTORY_SAVE_AT_CLOSE=1` (off by default): at a WM_CLOSE to the title's
+window a thread of ours runs `library::save(true)` and the book's flush once, then the title gets the
+message. Suites on `f3d5a261f` (`combined7w-chain`): victory-gpu with diagnostics 918 passed, 1 failed
+(`pooled_lists...`, passed alone); without diagnostics `viewplace...a_fill_copies...` failed once and
+passed alone; loader 108 + 2 + 1; hle 196 + 1 + 1; xtask the two known; go test ok; build exit 0.
+
+**The warm (measured):** staged `36113bba8` = sha256 `cf5b3b2c...0cd3` after run 7's binaries were
+kept as `victory-7babb6c70.*` (checked); plan 0 to make; no rest, no probe; run 08:30:50-08:36:10 UTC,
+world 08:32:02. Device kept; `dropped while being made: 0`; library `made=0 loaded=3268
+dropped_being_made=0 started_early=3275`; driver background 0-3 ms a frame from the world on (96 ms
+once at 08:32:02, the world's first second). The save line came at 08:35:19 with `saved=true ms=0`:
+nothing new had been asked for (no key outside the early list was drawn), so nothing was written;
+`early-pipelines.txt` and the library are unchanged (size and mtime). **The mesh pipeline was not
+drawn in the warm** (no line of `mesh dd7a65a2d5c70fe4, pixel 737a5586bc79fabb`), so it is not booked
+and the chain stopped before the repeat, as written (exit 9). Run 7's binary is still kept; the
+staged binary is the warm's.
+
+What this says of the cause (derived): the warm ran the same tree and set as run 7 (A2 on, pool 144
+blocks) and the title did not draw the pipeline; the first use in run 7 is the title's own variation
+by this one comparison, not a fixed effect of A2.
+
+### 13.2 Run 7's repeat (`combined7c`, run `20261129-041633-combined7c`): run 7's result
+
+Marks as before. Readings beside the staged binary: `combined7c-portline.txt` (reader `-close`),
+`combined7c-counts.txt` (`tools/bench/combined/agg7.py`), `combined7c-frame.txt` (frame6),
+`combined7c-cardnoise.txt`, chain `combined7c-chain\chain.txt`; first run's: `combined7-portline.txt`,
+`combined7-counts.txt`, `combined7-cardnoise.txt`.
+
+**What ran (read):** the staged binary as the warm left it, sha256 `cf5b3b2c...0cd3`, built from
+`f3d5a261f`; its crates differ from run 7's binary (`7babb6c70`, `cf37b7cb...`) by `f3d5a261f` alone
+(`VICTORY_SAVE_AT_CLOSE`: `pipeline.rs` `save_at_close`, the WM_CLOSE test in `lifecycle.rs`;
+`chain7a.sh` in the same commit is a tool). Set `combined7c-env.txt` = run 7's set +
+`VICTORY_SAVE_AT_CLOSE=1`, capture and timeline into their own folders. Plan 0 to make; rest
+08:38:52-08:53:54 UTC; probes bands 15, 0, 1, 2, 3: cold seconds 0, 1, 1, 2, 2, none passed; run
+09:16:33, world 09:17:51.5 (frame 1697), the harness's close 09:21:14.4 (the save-at-close line,
+measured: film 202.9 s), 331.4 s in all.
+
+**Read in the brief's order (measured; per frame from the world to the close unless said):**
+1. Pool patch and heap: as run 7 (216 asked, 144 granted, 950,272 = views plus pool, 49,727 dynamic).
+2. Device kept; "no free dynamic descriptor slots" 0; dynamic tables refused 0.
+3. Library `made=0 loaded=3269 dropped_being_made=0 started_early=3276`; the three frame lines with
+   pipelines "being made" are before the world (09:16:50-09:17:21). Two mesh pipelines were made in
+   the film without a drop (mesh `99daf52a34e3b6a4`/pixel `4479187af47f2660` at 09:18:29, mesh
+   `adb3ace598f95ee2`/pixel `84fa3f0e36ec63f4` at 09:19:37); run 7's mesh `dd7a65a2d5c70fe4` was not
+   drawn. Driver background 26-82 ms a frame at film 0-10 s, 0-4 ms after but 11 ms at about film 166
+   (the dense window). The close's save wrote the early list (3,272 lines, rewritten) and
+   `slow-pipelines.txt` (848 to 849 lines); the library file unchanged.
+4. A2's check: 18,459 fills (26,955 slots) checked, bytes 0, resource 0, not made 0; 1,432 binds,
+   records 0. View places' check 38,711 compared, all 0.
+5. Port line (run 7's first run / 6a): `tables_at_fill` 499 (534 / -) against `tables_fell_back`
+   10,702 (11,124): 4.5 % taken; `fell_not_filled` 5,031 (47.0 %), `fell_no_place` 3,922 (36.6 %),
+   `fell_place_stale` 966 (9.0 %), `fell_moved` 783 (7.3 %), `fell_shader` 0, `fell_other` 0.
+   `tables_made` 0 (0 / 2,623), `root_tables_made` 1,598 (1,702 / 1,738), `list_views_made` 0
+   (0 / 4,559), `own_tables_read` 8,613 (8,990 / 6,674), `slots_mirrored` 48,201 (49,400 / 30,727).
+   View places: missed another view in the cell 188 a frame (407 / run 6 1,245 at 2^16 cells).
+   (B): watch_asks 158.0 (161.5 in 6a), refused 13.7 (14.1), guard_blocks 72.7 (69.4), guard_faults
+   41.2 (36.9), refreshes 678 (691), tex_old_path 38.8 (39.3), landed_unread 1.25 MB, left 0,
+   brought back 0. (C): 215.7 lists submitted, 214.7 replayed, 24,848 calls (25,994), host lists 0.
+   Every condition not zero.
+6. Own heap: lag 0/1/2/3+ frames 66,050 / 7,525 / 0 / 0; heap_window_locks 0.31, reuses 0; what the
+   pool did not take 597.1 refreshes and 1,115.3 KB a frame = the account's write-combined rows
+   (380.3 + 216.8 refreshes, 1,115.3 KB).
+7. Time on the title's threads in the fill: median 28.5 ms a frame (binds served 3.3 ms). List
+   census: 215.7 lists, 26,145 calls, 226.8 ms on our list threads; passes by ms +0x657280 44.8 (16.8 %
+   of calls), +0x47df60 42.5 (18.9 %), +0x111c540 10.4 (4.7 %), the rest under 5.4 ms; "none known"
+   never in a world line's top 12. Title fence waits 0.8 a frame, 5.5 us mean, 0.06 timeouts.
+8. `VICTORY_LAND_READ_ONLY=check`: census hits on marked pages up to 0.33 reads and 0.27 writes a
+   frame in the census windows, by title+0x501eb50 (7), 0x7ffbe50caf42 (11) and title+0x3afd37 (1):
+   not 0, so `=1` is not shown safe.
+9. Picture: the dense window 148 frames, card noise at most 3.32 (6a 3.36); by eye at full size the
+   deer card with "Animation Technology Direction" at film 164.0-165.4 s, then the shark card with
+   "Graphics and VFX Technology Direction" at 166.3-167.5 s: run 5's and 6a's order and content.
+   Full captures: none of the world's over 3.2 MB, sizes as 6a's (no sheet comparison made beyond
+   this).
+10. Frame (frame6: the port line's intervals, quiet driver, up to the close): film 21-113 s median
+   51.3 ms (17 intervals), 113-155 s 49.4 ms (7), 178 s to the close 34.7 ms (4); 6a 48.8 / 43.9 /
+   34.2. Slow intervals with a quiet driver: 97.9-113.6 s (65-78 ms; the census window at 112 s),
+   134.1-139.7 s (71.3 ms, the timeline window at 135 s), 160.6-165.9 s (105.8 ms, the dense window).
+   Timeline, 8 frames from film 136.0 s (asked 135, `VICTORY_TIMELINE_WORLD=1`): 68.9 ms a frame;
+   the chain per frame: indirect bind 10.6, a landing's job 7.5, the card running 6.9, the heap
+   pass's textures 6.7, woken not running 4.0, recording inside our list calls 3.0.

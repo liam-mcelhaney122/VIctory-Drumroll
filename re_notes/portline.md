@@ -125,3 +125,60 @@ What the next run must confirm: that `ours_kib_walked` (without the switch) is a
 switch, `ours_kib_walked - arena_kib_walked` 0 and the picture whole. The account's `[watch]`
 text now says that a kernel asking is booked whole to its first page's region (a per-region split
 was not done: region boundaries are not cheap to walk per asking).
+
+## 7. Revision after combined6 (2026-11-29)
+
+Run 6 (measured by the coordinator, `combined6-*.txt`): `ours_kib_walked` 494 MiB a frame of
+804, `arena_kib_walked` 0: section 3 holds, the old `other` row is `memory.rs`'s memory.
+`announced_misses` 0 over the film, two misses 0.15 s before the world: the first askings of a
+64 MiB arena (1,018 pages) and of the 16 MiB directory (256 pages, 4,094 parts).
+
+**The misses' cause (measured on this PC, test `upload::tests::the_first_touch_of_fresh_memory_is_reported_written`):**
+fresh committed watched memory is reported unwritten while untouched, but every page that is
+first touched, by a read too, is reported written (a 4 MiB region read whole: 1,024 of 1,024
+pages). Whole regions were "written" on their first asking with no write: the refresh reads
+them. **Fix**: in the check form `upload::settle` touches each page once and resets the watch
+when the memory is reserved, so the comparison starts with writes only (same test: a read after
+settling reports 0 pages, one write 1). Off form unchanged. **Why `=1` is right for those first
+askings anyway**: their bytes are zeros, and the copy's card side and staging are committed
+resources made without `CREATE_NOT_ZEROED` (`host.rs` `uav_buffer_once`, `shared_buffer_once`),
+which Direct3D 12 zero-initialises; announcements alone send nothing for them, and nothing
+needs sending.
+
+**Start totals**: `RUN_RULE` (`unwatched_asks`, `announced_partial`, `announced_misses`,
+`tex_unannounced`) are printed since the start in ` | S name_since_start=N`; the reader judges
+them by these. `tex_unannounced` (fast/owntex's check miss) is now in the B1 verdict.
+
+**The close**: `lifecycle.rs` `window_proc` sees the harness's `WM_CLOSE` (passed on unchanged)
+and prints "port conditions: the window was asked to close" and a port line
+`when=at_the_close_request`; `bench.py` records `meta.close_posted_utc`. For older runs the
+reader takes `-close` (the harness writes `world-window.png` right before it posts the close:
+run 6's at 05:44:19.193Z, its log ends 45 s later). The reader prints frame time per interval with
+the driver background line (busy at 1 ms a frame or more) and the stretches 21-113, 113-155,
+178-close. Run 6 cut there: 50.2 ms (quiet 52.3) over 21-113, 46.0 over 113-155, 34.7 over
+178-close (2 intervals only).
+
+**`VICTORY_UPLOAD_OWN`**: a host copy of an arena is made only when a draw or dispatch names an
+arena address on the card side (a root or table view, indirect arguments) or `memory.rs` maps a
+page of it for a by-address reader; fills of root constants read upload memory on the processor
+at the submission, no copy. Run 6's by-address line: 0 builds, "upload memory 0", 13 dispatches
+reading by address. So in this film the switch only allocates the arenas unwatched (which then
+nobody asks about). The in-place path is not dead for the title: a top-level structure build
+reads its instances in upload memory (`memory.rs` `named_in_upload`), and a root view into
+upload memory would make a copy. Kept, untested in the title.
+
+**The joined asking over the directory and the arena** (derived by `fast/heapbufs`,
+`re_notes/heapbufs.md` `df0cc3927`: the directory `0xb353c0000` + 16 MiB ends where the arena
+`0xb363c0000` begins; the 8 MiB gap rule joins them, the kernel refuses, the range is halved).
+Checked against the misses (read): the check form compares only an asking that lies wholly in
+one announced region (`kernel_written`, `Some((region, true))`); the joined one goes to the
+kernel, is refused (nothing reset, nothing compared) and its pieces, each inside one region, are
+compared. So no comparison was made against a partial answer; the misses are the first-touch
+reports (their counts are whole regions, as the test shows). But `=1` had a flaw the joined
+asking exposes: an asking over announced regions side by side was counted `announced_partial`
+(a run-rule tripwire) and refused, some 7.6 a frame by that note's count. Fixed (`8a4f6eb1d`):
+a range wholly covered by announced regions together (`Ranges::covers`) is answered from the
+announcements. With `=1` nothing asks the kernel about this memory at all: the first askings
+take what was announced (their zero pages need nothing: the card side starts zeroed), a joined
+one likewise. The port line's counting of refused askings (`watch.rs` about 742) is
+`fast/heapbufs`'s change; not made here.
