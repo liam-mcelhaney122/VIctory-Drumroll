@@ -97,7 +97,7 @@ done
 step "quiet: nothing compiling or running; the run starts"
 mkdir -p "$R/frames-combined8" "$R/tl-combined8"
 echo "$(date -u +%FT%TZ) $COMMIT" > "$LOGS/run-started.txt"
-NOTE="combined run 8: fast/combined8 $COMMIT (fast/combined + fast/portline a3b28682c + fast/owntex 80f97c92f + fast/nativedesc cafebb880 (A2, A3, places per copy) + fast/hostlists0 171c63998 + module bases); run 7's set with VICTORY_MEMORY_ANNOUNCED=1, VICTORY_OWN_TEXTURES=observe, VICTORY_VIEW_PLACES_CELLS unset, VICTORY_TABLES_REST=1 (check 64), VICTORY_HOST_LISTS=pass=0x111c540,pass=0x1353d40 (oracle 16), VICTORY_SAVE_AT_CLOSE=1; cache-place; after a 15 min rest and read probes (combined8-chain/probe-*.tsv)"
+NOTE="combined run 8: fast/combined8 $COMMIT (fast/combined + fast/portline a3b28682c + fast/owntex 80f97c92f + fast/nativedesc cafebb880 then 3d56507d2 (A2, A3, places per copy, places at creation, the fill's early stop, the misses' census) + fast/hostlists0 171c63998 + fast/landread a95b914c6 + module bases); run 7's set with VICTORY_MEMORY_ANNOUNCED=1, VICTORY_OWN_TEXTURES=observe, VICTORY_VIEW_PLACES_CELLS unset, VICTORY_TABLES_REST=1 (check 64), VICTORY_VIEW_PLACES_AT_CREATE=1, VICTORY_TABLES_AT_FILL_STOP=1, VICTORY_VIEW_PLACES_CENSUS=1 (fixed), VICTORY_HOST_LISTS=pass=0x111c540,pass=0x1353d40 (oracle 16), VICTORY_SAVE_AT_CLOSE=1; cache-place; after a 15 min rest and read probes (combined8-chain/probe-*.tsv)"
 python -I "$WT/tools/bench/combined/run3.py" run "$EXE" "$ENVF" combined8 "$NOTE" > "$LOGS/bench.txt" 2>&1
 step "bench exit $?"
 step "written: frames $(du -sm "$R/frames-combined8" | cut -f1) MB, timeline $(du -sm "$R/tl-combined8" | cut -f1) MB"
