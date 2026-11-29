@@ -253,3 +253,129 @@ That the switch shows a whole picture; that no title processor code writes texel
 `shown_at` (read in code, not tested with the table on); whether the title reads texture bytes back
 (1.4); the cost of `with_title` against the old in-place read for large textures; whether the 64 KiB
 grain over-announces in practice.
+
+## 7. Revision after runs 6 and 6a (2026-11-29)
+
+Runs read (read-only): `20261129-003930-combined6` (`VICTORY_OWN_TEXTURES=check`, sample 16) and
+`20261129-014106-combined6a` (the same without it, every frame of film 160-172 s at full size).
+
+### 7.1 The credit cards (measured in the two logs; derived where said)
+
+- **The video reading is refuted for the card picture.** The video hook (`ownres` `video`,
+  title+0x532f140) is counted per second in the line "own resources a frame ... video frames final".
+  In 6a it reads 0.00 every second from 06:44:50 to 06:45:06, first 0.57 at 06:45:07.5, then
+  2 a frame. The full captures put film 163 s at 06:45:03.76 (frame 5028), so the deer
+  (164.5 s) and the shark (165.6 s) come before the first counted video frame. Run 6 is the same:
+  video 0 from 05:42:53.9 to 05:43:48.9, first 0.19 in the second ending 05:43:49.95, after the
+  bad frames 5585 and 5593 (05:43:47.4, 05:43:48.3). The credits' videos start after the shark
+  card. The start screen's video is real: 1.0 a frame from 05:39:51 to 05:40:05, and the
+  2,211,840-byte texture `0x54cc00000` changed from its first second on (a 1920 x 1152 one-byte
+  plane: derived).
+- **The texture of the card's picture.** Run 6a's old path logs "a texture picked by index
+  changed after its upload with nothing to tell of it". At 06:45:04.82 (film about 164.4 s, the
+  deer's arrival) it names two textures, both found one frame after their upload, at the first
+  look, and both in the tiled heap's card view:
+  - slot 52319, `0x58c000000`, 1,179,648 bytes, 18 of its blocks shown elsewhere;
+  - slot 52308, `0x58bc00000`, 786,432 bytes, 12 shown elsewhere.
+
+  Their format and the creation caller that made them are in no log: no line names a texture's
+  creation by address, and the creation hook keeps only the mip manager's and R11 textures. The
+  sizes fit 1,024 x 1,152 and 1,024 x 768 at one byte a texel (BC3 or BC7 without mips): derived,
+  not shown.
+- **What is not the writer, by 6a's lines at 06:45:02-06:45:07:** no title copy command done on
+  the processor (`[copy]` and `[copydst]` are empty every second); landings only into
+  `x900000000-gfx-coherent` and `x948a00000-gfx-wc`, none into the tiled heap; no video frame.
+- **The defect (read in this branch's code), in an announced class.** An address announcement
+  stamped only the address it named. Three kinds name one address only: a DirectStorage read into
+  an address (`dstorage.rs` `into_destination_now`: `kernel_writing(destination)`, its drop, then
+  `kernel_will_write` = `watch::writing` > `filled`), a file read, and the runtime's own notices.
+  The tiled heap shows every page at two addresses, so a texture's bytes read in through the
+  processor view `0x18c...` moved no epoch at the card view `0x58c...`, where the texture is
+  sampled. The old path has the same gap for its slots (`descriptor::host::remapped(at, len)`
+  marks that one address); its guards and hashes caught the change instead (6a's line above).
+  A taken texture read through a table was held at the deer's epoch for good, so the shark never
+  came. A read caught in the middle of a write explains the four tinted frames (derived; nothing
+  logs it).
+- **Likely owner (not shown).** The mip-streaming manager fills its textures by such a read into
+  an address (`writers-open.md` 3.3, `+0x1941b0`).
+- **Why `check` did not count it.** The card textures were taken (15 in 16 are), and `check`
+  compares only the sample and the textures it does not take: nothing compared a taken texture
+  with anything. Of the 4,196 counted, the log named only the first 100, all one texture at the
+  start screen. The rest of the log says only that they are the old path's changes of the sample
+  and of untaken textures: 0.83 a frame, against 2 announced changes in all
+  (`tex_changes_announced`). With the defect above, most of them are likely address reads seen at
+  the other view (derived). The revision names each address.
+
+### 7.2 What the revision changes (commits `90a07779e`, `732c3fba1` and the fixes after them)
+
+1. **Every view announced.** `owntex::announce` stamps the bytes at every address that shows
+   them: the tiled heap's twin view (from the title's own words) and the runtime's other views of
+   the same pages (`inplace::shown_elsewhere`). With textures taken, it also makes the texture
+   slots there due again. Port line figure: `tex_announced_elsewhere`.
+2. **Video planes, and every texture the title locks, are classed off.** The lock hook
+   (`port_locks` `locked`, installed whenever `VICTORY_OWN_RESOURCES` is set) hands
+   `owntex::locked` the lock record's range and, for a texture object (tag 0x980), the texture's
+   memory. Tiled-heap memory locked once stays on the old path for the rest of the run, at both
+   views. It is counted (`tex_excluded_kib`) and logged (the first 50).
+   - Why this and not an announcement of the planes at title+0x532f140: Bink locks each plane
+     once, at title+0x442f760, before any decode, so the class is known before the first write.
+     The video hook counts only the frames that pass the routine's own test, and nothing shows
+     that it comes for every frame Bink writes.
+   - Not verified: that the planes lie in the tiled heap at all, and that the lock's record names
+     their memory.
+3. **The check names the film's changes.**
+   - Each unannounced address is logged once, with the path that found it, its region, whether it
+     was locked, its other views, and whether a landing was near.
+   - The writer is named when a guard fault opened one of its blocks or a block of one of its
+     other views: as `title+0x...`, or as an address outside the image.
+   - A line every five seconds, beside the port line, gives totals since the start: announcements
+     by source (filled, file_read_end, written, remapped, unmapping, done, pages), locked memory
+     left out, compared changes announced or not (and how many of them in the tiled heap), the
+     number of addresses, and the busiest twelve.
+   - The port line keeps the totals since the world began.
+4. **`observe`, a new mode, is a pure observer.** Nothing is taken: every texture stays on the
+   old path, and every change the old path finds is compared.
+   - What it does change: the announcements are stamped (memory and time), a digest is taken of a
+     write-watched texture when it is read, and the guard handler fills its writer table.
+   - `check` acts by design (15 in 16 taken textures follow the announcements). In run 6 it
+     changed one thing more: the slots made due by `title_memory_written`. That is now done only
+     when acting; in the default settings the function is hardly called (only with
+     `VICTORY_STREAM_NOTICE=0`).
+   - **Coverage.** The sample is fixed by address, so it covers about 6 % of taken textures over
+     any film. A rotating sample would cover all of them within 16 periods, but every rotation
+     moves textures from one path to the other, and the old path's first read finds "changed" with
+     nothing to compare against. `observe` covers every texture in one run, so it is the proof run.
+5. **The grain.**
+   - Stamps go per texture's own bytes. Each 64 KiB block keeps two epochs: one for announcements
+     that covered it whole, one for any announcement. Partial announcements are kept per 4 KiB.
+     A question about part of a block is answered by that part's 4 KiB stamps, so neighbouring
+     textures in one block no longer make each other detile.
+   - A file read is stamped once, at its end; the start stamp is gone. A texture read while the
+     bytes are coming is read again after the end stamp.
+   - A taken texture's host copy holds its epoch in place of a digest, so the texture pass's
+     `unchanged` answers "nothing announced since" without reading the memory. Before, `unchanged`
+     was always false for taken textures.
+   - Measured: run 6's pass made 533,829 uploads (18.6 GB) against run 5's 192,451 (8.0 GB), by
+     the queue line's "uploads N whole". Derived: that, more than the grain, is the 85.9 detiled a
+     frame, since each upload of an index-picked texture makes a fresh staging buffer and counts
+     one detiling.
+   - Memory: two block tables of 5.8 MB each, plus 2 MiB of 4 KiB stamps for each GiB that gets a
+     partial announcement (assumed under 64 MiB over the tiled heap's two views).
+
+### 7.3 The next run (proposed)
+
+On combined set 6, with:
+
+- `VICTORY_OWN_TEXTURES=observe` first (nothing changes but the counting);
+- `VICTORY_CAPTURE_DENSE=160-172`, `VICTORY_CAPTURE_DENSE_DIV=1`.
+
+Read:
+
+1. `cardnoise.py` over the dense window: all 168 frames whole, deer then shark at 164.5 and
+   165.6 s, as in 6a.
+2. The own-textures line in the last five seconds: `tex_unannounced` by address, with
+   `0x58c000000` and `0x58bc00000` (or whatever holds the cards in that run) and their writers.
+3. `tex_announced_elsewhere` above zero, and `file_read_end` among the sources.
+
+If the tiled heap's unannounced count is zero, then one run with `=1` and the same dense window.
+The cards must be whole and change at 165.6 s, and `tex_excluded_kib` says what the locks left out.
