@@ -1445,6 +1445,12 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        // (Views made of the old copy name what a making does not find any
+        // more: `crate::viewplace`.)
+        crate::viewplace::copy_gone(&old.0.texture);
+        if let Some(twin) = &old.1 {
+            crate::viewplace::copy_gone(&twin.colour.texture);
+        }
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -2540,6 +2546,7 @@ pub(crate) fn let_go_idle() {
             }
         };
         if let Some((host, _)) = gone {
+            crate::viewplace::copy_gone(&host.texture);
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -3253,8 +3260,10 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
+            crate::viewplace::copy_gone(&host.texture);
             crate::host::retire(host);
             if let Some(twin) = twin {
+                crate::viewplace::copy_gone(&twin.colour.texture);
                 crate::host::retire(twin);
             }
         }

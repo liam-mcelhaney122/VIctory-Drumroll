@@ -1020,7 +1020,7 @@ fn prefill_levels(list: &HostList, copy: &crate::resource::HostTexture, levels: 
     }
     copy.prefilled.store(levels, Relaxed);
     // (Views of it made before show fewer levels: `crate::viewplace`.)
-    crate::viewplace::changed();
+    crate::viewplace::copy_gone(&copy.texture);
     crate::texstore::PREFILLED.fetch_add(1, Relaxed);
     true
 }
@@ -1546,6 +1546,7 @@ impl Staging {
             }
             last.announced = epoch;
         };
+        let _caller = crate::askcensus::by(crate::askcensus::Caller::Texture);
         if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
             crate::owntex::asked(false);
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {

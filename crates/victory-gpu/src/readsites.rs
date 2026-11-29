@@ -525,7 +525,9 @@ pub(crate) fn fault(code: i32, parameters: u32, information: &[usize], instructi
     // A page whose landing `VICTORY_LAND_READ_ONLY` leaves out, or would
     // (`crate::landread`): named.
     if kind < 2 && range.landed[page].load(Relaxed) & LEFT_MARK != 0 {
-        crate::landread::hit(at, instruction, kind == 1);
+        // SAFETY: the handler's context of the faulting thread.
+        let rsp = if context.is_null() { 0 } else { unsafe { (*context).Rsp as usize } };
+        crate::landread::hit(at, instruction, kind == 1, rsp);
     }
     // The census: whose bytes the title reads, and who reads them.
     if census::on() {
@@ -1270,19 +1272,23 @@ pub(crate) fn landing(at: usize, len: usize) {
     if !ACTIVE.load(Acquire) || len == 0 {
         return;
     }
+    // (Only the pages of what `crate::landread` would leave out are marked.)
     let left = crate::landread::would_leave(at, len);
-    if !census::on() && !left {
+    if !census::on() && left.is_empty() {
         return;
     }
     let Some(sites) = sites() else {
         return;
     };
-    let whose = census::whose(Some(crate::port_classes::class_at(at as u64))) as u8 | if left { LEFT_MARK } else { 0 };
+    let whose = census::whose(Some(crate::port_classes::class_at(at as u64))) as u8;
     let end = at.saturating_add(len);
     for r in sites.ranges.iter().filter(|r| r.start < end && at < r.end) {
         let (first, last) = ((at.max(r.start) - r.start) / KERNEL_PAGE, (end.min(r.end) - r.start).div_ceil(KERNEL_PAGE));
         // (A page `crate::landread` marked stays marked.)
         r.landed[first..last.min(r.landed.len())].iter().for_each(|p| p.store(whose | (p.load(Relaxed) & LEFT_MARK), Relaxed));
+    }
+    for (a, b) in left {
+        left_mark(sites, a, b - a);
     }
 }
 
@@ -1296,9 +1302,13 @@ pub(crate) fn left_out(at: usize, len: usize) {
     if !ACTIVE.load(Acquire) || len == 0 {
         return;
     }
-    let Some(sites) = sites() else {
-        return;
-    };
+    if let Some(sites) = sites() {
+        left_mark(sites, at, len);
+    }
+}
+
+/// Marks the pages of `[at, at + len)` with [`LEFT_MARK`].
+fn left_mark(sites: &Sites, at: usize, len: usize) {
     let end = at.saturating_add(len);
     for r in sites.ranges.iter().filter(|r| r.start < end && at < r.end) {
         let (first, last) = ((at.max(r.start) - r.start) / KERNEL_PAGE, (end.min(r.end) - r.start).div_ceil(KERNEL_PAGE));
