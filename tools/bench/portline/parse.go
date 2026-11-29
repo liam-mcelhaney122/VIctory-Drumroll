@@ -49,6 +49,9 @@ var Figs = []Fig{
 	{"landed_read_back", "B", "bytes landed into read-back buffers", ""},
 	{"landed_dynamic", "B", "bytes landed into dynamic buffers", "whether the processor reads them"},
 	{"landed_unknown", "B", "bytes landed where no class or no buffer object is known", "whether the processor reads them"},
+	{"landed_unread", "B", "bytes landed into buffers no title code is known to read (never locked, no sibling locked, not seen read; crate::landread)", "a read with no lock outside the read census"},
+	{"left_on_card", "B", "bytes of shader writes left on the card instead of landed (VICTORY_LAND_READ_ONLY)", ""},
+	{"brought_back", "B", "bytes brought back from the card after being left there (a write, a lock, another copy...)", ""},
 	{"seals_made", "B", "seals made (a copy's pages made read-only)", ""},
 	{"seal_bytes", "B", "bytes they made read-only", ""},
 	{"seal_answers", "B", "refreshes a seal answered", ""},
@@ -192,7 +195,12 @@ func Judge(v func(string) float64, has func(string) bool) []Verdict {
 	}
 	bw := check("B1 write watch asked", []string{"watch_asks", "unwatched_asks", "announced_partial", "announced_misses"}, nil)
 	bg := check("B2 title pages guarded", []string{"guard_blocks", "guard_blocks_tabled", "guard_faults", "seals_made", "card_only_closed"}, nil)
-	bl := check("B3 copied back unread", []string{"landed_card_only", "landed_written_once"}, []string{"landed_unknown", "landed_dynamic"})
+	// (With crate::landread's figure in the log, the bytes it finds unread count too.)
+	b3 := []string{"landed_card_only", "landed_written_once"}
+	if has("landed_unread") {
+		b3 = append(b3, "landed_unread")
+	}
+	bl := check("B3 copied back unread", b3, []string{"landed_unknown", "landed_dynamic"})
 	c := Verdict{Cond: "C host lists, no second pass", State: "zero"}
 	for _, n := range []string{"lists_replayed", "calls_replayed"} {
 		if !has(n) {
