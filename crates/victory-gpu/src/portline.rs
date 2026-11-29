@@ -106,6 +106,15 @@ pub(crate) enum Fig {
     FellOutside,
     /// Sampler tables that went the old way (also in `tables_fell_back`).
     FellSamplers,
+    /// Of `fell_not_filled`: tables given from outside (an outside object's
+    /// table, `+0x4fa8620`/`+0x4fa9380`, `crate::notfilled`) that no other
+    /// path took (with `VICTORY_TABLES_REST`'s outside part they are its).
+    NotFilledOutside,
+    /// Of `fell_not_filled`: in no outside object's table (the pool, or
+    /// elsewhere below it): no writer of these is known in the image.
+    NotFilledOther,
+    /// Of `fell_not_filled`: not classed (the outside objects not read yet).
+    NotFilledUnclassed,
     // ---- (B) mirroring of title memory (`crate::watch`, `crate::host`,
     // `crate::seal`, `crate::cardonly`).
     /// Kernel askings of the write watch (`GetWriteWatch`, every caller:
@@ -343,6 +352,9 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("picked_bound", 'A'),
     ("fell_outside", 'A'),
     ("fell_samplers", 'A'),
+    ("notfilled_outside", 'A'),
+    ("notfilled_other", 'A'),
+    ("notfilled_unclassed", 'A'),
     ("watch_asks", 'B'),
     ("watch_kib_walked", 'B'),
     ("watch_refused", 'B'),
