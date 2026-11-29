@@ -144,7 +144,7 @@ pub(crate) enum Fig {
     /// `check`: announced pages the kernel did not find written.
     AnnouncedExtra,
     /// KiB walked by askings that overlap any memory of ours from
-    /// `crate::upload::reserve`: the upload arenas and the directory of title
+    /// `crate::upload::reserve_with`: the upload arenas and the directory of title
     /// memory by address with its arenas (`crate::memory`, 16 and 64 MiB).
     OursKibWalked,
     // ---- (C) lists (`crate::list::thin`, `crate::queue`).
