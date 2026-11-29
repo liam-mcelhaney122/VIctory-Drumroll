@@ -218,3 +218,20 @@ func TestAProofRunsTripKeepsItsConditionFromZero(t *testing.T) {
 		t.Fatal("guards refused by the trip are still guards")
 	}
 }
+
+func TestTheHeapFormsFiguresAreReadAndJudgeNoCondition(t *testing.T) {
+	set := map[string]string{"lists_submitted": "50/5", "host_lists_submitted": "50/5", "ua_heap_made_kib": "204800/0", "ua_heap_copy_bytes": "6408/6.4", "ua_heap_differences": "3/0.003"}
+	l, ok := ParseLine(lineWith("1", 10, set))
+	if !ok || l.Total["ua_heap_made_kib"] != 204800 || l.Total["ua_heap_differences"] != 3 || l.Mean["ua_heap_copy_bytes"] != 6.4 {
+		t.Fatalf("%+v", l.Total)
+	}
+	v := func(n string) float64 { return float64(l.Total[n]) }
+	has := func(n string) bool { _, ok := l.Total[n]; return ok }
+	for _, j := range Judge(v, has) {
+		for _, w := range j.Why {
+			if strings.HasPrefix(w, "ua_heap") {
+				t.Fatalf("a check figure keeps %s from zero: %+v", j.Cond, j)
+			}
+		}
+	}
+}

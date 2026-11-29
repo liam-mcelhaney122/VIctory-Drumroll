@@ -592,8 +592,15 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
     // (`crate::landread`; two loads when nothing is left).
     #[cfg(windows)]
     crate::landread::title_copies(from as usize, n);
+    // Out of the heap form's buffers in card memory (`crate::uaheap`): with
+    // streaming loads; counted, and with its check compared with the landings.
     // SAFETY: by the caller.
-    let out = unsafe { real(to, from, n) };
+    #[cfg(windows)]
+    let done = unsafe { crate::uaheap::copy_out(to, from, n) };
+    #[cfg(not(windows))]
+    let done = false;
+    // SAFETY: by the caller.
+    let out = if done { to } else { unsafe { real(to, from, n) } };
     let len = MARKS.len.load(Acquire);
     if len != 0 && n >= 4 {
         let start = MARKS.start.load(Relaxed);

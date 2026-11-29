@@ -4920,6 +4920,14 @@ impl Shadow {
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
+    /// Whether shaders' writes declared on `[address, address + len)` of the
+    /// copy are not landed yet (declared at a submission, not done with:
+    /// [`Shadow::copy_back_done`]) (`crate::uaheap`'s check).
+    pub(crate) fn pending_over(&self, address: usize, len: usize) -> bool {
+        let end = address.saturating_add(len.max(1));
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, b)| a < end && b > address)
+    }
+
     /// Whether all of the copy's title memory was asked for write-combined
     /// ([`title_memory_write_combined`]); found once.
     fn write_combined(&self) -> bool {
