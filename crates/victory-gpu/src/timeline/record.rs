@@ -462,6 +462,11 @@ struct Asked {
     after: Vec<f64>,
     frames: u64,
     started: std::time::Instant,
+    /// `VICTORY_TIMELINE_WORLD=1`: the seconds are of the film, counted from
+    /// the world's first frame (`crate::capture::world_began`, known with
+    /// `VICTORY_CAPTURE_WORLD`), as the fault book's and the read census's;
+    /// no recording begins before the world.
+    world: bool,
 }
 
 /// `<from s>[+<from s>..],<frames>,<file>`, or a file alone.
@@ -498,6 +503,7 @@ fn asked() -> Option<&'static Asked> {
                 after,
                 frames: frames.clamp(1, 60),
                 started: std::time::Instant::now(),
+                world: crate::switch::on("VICTORY_TIMELINE_WORLD"),
             })
         })
         .as_ref()
@@ -536,7 +542,15 @@ pub(crate) fn presented() {
     let Some(&after) = asked.after.get(stage.made) else {
         return;
     };
-    if stage.writing || asked.started.elapsed().as_secs_f64() < after {
+    let since = if asked.world {
+        match crate::capture::world_began() {
+            Some(at) => at.elapsed().as_secs_f64(),
+            None => return,
+        }
+    } else {
+        asked.started.elapsed().as_secs_f64()
+    };
+    if stage.writing || since < after {
         return;
     }
     if !stage.ready {

@@ -40,6 +40,8 @@ pub mod descriptor_sites;
 pub mod port_locks;
 #[cfg(windows)]
 pub mod table_fill;
+#[cfg(windows)]
+pub mod pool_blocks;
 #[cfg(windows)] pub mod draw_census;
 #[cfg(windows)] pub mod fence_wait;
 pub mod alloc_sites;
@@ -61,6 +63,8 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
+#[cfg(windows)]
+pub use tls::title_index as title_tls_index;
 #[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]

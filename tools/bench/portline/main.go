@@ -106,7 +106,8 @@ func Read(in *bufio.Reader, cut time.Time) Result {
 			r.Lines++
 			s = Clean(s)
 			at, stamped := Stamp(s)
-			if !closed && stamped && !r.Close.IsZero() && at.After(r.Close) {
+			// (At or after the close: left out.)
+			if !closed && stamped && !r.Close.IsZero() && !at.Before(r.Close) {
 				closed = true
 			}
 			if closed {

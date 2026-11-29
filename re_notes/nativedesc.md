@@ -376,3 +376,26 @@ draw is readiness (5.5), not descriptors.
    the hold on a hit, not the design. Sure (read and measured by others).
 8. **Places hold resources** (mine): up to `VICTORY_VIEW_PLACES_CELLS` resources for up to 4 frames
    after last use, which can delay `let_go_idle` by that long. Bounded, untested in the title.
+
+## 6. Tests (measured, through the machine queue; logs in the session's temp folder `nativedesc-logs`)
+
+Tested tip `e520ee2b5`: `fast/combined` `441269a81` merged (`adbb7a045`), `fast/portline`
+`afb5b5adf` merged (`1404ed59f`), the places' two figures in the port-conditions line. Profile
+`diag`, `--features diagnostics`, `tools/bench/drawbind/suites.sh`:
+
+- victory-gpu: 869 passed, 0 failed, 50 ignored. None of the four known flaky tests failed in this
+  pass. The five `viewplace` tests pass (the device test returns early without a host device; the
+  log does not say which it did).
+- The pass before, on `adbb7a045`: 860 passed, 1 failed: my
+  `cells_lie_in_the_store_and_forms_part_one_key` (alone: 0 passed, 1 failed). It found a real
+  defect: the cell hash let neither the form nor the record's second word reach the cell. Fixed by
+  a full 64-bit mixer (`50b053f14`); the test now also covers the second word.
+- victory-loader 105 + 2 + 1 passed; victory-hle 196 + 1 + 1 (+1 filtered run), 8 ignored.
+- xtask: 7 passed, 2 failed, the same two as on the base: the policy check (scripts and data under
+  `re_notes/drivercomp-scripts`, `mergedreads-data`, `ownres-scripts`, `tools/bench/*.py`, and
+  now `tools/bench/portline/*.go` brought in by `fast/portline`) and switches named in other
+  branches' notes that no source reads. The three switches of this branch are read in code.
+- `go test` of `tools/bench/portline` (after adding the two figures): ok.
+- `cargo build --profile diag -p victory --features diagnostics --bins`: exit 0.
+
+Not tested: anything in the title.

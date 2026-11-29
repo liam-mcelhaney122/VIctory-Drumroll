@@ -73,6 +73,12 @@ impl Rec {
         self.peak.fetch_max(uses, Relaxed).max(uses)
     }
 
+    /// The D3D12 list itself, with nothing held recorded and no use counted
+    /// (for what looks at the object, not at its commands: the oracle's tap).
+    pub(crate) fn raw(&self) -> &ID3D12GraphicsCommandList {
+        &self.list
+    }
+
     /// The uses of the largest recording so far, this one included.
     pub(crate) fn peak(&self) -> u64 {
         self.peak.load(Relaxed).max(self.uses.load(Relaxed))

@@ -792,6 +792,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // (`crate::cardonly`): the texture's refresh asks what the title wrote.
     let (at, n) = staging.memory();
     crate::cardonly::touch(at, n, "a texture of the title's is read from its memory");
+    crate::landread::touch(at, n);
     // (Counted if it is the owned buffer's memory: `crate::ownbuf`.)
     crate::ownbuf::texture_read(at, n);
     // (The same out of the pool of buffers in card memory, with the heap's switch:

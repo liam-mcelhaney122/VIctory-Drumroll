@@ -18,6 +18,59 @@ pub fn title_image(base: usize, size: usize) {
     let _ = TITLE.set((base, size));
 }
 
+/// The TLS index of the title's image (its thread-local block is entry
+/// `index` of a thread's TLS array).
+static TITLE_TLS: OnceLock<u32> = OnceLock::new();
+
+/// Told by the launcher once the image is mapped: the TLS index the system
+/// gave it (`victory-loader` sets the image's own `_tls_index` to 0).
+pub fn title_tls(index: u32) {
+    let _ = TITLE_TLS.set(index);
+}
+
+/// The title's thread-local block on this thread, if its index was told and
+/// the thread has one (a thread the title made, or one of ours that runs its
+/// code; null on others).
+pub(crate) fn title_tls_block() -> Option<usize> {
+    let index = *TITLE_TLS.get()?;
+    let array: *const usize;
+    // SAFETY: reads TEB.ThreadLocalStoragePointer of this thread.
+    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly)) };
+    if array.is_null() {
+        return None;
+    }
+    // SAFETY: the system made the array with room for every index it gave
+    // out; an entry of a thread made before the image has none (null).
+    let block = unsafe { array.add(index as usize).read() };
+    (block != 0).then_some(block)
+}
+
+/// The bytes of the title's thread-local block (its TLS directory's raw data
+/// and zero fill), if the image is told and has one.
+pub(crate) fn title_tls_size() -> Option<usize> {
+    let (base, size) = title()?;
+    let read32 = |at: usize| -> Option<u32> {
+        // SAFETY: inside the mapped image (checked), whose headers are readable.
+        (at + 4 <= size).then(|| unsafe { ((base + at) as *const u32).read_unaligned() })
+    };
+    let read64 = |at: usize| -> Option<u64> {
+        // SAFETY: as above.
+        (at + 8 <= size).then(|| unsafe { ((base + at) as *const u64).read_unaligned() })
+    };
+    let pe = read32(0x3c)? as usize;
+    // PE32+ (0x20b): the data directories start 112 bytes into the optional
+    // header; the TLS directory is the tenth.
+    if read32(pe)? != 0x4550 || (read32(pe + 24)? & 0xffff) != 0x20b {
+        return None;
+    }
+    let directory = read32(pe + 24 + 112 + 9 * 8)? as usize;
+    if directory == 0 {
+        return None;
+    }
+    let (start, end, zero_fill) = (read64(directory)?, read64(directory + 8)?, read32(directory + 32)?);
+    usize::try_from(end.checked_sub(start)?).ok()?.checked_add(zero_fill as usize)
+}
+
 /// The title's image as `(base, size)`, if told.
 pub(crate) fn title() -> Option<(usize, usize)> {
     TITLE.get().copied()
