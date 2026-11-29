@@ -2,17 +2,23 @@
 of the combined8 brief and nothing else. Prints each change.
 Usage: python -I make_env8.py <combined7-env.txt> <out env file> <rootlayout-exe dir> [stage ...]
 The stages named after the folder are those merged so far, each adding its switches:
-  rest       stage A's branch (fast/nativedesc with A3): VICTORY_TABLES_REST=1, _CHECK=64
-  hostlists  the revised stage C0 (fast/hostlists0): VICTORY_HOST_LISTS=three passes, _ORACLE=16
-  census     the watch-and-guard census (fast/heapbufs): its switch, to be written here from its
-             notes when it is named (until then naming it is an error)"""
+  rest              stage A's branch (fast/nativedesc cafebb880, A2 + A3 + places per copy):
+                    VICTORY_TABLES_REST=1, _CHECK=64, VICTORY_VIEW_PLACES_CELLS unset (2^17 places
+                    in sets of four)
+  hostlists=<value> the revised stage C0 (fast/hostlists0 171c63998): VICTORY_HOST_LISTS=<value>
+                    (the coordinator's word), VICTORY_HOST_LISTS_ORACLE=16
+  census            the watch-and-guard census (fast/heapbufs): not written (not named)
+VICTORY_SAVE_AT_CLOSE=1 always (fast/combined f3d5a261f: every judged run books what it made)."""
 import sys
 from pathlib import Path
 
 source, out, folder = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
-stages = set(sys.argv[4:])
-assert stages <= {"rest", "hostlists", "census"}, stages
-assert "census" not in stages, "the census's switch is not written yet: read its notes first"
+stages = {}
+for arg in sys.argv[4:]:
+    name, _, value = arg.partition("=")
+    stages[name] = value
+assert set(stages) <= {"rest", "hostlists"}, stages
+assert "hostlists" not in stages or stages["hostlists"].startswith("pass="), stages
 env = {}
 for line in source.read_text(encoding="utf-8").splitlines():
     key, _, value = line.partition("=")
@@ -50,15 +56,20 @@ keep("VICTORY_TABLES_AT_FILL_CHECK", "64")
 keep("VICTORY_VIEW_PLACES", "1")
 keep("VICTORY_VIEW_PLACES_CHECK", "64")
 if "rest" in stages:
+    assert env.get("VICTORY_VIEW_PLACES_CELLS") == "524288"
+    changes.append(f"- VICTORY_VIEW_PLACES_CELLS={env.pop('VICTORY_VIEW_PLACES_CELLS')}")
     put("VICTORY_TABLES_REST", "1")
     put("VICTORY_TABLES_REST_CHECK", "64")
-# Stage C0 (revised fast/hostlists0): three passes as host lists, every 16th compared by the
-# oracle; the census stays.
+# Stage C0 (revised fast/hostlists0): the passes of the coordinator's word as host lists, every
+# 16th list compared by the oracle; the census stays.
 keep("VICTORY_THIN", "1")
 keep("VICTORY_LIST_CENSUS", "1")
 if "hostlists" in stages:
-    put("VICTORY_HOST_LISTS", "pass=0x657280,pass=0x1353d40,pass=0x111c540")
+    put("VICTORY_HOST_LISTS", stages["hostlists"])
     put("VICTORY_HOST_LISTS_ORACLE", "16")
+# A bench run books the pipelines it made at the harness's close.
+assert "VICTORY_SAVE_AT_CLOSE" not in env
+put("VICTORY_SAVE_AT_CLOSE", "1")
 # Captures and the timeline as run 7's, in folders of this run.
 keep("VICTORY_CAPTURE_WORLD", "1")
 keep("VICTORY_CAPTURE_ASIDE", "1")
@@ -72,4 +83,4 @@ for key in env:
     assert not key.startswith("VICTORY_WARM_"), key
 out.write_text("".join(f"{k}={v}\n" for k, v in env.items()), encoding="utf-8", newline="\n")
 print("\n".join(changes))
-print(f"{len(env)} switches written to {out} (stages: {', '.join(sorted(stages)) or 'none'})")
+print(f"{len(env)} switches written to {out} (stages: {', '.join(f"{k}={v}" if v else k for k, v in stages.items()) or 'none'})")
