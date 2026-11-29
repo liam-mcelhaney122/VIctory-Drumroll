@@ -207,6 +207,12 @@ pub(crate) struct HostHeap {
     /// The same for a slot whose descriptor is made and stays (else 0): what
     /// [`HostHeap::mirror`] asks first, without the lock. Changed under it.
     quick: Vec<std::sync::atomic::AtomicU64>,
+    /// [`crate::tablesfill::moves`] (buffers gone to the card, other buffer
+    /// objects over memory) when a slot's quick key was set: a slot made
+    /// before either moved may name another host copy than a making would now
+    /// (measured by bindholders' check, run `bh-check2`: 4 slots a frame), so
+    /// its quick key no longer holds ([`HostHeap::quick_holds`]).
+    quick_at: Vec<std::sync::atomic::AtomicU32>,
     /// The records of the title's heap as the pass over records copied in
     /// as bytes last saw them ([`Copied::changes`]). Made on first
     /// use.
@@ -359,6 +365,7 @@ static RESHOWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// its slots are made again at the next texture pass.
 pub(crate) fn levels_changed(start: u64) {
     crate::host::copy_gone();
+    crate::viewplace::levels_moved();
     RESHOWN.lock().unwrap_or_else(|e| e.into_inner()).push(start);
 }
 
@@ -366,6 +373,7 @@ pub(crate) fn levels_changed(start: u64) {
 /// whose step calls this among them) have run.
 pub(crate) fn levels_changed_after(start: u64) {
     crate::host::copy_gone();
+    crate::viewplace::levels_moved();
     let after = crate::host::submissions().0;
     RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner()).push((after, start));
 }
@@ -2062,6 +2070,7 @@ impl HostHeap {
                 .collect(),
             made: Made::new(count as usize),
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            quick_at: (0..count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
@@ -3251,7 +3260,7 @@ impl HostHeap {
         }
         // Made from this record already, and nothing changed it since: it
         // shows the view, holds its resource and has its word.
-        if self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key) {
+        if self.quick_holds(index, key) {
             drop(held);
             crate::tablesfill::count(crate::tablesfill::Count::SlotsShown, 1);
             self.tabled_in(index, false, crate::frame::current());
@@ -3275,9 +3284,44 @@ impl HostHeap {
                 }
                 Slot::Written
             }
-            AtFill::Epoch => Slot::PlaceStale,
-            AtFill::Empty | AtFill::Other => Slot::NoPlace,
+            AtFill::Epoch => {
+                crate::viewplace::fill_missed(words, true);
+                Slot::PlaceStale
+            }
+            AtFill::Empty => {
+                crate::viewplace::fill_missed(words, false);
+                Slot::NoPlace
+            }
             AtFill::Unplaced => Slot::NotOurs,
+        }
+    }
+
+    /// What [`HostHeap::fill_slot`] would make of slot `index` and the record
+    /// `words`, without doing it: `None` it would write it (or it needs no
+    /// writing: shown already, a constant buffer), else why not. Reads only
+    /// atomics and the place's set.
+    pub(crate) fn fill_probe(&self, index: u32, words: [u32; 3]) -> Option<crate::tablesfill::Slot> {
+        use crate::tablesfill::Slot;
+        if self.sampler || index >= self.count || self.raw != 0 {
+            return Some(Slot::Outside);
+        }
+        if words[0] != VIEW_TAG {
+            return Some(Slot::NotOurs);
+        }
+        if super::constant_record(words).is_some() {
+            return None;
+        }
+        if self.claims.holder(index) != 0 {
+            return Some(Slot::Claimed);
+        }
+        let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+        if self.quick_holds(index, key) {
+            return None;
+        }
+        match crate::viewplace::probe(words) {
+            None => None,
+            Some(true) => Some(Slot::PlaceStale),
+            Some(false) => Some(Slot::NoPlace),
         }
     }
 
@@ -4289,7 +4333,7 @@ impl HostHeap {
         // the opening, profile cpu-1).
         if tag == VIEW_TAG
             && quick_mirror()
-            && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+            && self.quick_holds(index, key)
             && let Some(view) = view_at(i, generation)
         {
             return Some(view);
@@ -4319,7 +4363,10 @@ impl HostHeap {
             }
             return None;
         };
-        if shown != key {
+        // (Made from this record before a buffer went to the card or another
+        // buffer object came over memory: made again, as a new record would
+        // be. Views of textures do not depend on either.)
+        if shown != key || (for_draw && view.is_buffer() && self.quick_moved(index)) {
             if crate::tablecosts::places() {
                 crate::tablecosts::slot_at(index);
             }
@@ -4493,7 +4540,7 @@ impl HostHeap {
                 continue;
             }
             let key = u64::from(generation) << 32 | u64::from(i);
-            if self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+            if self.quick_holds(index, key)
                 || todo.iter().any(|t| t.0 == index)
             {
                 continue;
@@ -4567,7 +4614,7 @@ impl HostHeap {
         key != 0
             && index < self.count
             && quick_mirror()
-            && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+            && self.quick_holds(index, key)
     }
 
     /// Whether title slot `index` is made from the record `key` (its two
@@ -4586,8 +4633,25 @@ impl HostHeap {
     /// the lock of `made`.
     fn quick_is(&self, index: u32, key: u64) {
         if let Some(quick) = self.quick.get(index as usize) {
+            if key != 0
+                && let Some(at) = self.quick_at.get(index as usize)
+            {
+                at.store(crate::tablesfill::moves(), std::sync::atomic::Ordering::Relaxed);
+            }
             quick.store(key, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// Whether slot `index` is made from the record `key` and stays so: its
+    /// quick key, set since the last move of [`crate::tablesfill::moves`].
+    fn quick_holds(&self, index: u32, key: u64) -> bool {
+        self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key) && !self.quick_moved(index)
+    }
+
+    /// Whether buffers went to the card or other buffer objects came over
+    /// memory since slot `index`'s quick key was set.
+    fn quick_moved(&self, index: u32) -> bool {
+        self.quick_at.get(index as usize).is_some_and(|at| at.load(std::sync::atomic::Ordering::Relaxed) != crate::tablesfill::moves())
     }
 
     /// Whether slot `index` is backed by a made host descriptor (tests).
@@ -5789,6 +5853,21 @@ pub(crate) fn make_beside(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> (Kept
 /// (`crate::bindholders`).
 pub(crate) fn null_beside(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     null_view(at);
+}
+
+/// The place of `view` (named by the record `words`) made where our device
+/// writes the record, on the title's thread (`crate::viewplace::at_create`):
+/// in the form a table's fill copies (no twin), from this thread's staged
+/// place. Nothing if one stands already, or if no host resource answers for
+/// the view yet (a texture without its host copy: made at its first use).
+pub(crate) fn place_at_create(view: &View, words: [u32; 3]) {
+    let began = crate::tablesfill::cycles();
+    let Some(at) = staged(false, 0) else {
+        return;
+    };
+    let there = crate::viewplace::placed_now(words);
+    let placed = there || make_placed(view, words, at, None, false, true).is_some() && crate::viewplace::placed_now(words);
+    crate::viewplace::created(placed, there, crate::tablesfill::cycles().wrapping_sub(began));
 }
 
 /// [`make_twinned`], by a copy of the view's place where one stands for it
@@ -8463,6 +8542,67 @@ void main() {
         assert!(claims.take(8, 3, 9));
         // Past the title's slots there is nothing to take.
         assert!(!claims.take(8, 8, 7));
+    }
+
+    /// What the fill would make of a slot, said without doing it: not ours, a
+    /// constant buffer (nothing to write), a slot a list has, shown already,
+    /// no place for its view.
+    #[test]
+    fn a_fill_probe_says_why_a_slot_would_not_be_written() {
+        use crate::tablesfill::Slot;
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        assert_eq!(heap.fill_probe(1, [0, 1, 2]), Some(Slot::NotOurs));
+        let [i, generation] = crate::descriptor::constant_words(0x3700_0000, 256).unwrap();
+        assert_eq!(heap.fill_probe(1, [VIEW_TAG, i, generation]), None);
+        // A view's record no place stands for (a key no test places).
+        let words = [VIEW_TAG, 0x7ffb_0001, 0x0bbb_0001];
+        assert_eq!(heap.fill_probe(1, words), Some(Slot::NoPlace));
+        // Shown already from that record (its quick key holds): nothing to write.
+        let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+        heap.quick_is(1, key);
+        assert_eq!(heap.fill_probe(1, words), None);
+        // A slot a list has for itself.
+        assert!(heap.claim(2, 7));
+        assert_eq!(heap.fill_probe(2, words), Some(Slot::Claimed));
+        heap.unclaim(2, 7);
+        // Past the heap.
+        assert_eq!(heap.fill_probe(100, words), Some(Slot::Outside));
+    }
+
+    /// A slot made from a record before a buffer went to the card or another
+    /// buffer object came over memory (`crate::tablesfill::moves`) is not
+    /// taken as made by the quick look, and a draw's look makes a buffer view
+    /// of it again (`re_notes/nativedesc.md` 9, concern 2 of `fast/tablesfill`).
+    #[test]
+    fn a_slot_made_before_a_buffer_moved_is_made_again_for_a_draw() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        // The title's record of a constant buffer (a buffer's view) at slot 2.
+        let mut records = [[0u32; 8]; 8];
+        let [i, generation] = crate::descriptor::constant_words(0x3600_0000, 256).unwrap();
+        records[2][..3].copy_from_slice(&[VIEW_TAG, i, generation]);
+        let handle = std::ptr::from_ref(&records[2]) as u64;
+        let key = u64::from(generation) << 32 | u64::from(i);
+        heap.mirror(2, handle, true);
+        assert!(heap.shows_record(2, key));
+        assert!(heap.quick_holds(2, key) && heap.quick_shows(2, key) == quick_mirror());
+        // A move since (as a promotion would make it): the quick key holds no more.
+        let now = crate::tablesfill::moves();
+        heap.quick_at[2].store(now.wrapping_sub(1), std::sync::atomic::Ordering::Relaxed);
+        assert!(!heap.quick_holds(2, key) && !heap.quick_shows(2, key));
+        // A draw's look makes it again, at the moves of now. (Unless another
+        // test moved them meanwhile: then once more.)
+        heap.mirror(2, handle, true);
+        if crate::tablesfill::moves() == now {
+            assert!(heap.quick_holds(2, key), "made again for the draw");
+        }
+        // A pass's look leaves it (only draws make buffer views).
+        heap.quick_at[2].store(now.wrapping_sub(1), std::sync::atomic::Ordering::Relaxed);
+        heap.mirror(2, handle, false);
+        assert!(!heap.quick_holds(2, key));
     }
 
     /// A constant buffer made in the title's own slot stays while the title's

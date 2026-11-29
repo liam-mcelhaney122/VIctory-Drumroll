@@ -4,7 +4,43 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
+
+// RunRule are the figures whose rule is zero over the run, not over the film
+// (the line's ` | S name_since_start=N` section; crate::portline::RUN_RULE).
+var RunRule = []string{"unwatched_asks", "announced_partial", "announced_misses", "tex_unannounced"}
+
+// IsRunRule says whether `name` is one of RunRule.
+func IsRunRule(name string) bool {
+	for _, n := range RunRule {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+// Stamp is the time at the head of a log line, if it has one.
+func Stamp(s string) (time.Time, bool) {
+	head, _, _ := strings.Cut(s, " ")
+	t, err := time.Parse(time.RFC3339Nano, head)
+	return t, err == nil
+}
+
+// driverLine is the driver's background line: its milliseconds of processor
+// time a frame.
+var driverLine = regexp.MustCompile(`driver background threads: \d+ threads, ([\d.]+) ms CPU per frame`)
+
+// DriverMs reads a driver background line.
+func DriverMs(s string) (float64, bool) {
+	m := driverLine.FindStringSubmatch(s)
+	if m == nil {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(m[1], 64)
+	return f, err == nil
+}
 
 // Fig is one figure of the port line: its name, the condition it belongs to,
 // what it counts and what it cannot see (the same words as
@@ -32,10 +68,16 @@ var Figs = []Fig{
 	{"fell_no_place", "A", "of them: a slot whose view had no place at the fill", ""},
 	{"fell_place_stale", "A", "of them: a slot whose place was of another epoch at the fill (host copies let go)", ""},
 	{"fell_moved", "A", "of them: a buffer gone to the card or another buffer over the memory since the fill", ""},
-	{"fell_shader", "A", "of them: constants read through the table, or slots picked by an index", ""},
+	{"fell_shader", "A", "of them: constants read through the table (before fell_index: or slots picked by an index)", ""},
 	{"fell_other", "A", "of them: a record not ours, a slot a list has, a slot changed since the fill, another heap", ""},
+	{"fell_index", "A", "of them: a slot picked by an index that the fill did not write, or VICTORY_TABLES_REST's picked part off", ""},
+	{"outside_at_write", "A", "tables given from outside bound as our device wrote them (VICTORY_TABLES_REST): nothing read, made or hashed", ""},
+	{"sampler_tables_bound", "A", "sampler tables bound at the title's offset (VICTORY_TABLES_REST): nothing made at the draw", ""},
+	{"picked_bound", "A", "tables bound as filled or written whose shader picks slots by an index", ""},
+	{"fell_outside", "A", "tables given from outside that went the old way with VICTORY_TABLES_REST on (also in tables_fell_back)", ""},
+	{"fell_samplers", "A", "sampler tables that went the old way with VICTORY_TABLES_REST on (also in tables_fell_back)", ""},
 	{"watch_asks", "B", "kernel askings of the write watch (every caller)", ""},
-	{"watch_kib_walked", "B", "KiB those askings walked (the kernel's range)", "what part of it was asked for"},
+	{"watch_kib_walked", "B", "KiB the answered askings walked (the kernel's range); refused ones in watch_refused_kib (lines before fast/heapbufs counted them here too)", "what part of it was asked for"},
 	{"watch_refused", "B", "of the askings, refused by the kernel", ""},
 	{"unwatched_asks", "B", "askings of memory allocated without the watch (tripwire, answered all written)", ""},
 	{"unwatched_kib", "B", "KiB of them", ""},
@@ -69,6 +111,43 @@ var Figs = []Fig{
 	{"announced_misses", "B", "=check: 4 KiB parts the kernel found written that nothing announced (named in the log)", "the writer: the kernel names none"},
 	{"announced_extra", "B", "=check: announced pages the kernel did not find written (harmless)", ""},
 	{"ours_kib_walked", "B", "KiB walked by askings touching any memory of ours from upload::reserve (arenas, the directory by address and its arenas)", ""},
+	{"watch_refused_kib", "B", "KiB named by refused askings (not walked)", ""},
+	{"ask_submission", "B", "answered askings by the submission's one asking (watch::ask_once)", ""},
+	{"ask_ahead", "B", "answered askings by a flush's asking ahead (watch::ask_ahead)", ""},
+	{"ask_settle", "B", "answered askings by the asking again after flights were settled", ""},
+	{"ask_memory", "B", "answered askings by memory.rs's directory and arenas", ""},
+	{"ask_refresh_heap_view", "B", "answered askings by a host copy's refresh asked for by a heap view", ""},
+	{"ask_refresh_table", "B", "answered askings by a refresh asked for by a table", ""},
+	{"ask_refresh_indirect", "B", "answered askings by a refresh asked for by indirect arguments", ""},
+	{"ask_refresh_other", "B", "answered askings by a refresh asked for by another read (vertex, index, constants, root views, fills)", ""},
+	{"ask_landing", "B", "answered askings by a landing's merge under the title's writes", ""},
+	{"ask_seal", "B", "answered askings by a seal's own asking", ""},
+	{"ask_texture", "B", "answered askings by a texture refresh", ""},
+	{"ask_owned", "B", "answered askings by the owned buffer's placing", ""},
+	{"ask_check", "B", "answered askings by a diagnostics check", ""},
+	{"ask_other", "B", "answered askings by no tag and no refresh under way", ""},
+	{"walk_ours", "B", "KiB answered askings walked, first page in ours (arenas, memory.rs)", "a joined asking is booked whole to its first page's region"},
+	{"walk_tiled", "B", "KiB answered askings walked, first page in the tiled heap's sides", "a joined asking is booked whole to its first page's region"},
+	{"walk_reservation", "B", "KiB answered askings walked, first page in the moved reservation", "a joined asking is booked whole to its first page's region"},
+	{"walk_gfx_wc", "B", "KiB answered askings walked, first page in the title's write-combined graphics regions", "a joined asking is booked whole to its first page's region"},
+	{"walk_gfx_coherent", "B", "KiB answered askings walked, first page in the title's coherent graphics regions", "a joined asking is booked whole to its first page's region"},
+	{"walk_gfx_cached", "B", "KiB answered askings walked, first page in the title's cached graphics regions", "a joined asking is booked whole to its first page's region"},
+	{"walk_other", "B", "KiB answered askings walked, first page in other memory", "a joined asking is booked whole to its first page's region"},
+	{"guard_attempts", "B", "64 KiB blocks the guards tried to make read-only (guard_blocks: made and kept)", ""},
+	{"guard_tile_cpu", "B", "blocks kept read-only in the tiled heap's processor side", ""},
+	{"guard_tile_card", "B", "blocks kept read-only in the tiled heap's card side", ""},
+	{"guard_view_heap", "B", "blocks kept read-only in the reservation's first part (descriptor view heap)", ""},
+	{"guard_gfx_cached", "B", "blocks kept read-only in cached graphics regions (0x9b6000000)", ""},
+	{"guard_other", "B", "blocks kept read-only in other memory", ""},
+	{"guard_tried_tile_cpu", "B", "blocks tried in the tiled heap's processor side", ""},
+	{"guard_tried_tile_card", "B", "blocks tried in the tiled heap's card side", ""},
+	{"guard_tried_view_heap", "B", "blocks tried in the reservation's first part (descriptor view heap)", ""},
+	{"guard_tried_gfx_cached", "B", "blocks tried in cached graphics regions (0x9b6000000)", ""},
+	{"guard_tried_other", "B", "blocks tried in other memory", ""},
+	{"proof_asks", "B", "write-watch askings after the world began, counted by VICTORY_PROOF (with =trip refused, so not in watch_asks)", "askings while the switch is off"},
+	{"proof_guards", "B", "blocks guards were to make read-only after the world began (VICTORY_PROOF)", "guards while the switch is off"},
+	{"proof_asks_tripped", "B", "of the askings, refused by VICTORY_PROOF=trip (answered nothing written)", ""},
+	{"proof_guards_tripped", "B", "of the blocks, noted guarded with no protection by VICTORY_PROOF=trip", ""},
 	{"tex_announced", "B", "announcements kept for textures (VICTORY_OWN_TEXTURES)", ""},
 	{"tex_announced_detiled", "B", "taken textures detiled because their memory was announced", ""},
 	{"tex_announced_kib", "B", "KiB they read", ""},
@@ -79,7 +158,9 @@ var Figs = []Fig{
 	{"tex_hashed_kib", "B", "KiB hashed for textures (refreshes, fingerprints)", ""},
 	{"tex_looks", "B", "fingerprints at uploads and looks after upload (texture pass)", ""},
 	{"tex_changes_announced", "B", "=check: changes the old path found that an announcement covered", ""},
-	{"tex_unannounced", "B", "=check: changes the old path found that nothing announced (named in the log)", "a change in a texture neither sampled nor on the old path"},
+	{"tex_unannounced", "B", "=check or =observe: changes the old path found that nothing announced (once per address in the log, per address in the own textures line)", "a change in a texture neither sampled nor on the old path"},
+	{"tex_excluded_kib", "B", "KiB of tiled-heap memory the title locked, left on the old path", ""},
+	{"tex_announced_elsewhere", "B", "announcements repeated at another address showing the same bytes (the tiled heap's twin view, the runtime's views)", ""},
 	{"heap_window_locks", "B", "=check (VICTORY_OWN_HEAP_CHECK): locks of pool buffers by the title while a submission that read the buffer had not run on the card", "a write outside any lock"},
 	{"heap_window_reuses", "B", "=check: pool room handed out again while a submission that read its earlier buffer had not run", ""},
 	{"heap_compared", "B", "=check, level 2 and up: fills and ranges read in place whose bytes at the submission's preparation were compared with the card's", "what is not sampled"},
@@ -99,6 +180,11 @@ type Line struct {
 	When          string
 	Total         map[string]uint64
 	Mean          map[string]float64
+	// Totals since the start of the run, for RunRule's figures.
+	Start map[string]uint64
+	// The line's time stamp, if it had one.
+	At    time.Time
+	HasAt bool
 }
 
 // ansi matches the log's colour escapes.
@@ -118,7 +204,8 @@ func ParseLine(s string) (Line, bool) {
 	if i < 0 {
 		return Line{}, false
 	}
-	l := Line{Total: map[string]uint64{}, Mean: map[string]float64{}}
+	l := Line{Total: map[string]uint64{}, Mean: map[string]float64{}, Start: map[string]uint64{}}
+	l.At, l.HasAt = Stamp(s)
 	for _, tok := range strings.Fields(s[i+len("port conditions: "):]) {
 		k, v, ok := strings.Cut(tok, "=")
 		if !ok {
@@ -137,6 +224,12 @@ func ParseLine(s string) (Line, bool) {
 			l.When = v
 		case "thin":
 		default:
+			if base, ok := strings.CutSuffix(k, "_since_start"); ok {
+				if n, err := strconv.ParseUint(v, 10, 64); err == nil {
+					l.Start[base] = n
+				}
+				continue
+			}
 			t, m, ok := strings.Cut(v, "/")
 			if !ok {
 				continue
@@ -197,8 +290,18 @@ func Judge(v func(string) float64, has func(string) bool) []Verdict {
 		a.State = "not zero"
 		a.Why = append(a.Why, "tables_fell_back")
 	}
-	bw := check("B1 write watch asked", []string{"watch_asks", "unwatched_asks", "announced_partial", "announced_misses"}, nil)
+	bw := check("B1 write watch asked", []string{"watch_asks", "unwatched_asks", "announced_partial", "announced_misses", "tex_unannounced"}, nil)
 	bg := check("B2 title pages guarded", []string{"guard_blocks", "guard_blocks_tabled", "guard_faults", "seals_made", "card_only_closed"}, nil)
+	// (A proof run's trip keeps the old means from acting, not from being
+	// asked for: what it refused keeps its condition from zero.)
+	if has("proof_asks") && v("proof_asks") > 0 {
+		bw.State = "not zero"
+		bw.Why = append(bw.Why, "proof_asks")
+	}
+	if has("proof_guards") && v("proof_guards") > 0 {
+		bg.State = "not zero"
+		bg.Why = append(bg.Why, "proof_guards")
+	}
 	// (With crate::landread's figure in the log, the bytes it finds unread count too.)
 	b3 := []string{"landed_card_only", "landed_written_once"}
 	if has("landed_unread") {

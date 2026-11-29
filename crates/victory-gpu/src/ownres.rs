@@ -309,6 +309,21 @@ pub(crate) fn tiled_heap() -> Option<(u64, u64, u64)> {
     heap().map(|h| (h.cpu, h.size, h.card))
 }
 
+/// The memory of a title texture object (tag 0x980 in `[object+0x10] &
+/// 0x1f80`, the lock's own test at title+0x5121690): its address `[+0x18]`
+/// and bytes, if plausible (`crate::owntex::locked`).
+pub(crate) fn texture_object_memory(object: u64) -> Option<(u64, u64)> {
+    if object < 0x1_0000 {
+        return None;
+    }
+    let tag = u16::from_le_bytes(read::<2>(object + 0x10)?);
+    if tag & 0x1f80 != 0x980 {
+        return None;
+    }
+    let (len, memory, _) = object_words(object)?;
+    plausible(memory, len).then_some((memory, len))
+}
+
 fn to_card(at: u64) -> u64 {
     heap().map_or(at, |h| h.to_card(at))
 }
@@ -1400,8 +1415,8 @@ extern "system" fn done(kept: *const [usize; 15], stack: usize) {
     let by = if stack >= 0x1_0000 { crate::callers::in_title(unsafe { *(stack as *const usize) }).unwrap_or(0) as u32 } else { 0 };
     // The title says the chunks final: at both views (`crate::owntex`).
     for &(at, len) in physical.iter().filter(|c| plausible(c.0, c.1)) {
-        crate::owntex::announce(at as usize, len as usize);
-        crate::owntex::announce(to_card(at) as usize, len as usize);
+        crate::owntex::announce(at as usize, len as usize, crate::owntex::Source::Done);
+        crate::owntex::announce(to_card(at) as usize, len as usize, crate::owntex::Source::Done);
     }
     let mut bytes = 0;
     {
@@ -1439,8 +1454,8 @@ extern "system" fn pages(kept: *const [usize; 15], _stack: usize) {
     // Written: final at both views (`crate::owntex`).
     if !writing && let Some(h) = heap() {
         let at = h.cpu + first * PAGE;
-        crate::owntex::announce(at as usize, (n * PAGE) as usize);
-        crate::owntex::announce(h.to_card(at) as usize, (n * PAGE) as usize);
+        crate::owntex::announce(at as usize, (n * PAGE) as usize, crate::owntex::Source::Pages);
+        crate::owntex::announce(h.to_card(at) as usize, (n * PAGE) as usize, crate::owntex::Source::Pages);
     }
     let made = life_mut().batch(first, n, writing);
     flush();

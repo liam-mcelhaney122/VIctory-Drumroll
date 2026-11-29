@@ -196,7 +196,11 @@ mod title {
     /// The block's bytes these need (the image's TLS template is 0x1480).
     pub(super) const BLOCK: usize = 0x12b0;
     pub(super) const RECORD_FUNCTION: usize = 0x8;
-    pub(super) const CHECKS: [(usize, &[u8]); 3] = [
+    /// The job's generation in its context (`inc dword [rdi+0x12194]` at
+    /// +0x43c4466, rdi = the context, before the open at +0x4e8a350).
+    pub(super) const GENERATION: usize = 0x12194;
+    pub(super) const CHECKS: [(usize, &[u8]); 4] = [
+        (0x43c4466, &[0xff, 0x87, 0x94, 0x21, 0x01, 0x00]),
         (0x43c4398, &[0x4c, 0x89, 0xb1, 0xe8, 0x10, 0x00, 0x00]),
         (0x43c43be, &[0x48, 0x8d, 0x80, 0xa8, 0x12, 0x00, 0x00]),
         (0x43c3890, &[0x8b, 0x51, 0x18, 0x48, 0x8b, 0x41, 0x08, 0x48, 0x8b, 0x49, 0x10, 0x48, 0xff, 0xe0]),
@@ -241,6 +245,58 @@ fn pass_readable() -> bool {
     })
 }
 
+thread_local! {
+    /// The job this thread last reset a list in (context, generation) and
+    /// how many lists it reset in it.
+    static JOB: std::cell::Cell<(usize, u32, u32)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// Contexts whose generation word was found readable.
+static CONTEXTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// The place of the list reset now among the lists reset in the same job
+/// (0 for the first): one job closes and takes lists at tag changes and size
+/// flushes (`re_notes/passkinds.md` 8.3). None outside a job or where the pass
+/// cannot be read.
+pub(crate) fn fragment_now() -> Option<u32> {
+    if !pass_readable() {
+        return None;
+    }
+    let block = crate::callers::title_tls_block()?;
+    // SAFETY: as in `pass_now`.
+    let context = unsafe { ((block + title::CONTEXT) as *const usize).read() };
+    if context == 0 {
+        return None;
+    }
+    let known = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&context);
+    if !known {
+        if !readable(context + title::GENERATION, 4) {
+            return None;
+        }
+        let mut contexts = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
+        if contexts.len() < RECORDS_MOST {
+            contexts.push(context);
+        }
+    }
+    // SAFETY: committed, readable memory (above), the title's own word.
+    let generation = unsafe { ((context + title::GENERATION) as *const u32).read_volatile() };
+    let (c, g, n) = JOB.get();
+    let n = if (c, g) == (context, generation) { n + 1 } else { 0 };
+    JOB.set((context, generation, n));
+    Some(n)
+}
+
+/// Whether `len` bytes at `at` are committed memory that may be read.
+fn readable(at: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    // SAFETY: plain data the query fills in.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a query of an address.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    let end = info.BaseAddress as usize + info.RegionSize;
+    n != 0 && info.State == MEM_COMMIT && info.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0 && info.Protect != 0 && at + len <= end
+}
+
 /// Pass records seen, with their function's offset in the image (none if the
 /// record did not hold one there).
 static RECORDS: Mutex<Vec<(usize, Option<usize>)>> = Mutex::new(Vec::new());
@@ -281,14 +337,8 @@ pub(crate) fn pass_now() -> Option<usize> {
 /// The function a pass record names, as an offset in the image, if the
 /// record is readable memory and the function lies in the image.
 fn read_function(record: usize) -> Option<usize> {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
     let at = record.checked_add(title::RECORD_FUNCTION)?;
-    // SAFETY: plain data the query fills in.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a query of an address.
-    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
-    let end = info.BaseAddress as usize + info.RegionSize;
-    if n == 0 || info.State != MEM_COMMIT || info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 || info.Protect == 0 || at + 8 > end {
+    if !readable(at, 8) {
         return None;
     }
     // SAFETY: committed, readable memory (above).
