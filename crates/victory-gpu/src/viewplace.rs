@@ -91,11 +91,19 @@ fn cells_wanted() -> usize {
 /// a place kept longer than that would keep copies alive that would have
 /// gone (and with them the epoch it is valid at). So: the same 4 frames.
 const AGE: u64 = 4;
-/// Every this many makings asked on a thread, the next [`SWEEP_CELLS`] cells
+/// Every this many makings asked on a thread, the next [`sweep_cells`] cells
 /// are looked at (about 20,000 makings a frame: the whole store of 2^16 cells
 /// in about three frames).
 const SWEEP_EVERY: u32 = 256;
 const SWEEP_CELLS: usize = 256;
+
+/// Cells a sweep looks at: [`SWEEP_CELLS`] up to 2^16 cells, and a 256th of a
+/// larger store, so that the whole store is swept in about as many makings as
+/// 2^16 cells were (a place kept much longer than [`AGE`] frames keeps host
+/// copies alive that would have gone).
+fn sweep_cells(cells: usize) -> usize {
+    SWEEP_CELLS.max(cells >> 8).min(cells)
+}
 
 /// A making's form beside the view: whether a raw twin is made with it, and
 /// whether into the thread's staged place (the only place `move_raw` moves a
@@ -216,11 +224,12 @@ impl Store {
         self.cells[cell].lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Lets go of stale places among the next [`SWEEP_CELLS`] cells.
+    /// Lets go of stale places among the next [`sweep_cells`] cells.
     fn sweep(&self, epoch: u64, frame: u64) {
-        let first = self.sweep_next.fetch_add(SWEEP_CELLS as u64, Relaxed) as usize;
+        let n = sweep_cells(self.cells.len());
+        let first = self.sweep_next.fetch_add(n as u64, Relaxed) as usize;
         let mut gone = 0;
-        for k in 0..SWEEP_CELLS {
+        for k in 0..n {
             let cell = (first + k) & (self.cells.len() - 1);
             let Ok(mut held) = self.cells[cell].try_lock() else { continue };
             if held.as_ref().is_some_and(|e| e.epoch != epoch || e.seen + AGE < frame) {
@@ -593,6 +602,21 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sweep_covers_a_256th_of_a_large_store_and_256_cells_of_a_small_one() {
+        assert_eq!(sweep_cells(1 << 10), 256);
+        assert_eq!(sweep_cells(1 << 16), 256);
+        assert_eq!(sweep_cells(1 << 19), 2048);
+        assert_eq!(sweep_cells(1 << 20), 4096);
+    }
+
+    #[test]
+    fn a_cell_costs_at_most_192_bytes_beside_its_two_descriptors() {
+        // (What VICTORY_VIEW_PLACES_CELLS costs in the process's own memory:
+        // the cells are written whole when the store is made.)
+        assert!(size_of::<Mutex<Option<Entry>>>() <= 192, "{}", size_of::<Mutex<Option<Entry>>>());
+    }
 
     #[test]
     fn keys_are_view_records_only() {
