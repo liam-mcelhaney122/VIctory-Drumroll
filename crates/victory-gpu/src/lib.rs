@@ -27,6 +27,8 @@ mod lightprobe;
 mod texlate;
 #[cfg(windows)]
 mod texstore;
+#[cfg(windows)]
+mod texwait;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
@@ -178,6 +180,10 @@ mod moved;
 mod tablecensus;
 #[cfg(windows)]
 mod tablecosts;
+#[cfg(windows)]
+mod indirectcall;
+#[cfg(windows)]
+mod bindsplit;
 #[cfg(windows)]
 mod viewstore;
 #[cfg(windows)]

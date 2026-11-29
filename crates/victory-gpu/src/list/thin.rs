@@ -729,6 +729,20 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+thread_local! {
+    /// Whether the call being run now is an indirect execution right after
+    /// another of the same list, with no other call between them.
+    static FOLLOWS_INDIRECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the indirect execution being run now on this thread came right
+/// after another of the same list, no call of the title's between them
+/// (`crate::indirectcall`): known only here, where a list's calls run in
+/// order; false for a call the title makes itself (`VICTORY_THIN` off).
+pub(crate) fn follows_indirect() -> bool {
+    FOLLOWS_INDIRECT.get()
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
@@ -736,6 +750,9 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     crate::burn::list();
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+    // The call before on this stream (`follows_indirect`); none at a
+    // chunk's start, so nothing repeats across one.
+    let mut before = u64::MAX;
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -744,6 +761,9 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if calls % 64 == 0 {
             skip = left();
         }
+        let indirect = op == Plain::EXECUTE_INDIRECT as u64;
+        FOLLOWS_INDIRECT.set(indirect && before == op && !skip);
+        before = if skip { u64::MAX } else { op };
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
@@ -835,6 +855,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             _ => {}
         }
     }
+    FOLLOWS_INDIRECT.set(false);
     (calls, closed)
 }
 
