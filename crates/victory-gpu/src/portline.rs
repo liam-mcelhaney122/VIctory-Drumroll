@@ -134,6 +134,18 @@ pub(crate) enum Fig {
     LandedDynamic,
     /// No class or no buffer object there (not known whether read).
     LandedUnknown,
+    /// Bytes landed into title buffers no code of the title is known to read
+    /// (`crate::port_classes::unread_runs`: never locked, nor any buffer
+    /// made the same way, not read back or dynamic, no read seen by the read
+    /// census; counted at `crate::land::piece` by `crate::landread`, at the
+    /// card's address). Not seen: a read with no lock outside the census.
+    LandedUnread,
+    /// Bytes of declared shader writes left on the card instead of landed
+    /// (`VICTORY_LAND_READ_ONLY`, `crate::landread`).
+    LeftOnCard,
+    /// Bytes `crate::landread` brought back from the card (a write, a lock,
+    /// another copy, a release, a reader of ours, a tripwire).
+    BroughtBack,
     /// Seals made (`crate::seal`: a copy's pages made read-only).
     SealsMade,
     /// Bytes they made read-only.
@@ -197,6 +209,20 @@ pub(crate) enum Fig {
     TexChangesAnnounced,
     /// `check`: changes the old path found that nothing announced (named in the log).
     TexUnannounced,
+    // ---- (B) the pool of buffers read live by the card (`crate::ownheap`,
+    // `VICTORY_OWN_HEAP_CHECK`; all zero without the check). Not seen: a write
+    // outside any lock to bytes no compared range holds.
+    /// Locks of pool buffers by the title while a submission that read the
+    /// buffer had not run on the card.
+    HeapWindowLocks,
+    /// Pool room handed out again while a submission that read its earlier
+    /// buffer had not run.
+    HeapWindowReuses,
+    /// Fills and ranges read in place whose bytes at the submission's
+    /// preparation were compared with those the card had when it ran it.
+    HeapCompared,
+    /// Of them, the ones that differed with no card copy into them.
+    HeapDiffering,
     // ---- (C) lists (`crate::list::thin`, `crate::queue`).
     /// Lists the title submitted (`ExecuteCommandLists`, non-null entries).
     ListsSubmitted,
@@ -247,6 +273,9 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("landed_read_back", 'B'),
     ("landed_dynamic", 'B'),
     ("landed_unknown", 'B'),
+    ("landed_unread", 'B'),
+    ("left_on_card", 'B'),
+    ("brought_back", 'B'),
     ("seals_made", 'B'),
     ("seal_bytes", 'B'),
     ("seal_answers", 'B'),
@@ -275,6 +304,10 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("tex_looks", 'B'),
     ("tex_changes_announced", 'B'),
     ("tex_unannounced", 'B'),
+    ("heap_window_locks", 'B'),
+    ("heap_window_reuses", 'B'),
+    ("heap_compared", 'B'),
+    ("heap_differing", 'B'),
     ("lists_submitted", 'C'),
     ("lists_replayed", 'C'),
     ("calls_replayed", 'C'),

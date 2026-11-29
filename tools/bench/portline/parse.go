@@ -49,6 +49,9 @@ var Figs = []Fig{
 	{"landed_read_back", "B", "bytes landed into read-back buffers", ""},
 	{"landed_dynamic", "B", "bytes landed into dynamic buffers", "whether the processor reads them"},
 	{"landed_unknown", "B", "bytes landed where no class or no buffer object is known", "whether the processor reads them"},
+	{"landed_unread", "B", "bytes landed into buffers no title code is known to read (never locked, no sibling locked, not seen read; crate::landread)", "a read with no lock outside the read census"},
+	{"left_on_card", "B", "bytes of shader writes left on the card instead of landed (VICTORY_LAND_READ_ONLY)", ""},
+	{"brought_back", "B", "bytes brought back from the card after being left there (a write, a lock, another copy...)", ""},
 	{"seals_made", "B", "seals made (a copy's pages made read-only)", ""},
 	{"seal_bytes", "B", "bytes they made read-only", ""},
 	{"seal_answers", "B", "refreshes a seal answered", ""},
@@ -77,6 +80,10 @@ var Figs = []Fig{
 	{"tex_looks", "B", "fingerprints at uploads and looks after upload (texture pass)", ""},
 	{"tex_changes_announced", "B", "=check: changes the old path found that an announcement covered", ""},
 	{"tex_unannounced", "B", "=check: changes the old path found that nothing announced (named in the log)", "a change in a texture neither sampled nor on the old path"},
+	{"heap_window_locks", "B", "=check (VICTORY_OWN_HEAP_CHECK): locks of pool buffers by the title while a submission that read the buffer had not run on the card", "a write outside any lock"},
+	{"heap_window_reuses", "B", "=check: pool room handed out again while a submission that read its earlier buffer had not run", ""},
+	{"heap_compared", "B", "=check, level 2 and up: fills and ranges read in place whose bytes at the submission's preparation were compared with the card's", "what is not sampled"},
+	{"heap_differing", "B", "=check: of them, the ones that differed with no card copy into them (named in the log)", ""},
 	{"lists_submitted", "C", "lists the title submitted", ""},
 	{"lists_replayed", "C", "recordings our list threads replayed to the end", "lists replayed only in part"},
 	{"calls_replayed", "C", "calls they replayed", ""},
@@ -192,7 +199,12 @@ func Judge(v func(string) float64, has func(string) bool) []Verdict {
 	}
 	bw := check("B1 write watch asked", []string{"watch_asks", "unwatched_asks", "announced_partial", "announced_misses"}, nil)
 	bg := check("B2 title pages guarded", []string{"guard_blocks", "guard_blocks_tabled", "guard_faults", "seals_made", "card_only_closed"}, nil)
-	bl := check("B3 copied back unread", []string{"landed_card_only", "landed_written_once"}, []string{"landed_unknown", "landed_dynamic"})
+	// (With crate::landread's figure in the log, the bytes it finds unread count too.)
+	b3 := []string{"landed_card_only", "landed_written_once"}
+	if has("landed_unread") {
+		b3 = append(b3, "landed_unread")
+	}
+	bl := check("B3 copied back unread", b3, []string{"landed_unknown", "landed_dynamic"})
 	c := Verdict{Cond: "C host lists, no second pass", State: "zero"}
 	for _, n := range []string{"lists_replayed", "calls_replayed"} {
 		if !has(n) {

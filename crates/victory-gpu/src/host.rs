@@ -3106,6 +3106,51 @@ static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atom
 /// most, and how often there is anything to land at all.
 static SIGNAL_LAG: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Whether a flight that has run has nothing to put into title memory:
+/// no range of a card copy to fetch, no declared write of a copy in the
+/// PC's memory, no texture or buffer to read back.
+fn lands_nothing(flight: &Flight) -> bool {
+    flight.card.as_ref().is_none_or(|c| c.ranges.iter().all(|r| r.picked))
+        && flight.back.iter().all(|(shadow, ranges)| ranges.is_empty() || shadow.carded())
+        && flight.texture_back_ranges.is_empty()
+        && flight.order.iter().all(|&i| {
+            let deferred = flight.lists[i].host().deferred();
+            deferred.texture_backs.is_empty() && deferred.backs.is_empty()
+        })
+}
+
+/// With [`crate::landread::early_fences`]: of the line's first things that
+/// are landed now, the bottom-of-pipe writes and fence signals behind the
+/// leading flights that land nothing ([`lands_nothing`]) are told at once,
+/// in order; which ones were. Nothing of a later flight is ahead of them.
+fn tell_early(items: &[Late], landing: std::time::Instant) -> Vec<bool> {
+    let mut early = vec![false; items.len()];
+    if !crate::landread::early_fences() {
+        return early;
+    }
+    let mut told = 0u64;
+    for (k, item) in items.iter().enumerate() {
+        match item {
+            Late::Run(flight) if !lands_nothing(flight) => break,
+            Late::Run(_) => {}
+            Late::Write(at, what, bytes) => {
+                what.write(*at as *mut u8, *bytes);
+                early[k] = true;
+            }
+            Late::Signal(fence, value) => {
+                crate::fence::set(*fence as crate::object::This, *value);
+                let slot = signal_lag_slot(false);
+                SIGNAL_LAG[slot].fetch_add(1, Ordering::Relaxed);
+                SIGNAL_LAG[slot + 1].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
+                early[k] = true;
+                told += 1;
+            }
+        }
+    }
+    crate::landread::told_early(told);
+    early
+}
+
 /// [`SIGNAL_LAG`]'s place for a fence behind a landing that `landed`
 /// something or not.
 const fn signal_lag_slot(landed: bool) -> usize {
@@ -4437,6 +4482,7 @@ fn late_line(frames: f64) {
         }
     }
     crate::land::log(frames);
+    crate::landread::log(frames);
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -5380,6 +5426,8 @@ impl Host {
             // (`VICTORY_NARROW_DECLARED`: of a copy named, the pieces shaders were
             // found to write and this frame's share of the others.)
             let spans = spans.into_iter().flat_map(|(from, to)| crate::cardonly::to_fetch(shadow, from, to));
+            // (`VICTORY_LAND_READ_ONLY`: nor what lies in title buffers no code of the title reads, `crate::landread`.)
+            let spans = spans.flat_map(|(from, to)| crate::landread::to_fetch(shadow, from, to));
             for (from, to) in spans.flat_map(|(from, to)| crate::narrow::spans(shadow, from, to)) {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
@@ -5834,6 +5882,15 @@ impl Host {
         let landing = std::time::Instant::now();
         // SAFETY: a plain query on this queue's fence.
         release_completed_tables(&mut items, unsafe { self.fence.GetCompletedValue() });
+        // (The check of the pool's live read, `crate::ownheap`: the card has run
+        // these flights, and no fence behind them is told yet.)
+        if let Some(number) = items.iter().filter_map(|l| if let Late::Run(flight) = l { Some(flight.number) } else { None }).max() {
+            crate::ownheap::ran(number);
+        }
+        // (`VICTORY_LAND_READ_ONLY`: the first flights land nothing the
+        // title reads, so their bottom-of-pipe writes and fences are told
+        // now, before the others' landing.)
+        let early = tell_early(&items, landing);
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         // ([`SIGNAL_LAG`]: whether anything of these flights is landed.)
         let landed_any = items.iter().any(|l| match l {
@@ -5905,7 +5962,10 @@ impl Host {
         let mut last = 0;
         let mut landed = Vec::new();
         let mut telling = std::time::Instant::now();
-        for item in items {
+        for (k, item) in items.into_iter().enumerate() {
+            if early.get(k).copied().unwrap_or(false) {
+                continue;
+            }
             telling = match item {
                 Late::Run(flight) => {
                     last = flight.number;
@@ -6403,6 +6463,7 @@ impl Host {
                 match item {
                     Late::Run(flight) => {
                         last = flight.number;
+                        crate::ownheap::ran(flight.number);
                         for &i in &flight.order {
                             read_backs(flight.lists[i].host());
                         }
@@ -6567,6 +6628,7 @@ impl Host {
         crate::pool_cpu::submission();
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
+        crate::ownheap::preparing(this_submission);
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         ahead.part(14);
@@ -6770,6 +6832,9 @@ impl Host {
         // this submission, in a submission of their own behind the owned
         // buffer's and ahead of the lists: behind everything submitted before,
         // by the queue's order.
+        // (Its check: what these lists read of the pool in place is this
+        // submission's.)
+        crate::ownheap::submitting(runs);
         // SAFETY: a plain query.
         if let Some(batch) = crate::ownheap::take_batch(&self.device, unsafe { self.fence.GetCompletedValue() }) {
             if let Ok(copies) = batch.list.cast::<ID3D12CommandList>() {
@@ -6969,6 +7034,7 @@ impl Host {
             let _ = (_i, started);
         }
         let _ = &firsts;
+        crate::ownheap::ran(this_submission);
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
         let gpu = prepared.elapsed();
@@ -7593,7 +7659,11 @@ impl HostList {
             at..at,
             found.into_iter().filter_map(|(shadow, from, to)| {
                 match crate::ownheap::coming(&shadow, from, to) {
-                    Some(crate::ownheap::Coming::Nothing) => return None,
+                    Some(crate::ownheap::Coming::Nothing) => {
+                        // (Its check: the list reads this of the pool in place.)
+                        crate::ownheap::read_by_key(self.key(), from, to - from);
+                        return None;
+                    }
                     Some(crate::ownheap::Coming::Card) => return Some(Step::Host(Box::new(move || crate::ownheap::card_refresh(&shadow, from, to)), (0, 0))),
                     None => {}
                 }
@@ -8927,6 +8997,8 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     crate::bufmap::copied(dst, src, len);
                     let bus = crate::ownbuf::bus_begin(src);
+                    // (Bytes left on the card there come back first, `crate::landread`.)
+                    crate::landread::touch(src, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     crate::ownbuf::bus_end(crate::ownbuf::Bus::Copy, len, bus);
                     // (Into the view heap: its records beside it get the
@@ -10087,6 +10159,8 @@ impl Batch {
         let _account = crate::ownbuf::account::refreshing(shadow.account_kind(), shadow.asked_as());
         let copied = shadow.update(from, to - from);
         crate::ownbuf::account::refreshed(from, to, copied, started);
+        // (With the heap's switch: what the pool did not take, by what the copy is.)
+        crate::ownheap::left(shadow, from, to, copied);
         {
             use crate::portline::{Fig, add};
             add(Fig::Refreshes, 1);

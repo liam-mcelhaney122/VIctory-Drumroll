@@ -679,6 +679,8 @@ fn card_listed(shadow: &Arc<Shadow>) {
 fn card_take(card: &Card, copy: &Shadow, sent_as: u64, fetched: u64) -> Vec<(usize, usize)> {
     let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
     let ranges = crate::cardonly::cut_sends(copy, joined(std::mem::take(&mut *dirty)));
+    // Nor what stays on the card for title buffers nobody reads (`crate::landread`).
+    let ranges = crate::landread::cut_sends(copy, ranges);
     if relay() {
         let mut sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
         sent.forget(fetched);
@@ -3198,6 +3200,11 @@ fn under_wide() -> bool {
 ///
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
+/// [`put_changed`] for `crate::landread`'s bytes brought back from the card.
+pub(crate) fn land_title(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    put_changed(at, title, merged)
+}
+
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
     crate::watch::landing(at, title.len());
     if !exact_back() {
@@ -4280,6 +4287,30 @@ impl Shadow {
         Ok(())
     }
 
+    /// Whether what shaders write to title memory `[from, to)` through this
+    /// copy may stay on the card (`crate::landread`): a title buffer's copy
+    /// in the card's memory (not a window, not in place), not card-only
+    /// already, and no other host copy of that memory at its own address or
+    /// at another view of its pages; nor a page of it shown twice. Else why
+    /// not.
+    pub(crate) fn alone_over(&self, from: usize, to: usize) -> Result<(), &'static str> {
+        if self.card.is_none() || self.window || self.place.is_some() {
+            return Err("not a title buffer's copy in the card's memory");
+        }
+        if self.only.now() {
+            return Err("card-only already");
+        }
+        self.no_other_copy(from as u64, to as u64, "", false)?;
+        let (lo, hi) = (from / crate::cardonly::BLOCK * crate::cardonly::BLOCK, to.next_multiple_of(crate::cardonly::BLOCK));
+        for (_, other) in crate::inplace::aliases_of(lo, hi)? {
+            if other < hi && lo < other + crate::cardonly::BLOCK {
+                return Err("a page of it is shown twice inside it");
+            }
+            self.no_other_copy(other as u64, (other + crate::cardonly::BLOCK) as u64, "at another view of its pages", false)?;
+        }
+        Ok(())
+    }
+
     /// Whether no host copy but this one holds title memory `[from, to)`
     /// (`at`: said when it is another view of this copy's pages).
     fn no_other_copy(&self, from: u64, to: u64, at: &'static str, by_place: bool) -> Result<(), &'static str> {
@@ -4711,6 +4742,9 @@ impl Shadow {
         }
         // The pool of unordered-access buffers (`crate::cardua`): card memory itself.
         if crate::cardua::is_pool(self.id) {
+            // (The check of the live read notes what the list reads there,
+            // `crate::ownheap`.)
+            crate::ownheap::read_by(list, address, len);
             return;
         }
         // Another copy of the owned buffer's memory (a view's own bytes,
@@ -4740,6 +4774,7 @@ impl Shadow {
         // gives its bytes back first (`crate::cardonly`): this copy's refresh
         // would not see what shaders wrote there.
         crate::cardonly::asked(self, address as usize, len as usize);
+        crate::landread::asked(self, address as usize, len as usize);
         #[cfg(feature = "diagnostics")]
         crate::bufmap::read(address as usize, len as usize);
         crate::pool_cpu::read((self.start, self.len), address as usize, len as usize);
@@ -7212,6 +7247,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     // A card-only copy (`crate::cardonly`) gives its bytes back to title
     // memory first, and opens it: the title may read it as another buffer.
     if let Some(copy) = gone.and_then(|e| e.shadow) {
+        crate::landread::released(&copy);
         crate::cardonly::demote_copy(&copy, "its title buffer was released");
     }
 }

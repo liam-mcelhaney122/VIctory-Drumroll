@@ -177,6 +177,11 @@ pub fn run(
     #[cfg(windows)]
     if execute {
         victory_hle::title_image(image.base(), image.info().size_of_image as usize);
+        // Its thread-local block, for what the layer reads of it
+        // (`VICTORY_HOST_LISTS` by pass).
+        if let Some(index) = victory_loader::title_tls_index() {
+            victory_hle::title_tls(index);
+        }
     }
     // The buffer port (VICTORY_PORT_BUFFERS): the places of the title's code
     // that make buffers of a known kind, those whose bytes are this image's.

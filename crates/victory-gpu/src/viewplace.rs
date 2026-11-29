@@ -116,6 +116,15 @@ const AGE: u64 = 4;
 const SWEEP_EVERY: u32 = 256;
 const SWEEP_SETS: usize = 64;
 
+/// Sets a sweep looks at: [`SWEEP_SETS`] up to 2^14 sets (2^16 places), and
+/// a 256th of a larger store (the integrator's rule of `fast/combined`
+/// `a334b29e4`), so that the whole store is swept in about as many makings
+/// whatever its size: a place kept much longer than [`AGE`] frames keeps host
+/// copies alive that would have gone.
+fn sweep_sets(sets: usize) -> usize {
+    SWEEP_SETS.max(sets >> 8).min(sets)
+}
+
 /// A making's form beside the view: whether a raw twin is made with it, and
 /// whether into the thread's staged place (the only place `move_raw` moves a
 /// twin to; elsewhere the same view's twin can differ).
@@ -312,10 +321,11 @@ impl Store {
 
     /// Lets go of stale and aged places among the next [`SWEEP_SETS`] sets.
     fn sweep(&self, epoch: u64, frame: u64) {
-        let first = self.sweep_next.fetch_add(SWEEP_SETS as u64, Relaxed) as usize;
+        let n = sweep_sets(self.sets.len());
+        let first = self.sweep_next.fetch_add(n as u64, Relaxed) as usize;
         let (mut stale, mut aged) = (0, 0);
         let mut gone: Vec<Entry> = Vec::new();
-        for k in 0..SWEEP_SETS {
+        for k in 0..n {
             let set = (first + k) & (self.sets.len() - 1);
             let Ok(mut held) = self.sets[set].try_lock() else { continue };
             for way in held.iter_mut() {
@@ -775,6 +785,22 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sweep_covers_a_256th_of_a_large_store_and_64_sets_of_a_small_one() {
+        assert_eq!(sweep_sets(1 << 8), 64);
+        assert_eq!(sweep_sets(1 << 14), 64);
+        assert_eq!(sweep_sets(1 << 15), 128);
+        assert_eq!(sweep_sets(1 << 19), 2048);
+    }
+
+    #[test]
+    fn a_place_costs_at_most_192_bytes_beside_its_two_descriptors() {
+        // (What VICTORY_VIEW_PLACES_CELLS costs in the process's own memory:
+        // the sets are written whole when the store is made.)
+        let per_place = size_of::<Mutex<Set>>() / WAYS;
+        assert!(per_place <= 192, "{per_place}");
+    }
 
     #[test]
     fn keys_are_view_records_only() {

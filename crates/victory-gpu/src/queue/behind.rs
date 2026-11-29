@@ -840,6 +840,8 @@ pub(super) fn drain() {
 pub(super) fn submit(this: This, lists: &[This]) {
     let queue = this as usize;
     if crate::list::thin::on() {
+        // (Lists of both forms, in order; a list with nothing to run is left
+        // out there, counted and named.)
         let recordings = crate::list::thin::submitted(lists);
         if recordings.is_empty() {
             return;
