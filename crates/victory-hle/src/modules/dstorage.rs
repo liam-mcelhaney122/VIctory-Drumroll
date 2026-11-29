@@ -2918,6 +2918,169 @@ mod tests {
         assert_eq!(results(), (INVALID_DATA, S_OK));
     }
 
+    fn read_from(lanes: &mut Lanes, id: u64, options: u64, file: usize, offset: u64, size: u32) {
+        let mut r = request(options, 0x1000 as *mut c_void, size as usize, file as *const c_void, offset, size as usize);
+        r.intermediate_size = 0;
+        let lane = lanes.lanes.get_mut(&id).unwrap();
+        lane.unsubmitted.push(Command::Read(Read { request: r, note: Note::default() }));
+    }
+
+    #[test]
+    fn merged_reads_start_a_join_together_and_statuses_wait_for_all_of_it() {
+        let mut l = lanes(STAGING);
+        l.merge = || Some(merge::Limits { gap: 64 << 10, most: 1 << 20 });
+        l.lanes.insert(0, Lane::new(0, 64));
+        let array = status_array(2).cast::<Instance<StatusArray>>();
+        let status = |index| {
+            add_ref_instance(array);
+            Command::Status(Status { array, index, enqueued: 0 })
+        };
+        let (a, b) = (0x10_0000, 0x20_0000);
+        read_from(&mut l, 0, ZLIB, a, 200, 100); // seq 0: joins with 1 (first in queue order)
+        read_from(&mut l, 0, 0, a, 0, 100); // seq 1
+        read_from(&mut l, 0, ZLIB, b, 0, 100); // seq 2: alone (another file)
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(0)); // seq 3
+        read_from(&mut l, 0, 0, a, 300, 100); // seq 4: after the status, so not with 0 and 1
+        read_from(&mut l, 0, MEMORY_SOURCE, a, 400, 100); // seq 5: from memory, never joined
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(1)); // seq 6
+        // SAFETY: an array we created.
+        for entry in unsafe { &(*array).state.entries }.iter() {
+            entry.store(E_PENDING, Ordering::Release);
+        }
+        l.submit(0, false);
+        let lane = &l.lanes[&0];
+        assert_eq!((lane.reads.len(), lane.following, lane.entries()), (4, 1, 7), "a follower still holds its place on the queue");
+
+        let join = l.start().unwrap();
+        let span = join.span.unwrap();
+        assert_eq!((join.seq, span.file, span.offset, span.len), (0, a, 0, 300));
+        assert_eq!(join.members.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![1]);
+        assert_eq!((join.staging, join.members[0].staging), (300, 0), "the join holds its buffer once");
+        let alone: Vec<Job> = (0..3).map(|_| l.start().unwrap()).collect();
+        assert_eq!(alone.iter().map(|j| (j.seq, j.span.is_some())).collect::<Vec<_>>(), vec![(2, false), (4, false), (5, false)]);
+        assert!(l.start().is_none());
+
+        let results = || (result(array.cast(), 0), result(array.cast(), 1));
+        l.finish(&alone[0], Ok(()));
+        l.finish(&alone[1], Ok(()));
+        l.finish(&alone[2], Ok(()));
+        assert_eq!(results(), (E_PENDING, E_PENDING), "both wait for the join (every earlier read)");
+        l.finish(&join, Ok(()));
+        assert_eq!(results(), (E_PENDING, E_PENDING), "the join's other request still runs");
+        l.finish(&join.members[0], Err(INVALID_DATA));
+        assert_eq!(results(), (INVALID_DATA, S_OK));
+        assert_eq!((l.staged, l.lanes[&0].entries()), (0, 0));
+    }
+
+    #[test]
+    fn merged_reads_off_leave_every_request_alone() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        read_from(&mut l, 0, 0, 0x10_0000, 0, 100);
+        read_from(&mut l, 0, 0, 0x10_0000, 100, 100);
+        l.submit(0, false);
+        let jobs: Vec<Job> = (0..2).map(|_| l.start().unwrap()).collect();
+        assert!(jobs.iter().all(|j| j.span.is_none() && j.members.is_empty()));
+    }
+
+    /// A batch of raw and zlib requests over two neighbourhoods of one file
+    /// and one far range; the bytes each request should get.
+    fn merged_batch(file: *mut c_void, plain: &[u8], packed: &[(u64, Vec<u8>, std::ops::Range<usize>)]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Request>) {
+        let mut outs: Vec<Vec<u8>> = Vec::new();
+        let mut wants: Vec<Vec<u8>> = Vec::new();
+        let mut asks: Vec<(u64, u64, usize, usize)> = Vec::new(); // options, offset, source, destination
+        for (offset, len) in [(5000u64, 1000usize), (6500, 500), (400_000, 1000), (7000, 4000)] {
+            asks.push((0, offset, len, len));
+            wants.push(plain[offset as usize..offset as usize + len].to_vec());
+        }
+        for (offset, stream, range) in packed {
+            asks.push((ZLIB, *offset, stream.len(), range.len()));
+            wants.push(plain[range.clone()].to_vec());
+        }
+        for &(_, _, _, destination) in &asks {
+            outs.push(vec![0u8; destination]);
+        }
+        let requests = asks
+            .iter()
+            .zip(outs.iter_mut())
+            .map(|(&(options, offset, source, destination), out)| request(options, out.as_mut_ptr().cast(), destination, file, offset, source))
+            .collect();
+        (outs, wants, requests)
+    }
+
+    #[test]
+    fn merged_reads_give_the_title_the_same_bytes_and_statuses() {
+        merge::FORCE.store(true, Ordering::Relaxed);
+        let plain = pattern(600_000);
+        let (first, second) = (compress_zlib(&plain[..200_000]), compress_zlib(&plain[200_000..300_000]));
+        let mut contents = plain.clone();
+        let at1 = contents.len() as u64;
+        contents.extend_from_slice(&first);
+        let at2 = contents.len() as u64;
+        contents.extend_from_slice(&second);
+        let (_dir, file) = file_with(&contents);
+        let packed = [(at1, first, 0..200_000), (at2, second, 200_000..300_000)];
+        let (mut outs, wants, requests) = merged_batch(file, &plain, &packed);
+        let (queue, array) = (new_queue(0), status_array(1));
+        let served = merge::SERVED.load(Ordering::Relaxed);
+        for r in &requests {
+            enqueue(queue, r);
+        }
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        for (i, (out, want)) in outs.iter_mut().zip(&wants).enumerate() {
+            assert!(out == want, "request {i}");
+        }
+        // Three at 5000-11000 and the two streams join; the far one reads alone.
+        assert!(merge::SERVED.load(Ordering::Relaxed) >= served + 5);
+        void(queue, 0x40);
+    }
+
+    #[test]
+    fn a_failed_joined_read_falls_back_to_single_reads_with_their_own_errors() {
+        merge::FORCE.store(true, Ordering::Relaxed);
+        let contents = pattern(4096);
+        let (_dir, file) = file_with(&contents);
+        merge::FAIL_FILE.store(file as usize, Ordering::Relaxed);
+        let (queue, array) = (new_queue(0), status_array(2));
+        let mut buffers = [[0u8; 16]; 4];
+        let [first, second, past, after] = buffers.each_mut().map(|b| b.as_mut_ptr().cast());
+        let failed = merge::JOINED_FAILED.load(Ordering::Relaxed);
+        // Stretch 0: two good reads and one past the end, all near.
+        enqueue(queue, &request(0, first, 16, file, 0, 16));
+        enqueue(queue, &request(0, past, 16, file, 4090, 16));
+        enqueue(queue, &request(0, second, 16, file, 100, 16));
+        enqueue_status(queue, array, 0);
+        // Stretch 1: good reads only.
+        enqueue(queue, &request(0, after, 16, file, 200, 16));
+        enqueue(queue, &request(0, std::ptr::null_mut(), 16, file, 300, 16)); // no destination: fails alone, never joined
+        enqueue_status(queue, array, 1);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 1), E_INVALIDARG);
+        assert_eq!(result(array, 0), END_OF_FILE, "the read past the end fails as it does alone");
+        assert_eq!(buffers[0], contents[..16]);
+        assert_eq!(buffers[1], contents[100..116]);
+        assert_eq!(buffers[3], contents[200..216]);
+        assert!(merge::JOINED_FAILED.load(Ordering::Relaxed) > failed, "the joined read failed and its requests read alone");
+        merge::FAIL_FILE.store(0, Ordering::Relaxed);
+        void(queue, 0x40);
+    }
+
+    #[test]
+    fn the_check_compares_a_slice_with_the_requests_own_read() {
+        let contents = pattern(10_000);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        std::fs::write(&path, &contents).unwrap();
+        let files = Files::open_for_test(path.to_str().unwrap(), Io::Handles);
+        assert_eq!(merge::check::compare(&files, 100, &contents[100..200]), Some(true));
+        let mut wrong = contents[100..200].to_vec();
+        wrong[7] ^= 1;
+        assert_eq!(merge::check::compare(&files, 100, &wrong), Some(false));
+        assert_eq!(merge::check::compare(&files, 9_990, &[0u8; 20]), None, "past the end");
+    }
+
     #[test]
     fn zlib_then_bcpack() {
         with_test_tables();

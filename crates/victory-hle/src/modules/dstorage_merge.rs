@@ -68,8 +68,26 @@ pub(super) fn on() -> bool {
 
 /// The limits for a batch submitted now, `None` while off.
 pub(super) fn now() -> Option<Limits> {
+    #[cfg(test)]
+    if FORCE.load(Ordering::Relaxed) {
+        return Some(limits());
+    }
     on().then(limits)
 }
+
+/// Tests: merged reads on whatever the variable says (never turned off
+/// again: every test must give the same results either way).
+#[cfg(test)]
+pub(super) static FORCE: AtomicBool = AtomicBool::new(false);
+/// Tests: joined reads of this file object fail.
+#[cfg(test)]
+pub(super) static FAIL_FILE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Requests served from joined reads, joined reads made and failed (for
+/// the tests and the debug summary).
+pub(super) static SERVED: AtomicU64 = AtomicU64::new(0);
+pub(super) static JOINED_READS: AtomicU64 = AtomicU64::new(0);
+pub(super) static JOINED_FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// What a command of a submitted batch is to the joins.
 #[derive(Clone, Copy, Debug)]
@@ -219,6 +237,12 @@ pub(super) fn with_span<R>(span: Span, f: impl FnOnce(bool) -> R) -> R {
     }
     let started = std::time::Instant::now();
     let read = steps::timed(steps::READ, || read_all(files, &mut buffer[..len], span.offset));
+    #[cfg(test)]
+    let read = if FAIL_FILE.load(Ordering::Relaxed) == span.file { Err(std::io::Error::other("a test's failed joined read")) } else { read };
+    JOINED_READS.fetch_add(1, Ordering::Relaxed);
+    if read.is_err() {
+        JOINED_FAILED.fetch_add(1, Ordering::Relaxed);
+    }
     let took = started.elapsed();
     super::READING.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
     if lag::on() {
@@ -273,6 +297,7 @@ pub(super) fn serve(file: usize, offset: u64, out: &mut [u8]) -> bool {
             return false;
         }
         out.copy_from_slice(&bytes[at..at + len]);
+        SERVED.fetch_add(1, Ordering::Relaxed);
         if let Some(every) = check_every() {
             check::sample(every, file, offset, out);
         }
@@ -302,7 +327,7 @@ pub(super) mod check {
 
     /// Whether the old way's bytes match `served`: `Some(true)` the same,
     /// `Some(false)` different, `None` the old read failed.
-    pub(super) fn compare(files: &Files, offset: u64, served: &[u8]) -> Option<bool> {
+    pub(in crate::modules::dstorage) fn compare(files: &Files, offset: u64, served: &[u8]) -> Option<bool> {
         let mut alone = vec![0u8; served.len()];
         read_all(files, &mut alone, offset).ok()?;
         Some(alone == served)
@@ -396,6 +421,15 @@ mod tests {
         // (the boundary falls between requests, never inside one).
         let pieces = [p(1, 0, (most - 100) as u32), p(1, most - 100, 200), p(1, most + 100, 10)];
         assert_eq!(plan(&pieces, L), vec![j(1, most - 100, 210, &[1, 2])]);
+    }
+
+    #[test]
+    fn a_request_over_the_end_of_a_full_join_starts_the_next_whole() {
+        let most = 1 << 20;
+        // The second overlaps the first's tail but would carry the join past
+        // the bound: it starts a join of its own and lies wholly inside it.
+        let pieces = [p(1, 0, (most - 100) as u32), p(1, most - 200, 300), p(1, most + 100, 50)];
+        assert_eq!(plan(&pieces, L), vec![j(1, most - 200, 350, &[1, 2])]);
     }
 
     #[test]
