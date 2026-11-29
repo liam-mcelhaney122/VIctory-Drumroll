@@ -106,16 +106,16 @@ macro_rules! tapped {
 }
 
 tapped!(draw, ID3D12GraphicsCommandList_Vtbl.DrawInstanced, (a: u32, b: u32, c: u32, d: u32), |e| {
-    [a, b, c, d].map(|x| e.v(u64::from(x)));
+    [a, b, c, d].into_iter().for_each(|x| e.v(u64::from(x)));
 });
 tapped!(draw_indexed, ID3D12GraphicsCommandList_Vtbl.DrawIndexedInstanced, (a: u32, b: u32, c: u32, d: i32, f: u32), |e| {
-    [a, b, c, d as u32, f].map(|x| e.v(u64::from(x)));
+    [a, b, c, d as u32, f].into_iter().for_each(|x| e.v(u64::from(x)));
 });
 tapped!(dispatch, ID3D12GraphicsCommandList_Vtbl.Dispatch, (x: u32, y: u32, z: u32), |e| {
-    [x, y, z].map(|v| e.v(u64::from(v)));
+    [x, y, z].into_iter().for_each(|v| e.v(u64::from(v)));
 });
 tapped!(dispatch_mesh, ID3D12GraphicsCommandList6_Vtbl.DispatchMesh, (x: u32, y: u32, z: u32), |e| {
-    [x, y, z].map(|v| e.v(u64::from(v)));
+    [x, y, z].into_iter().for_each(|v| e.v(u64::from(v)));
 });
 tapped!(copy_buffer, ID3D12GraphicsCommandList_Vtbl.CopyBufferRegion, (dst: Ptr, dst_at: u64, src: Ptr, src_at: u64, len: u64), |e| {
     e.id(dst as u64);
@@ -137,7 +137,7 @@ unsafe fn location(e: &mut Enc, l: *const D3D12_TEXTURE_COPY_LOCATION) {
             let p = &l.Anonymous.PlacedFootprint;
             e.v(p.Offset);
             let f = &p.Footprint;
-            [f.Format.0 as u32, f.Width, f.Height, f.Depth, f.RowPitch].map(|x| e.v(u64::from(x)));
+            [f.Format.0 as u32, f.Width, f.Height, f.Depth, f.RowPitch].into_iter().for_each(|x| e.v(u64::from(x)));
         } else {
             e.v(u64::from(l.Anonymous.SubresourceIndex));
         }
@@ -147,15 +147,12 @@ unsafe fn location(e: &mut Enc, l: *const D3D12_TEXTURE_COPY_LOCATION) {
 tapped!(copy_texture, ID3D12GraphicsCommandList_Vtbl.CopyTextureRegion,
     (dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, part: *const D3D12_BOX), |e| {
     location(e, dst);
-    [x, y, z].map(|v| e.v(u64::from(v)));
+    [x, y, z].into_iter().for_each(|v| e.v(u64::from(v)));
     location(e, src);
     match part.as_ref() {
-        Some(b) => [b.left, b.top, b.front, b.right, b.bottom, b.back].map(|v| e.v(u64::from(v))).len(),
-        None => {
-            e.none();
-            0
-        }
-    };
+        Some(b) => [b.left, b.top, b.front, b.right, b.bottom, b.back].into_iter().for_each(|v| e.v(u64::from(v))),
+        None => e.none(),
+    }
 });
 tapped!(copy_resource, ID3D12GraphicsCommandList_Vtbl.CopyResource, (dst: Ptr, src: Ptr), |e| {
     e.id(dst as u64);
@@ -175,14 +172,14 @@ tapped!(viewports, ID3D12GraphicsCommandList_Vtbl.RSSetViewports, (n: u32, all: 
     e.v(u64::from(n));
     for i in 0..n as usize {
         let v = &*all.add(i);
-        [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth].map(|x| e.f(x));
+        [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth].into_iter().for_each(|x| e.f(x));
     }
 });
 tapped!(scissors, ID3D12GraphicsCommandList_Vtbl.RSSetScissorRects, (n: u32, all: *const RECT), |e| {
     e.v(u64::from(n));
     for i in 0..n as usize {
         let r = &*all.add(i);
-        [r.left, r.top, r.right, r.bottom].map(|x| e.v(x as u32 as u64));
+        [r.left, r.top, r.right, r.bottom].into_iter().for_each(|x| e.v(x as u32 as u64));
     }
 });
 tapped!(blend_factor, ID3D12GraphicsCommandList_Vtbl.OMSetBlendFactor, (factor: *const f32), |e| {
@@ -243,15 +240,15 @@ tapped!(table_graphics, ID3D12GraphicsCommandList_Vtbl.SetGraphicsRootDescriptor
     e.id(at.ptr);
 });
 tapped!(constant_compute, ID3D12GraphicsCommandList_Vtbl.SetComputeRoot32BitConstant, (param: u32, value: u32, offset: u32), |e| {
-    [param, value, offset].map(|x| e.v(u64::from(x)));
+    [param, value, offset].into_iter().for_each(|x| e.v(u64::from(x)));
 });
 tapped!(constant_graphics, ID3D12GraphicsCommandList_Vtbl.SetGraphicsRoot32BitConstant, (param: u32, value: u32, offset: u32), |e| {
-    [param, value, offset].map(|x| e.v(u64::from(x)));
+    [param, value, offset].into_iter().for_each(|x| e.v(u64::from(x)));
 });
 
 /// `n` root constants.
 unsafe fn constants(e: &mut Enc, param: u32, n: u32, data: *const c_void, offset: u32) {
-    [param, n, offset].map(|x| e.v(u64::from(x)));
+    [param, n, offset].into_iter().for_each(|x| e.v(u64::from(x)));
     // SAFETY: the caller's: `n` values, of any alignment.
     (0..n as usize).for_each(|i| e.v(u64::from(unsafe { data.cast::<u32>().add(i).read_unaligned() })));
 }
@@ -330,7 +327,7 @@ unsafe fn rects(e: &mut Enc, n: u32, all: *const RECT) {
     for i in 0..n as usize {
         // SAFETY: the caller's: `n` rectangles.
         let r = unsafe { &*all.add(i) };
-        [r.left, r.top, r.right, r.bottom].map(|x| e.v(x as u32 as u64));
+        [r.left, r.top, r.right, r.bottom].into_iter().for_each(|x| e.v(x as u32 as u64));
     }
 }
 

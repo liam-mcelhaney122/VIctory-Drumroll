@@ -58,11 +58,6 @@ impl Object {
         }
     }
 
-    /// Whether the object's methods are `table`'s.
-    pub(crate) fn has<const N: usize>(&self, table: &'static Table<N>) -> bool {
-        std::ptr::eq(self.functions, table.0.as_ptr())
-    }
-
     /// Gives the object `table`'s methods from its next call on. The title's
     /// inline methods read the object's table member at each call that is not
     /// a packet (Scarlett `d3d12_xs.h`: the member `m_pFunction` at line 148,

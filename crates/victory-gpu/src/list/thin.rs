@@ -1214,7 +1214,7 @@ fn host_close(this: This) -> HRESULT {
 /// stream is closed and the list is not compared (named by `op`). Memory
 /// handed out is the host list's: the stream has a mark in its place.
 fn shadow_takes(this: This, op: u64) -> bool {
-    const ELSEWHERE: [u64; 15] = [
+    const ELSEWHERE: [u64; 14] = [
         Plain::BEGIN_QUERY as u64,
         Plain::END_QUERY as u64,
         Plain::RESOLVE_QUERIES as u64,
@@ -1339,7 +1339,7 @@ mod tests {
     #[test]
     fn a_stream_gives_back_what_was_written() {
         let mut f = Front::default();
-        f.recording = Some(Arc::new(Recording::new(0)));
+        f.recording = Some(Arc::new(Recording::new(Who::default())));
         f.put(Plain::DRAW_INDEXED as u64, &[3, 1, 0, Word::word(-7i32), 5]);
         let viewport = [1.0f32, 2.0, 3.0, 4.0, 0.0, 1.0];
         f.put_with(VIEWPORTS, &[1], &[bytes_of(viewport.as_ptr(), 6)]);
