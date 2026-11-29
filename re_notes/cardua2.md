@@ -71,6 +71,49 @@ page's first touch inside its windows and books the wrapper's reads to the layer
 8). It carries no sizes and no refreshes per way. `VICTORY_ASK_CENSUS=1` splits askings by
 caller and region, not by buffer.
 
+## 1a. Run 8's census (measured by the run 8 integrator, `re_notes/combined.md` 14.1-14.2 on `fast/combined8` `97b5b1601`; table `bench\rootlayout-exe\combined8-readings\card-ua-makers.txt`, read here)
+
+- 281 ways of making with unordered access, 668 buffers, 291 s of film. **11 ways locked, 1 read
+  (92 reads), all made at `title+0x6ebb35`**, placed from `+0x226c559` (2 ways: flags `0x168d`
+  24 made 16 locked, `0x1c8d` 3 and 3), `+0x236eeb5` (8 ways, usage 0x88 or 0x188, 3 to 36 made,
+  every one with locks; the read one is flags `0x1695`, initialiser 0, **3 made, 3 locked, 92
+  reads**) and `+0x35dda04` (usage 0x188, flags `0x168d`, 4 and 4). The other 270 ways: 0 locks,
+  0 reads (within the census's limits: plain reads of pool memory unseen, reads only inside the
+  windows, and concern 1 below).
+- Not taken by the own heap's pool (median a frame): card-written 561 refreshes (881 KB), small
+  ones refused for another reason 65.9 (203 KB).
+
+**The family in the image (read):**
+- `title+0x6ebaa0` (63 callers) is the title's general maker of a buffer with unordered access:
+  usage `param_5 | 0x80`, the description by `+0x52a40a0` and `+0x320090`, the creation
+  `+0x6dc20` (the call at `+0x6ebb35` returns there); with usage bit 8 it also makes a view
+  (`+0x4ec5bb0`). The way of making is therefore told apart only by its placing caller.
+- `+0x226c500` and `+0x236ee70` are thunks taken by pointer: `+0x226c500` by `title+0x15e6800`
+  (20 callers), which frees and remakes **three buffers into a holder's slots 0, 1 and 2**
+  (`param_1[0..2]`); `+0x236ee70` by `title+0x1d40f90` (19 callers), which makes buffers through
+  `+0x1adc2c0` into a holder's slots 0-2 and their views at slots `0xb..0xd`. A holder of three
+  buffer pointers at `+0`, `+8`, `+0x10` is what the rotating lock `+0x5121550` indexes
+  (`holder[frame % 2 or 3]`); the read-back ring `+0x524dab0` indexes its slots the same way
+  (`param_1 + slot * 8`). **Which of the two locks each of the 11 ways goes through is not read**
+  (it is in the lock record's kind, which `VICTORY_CARD_UA_HEAP` counts per buffer: section 4).
+- `+0x35dd9b0` (from `+0x35dd8e0`) makes one buffer of `[+0x20]` elements of 4 bytes, usage
+  `0x108`, kept by its caller.
+- **The way that is read** (3 buffers, all locked, read 92 times): a set of three, so a rotating
+  set or a ring of three. The reader named in runs 7 and 7c is `title+0x82c770` (`memcpy` of
+  `[title+0x7676594] * 8` bytes out of the ring object at `[title+0x8d7a9c8]`, after
+  `+0x53f1950` and `+0x524dab0`): it reads a slot two or more frames old, after the frame end
+  waited for the frame before last (section 2). That the read way is that ring is **likely, not
+  shown** (the census does not name the reader; the per-buffer line of section 4 does).
+
+**What it changes:** (1) with `VICTORY_CARD_UA=1` alone, these buffers are made at load before
+any of their way is locked, so its write-combined rule **already takes them into the pool**
+(as in `ownres-check-ua-split`, where the locked buffer was `+0x6ebb35 < +0x226c559`); later
+buffers of a way once locked are refused (`Refusal::Locked`, 9 of 11 ways remake buffers). In the
+pool the title's locks and the ring's `memcpy` read the card's memory through the bus: correct by
+the title's order, slow, warned as "touches". (2) The form here is what makes that deliberate:
+it takes what card UA then refuses (the later buffers of locked ways, read-back and dynamic rows,
+over 1 MiB), books every buffer of the family by lock kind and read, and streams the `memcpy`.
+
 ## 2. How the title orders its accesses (item 2, read in the image)
 
 - **The frame end, `title+0x2474740`** (callers `+0x126880`, `+0x24846d0`): keeps this frame's
@@ -154,8 +197,10 @@ the title's reads are and for the check.
 - **Rule** (`uaheap::decide`, pure, tested): usage bit 0x80; allocator argument below 2 (the
   write-combined heap, `cardua::HEAP_KINDS`); the creation told; size up to
   `VICTORY_OWN_HEAP_MOST` (16 MiB). Locks, read-back and dynamic rows and the 1 MiB limit are no
-  bar. Decided at the creation (`cardua::allocating`, before `VICTORY_CARD_UA`'s own rule),
-  never by address. `=1` needs `VICTORY_OWN_HEAP=1` (its pool); without it the form is off and
+  bar. Decided at the creation (`cardua::allocating`), never by address, **after**
+  `VICTORY_CARD_UA`'s own rule: the form takes what that rule refuses, and a buffer that rule
+  places is kept in the form's table as placed (`uaheap::taken_by_card_ua`), so both can be on in
+  one run. `=1` needs `VICTORY_OWN_HEAP=1` (its pool); without it the form is off and
   says so.
 - **`=1`**: the buffer is made in the own heap's pool (`cardua::Rule::Heap`, `Pool::note_heap`);
   nothing of the copy path changes (the pool is a copy in place: no refresh, watch, guard or
@@ -213,9 +258,14 @@ buffer read there is through the bus); device and picture whole.
 
 ## 6. Settings for the next combined run
 
-Run 8's set plus `VICTORY_CARD_UA_HEAP=check`. Not `=1` before the check run's figures. Not
-together with `VICTORY_CARD_UA=1` in the check run (the form decides first; with `=1` both on,
-the form takes every heap buffer the old rule would and the old rule keeps only other memory).
+The coordinator's intended set (`VICTORY_CARD_UA=1`, `VICTORY_LAND_READ_ONLY=1`) plus
+`VICTORY_CARD_UA_HEAP=check`: it can go into the same run. It needs beside them:
+`VICTORY_PORT_DESCRIPTORS=1` (the `memcpy` wrapper), `VICTORY_PORT_CLASSES=1` (the made hook), a
+diagnostics build, `VICTORY_READ_SITES` over the heap if plain reads are to be counted, and
+`VICTORY_OWN_HEAP=1` for `=1` later. In that run the family's load-time buffers are placed by card
+UA's write-combined rule (counted by lock kind and read, `memcpy` streamed, no difference seeable:
+one memory) and its later buffers, refused by card UA for the lock, stay on the old path under the
+check (differences seeable). Then `=1`.
 
 ## 7. What still keeps (B) at "not zero" in the heap after this, and what removes each
 

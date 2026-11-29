@@ -329,6 +329,17 @@ pub(crate) fn asking(object: usize, usage: u16, bytes: u64, kind: u8, way: Optio
     }
 }
 
+/// `crate::cardua`'s own rule (`VICTORY_CARD_UA=1`) placed the creation of
+/// `object` in the pool: with this form on (either mode) it is kept in the
+/// table as placed, so its locks and `memcpy` reads are counted and the
+/// reads streamed, if it is one the form's rule would take too.
+pub(crate) fn taken_by_card_ua(object: usize, usage: u16, kind: u8, way: Option<&WaySoFar>) {
+    if mode() == Mode::Off || usage & UNORDERED == 0 || kind >= crate::cardua::HEAP_KINDS_PUB {
+        return;
+    }
+    TAKING.set(way.map(|w| (object, w.made, true)));
+}
+
 /// The pool had no room for a buffer [`asking`] placed: the title's own
 /// allocation goes on, and it is kept as the check's.
 pub(crate) fn not_placed() {

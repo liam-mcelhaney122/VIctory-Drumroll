@@ -786,19 +786,30 @@ pub extern "system" fn allocating(kept: *const [usize; 15], _stack: usize) {
     let way = (if written { heap && kind < HEAP_KINDS } else { mode() != 0 || crate::uaheap::wanted() })
         .then(|| crate::port_classes::way_so_far(object))
         .flatten();
-    // The heap form first (`crate::uaheap`): the write-combined heap's
-    // unordered-access buffers whatever the title does with them.
-    let form = if written { None } else { crate::uaheap::asking(object, usage, bytes, kind, way.as_ref()) };
-    let decided = if let Some(placed) = form {
-        if placed { Ok(Rule::Heap) } else { Err(Refusal::HeapCheck) }
-    } else if written {
+    let decided = if written {
         if heap { decide_written(usage, bytes, kind, way.as_ref(), heap_most()) } else { Err(Refusal::NotUnordered) }
-    } else if mode() != 0 {
-        let listed = way.as_ref().is_some_and(|w| makers().is_some_and(|m| m.listed(&w.made, census_seconds())));
-        decide(usage, bytes, way.as_ref(), listed, after(), most())
     } else {
-        // (Run 6 counted these as "creation not told": a reason of their own.)
-        Err(Refusal::UnorderedOff)
+        // This module's own rule first; the heap form (`crate::uaheap`) takes
+        // what it refuses (a locked way, a read-back or dynamic row, the size)
+        // and books what it takes in the heap, so both can be on in one run.
+        let old = if mode() != 0 {
+            let listed = way.as_ref().is_some_and(|w| makers().is_some_and(|m| m.listed(&w.made, census_seconds())));
+            decide(usage, bytes, way.as_ref(), listed, after(), most())
+        } else {
+            // (Run 6 counted these as "creation not told": a reason of their own.)
+            Err(Refusal::UnorderedOff)
+        };
+        match old {
+            Ok(rule) => {
+                crate::uaheap::taken_by_card_ua(object, usage, kind, way.as_ref());
+                Ok(rule)
+            }
+            Err(why) => match crate::uaheap::asking(object, usage, bytes, kind, way.as_ref()) {
+                Some(true) => Ok(Rule::Heap),
+                Some(false) => Err(Refusal::HeapCheck),
+                None => Err(why),
+            },
+        }
     };
     let rule = match decided {
         Ok(rule) => rule,
@@ -808,9 +819,8 @@ pub extern "system" fn allocating(kept: *const [usize; 15], _stack: usize) {
         }
     };
     let Some(m) = made() else {
-        if rule == Rule::Heap {
-            crate::uaheap::not_placed();
-        }
+        // (Whichever rule took it: the heap form's table keeps it as the title's.)
+        crate::uaheap::not_placed();
         refuse(Refusal::NotTold, bytes);
         return;
     };
@@ -825,9 +835,7 @@ pub extern "system" fn allocating(kept: *const [usize; 15], _stack: usize) {
         Some(at)
     });
     let Some(offset) = offset else {
-        if rule == Rule::Heap {
-            crate::uaheap::not_placed();
-        }
+        crate::uaheap::not_placed();
         refuse(Refusal::Full, bytes);
         return;
     };
