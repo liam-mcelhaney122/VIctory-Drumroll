@@ -304,7 +304,7 @@ HEADLINE = [
     ("vram_budget_mb", "VRAM: card budget, MB"),
     ("shared_used_mb", "VRAM: spilled into shared system memory, MB"),
     ("host_textures_mb", "VRAM: host textures alive, MB"),
-    ("tex_waiting", "textures waiting for upload"),
+    ("tex_waiting", "texture queue slots (not textures missing)"),
     ("ext_private_mb", "outside view: private bytes MB"),
     ("ext_working_set_mb", "outside view: working set MB"),
     ("ext_sys_commit_mb", "outside view: system commit MB"),
