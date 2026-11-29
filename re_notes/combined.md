@@ -1362,3 +1362,33 @@ only asker. Both kept for run 9; their difference in run 9 is the share of the o
 **Switches:** `make_env9.py`'s new `pool0` stage asserts `VICTORY_PORT_CLASSES=1` and adds
 `VICTORY_POOL0_CENSUS=1` and `VICTORY_STRUCTURE_MEMORY=check` to run 9; the time form takes both
 out. A trial set of the stages merged so far: run 9 128 switches, 9t 107.
+
+### 15.8 The eighth merge: `fast/notfilled` `1b390f24f`
+
+Merge `3ca134cb7`. **Conflicts:** `portline.rs` (enum and `NAMES`: tablesrest's four `Rest*` beside
+notfilled's three `NotFilled*`) and `parse.go` (the same), pure additions, both kept; `parse_test.go`:
+two new test functions met in the middle of their bodies and shared their closing lines, so keeping
+both sides as they stood would not compile: both functions kept whole, one after the other, each as
+its branch has it (a scratchpad script took them from each side's blob). After it: enum and `NAMES`
+139 and 139 at the same positions (notfilled spells `notfilled_*` for `NotFilled*`, which my
+checker's snake-case rule flags; the positions agree), the reader names the same 139, `go vet`
+clean (not `go test`: that is the chain's). `make_env9.py`: stage `notfilled` puts
+`VICTORY_NOT_FILLED_CENSUS=1` in run 9; the time form takes it out (trial: 129 / 107).
+
+**The two readings of the outside objects (read in `notfilled.rs` 150-250 and `tablesrest.rs`
+180-375):** both read the same 124 pointers (`image+0x7650d90 + 16 id + 8 buffer` is `+ 8 i`), skip
+null ones, take the layout at `[object+8] & ~3`, its slot count as the u16 at layout `+8` and the
+table at `[object+0x10]`, and wait for the byte at `image+0x765118c` to be 1. So their start lines
+must print the **same count of tables and the same first slot**. They differ by design in the end
+slot: notfilled prints the last table's end (`title slots lo to hi`), tablesrest prints the
+allocator's end `[image+0x75e7c28]` and, beside it, `next_free_slot` from `[image+0x75e7c20]`;
+expected notfilled's `hi` at or below tablesrest's `next_free_slot`, at or below its `end_slot`.
+Their checks differ: code windows (notfilled: the getter `+0x4fd29c0`, the set-up store
+`+0x1a0deec`, the setter `+0x4fa8620`; tablesrest: `+0x5cabe50`'s span code, the set-up loop
+`+0x1a0ddfa`, `+0x1a0dee4` (which holds the same seven bytes of the store at `+0x1a0deec`),
+`+0x156c1c0`) and rules (notfilled: tables on 32 bytes, inside the heap, no two overlapping;
+tablesrest: tables on 0x80 bytes, the next free handle between the last table and the end, the range
+below the pool). So one can be ON while the other refuses; each start line says why. **A concern:**
+notfilled reads the objects, layouts and tables with plain `read_volatile` after a plausibility test
+of the address, where tablesrest reads through `host::read_into`, which survives a fault; a
+plausible but unmapped pointer would fault in notfilled's reading.

@@ -14,6 +14,7 @@ The stages named after the form are those merged (the coordinator's list), each 
   textures=<value>    fast/owntex: VICTORY_OWN_TEXTURES=observe (judged only: it is a check) or =1
                       (both: it is the stage)
   proof               fast/heapbufs: VICTORY_PROOF=1 (judged: the silent proof, its table at the close)
+  notfilled           fast/notfilled: VICTORY_NOT_FILLED_CENSUS=1 (judged)
   pool0               fast/pool0: VICTORY_POOL0_CENSUS=1, VICTORY_STRUCTURE_MEMORY=check (judged)
   cardua              fast/cardua2: VICTORY_CARD_UA=1 (both); the census stays in the judged form
   announced=<j>[/<t>] fast/portline: VICTORY_MEMORY_ANNOUNCED=<j> in the judged form, <t> in the time
@@ -43,7 +44,7 @@ for arg in sys.argv[5:]:
         continue
     name, _, value = arg.partition("=")
     stages[name] = value
-assert set(stages) <= {"places", "rest", "hostlists", "textures", "proof", "cardua", "pool0", "announced", "land"}, stages
+assert set(stages) <= {"places", "rest", "hostlists", "textures", "proof", "cardua", "pool0", "notfilled", "announced", "land"}, stages
 assert "announced" in stages, "the announced form is the coordinator's word: name it"
 env = {}
 for line in source.read_text(encoding="utf-8").splitlines():
@@ -111,6 +112,10 @@ assert textures in ("observe", "1"), textures
 put("VICTORY_OWN_TEXTURES", textures)
 if "proof" in stages:
     put("VICTORY_PROOF", "1")
+if "notfilled" in stages:
+    # fast/notfilled 1b390f24f: the census of the binds that fall back as not filled (judged only;
+    # its three port-line figures are in every build).
+    put("VICTORY_NOT_FILLED_CENSUS", "1")
 if "pool0" in stages:
     # fast/pool0 64e838804: pool 0's census and the structure block's check (judged only); the
     # census names makers from the class table.
@@ -164,6 +169,7 @@ if not judged:
     drop("VICTORY_PROOF", "the proof: counts the askings and guards it would refuse")
     drop("VICTORY_CARD_UA_HEAP", "=check keeps the old path and counts: a check")
     drop("VICTORY_POOL0_CENSUS", census)
+    drop("VICTORY_NOT_FILLED_CENSUS", census)
     drop("VICTORY_STRUCTURE_MEMORY", "=check asks the kernel and compares: a check")
     if env.get("VICTORY_OWN_TEXTURES") == "observe":
         drop("VICTORY_OWN_TEXTURES", "observe stamps and digests: a check")
