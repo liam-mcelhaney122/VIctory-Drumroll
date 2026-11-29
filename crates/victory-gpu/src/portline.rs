@@ -60,6 +60,12 @@ pub(crate) enum Fig {
     /// Views made for a list (`ListViews`, `make_listed` and
     /// `make_listed_all`): a host descriptor made from a record per list.
     ListViewsMade,
+    /// Of the host descriptors a draw's tables asked for, copied from a
+    /// view's place (`crate::viewplace`, `VICTORY_VIEW_PLACES`): no making,
+    /// but still a copy per slot or list view at the draw.
+    PlacesServed,
+    /// Made by a draw's tables and put in a view's place (a place missed).
+    PlacesMade,
     // ---- (B) mirroring of title memory (`crate::watch`, `crate::host`,
     // `crate::seal`, `crate::cardonly`).
     /// Kernel askings of the write watch (`GetWriteWatch`, every caller:
@@ -155,6 +161,8 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("runs_bound", 'A'),
     ("slots_mirrored", 'A'),
     ("list_views_made", 'A'),
+    ("places_served", 'A'),
+    ("places_made", 'A'),
     ("watch_asks", 'B'),
     ("watch_kib_walked", 'B'),
     ("watch_refused", 'B'),

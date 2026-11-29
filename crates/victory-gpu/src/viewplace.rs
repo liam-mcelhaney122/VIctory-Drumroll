@@ -315,6 +315,7 @@ pub(crate) fn made(
                 count(Count::Served, 1);
                 if IN_TABLES.get() {
                     count(Count::TableCopies, 1);
+                    crate::portline::add(crate::portline::Fig::PlacesServed, 1);
                 }
                 return Some(kept);
             }
@@ -338,6 +339,9 @@ pub(crate) fn made(
         };
         drop(old);
         count(Count::Placed, 1);
+        if IN_TABLES.get() {
+            crate::portline::add(crate::portline::Fig::PlacesMade, 1);
+        }
     }
     made
 }
