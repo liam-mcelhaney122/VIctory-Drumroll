@@ -1693,6 +1693,11 @@ pub(crate) fn buffer_made(object: u64, start: u64, len: u64, made: &crate::port_
         6
     };
     object_made(object, class);
+    // Instance lists stay off the texture switch (`crate::owntex`): the
+    // processor writes them with no word.
+    if class == 2 {
+        crate::owntex::instance_list(start, len);
+    }
     let kind = match class {
         1 => Kind::Buffer,
         2 => Kind::Brought,

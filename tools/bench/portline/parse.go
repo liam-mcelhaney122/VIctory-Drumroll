@@ -161,6 +161,7 @@ var Figs = []Fig{
 	{"tex_unannounced", "B", "=check or =observe: changes the old path found that nothing announced (once per address in the log, per address in the own textures line)", "a change in a texture neither sampled nor on the old path"},
 	{"tex_excluded_kib", "B", "KiB of tiled-heap memory the title locked, left on the old path", ""},
 	{"tex_announced_elsewhere", "B", "announcements repeated at another address showing the same bytes (the tiled heap's twin view, the runtime's views)", ""},
+	{"tex_writer_traps", "B", "=observe or =check: tiled-heap textures with an unannounced change and no writer, guarded once to name it", ""},
 	{"heap_window_locks", "B", "=check (VICTORY_OWN_HEAP_CHECK): locks of pool buffers by the title while a submission that read the buffer had not run on the card", "a write outside any lock"},
 	{"heap_window_reuses", "B", "=check: pool room handed out again while a submission that read its earlier buffer had not run", ""},
 	{"heap_compared", "B", "=check, level 2 and up: fills and ranges read in place whose bytes at the submission's preparation were compared with the card's", "what is not sampled"},

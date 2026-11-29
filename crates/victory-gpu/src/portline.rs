@@ -288,6 +288,9 @@ pub(crate) enum Fig {
     TexExcludedKib,
     /// Announcements repeated at another address showing the same bytes.
     TexAnnouncedElsewhere,
+    /// When comparing: tiled-heap textures with an unannounced change and no
+    /// writer named, guarded once so the next write names its writer.
+    TexWriterTraps,
     // ---- (B) the pool of buffers read live by the card (`crate::ownheap`,
     // `VICTORY_OWN_HEAP_CHECK`; all zero without the check). Not seen: a write
     // outside any lock to bytes no compared range holds.
@@ -428,6 +431,7 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("tex_unannounced", 'B'),
     ("tex_excluded_kib", 'B'),
     ("tex_announced_elsewhere", 'B'),
+    ("tex_writer_traps", 'B'),
     ("heap_window_locks", 'B'),
     ("heap_window_reuses", 'B'),
     ("heap_compared", 'B'),

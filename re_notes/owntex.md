@@ -391,3 +391,110 @@ failed `timeline::report::tests::real_waits_are_recorded_with_who_ended_them` wh
 (named as flaky on the base in the brief; untouched here); it passed in the run above. My own
 `owntex::tests::locked_ranges_join_and_are_met` failed once on a wrong expectation (150 new bytes,
 not 110), fixed in the test. No application build, no title run.
+
+## 8. Revision after runs 8 and 8a (`observe`; 2026-11-29)
+
+Sources: run 8's `run.log` (`20261129-054523-combined8`; its once-per-address lines and its last
+five-second line), the integrator's readings in `combined8-readings`, and the Ghidra export
+(`+0x4f14830` in `text_004f.c`, `+0x55c76f0` in `text_0055.c`, read by offset; nothing copied).
+
+### 8.1 The six tiled-heap addresses that are not left out (measured, then read)
+
+| address | bytes | found by | blocks shown elsewhere | writer named |
+|---|---|---|---|---|
+| `0x6cf64c000` | 176,128 | a look after an upload | 3 | none |
+| `0x52e94f800` | 256 | a look after an upload | 1 | none |
+| `0x5ce002b00` | 256 | a look after an upload | 1 | none |
+| `0x5877be000` | 256 | a look after an upload | 1 | `title+0x4f14845` |
+| `0x52dcb8200` | 2,560 | a look after an upload | 1 | none |
+| `0x72a8edb00` | 4,352 | a look after an upload | 1 | `title+0x55c773c` |
+
+How often: none of them is among the twelve busiest addresses of the last line, which stop at
+286 changes, so each changed fewer than 286 times. The exact counts were not printed (the
+revision prints every tiled-heap address not left out). No record names the creation caller:
+the creation hook keeps only the mip manager's textures and R11, and these are placed views
+picked by index.
+
+- **`title+0x55c773c`** lies in `+0x55c76f0(entity, def)` (91 bytes, one caller `+0x264080`, which
+  runs once per entity of a list). If bit 0 of `[def+0x94]` is set and the entity's index
+  `[entity+0x92]` is below the count `[[def+0x110]+0x98]`, it stores the entity's word `+0x88`, as a
+  half float, at `+0x3c` of the 64-byte item `[[def+0x110]+0x90] + index * 0x40`. That is the R5
+  instance array of `writers-open.md` 1 (`+0x4e95c80`: array at `+0x90`, count at `+0x98`,
+  64-byte elements). It is a processor write into place, without a lock, of one field per entity.
+- **`title+0x4f14845`** lies in `+0x4f14830(out, in)` (60 bytes, 7 callers: `+0x2751bd0`,
+  `+0x4e8b4f0`, `+0x4f13a50`, `+0x4fbbec0`, `+0x5000690`, `+0x51d9de0`, `+0x66d780`). It is a
+  general 3 x 4 matrix store: three 16-byte rows built from four input rows, a processor write of
+  48 bytes. Which caller wrote this texture's memory: not named (the guard names the instruction,
+  not its caller).
+- **What the six are, derived:** memory of R5 instance lists read through a view the texture pass
+  treats as a placed texture. Two are named by their writers. Three more share the shape (256 B
+  or 2,560 B at a 256-byte alignment, one block shown elsewhere, found by a look): likely the
+  same, not shown. `0x6cf64c000` (176,128 B, 0x2b000) does not fit that shape: unknown.
+- **The PC form chosen: a rule at creation.** Every R5 buffer's memory stays on the old path for
+  the run, at both views, counted in the memory left out. The R5 buffers are the ones whose
+  creation returns through `+0xad0b5c` from `+0x59f9d`, which `ownres` `buffer_made` already
+  tells apart.
+  - Announcing at the writers is the later form. `+0x55c76f0` is one leaf with one caller: a hook
+    there announcing 64 bytes is contained. `+0x4f14830` is a matrix store used everywhere: a hook
+    there runs on every matrix of the frame, and `+0xa124e0` (the float adds) would need one too.
+    So not now.
+  - `0x6cf64c000` stays standing until a writer is named. When comparing, an unannounced
+    tiled-heap address with no writer now has its blocks guarded once (`tex_writer_traps`), so the
+    next write faults and names it.
+
+### 8.2 `0x95d340000`, `0x95d380000`, `0x95d3c0000`
+
+- **Measured:** 55,552 bytes each, 256 KiB apart, found by the write watch path, about 1,274
+  changes each. Nothing named a writer: write-watched memory is not guarded, so no fault happens.
+- **Derived:** the addresses lie inside the write-combined heap `0x948a00000`
+  (+0x14940000 = 330 MB in; the heap is 1,277 MB), the "Game Physical" pool. So these are
+  textures whose memory came from the pool, outside the tiled heap, which my switch does not take
+  by its own rule.
+- **Assumed, not shown:** three of one size in turn fit a rotating set (R6: three objects picked
+  by a frame counter, written between the rotating lock and its unlock).
+- **Who takes them:** they are textures, so my stage, not the own heap (its stage is the pool's
+  buffers). The form depends on the writer:
+  - written under the lock: the lock-to-unlock span is the announcement (the unlock hook exists);
+  - written without one: a hook at the writer.
+
+  The revision's log flags `locked_anywhere` for each address, which says which of the two it is.
+  `title+0x5b67c80` (the own heap agent's reading: it sizes screen-sized textures) does not fit
+  55,552 bytes; not checked further.
+
+### 8.3 The tile pages' guards: what `=1` removes by construction (derived)
+
+| class (run 8 port line, a frame) | `=1` removes | stays, and why |
+|---|---|---|
+| Texture-caused guards in all regions (`tex_guard_asks` 6.73 askings) | the askings of every taken texture | askings of textures left out: Bink's planes (100,044 KiB left out in run 8's last line), R5 lists, everything outside the tiled heap |
+| Tile pages, processor side (`guard_tile_cpu` 70.05 kept of `guard_blocks` 77.5; faults 72.5 in all) | the part those askings caused. Runs 6 against 6a measure it: guard blocks 69.4 to 43.6 (−25.8), faults 36.9 to 11.4 (−25.5) with 15 in 16 taken. Scaled to all taken, about −27 blocks and −27 faults. That is an upper bound, since run 6 also took the planes. | about 43 blocks and 11 faults (run 6's rest): copies and windows of buffers over tile pages (G1 of `mirrorlist.md`, bookkeeping writes on shared pages), plus the planes' share while videos play |
+| Tile pages, card side (`guard_tried_tile_card` 6.16 attempts, none kept) | the attempts by taken textures (sampled at the card view) | attempts by the planes and lists left out |
+| `0x9b6000000` by alias (15.6 kept, `mirrorlist.md` G1b) | follows the originals above | follows the originals above |
+
+The next run's guard census reads against this. With `=1`, tile pages processor side should
+fall by about 25 to 27 blocks a frame outside the videos, and by less after film 167 s (planes).
+Card-side attempts should fall to the planes' and lists' share. If processor-side blocks do not
+fall, the guards there are not the textures'.
+
+### 8.4 The next run
+
+**`observe` once more**, not `=1`. The condition for `=1` (no unannounced change in the tiled heap
+outside what is left out) is not met by run 8, and with `=1` the taken textures are compared with
+nothing, so a miss can only show in the picture. The revision covers the two named addresses by
+rule, and probably three more (not shown). `0x6cf64c000` is open.
+
+The lines it must read:
+- the five-second line's "N of those not left out" = 0 by the end, with "tiled, not left out: none";
+- `tex_writer_traps` equal to the number of such addresses, each with a writer named in its line;
+- for `0x95d3...`, `locked_anywhere` true or false;
+- the memory left out (KiB) with "an instance list (R5)" among the reasons in the first 50 lines;
+- the credit cards whole (`cardnoise.py` over the dense window).
+
+If that holds, the run after carries `=1` with the same dense window.
+
+### 8.5 Tests as run
+
+On `d93657f60` (`fast/combined8` `97b5b1601`... merged as `07158974c`): `check -p victory-gpu --lib` exit 0;
+`test -p victory-gpu --profile diag --features diagnostics --lib` 952 passed, 0 failed; `test -p
+victory-gpu --lib` 825 passed, 0 failed; `test -p victory-hle --lib` 196 passed; `go test` in
+`tools/bench/portline` ok. The later `fast/combined8` tip `5c59adcaf` was merged after them; it
+changes notes only (see the merge's file list). No application build, no title run.
