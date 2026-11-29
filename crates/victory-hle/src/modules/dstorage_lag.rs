@@ -239,6 +239,8 @@ pub(crate) struct Finished {
     pub steps: [u64; 3],
     /// Its source came from a joined read.
     pub joined: bool,
+    /// It belongs to a planned join (served from its read or not).
+    pub in_join: bool,
 }
 
 /// Totals since the last [`take_totals`] (for the replay test): submit to
@@ -270,7 +272,7 @@ pub(crate) fn finished(f: Finished) {
     if let Some(t) = f.submitted {
         let latency = us(Instant::now().saturating_duration_since(t));
         totals(|s| {
-            if f.joined {
+            if f.in_join {
                 s.joined.add(latency);
             } else {
                 s.alone.add(latency);
