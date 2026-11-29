@@ -379,3 +379,15 @@ Read:
 
 If the tiled heap's unannounced count is zero, then one run with `=1` and the same dense window.
 The cards must be whole and change at 165.6 s, and `tex_excluded_kib` says what the locks left out.
+
+### 7.4 Tests as run (tip `b2bd72b1b` = `fast/combined` `7babb6c70` merged; the port line's two
+lists of figures joined, the heap's after the textures')
+
+`check --locked -p victory-gpu --lib` exit 0, no warning in the files changed; `test -p victory-gpu
+--profile diag --features diagnostics --lib` 923 passed, 0 failed, 50 ignored (ten `owntex::tests`);
+`test -p victory-gpu --lib` 799 passed, 0 failed; `test -p victory-hle --lib` 196 passed (+1);
+`go test ./...` in `tools/bench/portline` ok. On the tip before (`8422951ac`) the diagnostics run
+failed `timeline::report::tests::real_waits_are_recorded_with_who_ended_them` whole and alone once
+(named as flaky on the base in the brief; untouched here); it passed in the run above. My own
+`owntex::tests::locked_ranges_join_and_are_met` failed once on a wrong expectation (150 new bytes,
+not 110), fixed in the test. No application build, no title run.
