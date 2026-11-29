@@ -41,6 +41,12 @@ put("VICTORY_OWN_HEAP_MB", "1024")
 put("VICTORY_UPLOAD_OWN", "1")
 put("VICTORY_UNWATCHED_CPU", "1")
 put("VICTORY_MEMORY_ANNOUNCED", "1")
+# Textures of the tiled heap by announced writes (fast/owntex), its check form: one taken
+# texture in 16 stays on the old path and every change the old path finds is compared with the
+# announcements. It needs the tiled heap's words from VICTORY_OWN_RESOURCES.
+assert env.get("VICTORY_OWN_RESOURCES") == "1", "VICTORY_OWN_RESOURCES"
+put("VICTORY_OWN_TEXTURES", "check")
+put("VICTORY_OWN_TEXTURES_SAMPLE", "16")
 # Merged reads for the whole film, with the check every 100th served slice.
 put("VICTORY_DSTORAGE_MERGE", "1")
 put("VICTORY_DSTORAGE_MERGE_CHECK", "100")
