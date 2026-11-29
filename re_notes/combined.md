@@ -199,3 +199,32 @@ disk 122 ms a read), inside phase 27 (both switches on), plus single seconds at 
 
 The sections of the report to the owner hold the rest (merged reads, texture switches, frame,
 census, recommendations, concerns).
+
+## 9. Combined run 5 (`combined5`, 2026-11-28 late evening)
+
+Figures are marked as in sections 1-8.
+
+**Commits:** `a30a6343f` `VICTORY_FLIP_AT_LANDING` on by default (`=0`: at the next texture
+pass), read once through `toggled!` unless `VICTORY_AB` names it (no string search per landing
+any more; `recheck_lean()` keeps its per-call `ab::pick`, left alone as the brief asks); merges
+`b97f55cb1` (`fast/drawbind` `b676976e9`) and `6bba458e9` (`fast/submitpath` `84780e92c`), both
+without conflicts (**read**: drawbind touches `draw.rs`, `lib.rs`, a new `bindsplit.rs`;
+submitpath `ownbuf.rs` tests, `readsites.rs`, `readsites/census.rs`; no file in common with each
+other or with `a30a6343f`); tools `9e2a8fcff` (`make_env5.py`, `combined5-env.txt`,
+`chain5a.sh`, `stage5.sh`, `run5.sh`), `87f9f89ea` (`ab5.py`).
+
+**The set** (`combined5-env.txt`, 98 switches, from `combined4-env.txt`): `-`
+`VICTORY_DSTORAGE_MERGE_CHECK`; `+` `VICTORY_BIND_SPLIT=1`, `VICTORY_BIND_SAME_CHECK=64`;
+`VICTORY_AB=8,VICTORY_BIND_SAME` (bit = phase % 2); `VICTORY_TIMELINE=198+206,8,...tl-combined5`
+(**derived** from run 4: process clock 3.4 s ahead of the phases', asked 198 began 1.3 s late and
+206 3.8 s late, world 69.0 s after the first present: phase 24 bit 0 and phase 25 bit 1, about 3 to
+6.4 s in, film about 127 and 137 s); `VICTORY_READ_SITES_AT=20,112,157,177,222`; capture into
+`frames-combined5` (the same seconds as run 4). Not set: `VICTORY_DSTORAGE_MERGE`,
+`VICTORY_RECHECK_LEAN`, `VICTORY_READ_SITES_REARM`, `VICTORY_MOVED_ONLY`.
+
+**`VICTORY_MOVED_ONLY` left out (read):** the records that show it ran are `re_notes/readiness.md`
+4 (runs `rd-census1`, `rd-ab1` to `rd-ab4`, 2026-11-27, 150-240 s, another build and set; picture
+checked by `picdiff.py` and sheets, census 0 disagreements) and the `next-all` runs of 11-27
+(`faults.md`, `refreshes.md`: set named, no picture check of it recorded). No record shows it over
+a whole film on a set like run 3's or 4's, and none says why it was left out of them (`plan.md`
+only "not in run 3's set"). So the condition of the brief is not met.
