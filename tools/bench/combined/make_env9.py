@@ -171,6 +171,11 @@ if not judged:
     drop("VICTORY_POOL0_CENSUS", census)
     drop("VICTORY_NOT_FILLED_CENSUS", census)
     drop("VICTORY_STRUCTURE_MEMORY", "=check asks the kernel and compares: a check")
+    # fast/ownheap 1bf4844f5: its naming of what the pool did not take is on with
+    # VICTORY_OWN_HEAP=1 in diagnostics builds; =0 leaves it out (a census).
+    assert "VICTORY_OWN_HEAP_NAMED" not in env
+    put("VICTORY_OWN_HEAP_NAMED", "0")
+    gone.append("VICTORY_OWN_HEAP_NAMED set to 0 (fast/ownheap's naming: a census, on by default)")
     if env.get("VICTORY_OWN_TEXTURES") == "observe":
         drop("VICTORY_OWN_TEXTURES", "observe stamps and digests: a check")
     # VICTORY_LIST_CENSUS: off in either case (host lists read the pass themselves when a

@@ -1392,3 +1392,23 @@ below the pool). So one can be ON while the other refuses; each start line says 
 notfilled reads the objects, layouts and tables with plain `read_volatile` after a plausibility test
 of the address, where tablesrest reads through `host::read_into`, which survives a fault; a
 plausible but unmapped pointer would fault in notfilled's reading.
+
+### 15.9 The ninth merge: `fast/ownheap` `1bf4844f5`
+
+Merge `d3aefdbd1`. **One conflict**, `portline.rs`'s `line()`: pool0's call of its close-request
+rows (`if when != "every five seconds"`) and ownheap's `named_line(when)` (which leaves out every
+`when` beginning "every" itself) at the same place, and ownheap's new `world_frames()` after the
+function; both kept, ours first; the shared closing brace closes `world_frames()` (read). No figures
+added (139 and 139). **Merged by git, read:** `cardua.rs` (ownheap's `refuse` hook naming the
+refusal by `REFUSAL_NAMES`, its `asking(object)` in `allocating` after `object` is bound, and
+`only_processor_writes`), `port_classes.rs` (`MadeAt`, `made_at_processor`), each in a place of its
+own. **The heap form's name:** cardua2's `Refusal::HeapCheck` is named "the heap form's check
+(VICTORY_CARD_UA_HEAP=check)" in `REFUSAL_NAMES` (`cardua.rs` 285, chosen at 813), so ownheap's
+refusals-by-maker table shows that name for those buffers. **A concern:** `made_at_processor`
+reports a way's `reads` without landread's `copied`, while the census table's "reads" column now
+holds both (15.5): the by-maker rows can show reads 0 for a way the title copies out of.
+**Switches:** nothing new for run 9 (the naming is on with `VICTORY_OWN_HEAP=1` in diagnostics
+builds, `named.rs` 49-52); 9t gets `VICTORY_OWN_HEAP_NAMED=0` (trial: 129 / 108).
+**Carried into the reading:** the census of what the pool left counts every write-combined region,
+`0x948a00000` (the heap) and `0xac2420000` (1,795 MB); run 8's "card-written 561, small 65.9" are
+sums over both; for the heap alone the account's rows (393.5 refreshes a frame in run 8).
