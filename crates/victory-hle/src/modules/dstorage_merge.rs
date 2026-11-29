@@ -100,7 +100,8 @@ impl Drop for Forced {
         FORCE.with(|f| f.set(false));
     }
 }
-/// Tests: 1 serial decode, 2 spread over the workers, 0 as the variable says.
+/// Tests: 1 serial decode, 2 spread over the workers, 3 spread with nothing
+/// read for the join (each request reads alone), 0 as the variable says.
 #[cfg(test)]
 pub(super) static SERIAL_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// Tests: joined reads of this file object fail.
@@ -264,6 +265,10 @@ thread_local! {
 
 /// Reads `span` once (no retries) into a buffer of its own.
 pub(super) fn read_span(span: Span) -> std::sync::Arc<Joined> {
+    #[cfg(test)]
+    if SERIAL_FOR_TEST.load(Ordering::Relaxed) == 3 {
+        return std::sync::Arc::new(Joined { file: span.file, offset: span.offset, bytes: None });
+    }
     // SAFETY: a file object we created, which the title keeps open while
     // its requests are queued.
     let files = &unsafe { &*(span.file as *const Instance<File>) }.state.files;

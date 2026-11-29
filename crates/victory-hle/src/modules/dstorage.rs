@@ -1053,6 +1053,7 @@ fn run(job: &Job, number: usize, started: std::time::Instant) -> Result<(), HRES
                 cycles,
                 steps: [times[steps::READ], times[steps::INFLATE], times[steps::BCPACK]],
                 joined,
+                in_join: job.joined.is_some(),
             });
         }
     }
@@ -3165,7 +3166,8 @@ mod tests {
     ///
     /// `VICTORY_REPLAY_LOG=<log> VICTORY_REPLAY_GAME=<folder>
     /// VICTORY_REPLAY_WINDOWS=<from ms>-<to ms>:<mode>,...` (mode `off`,
-    /// `serial` or `spread`), with `VICTORY_STREAM_LAG=1` and
+    /// `serial`, `spread`, or `mark`: joins planned but every request read
+    /// alone, so the requests that would join are timed as singles), with `VICTORY_STREAM_LAG=1` and
     /// `VICTORY_DSTORAGE_WORKERS=6`, in a release build: `cargo test --release
     /// ... replay_a_streaming_log -- --ignored --nocapture`.
     #[test]
@@ -3234,7 +3236,16 @@ mod tests {
         println!("# {} requests in the windows, {} files", rows.len(), files.len());
         println!("window\tmode\trequests\tbatches\twall s\tlate batches\tfile reads\tunder 50 us %\tMB read\tjoined n\tjoined ms p50/p95/max\talone n\talone ms p50/p95/max\tall ms p50/p95/p99/max\tbatch ms p50/p95/p99/max\tfailed");
         for (from, to, mode) in &windows {
-            merge::SERIAL_FOR_TEST.store(if mode == "serial" { 1 } else { 2 }, Ordering::Relaxed);
+            // `mark`: joins planned, nothing read for them: every request of a
+            // join reads alone, as without merging, but is counted as joined.
+            merge::SERIAL_FOR_TEST.store(
+                match mode.as_str() {
+                    "serial" => 1,
+                    "mark" => 3,
+                    _ => 2,
+                },
+                Ordering::Relaxed,
+            );
             let merging = mode != "off";
             // By lane, batches: runs of consecutive numbers submitted within 1 ms.
             /// A request as numbers only (its pointers are file objects and null), for the lanes' threads.
