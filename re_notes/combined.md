@@ -272,3 +272,80 @@ lines of a-frame rates; checked 32.2 on the same measure). Frame on/off over 12 
 0.964 (9 of 12 lower), but on phases had fewer stages (4,980 against 5,160): content, not the
 switch, by the size of what it takes (**derived**: 100 stages at about 10 us, 52.29 ms / 5,160, is
 about 1 ms a frame at most).
+
+## 10. The plain run (`combined-plain1`, 2026-11-29 night; run `20261128-232506-combined-plain1`)
+
+Marks as in sections 1-9. Readings beside the staged binary: `combined-plain1-against-5.txt`
+(`tools/bench/combined/plain1.py`), `combined-plain1-chain\` (chain, plan, probe, `drvsample.tsv`,
+`captions.tsv`).
+
+**Build (read, measured):** `fast/combined` at `fc9d37d71` (crates and apps as `9e2a8fcff`, run 5's
+tested sources; the commits after it are tools and notes only), `cargo build --profile diag -p
+victory --bins` without features through one slot (3 crates compiled, 1 min 31 s). `diag` is the
+profile `Cargo.toml` names for install and benchmark binaries and inherits `release` unchanged.
+**The installed `victory.exe` is itself a diagnostics build** (read in the binary: it holds the
+`copystat` driver line, the capture switches and the A/B phase line, all diagnostics-only modules
+in its source, fast/next `9aa4a860e`), so "as installed" and "without diagnostics" differ; this
+run is without. Staged `victory.exe` sha256 `2c7ef547...e755`, 14.7 MB (diagnostics 22.3 MB);
+checked plain by the absence of the driver line's text. The build overwrote this worktree's
+`target/diag/victory.exe` (the diagnostics binary of `a75f40287` is kept in the staged folder).
+
+**What a plain build does not write (read):** `capture`, `copystat`, `readsites`, `ab`, `book`,
+`faultbook`, `chainsample` are diagnostics-only modules (`victory-gpu/src/lib.rs`), so: no frames,
+no "first frame of 500 draws" marker, no driver background line, no process time line, no memory
+or card memory lines of the runtime, no A/B phases; `VICTORY_D3D12_DRED` is ignored (`host.rs`
+2188-2213). The frame line (`host.rs` 11559) is in every build but written every 5 s with the last
+second's mean only. The caption (" | VIctory <fps> fps <ms> ms/frame <draws> draws/frame",
+`host.rs` 11616-11649) is set once a second in every build.
+
+**Outside instruments added:** `tools/bench/combined/drvsample` (Go): the process's and the
+"D3D Background Thread*" threads' processor times once a second by GetProcessTimes and
+GetThreadTimes on kept handles (the threads found by name as `victory-gpu/src/background.rs`
+does, a thread snapshot every 5 s), and the caption 4 times a second by InternalGetWindowText (no
+message to the window), each change written. Its cost on the title is not measured (assumed
+small: one snapshot each 5 s, 4 thread time reads a second, 4 window enumerations a second).
+
+**The set (`combined-plain1-env.txt`, 80 of run 5's 98 lines; `make_env_plain.py` names each
+dropped line and why):** dropped as instruments `VICTORY_AB`, `VICTORY_TIMELINE`,
+`VICTORY_READ_SITES*` (5), `VICTORY_BIND_SPLIT`, `VICTORY_BIND_SAME_CHECK`, `VICTORY_INDIRECT_COSTS`,
+`VICTORY_TEXWAIT`, `VICTORY_STREAM_LAG`, `VICTORY_DSTORAGE_LINE`, `VICTORY_CARD_COPIES_CHECK`
+(ignored by a plain build anyway), `VICTORY_CAPTURE`, `VICTORY_CAPTURE_WORLD`,
+`VICTORY_CAPTURE_FULL`, `VICTORY_CAPTURE_ASIDE` (no capture in a plain build). `VICTORY_BIND_SAME`
+is off throughout (run 5 alternated it on in odd phases). Kept: the rest, every one read outside
+diagnostics-only code except `VICTORY_D3D12_DRED=light` (ignored). Capture written: none (0 MB).
+
+**Chain (measured, `combined-plain1-chain\chain.txt`):** one `--all` entry 04:06:12-04:30:49 UTC;
+build check 0 crates; keep-copies `victory-a75f40287.exe/.pdb`, `victory-warm-a75f40287.exe`,
+`victory-play-a75f40287.exe` checked by sha256; plan: 83,619 pipelines known, 3,273 made before
+(fingerprint `94e57b128fdccbc5`), 0 to make, 0 to put in the library; rest 04:09:31-04:24:32;
+probe 1 band 15: 1 cold second, 5,187 reads/s, p95 2.6 ms, worst 40.6 ms (pass); run from 04:25:06,
+340.8 s, world 75.4 s after the press; after it the diagnostics binaries were put back (sha256
+`beeb71a0...27d8` checked) and `staged-commit.txt` is `a75f40287` again.
+
+**Result (measured in the named files; per-frame figures derived as stated in `plain1.py`):**
+library `made=0 loaded=3267 dropped_being_made=0`; 0 world frame lines with "being made"; driver
+(outside) busy at film 1-8 s, 111 and 122 s (11-13 ms a frame) and 163-175 s (29-133 ms a frame),
+quiet elsewhere; run 5's (copystat) busy 5.4-15.7 and 166.7-172.0 s. Frame medians at quiet frame
+lines (world from run 5's marker and from the plain run's first caption of 500 draws, which the
+plain frame-line world matches within 0.1 s):
+
+| film s | plain, 5 s lines | run 5, 5 s lines | plain, every second | plain/run 5 (5 s lines) |
+|---|---|---|---|---|
+| 21-113 | 51.1 (17), 6 % at cap | 55.2 (18), 0 % | 49.3 (88), 6 % | 0.93 |
+| 113-155 | 43.3 (9), 0 % | 47.5 (8), 0 % | 42.8 (40), 0 % | 0.91 |
+| 178-211 | 33.3 (7), 86 % | 33.3 (6), 83 % | 33.3 (23), 87 % | 1.00 |
+| 211-243 | 36.8 (6), 33 % | 43.4 (6), 0 % | none (caption frozen) | 0.85 |
+| 30-80 | 47.8 (10), 10 % | 51.0 (10), 0 % | 46.5 (48), 8 % | 0.94 |
+| 80-115 | 67.9 (7), 0 % | 60.3 (7), 0 % | 57.0 (33), 0 % | 1.13 |
+| 115-160 | 43.3 (9), 0 % | 47.5 (8), 0 % | 43.3 (43), 0 % | 0.91 |
+
+Process processor time a frame (plain: outside, over the frame line's second; run 5: its own
+line): 352 / 320 / 224 / 271 ms against 380 / 368 / 252 / 304 at 21-113 / 113-155 / 178-211 /
+211-243. Harness outside view, medians: private 21,208 MB (run 5 22,061), resident 11,641 (11,857),
+nvidia-smi 8,080-8,547 MB in two samples (8,200-8,523). Film 155-190 by draws a second against run
+5's frame lines: the same sequence at the same seconds (about 1,000 at 156-159, 3,900-4,300 at
+160-163, 3,100-3,300 at 166-167, 1,400-1,800 at 171-186, 900-1,200 at 187-192); no picture.
+Read-bound seconds: not shown (the per-second read line is an instrument dropped here).
+
+The frame lines after film about 200 s come after the harness's WM_CLOSE (`bench.py` 817-822, 45 s
+wait, then kill): the caption froze at 04:29:56, the frame lines went on to 04:30:37. Run 5 alike.
