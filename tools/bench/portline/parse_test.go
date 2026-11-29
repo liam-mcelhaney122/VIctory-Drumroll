@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A line as crates/victory-gpu/src/portline.rs writes it (its test
@@ -89,6 +90,24 @@ func TestTheLastWorldLineIsTheEndFigure(t *testing.T) {
 	r := Read(bufio.NewReader(strings.NewReader(log)))
 	if r.PortSeen != 4 || r.Last == nil || r.Last.Frames != 300 || r.Last.Total["tables_made"] != 30 {
 		t.Fatalf("%+v", r.Last)
+	}
+}
+
+func TestLinesFromTheCloseOnAreLeftOut(t *testing.T) {
+	log := strings.Join([]string{
+		lineWith("1", 200, map[string]string{"tables_made": "10/1"}),
+		strings.Replace(lineWith("1", 300, map[string]string{"tables_made": "30/1"}), "02:07:30.505101Z", "02:08:10.000000Z", 1),
+	}, "\n") + "\n"
+	defer func() { CloseAt = time.Time{} }()
+	CloseAt = time.Date(2026, 11, 29, 2, 8, 0, 0, time.UTC)
+	r := Read(bufio.NewReader(strings.NewReader(log)))
+	if r.PortSeen != 1 || r.AfterClose != 1 || r.Last == nil || r.Last.Frames != 200 {
+		t.Fatalf("%d %d %+v", r.PortSeen, r.AfterClose, r.Last)
+	}
+	CloseAt = time.Time{}
+	r = Read(bufio.NewReader(strings.NewReader(log)))
+	if r.PortSeen != 2 || r.AfterClose != 0 || r.Last.Frames != 300 {
+		t.Fatalf("without -close: %d %d", r.PortSeen, r.AfterClose)
 	}
 }
 

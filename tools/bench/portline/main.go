@@ -3,7 +3,11 @@
 // the film, what it counts and what it cannot see, and for each condition
 // zero, not zero or not known.
 //
-//	go run . -log run.log [-old]
+//	go run . -log run.log [-old] [-close 2026-11-29T05:44:28Z]
+//
+// With -close (the harness's WM_CLOSE, RFC3339 UTC), port lines stamped at or
+// after it are left out: the end figure is the last line before the close, so
+// frames the title drew while its window closed are not in the means.
 //
 // The log is read once, streaming. With port lines, the last one of the
 // world is the end figure (a bench run's close never reaches the end of a
@@ -23,12 +27,32 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 )
+
+// CloseAt is -close: port lines stamped at or after it are left out (zero: none).
+var CloseAt time.Time
+
+// Stamp is the time a log line begins with (RFC3339, as tracing writes it).
+func Stamp(s string) (time.Time, bool) {
+	f, _, _ := strings.Cut(strings.TrimSpace(s), " ")
+	t, err := time.Parse(time.RFC3339Nano, f)
+	return t, err == nil
+}
 
 func main() {
 	path := flag.String("log", "", "a run's run.log")
 	old := flag.Bool("old", false, "read the old lines even if port lines are there")
+	closeAt := flag.String("close", "", "the harness's WM_CLOSE, RFC3339 UTC: port lines from it on are left out")
 	flag.Parse()
+	if *closeAt != "" {
+		t, err := time.Parse(time.RFC3339Nano, *closeAt)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "-close:", err)
+			os.Exit(2)
+		}
+		CloseAt = t
+	}
 	if *path == "" {
 		fmt.Fprintln(os.Stderr, "need -log")
 		os.Exit(2)
@@ -56,10 +80,12 @@ type Result struct {
 	Lines    int
 	Last     *Line
 	PortSeen int
-	World    bool
-	OldSum   map[string]float64
-	OldN     map[string]int
-	Err      error
+	// Port lines left out by -close.
+	AfterClose int
+	World      bool
+	OldSum     map[string]float64
+	OldN       map[string]int
+	Err        error
 }
 
 // Read streams a log once.
@@ -72,6 +98,10 @@ func Read(in *bufio.Reader) Result {
 			r.Lines++
 			s = Clean(s)
 			if l, ok := ParseLine(s); ok {
+				if t, stamped := Stamp(s); !CloseAt.IsZero() && (!stamped || !t.Before(CloseAt)) {
+					r.AfterClose++
+					continue
+				}
 				r.PortSeen++
 				// The world's last line wins; one at the run's end wins over all.
 				if r.Last == nil || l.World || !r.Last.World {
@@ -105,7 +135,11 @@ func Read(in *bufio.Reader) Result {
 
 func printNew(r Result) {
 	l := r.Last
-	fmt.Printf("port lines: %d; the end figure: world=%v, %d frames over %.1f s since the world began (when=%s)\n\n", r.PortSeen, l.World, l.Frames, l.Since, l.When)
+	fmt.Printf("port lines: %d; the end figure: world=%v, %d frames over %.1f s since the world began (when=%s)\n", r.PortSeen, l.World, l.Frames, l.Since, l.When)
+	if !CloseAt.IsZero() {
+		fmt.Printf("(-close %s: %d port lines at or after it left out)\n", CloseAt.Format(time.RFC3339), r.AfterClose)
+	}
+	fmt.Println()
 	frames := float64(l.Frames)
 	if frames == 0 {
 		frames = 1
