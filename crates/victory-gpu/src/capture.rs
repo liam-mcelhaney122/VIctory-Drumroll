@@ -156,13 +156,9 @@ pub(crate) fn wanted(n: u64) -> bool {
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 
-/// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
-pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    save_at(n, width, height, pitch, bgra, rows, WORLD_AT.get().map(|at| at.elapsed().as_secs_f64()));
-}
-
-/// [`save`], with the film's second of the present (`None` before the world)
-/// for the full-size picture's name and choice.
+/// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`, with the
+/// film's second of the present (`None` before the world) for the full-size
+/// picture's name and choice.
 fn save_at(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8], second: Option<f64>) {
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
     full(n, width, height, pitch, bgra, rows, second);

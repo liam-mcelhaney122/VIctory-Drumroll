@@ -87,3 +87,80 @@ landing's start to the set.
   frames stay synchronous. Fallback without the thread: settle, then save.
 - `SIGNAL_LAG` counter in the relay line.
 - The card-steps refusal split in two.
+
+## 7. The read census of the write-combined heap, and the decision rule (written before any run)
+
+**Built** on `crate::readsites` (`VICTORY_READ_SITES`, which already guards named ranges with
+`PAGE_GUARD` each frame, notes the first access per page by code that is not the layer's
+copies, and guards again what the landings touched before the title is told):
+
+- `VICTORY_READ_SITES_CENSUS=1`: for each title first read of a page in a frame, the
+  instruction and the return address above it (stack walk in the handler, as
+  `crate::writers` does) are counted in a lock-free table, split by whose bytes the page held:
+  the title's own, or landed by the relay, by the title buffer's class there (read-back,
+  unknown, other). A page counts as landed from `watch::landing` until the title's first
+  write faults on it in a later frame. At the window's end: first reads a frame, distinct
+  pages over the window, the split, the top 20 (instruction < caller) pairs, this module's
+  handler time per read, and the time to set the guards again per frame.
+- `VICTORY_READ_SITES_WORLD=1`: the times of `VICTORY_READ_SITES_AT` are film seconds (from the
+  world's first frame, as the fault book's), so a window can lie outside the timeline's.
+- New for every `VICTORY_READ_SITES` window: no guard over a file read the kernel makes into
+  title memory (`watch::kernel_writing`). Before, such a read into a guarded page failed (the
+  module's own documentation said so) and the title took a short read for the file's bytes.
+
+**What it observes and what not.** One guard fault per page and frame. Not observed: loads
+after the first in the frame, the width of a load, a second reader of the page in the frame,
+a title write after its read in the same frame (the page stays the card's). "Bytes" in the
+line are pages times 4 KiB, an upper bound of what was touched.
+
+**Cost.** Per counted read: the system's dispatch of a guard fault (not measured here) plus
+the handler's work, which the line gives. Per frame: setting the guards again over the
+committed pages of the ranges, which the line gives. Size the first window at 20 frames.
+Risks: the card reading pages of the heap in place does not go through the processor's
+protection; untried here for the whole 1,277 MB heap. Kernel file reads are now left
+unguarded.
+
+**The decision rule.** P = the title's first reads of a page a frame (the census), L = loads
+per read page (not measured by the census, from 1 to 256 for 16-byte loads of a whole page),
+t = 0.8 to 3.4 us a load from card memory on this PC (measured earlier), G = what the chain
+gains (taken as 6 ms; the brief's 6 to 8 ms is all mirroring, of which this heap is the
+larger part, derived from the account in 3). Loss when P x L x t > G. Break-even loads a
+frame: G / t = 1,765 at 3.4 us, 7,500 at 0.8 us (`census::loads_at_break_even`).
+
+- P at most 7 a frame: no loss even if every page is read whole at the worst cost
+  (7 x 256 x 3.4 us = 6.1 ms is break-even). Go ahead.
+- P at 1,765 or more: a loss even at one load a page at the worst cost. Do not move the
+  heap as it is.
+- Between: L decides. Find it for the top instructions of the census (their access width
+  and loop in the Ghidra project), or measure it with a census that single-steps the
+  readers (not built).
+
+What would be done instead, by where the reads fall:
+
+- Mostly landed read-back pages: those buffers stay out of the redirect and are landed into a
+  processor copy beside the card memory (as the twin did for record arrays); the rest moves.
+- Mostly the title's own bytes (the title reading back what it wrote): the redirect costs on
+  every such read. Exclude those buffers, or patch the few readers in the title
+  (`title+0x...` from the census).
+- A few instructions in all: patch those readers in the title.
+
+## 8. Placed copies declared written although title memory took their bytes
+
+`HostList::place_copy` (`host/place.rs`) declares the destination written by the card when
+it records a copy (`to.gpu_writes`). At submission `Placed::prepare` copies into title memory
+too when no flight writes source or destination (`free`). When the source was taken on the
+processor (`from` set), the card's copy puts exactly the bytes title memory already holds,
+and the declaration makes later fills wait for the landing all the same.
+
+**Counter** (frame line "copies at their place declared written by the card although title
+memory took their bytes at submission"): such copies and their bytes; the other placed
+copies; fills that waited for flights, and of them those inside such a copy's destination.
+That proves or refutes the derivation of section 3 per copy.
+
+**Fix: not built.** The flight's declared writes are joined ranges of every declaration (the
+copy's, and any draw or dispatch of the same flight that writes those bytes after it).
+Leaving a fill unblocked inside a taken copy's destination is correct only if no other
+declaration covers it. That needs the declarations' provenance, which the line does not keep.
+If the counter shows most blocked fills inside taken copies, the next step is to keep
+provenance for placed copies (or retract the copy's declaration at submission when it was
+taken) behind its own switch.
