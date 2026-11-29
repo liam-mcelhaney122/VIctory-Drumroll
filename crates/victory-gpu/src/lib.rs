@@ -215,6 +215,8 @@ pub mod titlewrite;
 mod upload;
 #[cfg(windows)]
 mod portline;
+/// Who asks the write watch and who guards, by region (`re_notes/heapbufs.md`).
+mod askcensus;
 #[cfg(windows)]
 mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]

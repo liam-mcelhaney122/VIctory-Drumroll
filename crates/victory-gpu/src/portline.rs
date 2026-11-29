@@ -93,7 +93,8 @@ pub(crate) enum Fig {
     /// Kernel askings of the write watch (`GetWriteWatch`, every caller:
     /// submissions, refreshes, textures, seals, memory by address).
     WatchAsks,
-    /// KiB those askings walked (the kernel's range, not what was asked for).
+    /// KiB the answered askings walked (the kernel's range, not what was
+    /// asked for); a refused asking walks nothing (`WatchRefusedKib`).
     WatchKibWalked,
     /// Of the askings, refused by the kernel (memory not watched, or a range
     /// across reservations).
@@ -187,6 +188,52 @@ pub(crate) enum Fig {
     /// `crate::upload::reserve_with`: the upload arenas and the directory of title
     /// memory by address with its arenas (`crate::memory`, 16 and 64 MiB).
     OursKibWalked,
+    // ---- (B) the census of askings and guards (`crate::askcensus`).
+    /// KiB named by refused askings (not walked).
+    WatchRefusedKib,
+    /// Answered askings by the code path of ours that made them.
+    AskSubmission,
+    AskAhead,
+    AskSettle,
+    AskMemory,
+    AskRefreshHeapView,
+    AskRefreshTable,
+    AskRefreshIndirect,
+    AskRefreshOther,
+    AskLanding,
+    AskSeal,
+    AskTexture,
+    AskOwned,
+    AskCheck,
+    AskOther,
+    /// KiB walked by answered askings, by the class of their first page's
+    /// region: ours (arenas and `crate::memory`), the tiled heap's sides, the
+    /// moved reservation, the title's write-combined, coherent and cached
+    /// graphics regions, the rest.
+    WalkOurs,
+    WalkTiled,
+    WalkReservation,
+    WalkGfxWc,
+    WalkGfxCoherent,
+    WalkGfxCached,
+    WalkOther,
+    /// 64 KiB blocks the guards tried to make read-only (`GuardBlocks` is
+    /// those made and kept).
+    GuardAttempts,
+    /// Kept, by what is guarded: the tiled heap's processor side, its card
+    /// side, the reservation's first part (the descriptor view heap), the
+    /// cached graphics regions (`0x9b6000000`), the rest.
+    GuardTileCpu,
+    GuardTileCard,
+    GuardViewHeap,
+    GuardGfxCached,
+    GuardOther,
+    /// Tried, the same.
+    GuardTriedTileCpu,
+    GuardTriedTileCard,
+    GuardTriedViewHeap,
+    GuardTriedGfxCached,
+    GuardTriedOther,
     // ---- (B) textures (`crate::owntex`, `VICTORY_OWN_TEXTURES`).
     /// Announcements kept for textures (`crate::owntex::announce`; switch on).
     TexAnnounced,
@@ -279,6 +326,39 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("announced_misses", 'B'),
     ("announced_extra", 'B'),
     ("ours_kib_walked", 'B'),
+    ("watch_refused_kib", 'B'),
+    ("ask_submission", 'B'),
+    ("ask_ahead", 'B'),
+    ("ask_settle", 'B'),
+    ("ask_memory", 'B'),
+    ("ask_refresh_heap_view", 'B'),
+    ("ask_refresh_table", 'B'),
+    ("ask_refresh_indirect", 'B'),
+    ("ask_refresh_other", 'B'),
+    ("ask_landing", 'B'),
+    ("ask_seal", 'B'),
+    ("ask_texture", 'B'),
+    ("ask_owned", 'B'),
+    ("ask_check", 'B'),
+    ("ask_other", 'B'),
+    ("walk_ours", 'B'),
+    ("walk_tiled", 'B'),
+    ("walk_reservation", 'B'),
+    ("walk_gfx_wc", 'B'),
+    ("walk_gfx_coherent", 'B'),
+    ("walk_gfx_cached", 'B'),
+    ("walk_other", 'B'),
+    ("guard_attempts", 'B'),
+    ("guard_tile_cpu", 'B'),
+    ("guard_tile_card", 'B'),
+    ("guard_view_heap", 'B'),
+    ("guard_gfx_cached", 'B'),
+    ("guard_other", 'B'),
+    ("guard_tried_tile_cpu", 'B'),
+    ("guard_tried_tile_card", 'B'),
+    ("guard_tried_view_heap", 'B'),
+    ("guard_tried_gfx_cached", 'B'),
+    ("guard_tried_other", 'B'),
     ("tex_announced", 'B'),
     ("tex_announced_detiled", 'B'),
     ("tex_announced_kib", 'B'),
@@ -483,6 +563,7 @@ pub(crate) fn presented(drawn: u64) {
     {
         let now = totals();
         KEPT.lock().unwrap_or_else(|e| e.into_inner()).world = Some((now, std::time::Instant::now()));
+        crate::askcensus::world_began();
         tracing::info!(frame, "port conditions: the world began (the first frame of {WORLD_DRAWS} draws or more); totals count from here");
     }
 }
@@ -512,6 +593,7 @@ pub(crate) fn line(when: &str) {
     kept.last_frames = frames;
     drop(kept);
     tracing::info!("{text} | when={}", when.replace(' ', "_"));
+    crate::askcensus::line(when);
 }
 
 /// What one line says.
@@ -572,6 +654,11 @@ mod tests {
         assert_eq!(NAMES[Fig::ListViewsMade as usize], ("list_views_made", 'A'));
         assert_eq!(NAMES[Fig::WatchAsks as usize], ("watch_asks", 'B'));
         assert_eq!(NAMES[Fig::ArenaRefreshBytes as usize], ("arena_refresh_bytes", 'B'));
+        assert_eq!(NAMES[Fig::WatchRefusedKib as usize], ("watch_refused_kib", 'B'));
+        assert_eq!(NAMES[Fig::AskOther as usize], ("ask_other", 'B'));
+        assert_eq!(NAMES[Fig::WalkOther as usize], ("walk_other", 'B'));
+        assert_eq!(NAMES[Fig::GuardTriedOther as usize], ("guard_tried_other", 'B'));
+        assert_eq!(NAMES[Fig::TexAnnounced as usize], ("tex_announced", 'B'));
         assert_eq!(NAMES[Fig::ListsSubmitted as usize], ("lists_submitted", 'C'));
         assert_eq!(NAMES[Fig::HostListsSubmitted as usize], ("host_lists_submitted", 'C'));
         let parts: Vec<char> = NAMES.iter().map(|n| n.1).collect();

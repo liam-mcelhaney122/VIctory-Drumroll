@@ -155,3 +155,102 @@ memory, which `VICTORY_MEMORY_ANNOUNCED=1` removes. Building the pool-0 form fir
   6's 98 unknown landings a frame in the write-combined heap: one of the two is wrong.
 - The brief's 152 askings and 804 MiB are the port line's; the account and the host's line say
   148-149 askings and 582 MiB walked.
+
+## 7. The asking and guard census (built, `crate::askcensus`)
+
+Asked of me by the coordinator after section 0 (2026-11-29). Always counted, an atomic add per
+kernel asking and per guard (about 150 and 100 a frame); the detailed lines only with
+`VICTORY_ASK_CENSUS=1`.
+
+- **Callers** (a tag per thread, `askcensus::by` / `unless_tagged`; else the refresh under way,
+  `ownbuf::account::under`, which `host.rs` sets on every build at a host copy's refresh):
+  `submission` (`watch::ask_once`), `ahead` (`watch::ask_ahead`), `settle`
+  (`Host::settle_stale`, which outranks the submission's tag it goes through), `memory`
+  (`memory.rs` `possible` and `bring`), `refresh_heap_view`, `refresh_table`, `refresh_indirect`,
+  `refresh_other` (by the read that asked for the copy last: vertex, index, constants, root
+  views, fills), `landing` (`Shadow::merge_under_writes` from `host.rs`), `seal` (`seal.rs`
+  `take_asked_now`), `texture` (`Staging::refresh_timed`), `owned` (`ownbuf.rs` `place`),
+  `check` (`host::upcheck`), `other`. **A send asks nothing of its own**: it follows a refresh,
+  whose asking carries the refresh's tag. Askings handed to the landing threads
+  (`VICTORY_ASK_SPREAD`) carry the tag across.
+- **Places**: `ours-upload-arenas` and `ours-memory` (`upload::ARENA_RANGES`, `upload::OURS`)
+  first, then the account's regions (the reservation's four parts, below 4 GiB, the tiled heap's
+  two sides, other, every region the title declared, by base and kind).
+- **The change at `watch.rs` 742-743**: `watch_asks` still counts every kernel call; the walk
+  (`watch_kib_walked`, `arena_kib_walked`, `ours_kib_walked`) only answered askings; the range of
+  a refused asking goes to `watch_refused_kib`. From this branch on `watch_kib_walked` reads
+  about 580 MiB where run 6 printed 804 for the same work (section 0).
+- **Guards**: `guard_blocks` (kept, as before) and `guard_attempts` (tried) on the port line; by
+  target `guard_tile_cpu`, `guard_tile_card`, `guard_view_heap`, `guard_gfx_cached`
+  (`0x9b6000000`), `guard_other`, each with a `guard_tried_` twin. The account's `[guard]` row
+  has the same two figures: `guard_attempts/guard_blocks (kept)/MB attempted/guard faults`.
+- **Port line**: `watch_refused_kib`; `ask_<caller>` (answered askings); `walk_ours`,
+  `walk_tiled`, `walk_reservation`, `walk_gfx_wc`, `walk_gfx_coherent`, `walk_gfx_cached`,
+  `walk_other` (KiB answered, by the class of the first page's region: the heap is `gfx_wc`,
+  pool 0 `gfx_coherent`); the guard figures above. The Go reader knows every name; its verdicts
+  are unchanged (B1 by `watch_asks`, B2 by kept guards).
+- **Census lines** (`VICTORY_ASK_CENSUS=1`, with each port line): `write watch census: caller=..
+  place=.. since_start answered= kib= refused= refused_kib= | since_world ...`, one per caller
+  and place ever counted, and `guard census: place=.. since_start guard_attempts= guard_blocks=
+  guard_faults= | since_world ...`.
+- **Limits**: a joined asking is booked whole to its first page's region (as in the account); the
+  tag names our code path, not the title buffer behind each range of a submission's asking.
+
+## 8. `0x9b6000000` (read in the image and run 6's log)
+
+- **What it is (read)**: the title's `XMemVirtualAlloc(.., kind 0x42000, flags 0x23, protection
+  0x2004)` of 3,977 MB (`0xf8900000`), run 6's log line 226. Its size is set by
+  `title+0x2479690`: `0xf8900000` when `title+0x75140` answers yes, `0x185c00000` otherwise, into
+  `[image+0x9c3e060]`, beside the neighbouring sizes `[image+0x98d26e0]` to `[image+0x98d2728]`.
+  `title+0x19f4df0` calls it, then `title+0x5c4ceb0` (to `title+0x1e6c110`). The bound checks
+  against `[image+0x9c3e060]` (in `title+0x221c0c0` and `title+0x14c640`) set the flag
+  `[image+0x98d26d0]`, which `ownres.md` 18 calls the tiled heap's chunk allocator's failure
+  flag, with 3,977 MB as its limit. So it is **the tiled heap's chunk range**, the engine's
+  reservation for streamed resources mapped page by page; not one of the nine pools of
+  `title+0x1e1cf60`.
+- **Which code of ours guards it**: `watch::protect_alias` (`watch.rs` about 3553, read): a block
+  is made read-only because another view of its page is being guarded
+  (`inplace::shown_elsewhere`). Run 6's guard rows move with `tiled-cpu` line by line (1,314.7
+  against 1,304.2 at the world's first second; 21.0 against 34.3 a frame over the film) and it
+  has 0 faults (measured), so it shows the tile views' physical pages (derived). The 21 blocks a
+  frame are attempts; the census gives the kept ones.
+- **Who removes it**: whoever removes the tile pages' guards (mirrorlist G1 and G1b, the tile and
+  texture stage): with no guarded view of a tile page `protect_alias` has nothing to follow.
+
+## 9. `VICTORY_CARD_UA` for the heap's unordered buffers
+
+- **The disagreement (derived; not proved)**: in `ownres-check-ua-split`
+  (`20261128-144742`, `VICTORY_CARD_UA=check`, no own heap) every creation with unordered access
+  the hook saw was taken (4.15 MB, all by the write-combined rule; refusals 0 for every reason but
+  "no unordered access"), and landings of class `unknown` stayed at 720 KB a frame (measured, its
+  `cardua` lines and `ownres.md` 18). That note derived that the landers are not in
+  write-combined memory. The reading run 6 supports instead: the landers then were mostly buffers
+  **without** unordered access that the card writes by copies (`decide` refuses `NotUnordered`
+  before any rule, `cardua.rs:293`); `VICTORY_OWN_HEAP` takes those in run 6, and what still
+  lands in the write-combined heap (98 a frame, 417 KB, row `x948a00000-gfx-wc.unknown`, where
+  `unknown` is a buffer object without a class, not `no-object`) is shader writes into buffers
+  with unordered access, for which card UA is off in every combined set. No line of either run
+  names the landers' usage words; the census below names them by way.
+- **Its check form is blind to plain reads (read)**: `VICTORY_CARD_UA=check` makes the pool's
+  pages inaccessible after each frame, but `VirtualProtect` on the card-memory mapping fails with
+  error 87, so it counts the title's locks only (`check_guarding=false` in that run). This cannot
+  be fixed in the check: the mapping cannot be guarded. A read of pool memory is never wrong,
+  only slow (0.8-3.4 us a load), so what the check guards against is time, not the picture.
+- **What the waiting was for** (`ownres.md` 20.4): a census filling the maker table and a check
+  run with 0 touches. The heap's ways are write-combined, so the write-combined rule takes them
+  without the table; for them the census matters only for what refuses a way: a lock or a read by
+  the title.
+- **Settings (run 7's census serves it)**: add `VICTORY_CARD_UA_CENSUS=1` beside run 7's
+  `VICTORY_LAND_READ_ONLY=check` and `VICTORY_READ_SITES=0x948a00000+0x4fd00000` with its
+  windows. `readsites` gives every guarded read to `port_classes::processor_read`
+  (`readsites.rs:547`), counted per way whatever the range form; the hooks at the creation and
+  the lock are put in by the census itself (`ownres.md` 20.2; the lock's is in for
+  `VICTORY_PORT_CLASSES=1` anyway); the census needs no `VICTORY_CARD_UA`. It
+  writes `card-ua\makers.txt` into the run's cache folder every ten seconds. Then a run with
+  `VICTORY_CARD_UA=1` (`VICTORY_CARD_UA_MB=64` is enough by the 4.15 MB of the check run) must
+  show: the heap's `[land] unknown` and its refreshes of card copies near 0, `touches_locks` 0,
+  `walk_gfx_wc` falling, device and picture whole.
+- **Census windows**: reads are seen only inside `VICTORY_READ_SITES_AT`'s windows, while the
+  maker table's seconds are wall seconds from the first frame (`cardua.rs` `census_seconds`): a
+  way read only outside the windows is listed. For the write-combined heap that does not matter
+  (its rule does not use the list); for other memory it does. A concern, not changed.

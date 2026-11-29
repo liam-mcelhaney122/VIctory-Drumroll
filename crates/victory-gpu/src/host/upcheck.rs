@@ -463,6 +463,7 @@ pub(super) fn at_rest(host: &Host) {
 fn look_for_stale() {
     const MOST: usize = 1 << 30;
     let mut by: BTreeMap<(u64, u64), (bool, u64, usize, Vec<String>)> = BTreeMap::new();
+    let _caller = crate::askcensus::by(crate::askcensus::Caller::Check);
     let compared = crate::shadow::stale_pages(MOST, &mut |shadow, page, words, (at, copy, title)| {
         let e = by.entry(shadow.span()).or_insert((shadow.carded(), 0, 0, Vec::new()));
         e.1 += words as u64;
