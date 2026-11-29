@@ -1207,11 +1207,40 @@ const PLACED_ADDRESS_BITS: u32 = 40;
 /// the owned buffer's runs 24 and 25 and of `bh-m1`).
 const PLACED_MOVED: u64 = (1 << PLACED_ADDRESS_BITS) - PLACED_MOVED_SPAN;
 const PLACED_MOVED_SPAN: u64 = 1 << 36;
+/// The 4 GiB below that stand for the pool of buffers in card memory with the
+/// heap's switch (`crate::ownheap`, `VICTORY_OWN_HEAP`; the pool is
+/// `crate::cardua`'s, 4,095 MB at most), **once that pool is made**: its
+/// mapping lies past 1 TiB too, the title's buffers in it are placed memory,
+/// and without this every view of one would be a table entry. Until the pool
+/// is made (and for good without the switch) these addresses are themselves,
+/// as before; no title memory lies at 956 to 960 GiB, so no record written
+/// before the pool was made names one of them.
+const PLACED_HEAP_SPAN: u64 = 1 << 32;
+const PLACED_HEAP: u64 = PLACED_MOVED - PLACED_HEAP_SPAN;
 
 #[cfg(test)]
 thread_local! {
     /// A test's moved reservation (start, end).
     static TEST_MOVED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// A test's mapping of the title's write-combined heap (start, end).
+    static TEST_HEAP: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The pool of buffers in card memory with the heap's switch (start, end;
+/// zeros: none).
+fn heap_moved() -> (u64, u64) {
+    #[cfg(test)]
+    if TEST_HEAP.get().1 != 0 {
+        return TEST_HEAP.get();
+    }
+    #[cfg(windows)]
+    {
+        crate::ownheap::moved()
+    }
+    #[cfg(not(windows))]
+    {
+        (0, 0)
+    }
 }
 
 /// The reservation the redirect moved (start, end; zeros: none).
@@ -1233,14 +1262,24 @@ fn moved() -> (u64, u64) {
 
 /// What a record's address bits say for the placed memory at `address`: the
 /// address itself below [`PLACED_MOVED`], the offset past it for an address
-/// in the moved reservation. `None`: neither (the view is a table entry).
+/// in the moved reservation, and with the pool of buffers in card memory
+/// (the heap's switch) the offset past [`PLACED_HEAP`] for an address in it.
+/// `None`: none of them (the view is a table entry).
 fn placed_field(address: u64) -> Option<u64> {
-    if address < PLACED_MOVED {
+    let (heap, heap_end) = heap_moved();
+    if address < if heap_end != 0 { PLACED_HEAP } else { PLACED_MOVED } {
         return Some(address);
     }
     // (`VICTORY_VIEWS_FRONT=0`, the form of before kept for comparison: such
     // a view is a table entry, as it was.)
     if views::of_before() {
+        return None;
+    }
+    if address >= heap && address < heap_end {
+        return (address - heap < PLACED_HEAP_SPAN).then(|| PLACED_HEAP + (address - heap));
+    }
+    if address < PLACED_MOVED {
+        // (Other memory where the pool's offsets are named: an entry.)
         return None;
     }
     let (start, end) = moved();
@@ -1249,7 +1288,13 @@ fn placed_field(address: u64) -> Option<u64> {
 
 /// The address [`placed_field`] named.
 fn placed_address(field: u64) -> u64 {
-    if field < PLACED_MOVED { field } else { moved().0 + (field - PLACED_MOVED) }
+    if field >= PLACED_MOVED {
+        return moved().0 + (field - PLACED_MOVED);
+    }
+    match heap_moved() {
+        (heap, end) if end != 0 && field >= PLACED_HEAP => heap + (field - PLACED_HEAP),
+        _ => field,
+    }
 }
 const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 
@@ -2432,6 +2477,33 @@ mod tests {
             assert_eq!(view(at), Some(View::Placed(false, resource, desc)), "{placed:#x}");
             assert_eq!(entries(), 2 + more, "{placed:#x}");
         }
+        // The pool of buffers in card memory with the heap's switch
+        // (`crate::ownheap`), mapped past 1 TiB as well (2 GiB of it here): a
+        // view of placed memory in it is named whole by its offset, at its
+        // start, inside and at its last byte, and read back as its address;
+        // the moved reservation beside it still is.
+        let (heap, heap_end) = (0x21a_2f96_0000u64, 0x21a_2f96_0000u64 + 0x8000_0000);
+        TEST_HEAP.set((heap, heap_end));
+        for placed in [heap, heap + 0x4fc0_1200, heap_end - 0x100, start + 0x100] {
+            (desc[10], desc[11]) = (placed as u32, (placed >> 32) as u32);
+            create_placed_srv(null, &resource, &desc, at);
+            assert_eq!(view(at), Some(View::Placed(false, resource, desc)), "{placed:#x}");
+            // SAFETY: a slot of 32 bytes above.
+            assert_eq!(unsafe { *(at as *const [u32; 3]) }[2] >> KIND_SHIFT, PLACED, "{placed:#x} is named whole");
+        }
+        assert_eq!(entries(), 3, "no entry for placed views in the pool");
+        // Behind its end, and other memory in the part of the address bits its
+        // offsets take: entries. Title memory below that part is itself.
+        for (placed, more) in [(heap_end, 1), (PLACED_HEAP + 0x1000, 2), (PLACED_HEAP - 0x1000, 2), (0x9_48a0_0000, 2)] {
+            (desc[10], desc[11]) = (placed as u32, (placed >> 32) as u32);
+            create_placed_srv(null, &resource, &desc, at);
+            assert_eq!(view(at), Some(View::Placed(false, resource, desc)), "{placed:#x}");
+            assert_eq!(entries(), 3 + more, "{placed:#x}");
+        }
+        TEST_HEAP.set((0, 0));
+        // Without the pool that part names title memory, as before.
+        assert_eq!(placed_field(PLACED_HEAP + 0x1000), Some(PLACED_HEAP + 0x1000));
+        assert_eq!(placed_address(PLACED_HEAP + 0x1000), PLACED_HEAP + 0x1000);
         TEST_MOVED.set((0, 0));
         // The round trip (diagnostics): words that name the view written
         // count as checked only; words of another view as a fault.
