@@ -1351,6 +1351,15 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// The fence lag's count and time keep apart fences behind a landing
+    /// that put something into title memory and those behind none.
+    #[test]
+    fn signal_lag_slots_are_apart() {
+        assert_eq!(super::signal_lag_slot(true), 0);
+        assert_eq!(super::signal_lag_slot(false), 2);
+        assert!(super::signal_lag_slot(false) + 1 < super::SIGNAL_LAG.len());
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -3087,6 +3096,22 @@ static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 /// copies' pieces, microseconds of landing in all.
 static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Since the last frame-rate line, the title's fences set by the relay
+/// behind flights: [with something landed ahead of them: count,
+/// microseconds from the landing's start to the set; with nothing landed
+/// (no declared write to compare, no card copy's plan): count,
+/// microseconds]. The landing starts when the relay has seen the card's
+/// fence reach the flights; the wake from the card's completion to that is
+/// not in it. What completing the fence before the landing could give at
+/// most, and how often there is anything to land at all.
+static SIGNAL_LAG: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`SIGNAL_LAG`]'s place for a fence behind a landing that `landed`
+/// something or not.
+const fn signal_lag_slot(landed: bool) -> usize {
+    if landed { 0 } else { 2 }
+}
+
 /// Of the line's things in order (a flight: the value signalled on the
 /// host's fence behind it; a write or a signal behind a flight: `None`):
 /// how many, from the front, can be landed when the card has reached
@@ -4376,6 +4401,17 @@ fn late_line(frames: f64) {
             r[2] / 1000.0,
             r[3] / 1000.0,
             r[4] / 1000.0,
+        );
+        let s: Vec<f64> = SIGNAL_LAG.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64).collect();
+        tracing::info!(
+            "the title's fences set by the relay per frame: {:.1} behind flights with something to land, {:.2} ms from the landing's \
+             start to the set ({:.2} ms each); {:.1} behind flights with nothing to land, {:.2} ms ({:.2} ms each)",
+            s[0] / frames,
+            s[1] / 1000.0 / frames,
+            s[1] / 1000.0 / s[0].max(1.0),
+            s[2] / frames,
+            s[3] / 1000.0 / frames,
+            s[3] / 1000.0 / s[2].max(1.0),
         );
         if send::own() {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -5784,6 +5820,13 @@ impl Host {
         // SAFETY: a plain query on this queue's fence.
         release_completed_tables(&mut items, unsafe { self.fence.GetCompletedValue() });
         let mut stage = crate::timeline::span("landing: what is to be looked through");
+        // ([`SIGNAL_LAG`]: whether anything of these flights is landed.)
+        let landed_any = items.iter().any(|l| match l {
+            Late::Run(flight) => {
+                flight.card.is_some() || !flight.texture_back_ranges.is_empty() || flight.back.iter().any(|(shadow, r)| !r.is_empty() && !shadow.carded())
+            }
+            _ => false,
+        });
         {
             let flights: Vec<&Flight> = items
                 .iter()
@@ -5869,6 +5912,9 @@ impl Host {
                 }
                 Late::Signal(fence, value) => {
                     crate::fence::set(fence as crate::object::This, value);
+                    let slot = signal_lag_slot(landed_any);
+                    SIGNAL_LAG[slot].fetch_add(1, Ordering::Relaxed);
+                    SIGNAL_LAG[slot + 1].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
@@ -11700,7 +11746,7 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             #[cfg(feature = "diagnostics")]
-            let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+            let read_now = crate::capture::listed(frame) || crate::capture::wanted(frame) && !crate::capture::aside();
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
             let slot = if late_free_present() && !read_now {
@@ -11884,7 +11930,16 @@ impl Host {
             let _ = flown;
             #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {
-                crate::capture::save_read_back(frame, &buffer, &footprint);
+                // (`VICTORY_CAPTURE_ASIDE`: sent ahead, written once it ran.)
+                let left = if slot.is_some() { crate::capture::saved_aside(frame, buffer, footprint, flown).err() } else { Some((buffer, footprint)) };
+                if let Some((buffer, footprint)) = left {
+                    if slot.is_some() {
+                        // No thread aside: what the save needs is waited for here.
+                        settle_now(WHY_SYNC);
+                    }
+                    crate::capture::saved_inline();
+                    crate::capture::save_read_back(frame, &buffer, &footprint);
+                }
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
