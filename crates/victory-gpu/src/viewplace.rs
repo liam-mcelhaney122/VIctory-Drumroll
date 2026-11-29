@@ -717,4 +717,57 @@ mod tests {
         assert_eq!(plain, 1);
         TEST_ON.set(false);
     }
+
+    /// A table's fill (`crate::tablesfill`): a place at the epoch now is
+    /// copied into the destination with its view and resource; one of
+    /// another epoch, another record's, none, or a record not placed is not.
+    #[test]
+    fn a_fill_copies_a_place_of_the_epoch_now_and_nothing_else() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let Some((_heap, start, step)) = scratch(host, 4) else {
+            return;
+        };
+        let slot = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i * step };
+        TEST_ON.set(true);
+        let make_into = |at: D3D12_CPU_DESCRIPTOR_HANDLE| {
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: 5768,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 12, ..Default::default() } },
+            };
+            // SAFETY: a slot of our heap; a null resource with a full description.
+            unsafe { host.device.CreateShaderResourceView(None, Some(&desc), at) };
+        };
+        // (Keys no other test's views take.)
+        let words = [VIEW_TAG, 0x7ffe_0001, 0x0765_4321];
+        let view = View::Shader(0x5252_0000, None);
+        made(&view, words, slot(0), None, false, true, || {
+            make_into(slot(0));
+            Some(None)
+        });
+        let epoch_then = epoch();
+        match fill_into(words, slot(1)) {
+            AtFill::Copied(v, kept) => {
+                assert_eq!(v, view);
+                assert!(kept.is_none());
+                assert_eq!(bytes_at(slot(0)), bytes_at(slot(1)));
+                assert!(placed_bytes(words).is_some_and(|(b, k)| b == bytes_at(slot(0)) && k.is_none()));
+            }
+            // (Another test let a copy go between the making and the fill.)
+            AtFill::Epoch => assert_ne!(epoch(), epoch_then),
+            _ => panic!("a place made just now"),
+        }
+        // Another record's key: nothing there (or another's place in the cell).
+        assert!(matches!(fill_into([VIEW_TAG, 0x7ffe_0002, 0x0765_4321], slot(2)), AtFill::Empty | AtFill::Other));
+        // Not a view's record, a constant buffer's record: not placed.
+        assert!(matches!(fill_into([0, 1, 2], slot(2)), AtFill::Unplaced));
+        // The epoch moved: not served.
+        changed();
+        assert!(matches!(fill_into(words, slot(2)), AtFill::Epoch));
+        assert!(placed_bytes(words).is_none());
+        TEST_ON.set(false);
+    }
 }
