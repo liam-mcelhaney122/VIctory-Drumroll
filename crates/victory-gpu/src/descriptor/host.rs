@@ -213,6 +213,12 @@ pub(crate) struct HostHeap {
     /// (measured by bindholders' check, run `bh-check2`: 4 slots a frame), so
     /// its quick key no longer holds ([`HostHeap::quick_holds`]).
     quick_at: Vec<std::sync::atomic::AtomicU32>,
+    /// Per title slot, the copy token (`crate::viewplace::token_of`) of the
+    /// descriptor a table's fill or our device's write copied into it from a
+    /// view's place (`crate::tablemoves`, `VICTORY_TABLE_MOVES`); 0 when not
+    /// known, and set to 0 by every other writing of the slot. Made at the
+    /// first such copy (none with the switch off).
+    tokens: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU64]>>,
     /// The records of the title's heap as the pass over records copied in
     /// as bytes last saw them ([`Copied::changes`]). Made on first
     /// use.
@@ -2071,6 +2077,7 @@ impl HostHeap {
             made: Made::new(count as usize),
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             quick_at: (0..count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
+            tokens: std::sync::OnceLock::new(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
@@ -3260,14 +3267,14 @@ impl HostHeap {
         }
         // Made from this record already, and nothing changed it since: it
         // shows the view, holds its resource and has its word.
-        if self.quick_holds(index, key) {
+        if self.shown_still(index, key) {
             drop(held);
             crate::tablesfill::count(crate::tablesfill::Count::SlotsShown, 1);
             self.tabled_in(index, false, crate::frame::current());
             return Slot::Written;
         }
         match crate::viewplace::fill_into(words, self.cpu(index)) {
-            AtFill::Copied(view, kept) => {
+            AtFill::Copied(view, kept, token) => {
                 #[cfg(feature = "diagnostics")]
                 if let Some(written) = self.written.get(index as usize) {
                     written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
@@ -3277,6 +3284,8 @@ impl HostHeap {
                 self.keep(index, kept);
                 self.fill_noted(index, &view);
                 self.quick_is(index, key);
+                // (After every writing above: each sets the token to 0.)
+                self.token_is(index, token);
                 drop(held);
                 self.tabled_in(index, false, crate::frame::current());
                 if check {
@@ -3315,7 +3324,7 @@ impl HostHeap {
             return Some(Slot::Claimed);
         }
         let key = u64::from(words[2]) << 32 | u64::from(words[1]);
-        if self.quick_holds(index, key) {
+        if self.shown_still(index, key) {
             return None;
         }
         match crate::viewplace::probe(words) {
@@ -3504,6 +3513,7 @@ impl HostHeap {
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
     /// see.
     fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        self.token_gone(to);
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
@@ -3759,6 +3769,9 @@ impl HostHeap {
             return;
         };
         let from = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: *nulls };
+        for k in 0..n {
+            self.token_gone(first + k);
+        }
         let mut done = 0;
         while done < n {
             let some = (n - done).min(NULLS);
@@ -3845,6 +3858,7 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        self.token_gone(index);
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
@@ -3880,6 +3894,7 @@ impl HostHeap {
     /// [`HostHeap::keep`], of a resource the caller only names: taken only
     /// if the slot does not hold it already ([`keep_same`]).
     fn keep_of(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        self.token_gone(index);
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
@@ -4214,6 +4229,9 @@ impl HostHeap {
     }
 
     fn copy_to(&self, to: u32, which: u32) {
+        if which == 0 {
+            self.token_gone(to);
+        }
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
@@ -4655,6 +4673,66 @@ impl HostHeap {
     /// memory since slot `index`'s quick key was set.
     fn quick_moved(&self, index: u32) -> bool {
         self.quick_at.get(index as usize).is_some_and(|at| at.load(std::sync::atomic::Ordering::Relaxed) != crate::tablesfill::moves())
+    }
+
+    /// For a table's fill (`HostHeap::fill_slot`, `fill_probe`): whether
+    /// slot `index` shows the record `key` as made and may be left as it is.
+    /// With the per-copy rule deciding (`crate::tablemoves`): its quick key
+    /// is `key` and its copy token is known and valid; else
+    /// [`HostHeap::quick_holds`] (the global sum).
+    fn shown_still(&self, index: u32, key: u64) -> bool {
+        if crate::tablemoves::rule_on() {
+            return self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key) && self.copy_valid(index) == Some(true);
+        }
+        self.quick_holds(index, key)
+    }
+
+    /// Slot `index`'s descriptor was copied from a view's place whose copy
+    /// token is `token` (`crate::tablemoves`). Nothing when it is off.
+    fn token_is(&self, index: u32, token: u64) {
+        if !crate::tablemoves::wanted() || index >= self.count {
+            return;
+        }
+        let tokens = self.tokens.get_or_init(|| (0..self.count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect());
+        if let Some(t) = tokens.get(index as usize) {
+            t.store(token, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Slot `index` is written another way than by a copy from a place: its
+    /// token is not known any more. One load when no token was ever made.
+    #[inline]
+    fn token_gone(&self, index: u32) {
+        if let Some(t) = self.tokens.get().and_then(|t| t.get(index as usize)) {
+            t.store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Whether title slot `index`'s descriptor still names the copy a making
+    /// would name, by its copy token: `None` not known (never copied from a
+    /// place, or written another way since), else the token's validity
+    /// (`crate::viewplace::token_valid`). A load and a comparison.
+    #[inline]
+    pub(crate) fn copy_valid(&self, index: u32) -> Option<bool> {
+        let token = self.tokens.get()?.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire);
+        crate::viewplace::token_valid(token)
+    }
+
+    /// For the per-copy rule's check (`crate::tablemoves`): the view slot
+    /// `index` shows made the old way into the fill check's scratch place;
+    /// whether the resource that making names is the one the slot holds,
+    /// and the view. `None`: nothing to compare (no view shown, no scratch
+    /// place, or not made the old way).
+    pub(crate) fn made_now_names_held(&self, index: u32) -> Option<(bool, View)> {
+        let (view, _) = self.shown_view(index)?;
+        let (at, _guard) = crate::tablesfill::scratch()?;
+        let made = make_twinned(&view, at, None)?;
+        let now = made.as_ref().map(|k| windows::core::Interface::as_raw(k) as usize);
+        let held = self
+            .kept
+            .get(index as usize)
+            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|k| windows::core::Interface::as_raw(k) as usize));
+        Some((now == held, view))
     }
 
     /// Whether slot `index` is backed by a made host descriptor (tests).
@@ -8573,6 +8651,78 @@ void main() {
         heap.unclaim(2, 7);
         // Past the heap.
         assert_eq!(heap.fill_probe(100, words), Some(Slot::Outside));
+    }
+
+    /// The per-copy rule of tables (`crate::tablemoves`): a slot's copy token
+    /// is set only by a copy from a place, is lost by every other writing of
+    /// the slot (a hold changed, a descriptor put, nulls), and goes stale
+    /// when its own copy goes, not when the global sum moves; the fill's
+    /// "shown already" asks it.
+    #[test]
+    fn a_slots_copy_token_is_lost_by_any_other_writing_and_stales_with_its_copy() {
+        use crate::tablemoves::{Mode, test_mode};
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let Some((buffer, _)) = host().and_then(|h| h.upload_buffer(1 << 16)) else {
+            return;
+        };
+        test_mode(Some(Mode::Decide));
+        let token = crate::viewplace::token_now(Some(&buffer));
+        assert_eq!(heap.copy_valid(3), None, "no token before a copy from a place");
+        heap.token_is(3, token);
+        assert_eq!(heap.copy_valid(3), Some(true));
+        let key = 0x0bbb_0003_7ffb_0003u64;
+        heap.quick_is(3, key);
+        assert!(heap.shown_still(3, key), "shown already: its token holds");
+        // A move of the global sum does not stale it.
+        crate::viewplace::changed();
+        assert_eq!(heap.copy_valid(3), Some(true));
+        // Its copy going does.
+        crate::viewplace::copy_gone(&buffer);
+        assert_eq!(heap.copy_valid(3), Some(false));
+        assert!(!heap.shown_still(3, key), "a slot whose copy went is written again at the fill");
+        // Every other writing of the slot leaves it without a token.
+        for write in 0..3 {
+            heap.token_is(3, crate::viewplace::token_now(Some(&buffer)));
+            assert_eq!(heap.copy_valid(3), Some(true));
+            match write {
+                0 => heap.keep(3, None),
+                1 => heap.put(3),
+                _ => heap.null_range(3, 1),
+            }
+            assert_eq!(heap.copy_valid(3), None, "writing {write} keeps a token");
+        }
+        // Off: no token is kept, and the quick key decides as before.
+        test_mode(Some(Mode::Off));
+        heap.token_is(4, crate::viewplace::NO_COPY);
+        assert_eq!(heap.copy_valid(4), None);
+        test_mode(None);
+    }
+
+    /// The per-copy rule's check (`VICTORY_TABLE_MOVES_CHECK`) fails where a
+    /// slot holds another resource than a making of the view it shows names
+    /// now: a mover the rule would not see (here the hold changed by hand,
+    /// with no copy let go).
+    #[test]
+    fn the_per_copy_check_fails_on_a_slot_holding_another_copy() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let Some((other, _)) = host().and_then(|h| h.upload_buffer(1 << 16)) else {
+            return;
+        };
+        let mut records = [[0u32; 8]; 8];
+        let [i, generation] = crate::descriptor::constant_words(0x3580_0000, 256).unwrap();
+        records[2][..3].copy_from_slice(&[VIEW_TAG, i, generation]);
+        let handle = std::ptr::from_ref(&records[2]) as u64;
+        heap.mirror(2, handle, true);
+        let Some((same, _)) = heap.made_now_names_held(2) else {
+            return; // not made the old way here (no scratch place)
+        };
+        assert!(same, "a slot just made names what a making names");
+        heap.keep(2, Some(other));
+        assert_eq!(heap.made_now_names_held(2).map(|(same, _)| same), Some(false), "a slot holding another copy is found");
     }
 
     /// A slot made from a record before a buffer went to the card or another

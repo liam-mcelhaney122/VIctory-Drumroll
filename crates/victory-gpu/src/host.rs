@@ -1727,6 +1727,10 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// Outside tables this list bound (`crate::tablemoves`,
+    /// `VICTORY_OUTSIDE_REUSE=check`): first slot, slots, the slots' write
+    /// counts' sum at the list's first bind of it. Empty unless checked.
+    outside: Mutex<Vec<(u32, u32, u32)>>,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -5019,6 +5023,7 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                outside: Mutex::default(),
             })
         }
     }
@@ -6652,6 +6657,9 @@ impl Host {
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        if crate::tablemoves::reuse_on() {
+            crate::tablemoves::submitted(runs.iter().flat_map(|l| std::mem::take(&mut *l.outside.lock().unwrap_or_else(|e| e.into_inner()))), this_submission);
+        }
         crate::pool_cpu::submission();
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
@@ -7747,6 +7755,16 @@ impl HostList {
         self.reopen();
     }
 
+    /// This list bound the outside table of slots `first` to `first + n`,
+    /// whose write counts summed to `sum` then (`crate::tablemoves`): kept at
+    /// its first bind of that table in this recording.
+    pub(crate) fn outside_read(&self, first: u32, n: u32, sum: u32) {
+        let mut outside = self.outside.lock().unwrap_or_else(|e| e.into_inner());
+        if !outside.iter().any(|&(f, k, _)| f == first && k == n) {
+            outside.push((first, n, sum));
+        }
+    }
+
     /// The first half of [`HostList::reset`]: what the list held for its
     /// commands is let go (title resources among it, whose release can
     /// call the title's allocator: on the thread that calls this). The
@@ -7766,6 +7784,7 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.outside.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *self.deferred() = Deferred::default();
         self.wrote_title();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();

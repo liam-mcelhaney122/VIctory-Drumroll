@@ -122,6 +122,8 @@ mod tablesrest;
 #[cfg(windows)]
 mod notfilled;
 #[cfg(windows)]
+mod tablemoves;
+#[cfg(windows)]
 mod bindholders;
 #[cfg(windows)]
 mod tablereads;

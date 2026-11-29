@@ -482,6 +482,9 @@ pub(crate) fn device_wrote(handle: u64) {
     let _span = crate::timeline::span("tables rest: an outside table's slot written where our device wrote the title's");
     let words = crate::ownbuf::record_words(handle);
     let check = check_now(Turn::Write);
+    // (Before the host slot is written: a list that reads it and has not run
+    // would read the new descriptor, `crate::tablemoves`.)
+    crate::tablemoves::outside_written(index);
     let slot = crate::descriptor::with_heap_at(handle, |host| host.fill_slot(index, words, check)).unwrap_or(Slot::Outside);
     notes.put_outside(index, slot);
     count(

@@ -126,6 +126,25 @@ pub(crate) enum Fig {
     NotFilledOther,
     /// Of `fell_not_filled`: not classed (the outside objects not read yet).
     NotFilledUnclassed,
+    /// Tables taken as they stand that only the global sum calls moved since
+    /// their fill or write, not the per-copy rule (`crate::tablemoves`,
+    /// `VICTORY_TABLE_MOVES`): what that rule keeps (with `=1`, bound; with
+    /// `check`, still in `fell_moved` or `fell_outside`).
+    MovesCopyKept,
+    /// Tables the per-copy rule calls moved and the global sum does not (a
+    /// copy let go or shown from another level since the fill: the sum does
+    /// not count these).
+    MovesCopyOnly,
+    /// `VICTORY_TABLE_MOVES_CHECK`: slots of tables the per-copy rule took
+    /// whose held resource is not what a making of their view names now (a
+    /// mover the rule does not see). Must be 0.
+    MovesMissed,
+    /// `VICTORY_OUTSIDE_REUSE=check`: writes of our device into an outside
+    /// table's slot while a list that bound the table had not been submitted
+    /// or its submission had not finished. Must be 0.
+    OutsideInFlight,
+    /// Writes of our device into an outside table's slot that check looked at.
+    OutsideReuseChecked,
     // ---- (B) mirroring of title memory (`crate::watch`, `crate::host`,
     // `crate::seal`, `crate::cardonly`).
     /// Kernel askings of the write watch (`GetWriteWatch`, every caller:
@@ -417,6 +436,11 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("notfilled_outside", 'A'),
     ("notfilled_other", 'A'),
     ("notfilled_unclassed", 'A'),
+    ("moves_copy_kept", 'A'),
+    ("moves_copy_only", 'A'),
+    ("moves_missed", 'A'),
+    ("outside_in_flight", 'A'),
+    ("outside_reuse_checked", 'A'),
     ("watch_asks", 'B'),
     ("watch_kib_walked", 'B'),
     ("watch_refused", 'B'),

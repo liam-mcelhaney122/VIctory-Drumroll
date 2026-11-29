@@ -257,3 +257,22 @@ func TestNotFilledTablesAreSplitByWhereTheyLieAndStayNotZero(t *testing.T) {
 		t.Fatalf("not-filled tables went the old way: %+v", got)
 	}
 }
+
+// The table moves' figures are read and keep no condition from zero by
+// themselves: they are a rule's counts and two checks, not work for draws.
+func TestTheTableMovesFiguresAreReadAndJudgeNoCondition(t *testing.T) {
+	set := map[string]string{"lists_submitted": "50/5", "host_lists_submitted": "50/5", "moves_copy_kept": "700/70", "moves_copy_only": "3/0.3", "moves_missed": "1/0.1", "outside_in_flight": "2/0.2", "outside_reuse_checked": "1700/170"}
+	l, ok := ParseLine(lineWith("1", 10, set))
+	if !ok || l.Total["moves_copy_kept"] != 700 || l.Total["moves_missed"] != 1 || l.Total["outside_in_flight"] != 2 || l.Mean["outside_reuse_checked"] != 170 || l.Mean["moves_copy_only"] != 0.3 {
+		t.Fatalf("%+v %+v", l.Total, l.Mean)
+	}
+	v := func(n string) float64 { return float64(l.Total[n]) }
+	has := func(n string) bool { _, ok := l.Total[n]; return ok }
+	for _, j := range Judge(v, has) {
+		for _, w := range j.Why {
+			if strings.HasPrefix(w, "moves_") || strings.HasPrefix(w, "outside_in") || strings.HasPrefix(w, "outside_reuse") {
+				t.Fatalf("a table moves figure keeps %s from zero: %+v", j.Cond, j)
+			}
+		}
+	}
+}
