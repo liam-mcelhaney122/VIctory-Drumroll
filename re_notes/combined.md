@@ -993,3 +993,175 @@ census, the land check, the texture observer), counted at the watch, the guards 
 draw and anything that reads it (the grade of the sunset shot is open); the (C) figures' meaning as
 an equal recording; the frame time (the proof's logging, besides the host lists' own cost on the
 title's threads).
+
+### 14.3 The second split run 8b (`combined8b`; run `20261129-072221-combined8b`)
+
+On the coordinator's word: run 8's staged binary (sha256 `22f8b601...2a49`, checked before the plan
+and before the run), `cache-place`, `combined8b-env.txt` = 8a's set less `VICTORY_HOST_LISTS`,
+`VICTORY_HOST_LISTS_ORACLE` and `VICTORY_PROOF` (119 switches; `VICTORY_LIST_CENSUS=1` stays;
+`make_env8b.py`, `run8b.sh`, commit `18fce2bbf`). Readings `combined8b-readings\`.
+
+**The probes, and why 8a's read NaN (read in the probe files):** the tool calls a second cold only
+while under 10 % of its reads come back in under 50 us. 8a's probe 2 (band 10) had 12.6 % in its
+first second and rose to 52 % by its seventh, with the disk reading 170 MB/s throughout: a
+**warm file cache**, not a broken probe (bands 10-13 had been read by run 7's probes at 07:27, and
+the share climbs inside every probe as it reads its own band again, so no probe of this design
+gives many cold seconds). 8b began at band 15 (14 and 15 read longest ago): cold seconds 0, 1, 5,
+2, 1 (bands 15, 0, 1, 2, 3; band 1 gave five, p95 not under 10 ms by the tool's verdict); none
+passed; run from 12:22:21, world 12:23:30.63, close request 12:26:48.48 (197.8 s, 3,650 frames).
+
+**Read in the coordinator's order (measured):**
+1. Device kept (no ERROR, removal or panic line; "no free dynamic descriptor slots" 0); library
+   `made=0 loaded=3268 dropped_being_made=0`, the four frames with pipelines being made all before
+   the world; **places check 0 in all 233 lines, fill check 0 in all 233 lines** (8,226 fills
+   compared). No oracle or proof line.
+2. **The sunset beach is graded as in runs 8 and 8a**: dense region 149 / 89 / 46 at 160 s (7c
+   140 / 91 / 66 at the same second; 8b's film is back on 7c's seconds), full capture at 163 s
+   150 / 106 / 71 (7c 143.5 / 106 / 86). **So the host lists of the two passes did not change the
+   grade.** The proof's counting form cannot either (read in `proof.rs`: `refuse_asking` and
+   `refuse_guard` count, note and return false unless `trip`; only timing changes). The cause is one
+   of the remaining differences from 7c (proposed split below).
+3. **One frame of noise over the whole picture**: dense frame 4579 (163.46 s) between frames of
+   the deer card (4578 whole, 4580 its background), noise 46.8 over the card's right-hand region
+   (the deer card's earlier faulty frames of run 6 measured 19-21); no dense frame of 7c, 6a, 8 or
+   8a measured over 3.4. One frame in 143, seen once: what it is (the picture, or the capture's own
+   read-back) is not known. Otherwise the dense window is 7c's in content and order at 7c's own
+   seconds (beach 160-162 s, deer card 163-164 s, shark card 165-166 s), noise 2.3 at most; the full
+   captures agree with 7c's by mean colour at matching pictures but for the beach.
+4. **Frame time, clean of host lists, proof logging and places at creation** (port line intervals,
+   up to the close): film 21-113 s **55.9 ms** (17 intervals; quiet 56.6 over 14), 113-155 s
+   **52.2 ms** (7; quiet 52.4 over 6), 178 s to the close **34.7 ms** (4; quiet 33.4 over 3). Slow
+   intervals with a quiet driver: 57.2-62.5 s (84.3 ms, the read census window at 60 s), 88-114 s
+   (66-95 ms, the census window at 112 s inside it), 161-166 s (108 ms, the dense window). Censuses
+   still on: the read census (in its windows: 0.10 ms a frame of its own work and 4.3 ms setting
+   the guards again, over 10 + 20 + 20 frames), the ask census, the card-UA census, the places'
+   census of fill misses, the own heap check at level 1, the list census, the texture observer. No line gives the ask, card-UA, places or list census's own cost.
+   The fill: 10.7 ms of the title's threads (median), binds 3.1 ms, 4,215 fills stopped at their
+   first slot; list threads 202 ms (median) for 27,943 calls.
+5. Stage A and B figures repeat 8a's (port line, means over the film; 8 / 8a / 8b):
+   `tables_at_fill` 2,476 / 370 / 288; `tables_fell_back` 9,007 / 10,736 / 11,024; not filled
+   5,165 / 4,986 / 5,081; no place 1,238 / 4,375 / 4,189; place stale 1,885 / 658 / 812; moved 719 /
+   716 / 942; `root_tables_made` 1,674 / 1,584 / 1,627; `slots_mirrored` 66,049 / 72,404 / 73,856;
+   `places_served` 13,733 / 16,600 / 16,866; `watch_asks` 157.1 / 152.8 / 152.2 (refused 11.1 / 10.8
+   / 10.9); `guard_blocks` 77.0 / 75.9 / 78.5; `guard_faults` 42.1 / 41.8 / 43.9; refreshes 700 / 689
+   / 678; `landed_unread` 1.26 / 1.23 / 1.29 MB; `ours_kib_walked` and `arena_kib_walked` 0 in all;
+   `announced_partial` 0 since the start in all; `tex_unannounced` 1.95 / 1.98 / 1.98;
+   `tex_announced_elsewhere` 690 / 673 / 677; `heap_window_locks` 0.30 / 0.26 / 0.31;
+   `lists_submitted` 216.9 / 215.7 / 216.2, `lists_replayed` 182.4 / 192.7 / 215.2,
+   `host_lists_submitted` 35.8 / 23.5 / 0.
+
+**Frame time by stretch** (port line intervals up to the close, all intervals; ms):
+
+| run | 21-113 s | 113-155 s | 178 s-close | carried | clean |
+|---|---|---|---|---|---|
+| 6a | 48.8 | 43.9 | 34.2 | run 6's set less the texture check (own heap, view places, announced check, merged reads) | yes (picture run: dense capture at 160-172 s, outside the stretches) |
+| 7c | 51.3 | 49.4 | 34.7 | 6a's + A2 at the fill (pool 144), places at 2^19, own heap check, list census, land check, `SAVE_AT_CLOSE` | yes |
+| 8 | 56.5 | 49.3 | 35.0 | 7c's + `MEMORY_ANNOUNCED=1`, textures `observe`, A3, places per copy, places at creation, fill stop, places census, ask and card-UA census, proof, host lists (2 passes) + oracle, landread revision | **no**: stale places, oracle differences, 330 proof lines a second |
+| 8a | 56.4 | 51.6 | 35.4 | 8's less places at creation | **no**: oracle differences, proof lines |
+| 8b | 55.9 | 52.2 | 34.7 | 8a's less host lists, oracle and proof | yes (censuses on) |
+
+8b against 7c: 4.6 ms and 2.8 ms slower over the first two stretches, the same after 178 s;
+measured, not explained. Not the texture observer by its line: texture refreshes on all threads
+median 5.8 ms a frame over the film in 8a and 8b (8: 5.0; 7c's whole log 6.2). Not stage A's fill:
+10.7 ms of the title's threads against 7c's 28.5. The censuses' own costs are not logged; they
+are the first candidates for the 4.6 ms (assumed, not shown).
+
+**Proposed next split (no run without the word):** for the grade, 8b's set with
+`VICTORY_MEMORY_ANNOUNCED=check` (7c's form) in place of `=1`, nothing else; if the beach is 7c's
+grade again, an unannounced writer of memory.rs's directory or arenas leaves stale bytes on the card
+under `=1`. If not, `VICTORY_OWN_TEXTURES` off next (observe takes nothing, but stamps and digests),
+then the land check's revision. The noise frame 4579 is to be counted over the same window in that
+run; one frame does not name a cause.
+
+### 14.4 The third split run 8c (`combined8c`; run `20261129-081152-combined8c`), the grade, the noise frame
+
+On the coordinator's word: run 8's staged binary, `cache-place`, `combined8c-env.txt` = 8b's set with
+`VICTORY_MEMORY_ANNOUNCED=check` in place of `=1` (119 switches; commit `f04bb27b3`). Probes bands
+5-9: cold seconds 1, 1, 1, 9, 4 (band 8 gave nine, by the tool's verdict a fail on p95 or a slow
+read); none passed. Run from 13:11:52, world 13:13:00.60, close request 13:16:23.73 (203.1 s, 3,662
+frames). Readings `combined8c-readings\`.
+
+**Read in the coordinator's order (measured):**
+1. Device kept (no ERROR, removal, panic or "no free dynamic descriptor slots"); library `made=0
+   loaded=3266 dropped_being_made=0`, the two frames with pipelines being made before the world;
+   places check 0 in all 239 lines, fill check 0 in all 239 (8,538 fills compared).
+2. The check form: `announced_checks` 6.02 a frame, **`announced_misses` 0 since the start and 0
+   since the world**, `announced_partial` 0, `announced_extra` 0, `announced_writes` 0 (memory.rs
+   announced nothing in this film, and the kernel found nothing written in the compared askings).
+   No miss is named because there is none.
+3. **The sunset beach is 7c's grade again**: dense region 140.2 / 91.3 / 66.7 at 160 s (7c 140 /
+   91 / 66), full capture at 163 s 141.8 / 104.3 / 84.9 (7c 143.5 / 106 / 86). By the switch alone
+   (the only difference from 8b): `=1` gives run 8's grade, `check` 7c's. **But no writer is
+   named**: the check found no unannounced write. What `=1` does that `check` does not, read in
+   `watch.rs` and `upload.rs`: it answers askings of announced memory from the announcements without
+   the kernel, a joined asking over regions side by side included (`Ranges::covers`, portline
+   `8a4f6eb1d`); `check` sends those joined askings to the kernel, which refuses them, and asks
+   again by halves. The port line shows that difference: refused askings 14.07 a frame in 8c
+   against 10.93 in 8b, all else within a few per cent. Whether the halves' answers in `check` carry
+   written pages that `=1`'s announcements lack is not counted by any figure (the check compares an
+   asking wholly inside one region; a written page there would be a miss, and there are none); a
+   derived lead for the port line's agent, not shown.
+   **Against a simple cause**: combined2 and combined4 showed the orange grade (full captures at
+   157-160 s: 148 / 105 / 69, 150 / 105 / 69) and neither set had `VICTORY_MEMORY_ANNOUNCED` (the
+   switch first appears in run 6's set). Over the runs with full captures of the shot: `=1` 3 of 3
+   orange (8, 8a, 8b), `check` 0 of 6 (6, 6a, 7, 7w, 7c, 8c), no switch 2 of 4 (2, 4 orange; 3, 5
+   not). So the grade follows the switch in this series but has at least one other way in.
+   **Which grade is right** (derived): 7c's. It is the grade of 8 of the 12 runs, and in 8b the
+   shot's last frame before the cut (dense 4576, full capture at 164 s: 142 / 105 / 82.5) jumps from
+   the orange to 7c's grade in one frame: a grading input held stale through the shot and brought up
+   to date at the cut, not a drift. What would settle it: the owner's eye against the film (the
+   pictures below); or a census of what `=1` answers from announcements where the kernel would have
+   reported written pages (a shadow asking in `=1`, counting only).
+4. **Noise frames** (frames with picture noise more than five times the stream's median, inside the
+   letterbox; full captures by the same measure): dense windows 6a 0 of 168, 7c 0 of 148, 8 0 of 140,
+   8a 0 of 197, **8b 1 of 143 (4579)**, 8c 0 of 141; full captures: none in any of the six runs
+   (maxima 2.2-3.0 against medians 1.2-1.3). **Frame 4579 of 8b**: every dense frame of every run is
+   the window's back buffer (header flag 1: the title's two planes put together by us at the
+   present); 4579's picture noise 45.9 against the median 1.50, its letterbox bars exactly 0 (black),
+   and it shares no pixel with 4578 or 4580 (4578 repeats 4577 whole; 4580 shares 74 % with 4581). A
+   read-back gone wrong would garble the bars with the rest of the buffer; the bars are intact, so
+   **the presented picture is the likelier source** (derived). The log at that moment (12:26:14.29)
+   shows no device, copy or removal warning; it shows a scene change: the first binds of new mesh
+   pipelines in frames 4579 and 4580 and dozens of buffers' host copies moved to card memory in the
+   same second.
+5. Frame time (port line intervals, up to the close): 21-113 s 58.3 ms (17; quiet 57.8 over 13),
+   113-155 s 53.2 ms (7, all quiet), 178 s to the close 35.9 ms (5). The check form asks the kernel
+   more (`watch_asks` 159.5 against 152.2; refused 14.1 against 10.9).
+
+**Frame time by stretch (ms; 21-113 s / 113-155 s / 178 s-close):**
+
+| run | stretches | carried | clean |
+|---|---|---|---|
+| 6a | 48.8 / 43.9 / 34.2 | run 6's set less the texture check | yes |
+| 7c | 51.3 / 49.4 / 34.7 | + A2 at the fill, own heap check, list census, land check, save at close | yes |
+| 8 | 56.5 / 49.3 / 35.0 | + `=1`, textures observe, A3, places per copy and at creation, censuses, proof, host lists + oracle | no |
+| 8a | 56.4 / 51.6 / 35.4 | 8 less places at creation | no |
+| 8b | 55.9 / 52.2 / 34.7 | 8a less host lists, oracle, proof | yes (censuses on) |
+| 8c | 58.3 / 53.2 / 35.9 | 8b with `MEMORY_ANNOUNCED=check` | yes (censuses on; the check asks more) |
+
+**The censuses, for a time form with all of them off** (read in the code):
+- `VICTORY_ASK_CENSUS=1`: writes only the census line (`askcensus::on`); the counts are kept
+  either way. Off: no change of behaviour.
+- `VICTORY_CARD_UA_CENSUS=1`: fills the maker table and writes `makers.txt` every ten seconds;
+  places nothing while `VICTORY_CARD_UA` is unset; its creation and lock hooks stay in with the own
+  heap on (`cardua.rs:144`). Off: no change of behaviour. (A later `VICTORY_CARD_UA=1` run reads the
+  table: keep the file.)
+- `VICTORY_VIEW_PLACES_CENSUS=1`: a census at each fill-time miss; off costs one load of a
+  once-read bool. Off: no change of behaviour.
+- `VICTORY_LIST_CENSUS=1`: reads the title's pass at every list reset and keeps the census. Off,
+  with host lists off: no change of behaviour (host lists need the pass reading; they read it
+  themselves when a selection names passes).
+- `VICTORY_READ_SITES` with `_CENSUS`, `_WORLD`, `_AT`, `_FRAMES`: guards the pool's pages inside
+  its windows (10 + 20 + 20 frames; 4.3 ms a frame setting the guards again there, and the slow
+  intervals at 60 and 112 s). Off: no change of what is drawn; the land check (`check`) and the
+  card-UA census lose the reads they see. For a time form: off.
+- Also checks, not censuses, in the set: `VICTORY_OWN_HEAP_CHECK=1`, `VICTORY_TABLES_AT_FILL_CHECK`,
+  `VICTORY_TABLES_REST_CHECK`, `VICTORY_VIEW_PLACES_CHECK` (64 each), `VICTORY_LAND_READ_ONLY=check`,
+  `VICTORY_DSTORAGE_MERGE_CHECK=100`, `VICTORY_CARD_COPIES_CHECK=1`, `VICTORY_OWN_TEXTURES=observe`
+  (stamps and digests), `VICTORY_MEMORY_ANNOUNCED=check` (asks the kernel). A time form would take
+  these off too or say which it keeps.
+
+**Pictures for the owner** (in `bench\rootlayout-exe\combined8b-readings\`): `beach-7c-dense-4712-film162.24.png`
+and `beach-8b-dense-4567-film162.25.png` (the same moment by pose, dense frames at full size; the two
+full captures at "163 s" are different moments, so the dense pair is given), `noise-8b-dense-4578-before-film163.40.png`,
+`noise-8b-dense-4579-film163.46.png`.
