@@ -59,10 +59,10 @@ step "rest over"
 G='C:\Users\Liam\Downloads\GTA6.Xbox.v1.0.2.1'
 SIZES="$(cygpath -w "$WT/re_notes/mergedreads-data/stretch-sizes-st-base-150-175.tsv")"
 # 16 bands of the last 22 % of every package (1.4 % each). Run 4's probe read band 9; these read
-# bands 10 to 14 (each a band not read since the 20:01 test).
+# bands PROBE_FIRST (10) on (each a band not read since the 20:01 test; the first try of 02:49 read band 10).
 passed=0
 for n in 1 2 3 4 5; do
-  band=$(( 9 + n ))
+  band=$(( ${PROBE_FIRST:-10} - 1 + n ))
   "$LOGS/writetail.exe" -refonly -sizes "$SIZES" -game "$G" -ref 30 -bands 16 -band $band \
     -procs "$(cygpath -w "$LOGS/probe-$n-processes.txt")" > "$LOGS/probe-$n.tsv" 2> "$LOGS/probe-$n.err"
   pcode=$?
