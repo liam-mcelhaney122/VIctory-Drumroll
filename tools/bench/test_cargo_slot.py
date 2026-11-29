@@ -1,4 +1,5 @@
-"""Checks of cargo_slot.py's `--all`: no two of them wait for each other, and one lets go of a part.
+"""Checks of cargo_slot.py's `--all`: no two of them wait for each other, one lets go of a part, and a
+waiting one goes before builds (its marker).
 
     python -m unittest discover -s tools/bench -p "test_*.py"
 
@@ -84,7 +85,7 @@ class TakeAll(unittest.TestCase):
         for handle in got[0]:
             handle.close()
 
-    def test_a_build_that_asked_first_goes_before_a_benchmark_run(self):
+    def test_a_benchmark_run_goes_before_a_build_that_asked_first(self):
         # Both slots are busy; a build asks, then a benchmark run.
         busy = [cargo_slot.try_lock(0), cargo_slot.try_lock(1)]
         builds, runs = [], []
@@ -94,18 +95,55 @@ class TakeAll(unittest.TestCase):
         run = threading.Thread(target=lambda: runs.append(cargo_slot.take_all(tick=0.01)))
         run.start()
         time.sleep(0.2)
-        # The run waits for its turn and has not taken the gate: the build is not held up by it.
-        self.assertTrue(self.free("all"), "a benchmark run that asked later took the gate")
+        # The run has its marker and the gate; a slot that comes free is the run's, not the build's.
+        self.assertFalse(self.free("all"), "the waiting benchmark run did not take the gate")
+        self.assertEqual(len(list(cargo_slot.FOLDER.glob("all-waiting-*.marker"))), 1)
         busy[0].close()
-        build.join(5)
-        self.assertEqual(len(builds), 1, "the build that asked first did not get the free slot")
-        self.assertEqual(runs, [])
-        # The build ends, the other slot too: now the run has everything.
-        for handle in (*builds[0], busy[1]):
-            handle.close()
+        time.sleep(0.2)
+        self.assertEqual(builds, [], "the build that asked first took the slot the benchmark run waits for")
+        busy[1].close()
         run.join(5)
         self.assertEqual(len(runs), 1)
+        self.assertEqual(list(cargo_slot.FOLDER.glob("all-waiting-*.marker")), [], "the marker outlived the wait")
+        self.assertEqual(builds, [])
         for handle in runs[0]:
+            handle.close()
+        build.join(5)
+        self.assertEqual(len(builds), 1)
+        for handle in builds[0]:
+            handle.close()
+
+    def test_a_marker_keeps_builds_off_free_slots_while_its_process_lives(self):
+        # A live process's marker (this one's), no gate taken, every slot free.
+        marker = cargo_slot.Marker()
+        builds = []
+        build = threading.Thread(target=lambda: builds.append(cargo_slot.take(1, tick=0.01)))
+        build.start()
+        time.sleep(0.2)
+        self.assertEqual(builds, [], "a build took a slot past a live marker")
+        marker.done()
+        build.join(5)
+        self.assertEqual(len(builds), 1)
+        for handle in builds[0]:
+            handle.close()
+
+    def test_a_marker_whose_process_is_gone_is_removed(self):
+        import os
+        import subprocess
+        import sys
+        ended = subprocess.Popen([sys.executable, "-c", "pass"])
+        ended.wait()
+        gone = cargo_slot.FOLDER / f"all-waiting-{ended.pid}-1.marker"
+        gone.write_text(f"{ended.pid} 1\n", encoding="ascii")
+        # This process's id with another creation time: the id names another process now.
+        reused = cargo_slot.FOLDER / "all-waiting-reused-2.marker"
+        reused.write_text(f"{os.getpid()} 2\n", encoding="ascii")
+        junk = cargo_slot.FOLDER / "all-waiting-junk-3.marker"
+        junk.write_text("not a marker\n", encoding="ascii")
+        held = cargo_slot.take(1, tick=0.01)
+        self.assertEqual(len(held), 1)
+        self.assertFalse(gone.exists() or reused.exists() or junk.exists(), "a marker of nobody was left")
+        for handle in held:
             handle.close()
 
     def test_a_build_that_asked_later_waits_for_a_benchmark_run(self):
