@@ -155,6 +155,7 @@ pub(crate) fn heap_laid(count: u32, dynamic: u32, null: u32, done: bool) {
         BELOW_POOL.store(views, Relaxed);
     }
     HEAP.store(done, Relaxed);
+    crate::tablesrest::tell_parts();
     if done {
         tracing::info!(
             count,
