@@ -550,3 +550,64 @@ each event; levels 2 and up read card memory through the bus and are no timing r
   `title+0xbfafb0`. `heapbufs.md` reads its user as the ray-tracing structure builder
   (`title+0x75480`). Structures are written by the builder's programs on the card and read by
   address (`memory.rs`), not written by the processor: not this pool's class.
+
+### 12.6 What the pool did not take, counted (the line added for the next run)
+
+Run 6's account, run 5 beside it (**measured**, `combined6-account-heap.txt`, means of 188 and
+190 world lines, per frame):
+
+| the heap's rows | run 5 | run 6 |
+|---|---|---|
+| refreshes of copies with a card side | 513.3 | 380.1 (heap views 170.2, tables 173.5, indirect arguments 35.2, other 1.2, index 0.06) |
+| refreshes of title-buffer copies (no card side) | 174.6 | 0 (no row) |
+| refreshes of windows (no card side) | 51.9 | 0 (no row) |
+| the watch asked for the heap: askings, MiB walked | 171.3, 564.6 | 123.3, 286.6 |
+| landings: class unknown, read-back, card-only | 114.5, 8.4, 5.1 | 97.5, 8.4, 4.8 |
+| fills left to the processor | 585.0 | 0 (no row) |
+
+- **Derived**: both rows without a card side read nothing in run 6. A title buffer's copy has a
+  card side when the copy is 64 KiB or more (**read**, `shadow.rs` `big`: `cards()` and the size
+  at least `card_limits().0`; the set has `VICTORY_CARD_BUFFERS_MIN_KB=64` and no
+  `VICTORY_CARD_ALL`), with unordered access or without. So in the world of run 6 **no title
+  buffer below 64 KiB in the heap is refreshed by the processor any more**, of either kind. What
+  is left is a title buffer of 64 KiB or more that is not in the pool, or a window that was given
+  room on the card (`window_card_for`, `by_address`).
+- **Derived**: the refreshes fell by 49 % (739.8 to 380.1) and the walked MiB by 49 %, the
+  askings by 28 %. One asking serves all the copies a submission refreshes (`ask_once`), so the
+  askings fall only when a submission has **no** refresh left in the heap. Taking most of the
+  remaining refreshes away will not take most of the askings away.
+- **Not known from run 6**: how the 380 divide between buffers with unordered access, buffers
+  over the pool's biggest (16 MiB), and memory that is no buffer object's. The copy's kind in
+  the account cannot say (12.4).
+- **The line that tells it** (`ownheap::left`, called where the account books its refresh rows,
+  `Host::update`): for every refresh the processor does of a copy in write-combined title
+  memory, by the copy's own facts: card-written or not (`Shadow::written`: shaders, or a title
+  copy at its place), a title buffer's copy or a window, bigger than the pool's biggest or not.
+  Five classes, each with refreshes, KB asked and KB copied per frame. Its sum is to agree with
+  the account's refresh rows of the heap; if it does not, another region of the run is
+  write-combined too (**assumed** not: the readings name one).
+- With it the pool's line totals since the start what it made and what it refused by reason, with
+  bytes (12.4). A buffer in the class "never card-written, small enough" with no matching refusal
+  is one whose creation never reached `title+0x6dce2`.
+
+### 12.7 What the heap would still be asked for with `VICTORY_CARD_UA` on (derived, by class)
+
+No figure can be derived for the askings: the split of 12.6 is not known, and askings do not
+follow refreshes in proportion. By class, from what is read and measured:
+
+- **Buffers with unordered access that `VICTORY_CARD_UA`'s rule takes** (write-combined memory, no
+  buffer of their way locked, no row naming them read back or dynamic, up to 1,024 KiB, enough of
+  their way ended; `ownres.md` 18 and 20, **read** by an earlier agent): their refreshes and their
+  landings go. The landings of class unknown and card-only are of this kind at most: 97.5 and 4.8
+  a frame (**measured**).
+- **Buffers that rule refuses stay asked**: the ones a row names read back (8.4 landings a frame,
+  168 KB, **measured**; their refreshes are not separable), ways the title locks (its check run
+  found one pool buffer locked 0.67 to 0.93 times a frame, `ownres.md` 18, **read**), and buffers
+  over 1,024 KiB. Each submission that refreshes one of them still asks.
+- **Memory that is no buffer object's** (windows; the other takers of 12.5): asked as before. Run
+  6 has none below 64 KiB; above it not known.
+- **Textures** ask through their own path (`tex_watch_asks`), not in this row.
+
+So the heap's row reaches 0 only if the read-back and locked classes get an answer of their own
+(the title reads them, or writes them under a lock: the PC form is a lock on staging memory and
+an ordered copy, 12.2), and the census of 12.6 shows no window left.
