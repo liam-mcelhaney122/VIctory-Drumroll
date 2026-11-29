@@ -1477,3 +1477,162 @@ cases' "since the world" reads 0); run 9's binary is a diagnostics build, so its
 two known failures only; the queue's tests 8 of 8; `go test` of the reader ok. The chain's rule (an
 unexpected failure: no build) stopped it: no build, no staging, no `run9.sh`. Not fixed here (a
 stage's code, not a merge hunk).
+
+## 16. Combined run 10 (`combined10`): the host-lists series, phase 1
+
+Branch `fast/combined10` (worktree `.worktrees/combined10`, made by hand) from `fast/combined9`
+`d1bb5fdca`, the commit run 9's chain was testing when this branch was made (its tip then, nothing
+later on it). Marks as before: **measured** (a named log or a test here), **read** (code or a
+script), **derived**, **assumed**. Nothing staged and nothing run in the title in phase 1.
+
+### 16.1 The merges
+
+| merge commit | tip | note |
+|---|---|---|
+| `148beceff` | `fast/hostlists1` `c23db3598` | **no conflict**; git merged `draw.rs` and `host.rs` by itself |
+| `11daa6f38` | `fast/combined9` `336b00c46` | the plain build's fix `78f8ca89b` (`viewplace.rs` `note_case` under the capture module's gate) and notes 15.12, on the coordinator's word |
+
+**What git merged by itself (read):** the merge bases are `5f069db16` (`fast/hostlists0`) and
+`5c59adcaf` (`fast/combined8`). Against `5f069db16`, our side changed `texture.rs` **not at all**,
+`host.rs` by 5 lines (pool0's `pool0::submission(&ranges)` before `watch::ask_once` at the
+submission's asking, cardua2's `uaheap::refreshed` and pool0's `pool0::refreshed` in
+`Batch`'s refresh account) and `draw.rs` by 11 (notfilled's `not_filled` call where the fill's rule
+answers "not filled", and its line in `table_line`). The merged files add exactly hostlists1's
+lines: 164 / 332 / 148 changed lines against our tip, line for line those of `git diff 5f069db16
+c23db3598` (a scratchpad comparison of the +/- lines: 0 differences in each file). The nearest
+pair: our `pool0::submission` at `host.rs` about 6724 and hostlists1's per-list texture checks
+(`has_late`, `front_textures`, `refresh_textures`) in the loop over the lists about 40 lines later,
+apart and in that order. So the brief's "other merged branches touch `texture.rs` and `host.rs`" holds
+for the branch's history before hostlists0, not for anything git had to merge here.
+**Port line (read, a scratchpad checker):** the `Fig` enum, `NAMES` and the Go reader's `Figs` hold
+**143, 143, 143** entries at the same positions after both merges (hostlists1 adds no figure; its
+stage C counts are in its own per-second line, and `HostListsSubmitted` was already the last).
+
+### 16.2 The suites (chain10.sh on `13fba0c9b`, measured, `combined10-chain\chain.txt`)
+
+14:20:15-15:33:06 UTC, one slot a step (the go test and the build waited behind run 9's machine
+turn, 14:36-15:30). victory-gpu with diagnostics **996 passed, 1 failed**, 50 ignored: the failure is
+`watch::tests::kernel_reads_into_guarded_blocks_after_opening` (panic at `watch.rs:4918`), **not on
+the brief's list**; alone **1 passed** (exit 0), so `UNEXPECTED-PASSED-ALONE` and the chain went on.
+It was on chain9's list (a timing-dependent test by that list). The `writers::` test did **not** fail
+this time. victory-gpu plain **867 passed, 0 failed**, 50 ignored (it compiles: `78f8ca89b`). loader
+108 + 2 + 1 passed. hle 1 + 196 + 1 passed, 9 ignored. xtask 7 passed, 2 failed: the two known
+(`policy::tests::repository_passes_policy`, `switches::documented_switches_are_read`). The queue's
+tests 8 of 8. `go test` of the port line's reader ok. Build `--profile diag -p victory --features
+diagnostics --bins` exit 0 (warnings: victory-gpu 3, victory-hle 1; the old unused doc comment in
+`draw.rs` among them). Tested commit `13fba0c9b` written; `73cd505a2` and later change only `tools/`
+and `re_notes/`.
+
+**What run 9's turn left for the series (measured, files read 15:35 UTC):** run 9 repeated
+(`combined9r`), so `run10.sh` takes `combined9r` as the reference. `frames-combined9` has no
+`dense.vfr`; `frames-combined9r` has one (109 frames, written 15:13 UTC, picture noise median 1.56,
+0 noise frames) although run 9's reading of it at 15:30 failed with "file not found" (not explained;
+it reads now). `picture10.py` with `combined9r` as reference: `combined9t` whole (46 of 46 captures
+under 14 levels, farthest 9.1); `combined9` not whole only for want of a dense capture (46 of 46, farthest
+11.4). Beach at 163 s: 9r 47.7 / 52.7 / 64.7, 9 and 9t 79.7 / 62.5 / 65.9 (other moments by the
+drift).
+
+### 16.3 The scripts, and where they depart from run 9's
+
+| run 10 | from | what and why |
+|---|---|---|
+| `make_env10.py` | `make_env9.py` | six sets from **run 9's judged set** (`combined9-env.txt`, 132 switches): only `VICTORY_HOST_LISTS` changes, and each step's `VICTORY_CAPTURE` and `VICTORY_TIMELINE` folders (`frames-<label>`, `tl-<label>`); asserts that run 9's set has the oracle at 16, the census, `VICTORY_THIN=1`, the save at the close, `cache-place`, the dense capture and the timeline's world clock, and no `VICTORY_HOST_TEXTURES_LATE` (the default, late, stays) |
+| `combined10a` ... `10f-env.txt` | | `pass=0x111c540,pass=0x1353d40`; `set=depth`; `set=depth,set=gbuffer`; `...,set=mixed`; `...,set=scene,set=compute`; `all` (the parser: `list/forms.rs` `Selection::parse`, terms between commas, `set=` adds its passes) |
+| `chain10.sh` | `chain9.sh` | own log folder; **the brief's known list** (writers, `pooled_lists...`, `real_waits...`, `a_block_just_written_rests`, `a_refresh_leaves_open...`, `a_placed_texture_is_filled_ahead_of_the_lists`); chain9's five other names are unexpected here (named, run alone, the chain stops only if one fails alone too) |
+| `stage10.sh` | `stage9.sh` | expects run 9's binary staged: its digest the last in `combined9-chain\staged-digests.txt`, `staged-commit.txt` the commit in `run-started-combined9.txt`; keeps the four files as `victory-<commit>.*` with digests checked before the overwrite (read through stdin); plans of the six sets |
+| `judge10.py` | new (run 9 had `checks9.py` for its own checks) | the step's verdict from its log, below |
+| `picture10.py` | new | the step's picture against the reference's captures, below |
+| `run10.sh` | `run9.sh` | one whole-queue entry for the whole series; no read probe; the reference is run 9's judged run (`combined9r` if it ran, else `combined9`); 10 min rest, then the steps with 5 min between; after each step its readings (port line reader, `frame6`, `densenoise.py`, `fullcolour.py`), `judge10.py`, `picture10.py`; a step that made a pipeline is warmed with its own set and run once more as `<label>r` (never a third); the series ends at the first step judged "end" or "not whole"; a step that could not start (no quiet machine, binary changed) stops the script without a verdict, restartable |
+| `turn10.sh`, `wait10.sh` | `turn9.sh` | the series is longer than an agent's background task may run (six runs with rests: about 100 to 130 min, more with repeats; run 8's run took 4.5 min from start to close, run 8's machine turn 43 min with one run): `turn10.sh` is started detached (PowerShell `Start-Process`) so no task of the agent's can stop it half-way; `wait10.sh` (at most 100 min a call) is what the agent waits on |
+
+**The card-UA table (read in `run10.sh`):** the series starts from `cache-place\card-ua\makers.txt`
+as run 9's turn leaves it (by `run9.sh`, the judged run's table, put back after 9t), kept as
+`makers-before-run10.txt` before the first step. Before every step it is put back if the file
+differs from it by digest (each step's census rewrites the file every ten seconds); after every step
+the file is kept as `makers-after-<label>.txt`; at the end the starting table goes back, so the
+cache's table after the series is run 9's turn's. Copies stay inside the cache folder, each checked
+by digest.
+
+**`judge10.py` (read in the code of this tip; each rule tried on a synthetic log, 14 cases, and on
+run 8's and 8c's logs):** ends the series on a device loss (an ERROR or WARN line naming a removed,
+lost, hung or reset device, `device-removed data`, or a panic; the start line "crash tracing on
+(device-removed data)" is not one: a first version took it for a loss in run 8's and 8c's logs);
+on no stage C line, or a median of 0 host lists at submission over the film (a selection the parser
+refused would read as clean); on any stage C line with "left out without a recording" or "chosen but
+kept in the stream" above 0, a last "submissions left out whole since the start" above 0, or any
+error line "a submitted list is left out" / "a submission is left out whole" (these catch a second
+that rounds to 0.00); on no oracle line; on any kind in the oracle's "differences by kind" but one:
+`Set(Graphics|Compute)Root32BitConstants argument N has another value` whose first instance names two
+values above `0xffffffff`, which only a made table's word can carry (it holds the 64-bit digest of
+the table's records, `draw.rs` `table_meaning`, `oracle.rs` `WordAs`; every other root-constant
+word is a 32-bit value; **derived**): counted, its first instance printed, the picture decides.
+After `fast/hostlists1` each side's own work is counted apart ("our own work unlike"), so every other
+kind is a difference of the title's calls (hostlists1 notes 6). Then "repeat" if the last library
+line counts a pipeline made or dropped being made since the start (run 9's rule, strict: the start
+screen counts too). On run 8's log it ends on all eight of run 8's oracle kinds (section 14; as it
+should: run 8's oracle was C0's, before the mappings); on 8c's (no host lists) on "no stage C line, no oracle line".
+
+**`picture10.py` (read; calibrated on six pairs of runs judged whole by eye, measured):** each
+picture inside the letterbox as 16 by 32 cells of mean colour; a step's full captures aligned in
+order (a monotone alignment of least total distance) to the reference's full captures and dense
+frames within 8 s of their second (films drift several seconds between runs in this clock: 8b and
+8c's "160 s" are different shots); whole only if the count of full captures is the reference's
+within 2, at least 85 % of the captures lie under 14 levels from their match, none at 60 or more,
+none black where its match is not, and the dense capture has no more noise frames than the
+reference's. Calibration (reference -> step: share under 14 levels, farthest, dense noise frames):
+8b -> 8c 96 %, 18.3, 1/0; 7c -> 8b 98 %, 15.8, 0/1; 8 -> 8a 98 %, 19.3, 0/0; 8a -> 8b 86 %, 57.0
+(8b's 104 s capture falls in 8a's capture gap 104-120 s), 0/1; 6a -> 7c 93 %, 34.1, 0/0; 7c -> 8
+87 %, 23.1, 0/0. A first version that matched by nearest second without order, and asked that
+matches never go backwards, failed every one of these whole pairs (up to 8 backward matches at
+cuts). With the limits as set, the two pairs with 8b as the step fail on 8b's noise frame 4579,
+which 14.4 judged a fault: conservative as asked. **What it cannot see:** anything a thumbnail of
+mean colours does not show (a shadow missing, a grade a few levels off: 8's beach grade passed
+7c -> 8). The captures are kept for reading by eye in the report; this only decides whether the
+series goes on.
+
+**Dry run of `run10.sh` (measured, scratchpad):** a fake `LOCALAPPDATA` and a scratch git repo with
+this `run10.sh` and `stage10.sh` and stubs for cargo, tasklist, go, `run3.py`, `judge10.py` and
+`picture10.py`, rests shortened: every step goes (six runs, table put back before each, the start
+table back at the end); 10c ends (no step after it, `series-end.txt` written); 10b makes pipelines
+(a warm with 10b's set, `combined10br` run and judged, the series goes on). A first try stopped at the
+staging because the stub binary lacked the diagnostics text: the guard works.
+
+### 16.4 Concerns about the old code and scripts (whether or not they touch run 10)
+
+- **Draws dropped in the film without a host pipeline (measured, run 8's log):** 47 frame lines after
+  the world read "dropped N without a host pipeline (0 being made)", N median 146, at most 854 draws
+  a frame. 14's reading counted only "being made" ("3, all before the world"). Run 9's repeat rule
+  and mine count pipelines made or being made, not these drops. `judge10.py` reports them, does not
+  judge them. What they are (a pipeline the library never had, or one refused) is not read.
+- chain9's known list had five names the brief does not (`kernel_reads_into_guarded_blocks_after_opening`,
+  `what_is_put_in_beside_the_guards_is_told_at_every_view`, `a_write_opens_the_view_it_goes_through`,
+  `what_the_kernel_writes_through_is_not_guarded_for_another_view`,
+  `a_list_parked_past_the_bound_gives_its_host_list_to_the_pool`); the first failed in chain10 and
+  passed alone (16.2). And `real_waits_are_recorded_with_who_ended_them`, on the brief's list as one
+  that passes alone, **failed alone too** in run 9's chain (15.12) and in run 8's.
+- chain9 (and chain10, which I did not edit while it ran: bash reads a script as it runs) prints
+  `XTASK-UNEXPECTED` for a third xtask failure but does not stop on it (`fatal` is not set).
+- `list/forms.rs` `Selection::picks`: where a selection names passes, a list of unknown pass stays in
+  the stream, and that is **not** counted as "chosen but kept in the stream" (which counts only lists
+  chosen and without a host list). So 10b to 10e leave the render thread's lists (passes 62 and 64,
+  kind 1 contexts: hostlists1 3.2) in the stream by design; only 10f can reach "lists replayed 0".
+- The stage C line's per-frame figures have two decimals: one list left out in a second of more than
+  200 frames prints 0.00 (the error lines, the first 16 then every 1,000th, are what catch it).
+- The oracle keeps the first difference of a title call and the first instance of a kind
+  (hostlists1 concern 6): counts by kind are lower bounds, and the made-table test of `judge10.py`
+  sees only the first instance of its kind; a later instance of the same kind and argument from a
+  title constant would be counted under it.
+- The oracle says "not compared" for lists with copies or queries (`thin::shadow_takes`): from 10d on
+  (`set=mixed`, and `all`) part of the host lists is not compared at all; "not compared" is not
+  "equal" (hostlists1 3.2).
+- `run9.sh` and `run10.sh`: the library's "since the start" counts make a pipeline made at the start
+  screen count as made in the film (strict on purpose, 15.3).
+- `run3.py plan` leaves out every switch beginning `VICTORY_CAPTURE`, `VICTORY_TIMELINE`,
+  `VICTORY_READ_SITES`, `VICTORY_DSTORAGE_LINE`, `VICTORY_AB`, `VICTORY_FAULT_BOOK` (15.3): assumed
+  not to change the plan; `VICTORY_HOST_LISTS` is kept in the plan's set, so each step's plan is its
+  own.
+- `densenoise.py` (and `picture10.py`'s count with it) finds only whole-frame noise (15.3).
+- The brief's "release build with diagnostics" is the chain's `--profile diag` build: `[profile.diag]`
+  inherits `release` (`Cargo.toml` 81-82); that is what is staged (`target\diag`).
+- That `Start-Process` from an agent's tool call leaves the series outside every job the tool may
+  stop is **assumed**; it is checked at phase 2 by the series running on after the call returned.
