@@ -46,10 +46,19 @@ const CHUNK: usize = 1024;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        wanted() && crate::host::host().is_some() && crate::queue::line_on() && {
-            start();
-            true
+        if !wanted() {
+            return false;
         }
+        // Decided once, at the first list made: say why it is off if it is
+        // asked for (a run with no stream and no host lists otherwise looks
+        // like one with them; `re_notes/hostlists1.md` 4).
+        let (host, line) = (crate::host::host().is_some(), crate::queue::line_on());
+        if !(host && line) {
+            tracing::error!(host, line, "VICTORY_THIN=1 is asked for but off for the whole run: the host or the line of submissions was not up at the first list made");
+            return false;
+        }
+        start();
+        true
     })
 }
 
@@ -925,24 +934,6 @@ thread_local! {
 /// (`crate::texture::Late`).
 pub(crate) fn host_form_now() -> bool {
     HOST_FORM.get()
-}
-
-/// Sets [`host_form_now`] for the life of the guard (tests).
-#[cfg(test)]
-pub(crate) struct HostFormNow(bool);
-
-#[cfg(test)]
-impl HostFormNow {
-    pub(crate) fn enter() -> HostFormNow {
-        HostFormNow(HOST_FORM.replace(true))
-    }
-}
-
-#[cfg(test)]
-impl Drop for HostFormNow {
-    fn drop(&mut self) {
-        HOST_FORM.set(self.0);
-    }
 }
 
 /// Sets [`in_shadow`] for its life.

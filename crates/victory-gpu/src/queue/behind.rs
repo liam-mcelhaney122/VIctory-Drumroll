@@ -844,6 +844,11 @@ pub(super) fn submit(this: This, lists: &[This]) {
         // out there, counted and named.)
         let recordings = crate::list::thin::submitted(lists);
         if recordings.is_empty() {
+            // (Each list left out is counted and named; a submission of
+            // lists none of which runs is said too, as a whole.)
+            if lists.iter().any(|l| !l.is_null()) {
+                crate::list::forms::submission_left_out(lists.len());
+            }
             return;
         }
         let before = QUEUED.fetch_add(1, Relaxed);
