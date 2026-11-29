@@ -180,6 +180,19 @@ binds "nobody has named" are, by the code, those binds. The early stop
     bind**, which proves the host slot shows the record, not that the host descriptor is of the
     view's current resource (moves are trusted to `moves()`). Low.
 
-## 8. Tests as run
+## 8. Tests as run (measured, 2026-11-29, through the machine queue, commit `1167e280e` = `8d956cf97` with `fast/combined8` `5c59adcaf` merged cleanly)
 
-See the report (filled in at the end of the work).
+- victory-gpu `--features diagnostics`: 954 passed, 2 failed, 50 ignored. The failures are
+  `list::tests::pooled_lists_are_reopened_handed_out_and_freed_when_idle` (passes alone) and
+  `writers::tests::the_first_write_to_each_page_is_noted_with_its_callers` (fails alone, "the
+  instruction is in `write_at`"; known, `hostlists0.md` 322 says it fails alone on the base; this
+  branch does not touch `writers.rs`). The four `notfilled::tests` pass.
+- victory-gpu plain: 828 passed, 1 failed (`pooled_lists_...`, passes alone), 50 ignored.
+- victory-loader 105 + 2 + 1 passed; victory-hle 196 + 1 + 1 passed, 9 ignored.
+- xtask: 7 passed, 2 failed, the known two (`repository_passes_policy`,
+  `documented_switches_are_read`); neither output names this branch's files or switch.
+- `go test` of `tools/bench/portline`: ok (with the new test).
+- `cargo build --release -p victory --features diagnostics --bins`: exit 0.
+
+Not tested: anything in the title; the census and the classing reach only as far as the pure
+functions' tests (`place_of`, `object_tables`, `age`, the code windows against the globals).
