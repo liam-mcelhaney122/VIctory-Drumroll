@@ -896,6 +896,13 @@ mod tests {
         assert_eq!(room(&set, 99, 0, epoch, frame), Some(3));
     }
 
+    /// The device tests here move the store's epoch (`changed`): one at a time.
+    static DEVICE_TESTS: Mutex<()> = Mutex::new(());
+
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        DEVICE_TESTS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A heap of ours the card does not see, and its first slots.
     fn scratch(host: &crate::host::Host, n: u32) -> Option<(ID3D12DescriptorHeap, usize, usize)> {
         // SAFETY: plain object creation and queries.
@@ -924,6 +931,7 @@ mod tests {
 
     #[test]
     fn a_view_made_once_is_copied_until_the_epoch_or_the_view_changes() {
+        let _one = one_at_a_time();
         let Some(host) = crate::host::host() else {
             return; // no host GPU
         };
@@ -980,6 +988,7 @@ mod tests {
     /// and goes stale then without another copy's going.
     #[test]
     fn a_place_over_a_copy_stands_until_that_copy_goes() {
+        let _one = one_at_a_time();
         let Some(host) = crate::host::host() else {
             return; // no host GPU
         };
@@ -1051,6 +1060,7 @@ mod tests {
     /// not placed is not.
     #[test]
     fn a_fill_copies_a_place_of_the_epoch_now_and_nothing_else() {
+        let _one = one_at_a_time();
         let Some(host) = crate::host::host() else {
             return; // no host GPU
         };
@@ -1073,7 +1083,9 @@ mod tests {
                 assert_eq!(v, view);
                 assert!(kept.is_none());
                 assert_eq!(bytes_at(slot(0)), bytes_at(slot(1)));
-                assert!(placed_bytes(words).is_some_and(|(b, k)| b == bytes_at(slot(0)) && k.is_none()));
+                if epoch() == epoch_then {
+                    assert!(placed_bytes(words).is_some_and(|(b, k)| b == bytes_at(slot(0)) && k.is_none()));
+                }
             }
             // (Another test moved the epoch between the making and the fill.)
             AtFill::Epoch => assert_ne!(epoch(), epoch_then),
