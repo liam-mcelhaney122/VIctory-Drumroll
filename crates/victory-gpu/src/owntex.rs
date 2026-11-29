@@ -498,6 +498,14 @@ fn writer_of(at: u64, len: u64) -> Option<usize> {
     blocks.iter().find_map(|b| w.get(b).copied())
 }
 
+/// An instruction as `title+0x...` when it lies in the image, else its address.
+fn writer_name(at: usize) -> String {
+    match crate::callers::in_title(at) {
+        Some(o) => format!("title+{o:#x}"),
+        None => format!("{at:#x}"),
+    }
+}
+
 /// What a change found by the old path was, given the epoch over the
 /// texture's bytes at its last read (`then`) and now (`now`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -583,7 +591,7 @@ pub(crate) fn changed(at: usize, len: usize, then: Option<u64>, how: &'static st
                     // A writer of ours that announces nothing: the relay's
                     // landing of what shaders wrote.
                     landed_in_last_64_frames = crate::watch::landed_lately(at, len, 64),
-                    writer = writer.map_or_else(|| "no guard fault on its blocks or their other views".to_owned(), crate::callers::name),
+                    writer = writer.map_or_else(|| "no guard fault on its blocks or their other views".to_owned(), writer_name),
                     "own textures check: a texture's bytes changed with nothing announced over them since its last read (logged once per address; counts in the five-second line)"
                 );
             }
@@ -616,7 +624,7 @@ pub(crate) fn line(when: &str) {
                 e.bytes,
                 e.how.replace(' ', "_"),
                 if e.tiled { ":tiled" } else { "" },
-                e.writer.map(|w| format!(":by_{}", crate::callers::name(w))).unwrap_or_default()
+                e.writer.map(|w| format!(":by_{}", writer_name(w))).unwrap_or_default()
             )
         })
         .collect();
