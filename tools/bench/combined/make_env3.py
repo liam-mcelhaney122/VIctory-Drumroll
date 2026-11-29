@@ -36,6 +36,13 @@ put("VICTORY_CAPTURE_ASIDE", "1")
 put("VICTORY_AB", "8,VICTORY_HEAP_NOTES,VICTORY_INDIRECT_REPEAT")
 # Timeline: 8 frames each, mid-phase of A/B phases 24 to 27 (bits 0, 1, 2, 3).
 put("VICTORY_TIMELINE", f"196+204+212+220,8,{folder / 'tl-combined3' / 'timeline.json'}")
+# The read census of the write-combined heap, one window after the timeline's, near the film's end
+# (fast/submitpath 494658d4d; VICTORY_SAFE_COPY left at its default).
+put("VICTORY_READ_SITES", "0x948a00000+0x4fd00000")
+put("VICTORY_READ_SITES_CENSUS", "1")
+put("VICTORY_READ_SITES_WORLD", "1")
+put("VICTORY_READ_SITES_AT", "236")
+put("VICTORY_READ_SITES_FRAMES", "20")
 put("VICTORY_CACHE_DIR", str(folder / "cache-place"))
 out.write_text("".join(f"{k}={v}\n" for k, v in env.items()), encoding="utf-8")
 print("\n".join(changes))

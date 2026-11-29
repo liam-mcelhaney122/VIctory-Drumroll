@@ -32,7 +32,7 @@ def main():
     pairs = read_env(env_file)
     if what == "plan":
         env = {k: v for k, v in os.environ.items() if not k.startswith("VICTORY_")}
-        outputs = ("VICTORY_TIMELINE", "VICTORY_CAPTURE", "VICTORY_AB", "VICTORY_FAULT_BOOK", "VICTORY_DSTORAGE_LINE")
+        outputs = ("VICTORY_TIMELINE", "VICTORY_CAPTURE", "VICTORY_AB", "VICTORY_FAULT_BOOK", "VICTORY_DSTORAGE_LINE", "VICTORY_READ_SITES")
         for key, value in pairs:
             if not key.startswith(outputs):
                 env[key] = value
