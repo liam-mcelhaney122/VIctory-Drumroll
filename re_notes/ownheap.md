@@ -192,6 +192,12 @@ title's processor wrote with nothing in between, and a read by the title's proce
 own bytes back: slow, never wrong. That is why neither the title's lock (its way of writing a
 buffer) nor a row that names the place dynamic keeps a buffer out, where the first rule had to
 refuse both. Buffers with unordered access keep the first rule and its own switch.
+**Only memory the title asks of this heap is taken**: the creation's allocator argument (`dl` at
+`title+0x6dce2`, bits 0-1 of the object's byte `+0x10`) must be below 2, the values for which
+`title+0x2474690` goes to the pool's allocation `title+0x221ad20` (section 1). Values 2 and 3
+go to `title+0x24746d0`, which I have not read; what it serves may be memory the title reads
+cached, so those buffers stay the title's and are counted, with their bytes, since the start
+(the line's `asked_without_unordered_access_since_start`). Section 10 says what that is for.
 - Removes, for every buffer taken: host copy, refresh, send, write watch, guard, landing, and
   the wait for flights before a fill of it (nothing of it is ever in the air). The blamed waits
   were fills of constant buffer objects that a title copy on the card writes (card_steps.rs,
@@ -232,7 +238,7 @@ makers.
 One stage, behind `VICTORY_OWN_HEAP=1`, off by default. Without the switch no path changes:
 every seam asks `ownheap::wanted()` or a span that is empty.
 
-- `cardua.rs`: `decide_written` (pure, tested); the pool's size and biggest buffer with the
+- `cardua.rs`: `decide_written` (pure, tested; the allocator argument is part of it); the pool's size and biggest buffer with the
   switch; the pool remembers which of its buffers only the processor writes, so that the title's
   lock of one is counted apart and not as a touch (pure, tested); `place` and `span` for the
   consumers; the patches are asked for by either switch.
@@ -264,3 +270,96 @@ Tests and builds as run are in the report of this branch and the commit messages
 4. Views of 12-byte elements, if their copies are many: three more buffers over the pool's heap,
    64 KiB apart, give every such start an element (65,536 is 4 past a multiple of 12).
 5. The title's own readers, if a census of the pool shows more than the one known.
+
+## 9. The goal of 2026-11-28 night (plan.md P, condition B) against this route
+
+Condition (B): "the write watch is never asked, no title page is guarded for the layer, and
+nothing is copied back from the card that the title's code does not read". The heap's rows of
+run 4 are in `re_notes/mirrorlist.md` (`fast/mirrorlist` `df9619f99`, **measured** there, a
+frame): 167.6 kernel askings and 487 MB walked for the submission's asking; 568 root-constant
+fills (434 KB); 4,723 KB of buffers read through tables and the heap's views; 2,165 KB sent;
+54 refreshes of indirect arguments; landed 727 KB of class unknown, 168 KB read-back, 68 KB
+card-only, 4.2 KB written-once.
+
+**What this stage takes out of those rows, if the buffers behind them are made by
+`title+0x6dc20` with allocator argument below 2, fit, and are told to the layer** (each of the
+three is counted by the line; none is known before a run): the fills (done by the card ahead of
+the lists: a root view's room is a buffer the card can write, `host.rs` `constants_room`), the
+refreshes of buffers read through tables and views, the sends, the indirect arguments, and
+with them the submission's asking for those ranges.
+
+**What it does not take out, so the heap's rows do not read zero from this stage alone:**
+1. **The textures in the heap** (section 3). They are the inventory's item W4, its own stage
+   (textures classed at creation, uploaded on the title's notice, not on the watch). Until then
+   the watch is asked for them (`texture.rs`, the write-watched branch).
+2. **Buffers with unordered access.** Their landings are the 727 + 168 + 68 + 4 KB above. Two
+   things act on them, neither mine: `fast/landread` (land only where the title's code reads)
+   and `VICTORY_CARD_UA`'s own rules (the buffer into the same pool, by class). A buffer with
+   unordered access that the processor also writes is still refreshed by the watch.
+3. **Buffers refused**: bigger than `VICTORY_OWN_HEAP_MOST`, a full pool, a creation not told.
+4. **Memory taken from the pool by other routines than the buffer and texture creations**:
+   `title+0x248e070`, `title+0x75440`, `title+0x5b67c80` (not read).
+
+When 1 to 4 are answered nothing in the heap is asked of the watch, and the heap can be
+allocated without `MEM_WRITE_WATCH` (the switch `fast/portline` builds). The whole range in card
+memory (route B) would read zero by construction and is still wrong: 3.3 MB of textures are
+hashed a frame today (mirrorlist section 3), which through the bus is 80 to 250 ms a frame at
+the rates measured on this PC (**derived**: 13 to 42 MB/s).
+
+## 10. What the coherent graphics region (`0x900000000`) needs after this
+
+The pool is not shaped after a region: it answers the buffer creation's allocation call,
+whichever of the title's allocators the call would have reached, and `ownheap`'s steps act on
+"is this address in the pool". So nothing has to be written again for a second region **for
+buffers that `title+0x6dc20` makes**. What is needed:
+1. **Who allocates there.** Not read. The first candidate is `title+0x24746d0` (allocator
+   argument 2 and 3 of the same call); the count since the start in this stage's line says
+   how many such buffers there are and their bytes. If the region is filled by other routines
+   (streamed resources placed over memory they are handed), the buffer creation's patch does
+   not see them and they need their own notice.
+2. **A read census of the region before any rule takes its buffers**: the title asks for that
+   memory cached, so it may read it, and a read of card memory costs 0.8 to 3.4 us a load. The
+   census cannot be made after the move (card memory cannot be guarded).
+3. **The 56 small read-back buffers kept apart**: they stay processor memory (a read-back
+   resource the title maps, or today's title memory with a landing only into them). The rule
+   for it is the row or the class of the way, which `decide` already reads for buffers with
+   unordered access; a read-back buffer without unordered access (a copy's destination) would
+   pass `decide_written` if its allocator argument were let in, which is why it is not.
+4. Then `HEAP_KINDS`' check becomes a rule by class for arguments 2 and 3, and the pool's size
+   follows the bytes counted in 1.
+
+## 11. The first run (proposed, not made)
+
+One run of the whole film with the newest combined set (`combined5-env.txt`) plus
+`VICTORY_OWN_HEAP=1`, on a build of this branch merged with the combined line, with its own
+warmed cache folder; compared with run 5 (or 4) by film places, not by an alternated switch:
+the pool exists from the start or not at all.
+
+Read, in this order:
+1. The start: "own heap (VICTORY_OWN_HEAP): buffers of the title's that only its processor
+   writes are made in a pool in card memory ..." (or "not working" with its reason: then the run
+   is a plain combined run and says nothing of this), and no warning that the title's
+   allocation and free were not patched.
+2. Device kept to the end; the film whole at world seconds 155-190 (captures, by eye).
+3. The pool's line a second: made by rule "written by the processor only"; refused "pool
+   full" (to be 0, else the size is too small: `pool_used_kb` against `pool_kb`), "size",
+   "creation not told", "the title's other allocator"; `stray_frees` (to be 0: anything else
+   is a free the patch does not see whole); `locks_of_written`.
+4. The three `own heap` lines: fills on the card, from a copy of the same submission, early,
+   **left to the processor** (to be near 0: each is a read through the bus); copies; **the
+   layer's own reads of the pool through the bus by reader** (to be 0).
+5. The account rows of `x948a00000-gfx-wc`: `[fill]` on the processor, `[refresh]`, `[send]`,
+   `[watch]` askings and MB walked, `[land]`, and the blamed waits before fills. Expected to
+   fall by what section 9 names; what stays is section 9's list 1 to 4 and is to be told
+   apart by the texture refresh line and the landing rows by class.
+6. Timeline windows: what stands behind the present now.
+7. The frame in the quiet-driver stretches against the same film places of run 5. No gain is
+   promised: the title's own reads of its buffers now go through the bus, and that cost has no
+   counter (card memory cannot be guarded); it shows only as the title's own time.
+8. Card memory in use against the budget.
+
+What an outcome means: device lost or a broken picture with the switch and whole without: the
+order of the layer's steps (section 5) or a free by another way; the capture's first bad frame
+and `stray_frees` tell which. Rows unchanged: the buffers are not made by `title+0x6dc20` or are
+refused; the line's refusals say which. Rows down and the frame not: the stage is still gone
+from the heap's buffers, and the path's next link is the timeline's to name.

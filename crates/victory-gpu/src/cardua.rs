@@ -261,11 +261,29 @@ pub(crate) enum Refusal {
     Full = 5,
     /// The creation's beginning was not told on this thread, or no pool.
     NotTold = 6,
+    /// Without unordered access, and the title asks its other allocator for
+    /// the memory (not the write-combined heap's): [`decide_written`].
+    OtherAllocator = 7,
 }
 
-const REFUSALS: usize = 7;
-const REFUSAL_NAMES: [&str; REFUSALS] =
-    ["no unordered access", "a row names it read back or dynamic", "the title locked one made this way", "too few of its way ended yet", "size", "pool full", "creation not told or no pool"];
+const REFUSALS: usize = 8;
+const REFUSAL_NAMES: [&str; REFUSALS] = [
+    "no unordered access",
+    "a row names it read back or dynamic",
+    "the title locked one made this way",
+    "too few of its way ended yet",
+    "size",
+    "pool full",
+    "creation not told or no pool",
+    "the title's other allocator",
+];
+
+/// The creation's allocator argument (`dl` at title+0x6dce2, bits 0-1 of the
+/// object's byte `+0x10`) below which the title's allocation routine
+/// title+0x2474690 takes the memory from its write-combined general heap
+/// (`re_notes/ownheap.md` 1); 2 and 3 go to another allocator of the title's
+/// (title+0x24746d0, not read).
+const HEAP_KINDS: u8 = 2;
 
 /// Whether a buffer of `bytes` bytes with the usage word `usage`, made the
 /// way `way` says, is ours. Pure.
@@ -314,11 +332,21 @@ pub(crate) fn decide(usage: u16, bytes: u64, way: Option<&WaySoFar>, listed: boo
 /// the title wrote with nothing in between, and a read by the title's
 /// processor gets its own bytes back (through the bus: slow, never wrong). So
 /// neither a lock of the title's (its way of writing a buffer) nor a row that
-/// names the place dynamic keeps it out; only the size does, and a creation
-/// the layer was not told of.
-pub(crate) fn decide_written(usage: u16, bytes: u64, way: Option<&WaySoFar>, most: u64) -> Result<Rule, Refusal> {
+/// names the place dynamic keeps it out; only the size does, a creation the
+/// layer was not told of, and the allocator the title asks.
+///
+/// `kind` is the creation's allocator argument. Only memory the title would
+/// take from its write-combined heap is taken ([`HEAP_KINDS`]): there its own
+/// reads are slow on the console too, so it does not read in volume. What it
+/// asks of its other allocator may be memory it reads cached (the coherent
+/// graphics region); nothing here knows that it does not, so it stays the
+/// title's, counted ([`OTHER`]).
+pub(crate) fn decide_written(usage: u16, bytes: u64, kind: u8, way: Option<&WaySoFar>, most: u64) -> Result<Rule, Refusal> {
     if usage & UNORDERED != 0 {
         return Err(Refusal::NotUnordered);
+    }
+    if kind >= HEAP_KINDS {
+        return Err(Refusal::OtherAllocator);
     }
     if way.is_none() {
         return Err(Refusal::NotTold);
@@ -639,8 +667,14 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 static MADE_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Since the start: frees of pool memory that was not a buffer's start.
 static STRAY_FREES: AtomicU64 = AtomicU64::new(0);
+/// Since the start, with the heap's switch: the buffers without unordered
+/// access the creation asked memory for, and their bytes, by the allocator
+/// the title asks (`[0..2]` its write-combined heap's, `[2..4]` its other).
+/// The second pair sizes what the heap's rule leaves out.
+static OTHER: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// The registers the loader's stub keeps (`victory_loader::buffer_hook::KEPT`).
+/// (`RDX` at the allocation: `dl` is which allocator, `victory_loader::card_ua`.)
 const RSI: usize = 5;
 const RBP: usize = 6;
 const R8: usize = 11;
@@ -682,9 +716,16 @@ pub extern "system" fn allocating(kept: *const [usize; 15], _stack: usize) {
     // it as ever, and only with this module's own switch.
     let written = usage & UNORDERED == 0;
     let heap = crate::ownheap::wanted();
-    let way = (if written { heap } else { mode() != 0 }).then(|| crate::port_classes::way_so_far(object)).flatten();
+    // (The whole byte, as the title's routine compares it.)
+    let kind = kept[RDX] as u8;
+    if written && heap {
+        let pair = if kind < HEAP_KINDS { 0 } else { 2 };
+        OTHER[pair].fetch_add(1, Relaxed);
+        OTHER[pair + 1].fetch_add(bytes, Relaxed);
+    }
+    let way = (if written { heap && kind < HEAP_KINDS } else { mode() != 0 }).then(|| crate::port_classes::way_so_far(object)).flatten();
     let decided = if written {
-        if heap { decide_written(usage, bytes, way.as_ref(), heap_most()) } else { Err(Refusal::NotUnordered) }
+        if heap { decide_written(usage, bytes, kind, way.as_ref(), heap_most()) } else { Err(Refusal::NotUnordered) }
     } else if mode() != 0 {
         let listed = way.as_ref().is_some_and(|w| makers().is_some_and(|m| m.listed(&w.made, census_seconds())));
         decide(usage, bytes, way.as_ref(), listed, after(), most())
@@ -702,7 +743,13 @@ pub extern "system" fn allocating(kept: *const [usize; 15], _stack: usize) {
         REFUSED[Refusal::NotTold as usize].fetch_add(1, Relaxed);
         return;
     };
-    let offset = POOL.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|p| p.take(bytes));
+    let offset = POOL.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|p| {
+        let at = p.take(bytes)?;
+        if rule == Rule::Written {
+            p.note_written(at);
+        }
+        Some(at)
+    });
     let Some(offset) = offset else {
         REFUSED[Refusal::Full as usize].fetch_add(1, Relaxed);
         return;
@@ -710,11 +757,6 @@ pub extern "system" fn allocating(kept: *const [usize; 15], _stack: usize) {
     MADE_N[0].fetch_add(1, Relaxed);
     MADE_N[1].fetch_add(bytes, Relaxed);
     MADE_BY[rule as usize].fetch_add(1, Relaxed);
-    if rule == Rule::Written
-        && let Some(pool) = POOL.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-    {
-        pool.note_written(offset);
-    }
     kept[RAX] = m.mapped + offset as usize;
 }
 
@@ -946,6 +988,13 @@ fn say(n: f64) {
         pool_used_kb = used >> 10,
         pool_used_written_kb = written_used >> 10,
         locks_of_written = format_args!("{:.1}", per(&LOCKS_WRITTEN)),
+        asked_without_unordered_access_since_start = format_args!(
+            "the heap's allocator {} ({} KB), the title's other allocator {} ({} KB, left to it)",
+            OTHER[0].load(Relaxed),
+            OTHER[1].load(Relaxed) >> 10,
+            OTHER[2].load(Relaxed),
+            OTHER[3].load(Relaxed) >> 10
+        ),
         pool_kb = (RANGE.0[1].load(Relaxed) - RANGE.0[0].load(Relaxed)) >> 10,
         shader_writes = format_args!("{:.1}", per(&WRITES[0])),
         shader_writes_kb = format_args!("{:.1}", per(&WRITES[1]) / 1024.0),
@@ -1058,17 +1107,24 @@ mod tests {
         // Vertex, index, constant, shader resource and their mixes: taken, also of a way the
         // title locked, of one a row names dynamic, of one new to the table.
         for usage in [0x01u16, 0x02, 0x04, 0x08, 0x09, 0x0c] {
-            assert_eq!(decide_written(usage, 4096, Some(&way(0, 0, Class::Unknown)), MOST), Ok(Rule::Written), "{usage:#x}");
-            assert_eq!(decide_written(usage, 4096, Some(&way(0, 7, Class::Dynamic)), MOST), Ok(Rule::Written), "{usage:#x}");
+            for kind in [0u8, 1] {
+                assert_eq!(decide_written(usage, 4096, kind, Some(&way(0, 0, Class::Unknown)), MOST), Ok(Rule::Written), "{usage:#x}");
+                assert_eq!(decide_written(usage, 4096, kind, Some(&way(0, 7, Class::Dynamic)), MOST), Ok(Rule::Written), "{usage:#x}");
+            }
         }
         // Unordered access is the other rule's ([`decide`]).
-        assert_eq!(decide_written(0x88, 4096, Some(&way(9, 0, Class::Unknown)), MOST), Err(Refusal::NotUnordered));
-        assert_eq!(decide_written(0x80, 4096, Some(&way(9, 0, Class::Unknown)), MOST), Err(Refusal::NotUnordered));
+        assert_eq!(decide_written(0x88, 4096, 0, Some(&way(9, 0, Class::Unknown)), MOST), Err(Refusal::NotUnordered));
+        assert_eq!(decide_written(0x80, 4096, 0, Some(&way(9, 0, Class::Unknown)), MOST), Err(Refusal::NotUnordered));
+        // Memory the title asks of its other allocator stays the title's: nothing says it
+        // does not read there.
+        for kind in [2u8, 3, 0x82] {
+            assert_eq!(decide_written(0x01, 4096, kind, Some(&way(9, 0, Class::Unknown)), MOST), Err(Refusal::OtherAllocator), "{kind}");
+        }
         // A creation the layer was not told of; no bytes; too many.
-        assert_eq!(decide_written(0x01, 4096, None, MOST), Err(Refusal::NotTold));
-        assert_eq!(decide_written(0x01, 0, Some(&way(0, 0, Class::Unknown)), MOST), Err(Refusal::Size));
-        assert_eq!(decide_written(0x01, MOST, Some(&way(0, 0, Class::Unknown)), MOST), Ok(Rule::Written));
-        assert_eq!(decide_written(0x01, MOST + 1, Some(&way(0, 0, Class::Unknown)), MOST), Err(Refusal::Size));
+        assert_eq!(decide_written(0x01, 4096, 0, None, MOST), Err(Refusal::NotTold));
+        assert_eq!(decide_written(0x01, 0, 0, Some(&way(0, 0, Class::Unknown)), MOST), Err(Refusal::Size));
+        assert_eq!(decide_written(0x01, MOST, 1, Some(&way(0, 0, Class::Unknown)), MOST), Ok(Rule::Written));
+        assert_eq!(decide_written(0x01, MOST + 1, 0, Some(&way(0, 0, Class::Unknown)), MOST), Err(Refusal::Size));
         // And the first rule still refuses what has no unordered access.
         assert_eq!(decide(0x01, 4096, Some(&way(9, 0, Class::Unknown)), true, 3, MOST), Err(Refusal::NotUnordered));
     }
