@@ -678,3 +678,45 @@ Tested tip `02639c4ff`: `d124e04a8` with `fast/combined8` `7b4824135` merged (it
 the port line's reader ok; xtask the two failures of the base (the policy check of other branches'
 scripts and data, switches named only in other branches' notes); the diag build exit 0. Not tested:
 anything in the title; the place made at creation on the device (it needs a title resource).
+
+## 11. The writers that keep the view heap guarded outside the pool (2026-11-29)
+
+Run 7's repeat `combined7c` (`20261129-041633-combined7c`, `re_notes/combined.md` 13.2 on
+`fast/combined`) confirms run 7's counts (499 tables a frame taken at the fill, 10,702 fallen back;
+no place 37 %, place stale 9 %; the fill 28.5 ms of the title's threads): section 10 stands on it.
+
+- **What the fallback's "writer" is (read, `port_descriptors.rs`):** `faulted(at, rip)` keeps one
+  instruction per 64 KiB block of the heap, the last that faulted there, and `missed` puts every view
+  record no store told of on that block down to it. A fault opens the block (the guard's job), so
+  every writer after it writes without a fault until the next check guards it again. The names are
+  therefore the blocks' openers, not necessarily the records' writers. `VCRUNTIME140.dll+0x1af11`
+  (the C runtime's `memcpy`, reached through our wrapper `port_descriptors::copied`) and
+  `0x7ff7119bed1c` (an executable's range, ours by its look) may each have opened a block that
+  another writer then wrote untold.
+- **The third writer, by reading:** of ours, only two paths write the heap's memory directly:
+  our device's record write (`descriptor::record`, every `create_*`) and our
+  `CopyDescriptorsSimple` (`descriptor::copy_simple`, through `titlewrite::put`); both mark the slot
+  right after (`descriptor::mirror` -> `port_descriptors::mark`). So `0x7ff7119bed1c` is most
+  likely one of them as an opener, not an unmarked write (derived; run 8's module-base line and the
+  run's own binary's symbols would name the function).
+- **Built:** `port_descriptors::copied` now marks, outside the pool (below
+  `tablesfill::pool_first_slot`), every slot a `memcpy`/`memmove` of the title's touches, whatever its
+  first word holds: before, a slot was marked only if the copy wrote its first word and that word
+  was a view's tag, so a copy of part of a record went untold. The heaps' sync compares and makes
+  only what changed. In the pool the old rule stays (the title copies its constants there, 4.3 MB a
+  frame). Counted: "slots outside the pool marked because the title's memcpy/memmove wrote any of
+  their bytes". With `VICTORY_PORT_DESCRIPTORS_COPIERS=1` (diagnostics builds) the copies into the
+  heap outside the pool are counted by the title's calling instruction (calls and bytes since the
+  start; `callers::outside`), so a run names the copiers by call, not by fault.
+- **Which title function copies records there:** not found by reading: the export's index lists
+  direct callees, and `memcpy` is reached through the import; none of the outside tables' functions
+  (`+0x4fd29e0`, its callers `+0x102830`, `+0x123950`, `+0x4d5880`, the copiers `+0x4fd2b50`,
+  `+0x4fd2bf0`, `+0x4fa8620`'s callers) calls the thunk `+0x5f40560`. The counter above names them
+  in the next run.
+- **Whether the guard outside the pool can run as a check only:** not yet by evidence. With this
+  marking, A3's handling of the free-list push at `+0x4fb05b8`, and every write of ours marking, every
+  writer known is told; the guard can be a check only once one whole-film run with
+  `VICTORY_PORT_DESCRIPTORS_COPIERS=1` shows 0 view records no store told of outside the pool (the
+  fallback still looks; its opener names then tell the next writer if there is one).
+- Tests: victory-gpu 943 passed, 0 failed, 50 ignored with this change (on `3d56507d2` plus it).
+  The wrapper itself is not unit-tested (it needs the patched import and the marks set up).
