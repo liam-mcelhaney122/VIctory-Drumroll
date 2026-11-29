@@ -1296,3 +1296,35 @@ one; nothing is copied into the cache).
 
 **`VICTORY_TABLES_REST_CHECK`:** `re_notes/tablesrest.md` section 10 names no value; line 219 defines
 it as every n-th outside slot made the old way too. Run 9 keeps 8b's 64.
+
+### 15.5 The fifth merge: `fast/landread` `7900451b4`, and the census table
+
+Merge `fast/landread` `7900451b4` (one commit over the merged `a95b914c6`), `--no-ff`, **no
+conflict**; git merged `port_classes.rs` by itself. **How it fits `fast/cardua2` (read):** landread
+adds `Kind::copied`, `title_copied`/`book_copy` (bounded first by the lowest and highest address a
+buffer with unordered access was made at), `copied_unseen` for its report, the rule's exclusion of
+copied ways (`port_classes.rs` about 1383), and folds `copied` into the fourth field of
+`ways_unordered()`. cardua2's `census_write` (`cardua.rs` 224-240) writes that field as the table's
+"reads" column (`with_run` adds this run's rows to the table it began with), and `listed()` (473)
+lists a way only with locks 0 and reads 0. No line of either was changed by the other; the meaning
+of cardua2's "reads" column now includes copies, which is what both agents intended.
+
+**When copies are booked (read, `landread.rs` 487-506):** `booking()` is `check`, `trip`, or the
+card-UA census on. So run 9 (`trip`, census on) books them; 9t (`=1`, census off) does not.
+
+**Which table `VICTORY_CARD_UA=1` decides by (read):** the one `makers()` reads at its first lookup
+(`cardua.rs` 198-217), once. In run 9 that is the cache's table as the four earlier runs wrote it,
+without the booking (15.4); the decision is not rebuilt during the run. So in run 9 the ways the
+title copies out of are still among the 270 and their buffers go to the pool, and those copies read
+the mapped card memory. **The "touches" figure does not count them** (read): `touches_locks` counts
+the title's locks of pool buffers (`cardua.rs` 966), `touches_check` faults only with
+`VICTORY_CARD_UA=check` (1027) and is "-" with `=1`; no counter sits at the `memcpy` wrapper for pool
+buffers. What run 9 does show of them: landread's new line naming ways copied but never seen read
+(`copied_unseen`, with their copy counts), and the census rows its table writes.
+**The order of the runs:** run 9's census rewrites `makers.txt` every ten seconds with the copies
+as reads, so 9t (and a repeat 9r) would read another table than run 9 and place differently.
+`run9.sh` therefore (copies inside `cache-place\card-ua`, each checked by digest): keeps the table
+as `makers-before-run9.txt` before run 9; before a repeat, keeps run 9's as `makers-after-run9.txt`
+and puts the starting table back; before 9t, keeps the judged run's as `makers-after-judged.txt`
+and puts the starting table back (`CARD_UA_TABLE=new` gives 9t the judged run's table instead);
+after 9t, the judged run's table goes back into `makers.txt`, so later runs decide with the booking.

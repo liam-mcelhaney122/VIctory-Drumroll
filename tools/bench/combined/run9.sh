@@ -125,6 +125,20 @@ made_in() {
   [ -z "$m" ] && { echo unknown; return; }
   echo $(( m + d ))
 }
+# The card-UA census table (cache-place\card-ua\makers.txt): VICTORY_CARD_UA=1 decides from the table
+# it reads at its first lookup, and run 9's census rewrites the file every ten seconds, now with the
+# title's copies booked as reads (fast/landread 7900451b4). So 9t is given the table run 9 began
+# with (both runs place the same ways), and after 9t the cache keeps run 9's table (CARD_UA_TABLE=run9,
+# the default; CARD_UA_TABLE=new gives 9t run 9's table instead). Copies stay inside the cache folder.
+UA="$R/cache-place/card-ua"
+ua_copy() {
+  # ua_copy <from> <to>: a copy checked by digest; a failed one stops the turn before any run.
+  cp -p "$UA/$1" "$UA/$2" && [ "$(digest "$UA/$1")" = "$(digest "$UA/$2")" ] || { step "card-ua table copy $1 -> $2 failed: stop"; exit 1; }
+  step "card-ua table: $1 copied to $2 ($(digest "$UA/$2" | cut -c1-16), $(head -1 "$UA/$2" | tr -d '\r'))"
+}
+if [ ! -f "$LOGS/run-started-combined9.txt" ]; then
+  ua_copy makers.txt makers-before-run9.txt
+fi
 NOTE9="combined run 9: fast/combined9 $COMMIT, set combined9-env.txt (every check and census); cache-place; after a 15 min rest and one read probe (combined9-chain/probe-1.tsv)"
 title_run combined9 "$ENV9" "$NOTE9" || { step "run 9 not run: stop"; exit 5; }
 judged=combined9
@@ -133,10 +147,23 @@ step "run 9: pipelines made or dropped being made over the run: $made"
 if [ "$made" != 0 ]; then
   step "run 9 is neither a time nor a picture result: a warm and run 9 once more (combined9r)"
   warm_and_plan "run 9 made pipelines" after9 || { step "a plan still has work after the warm: no repeat, no 9t"; exit 4; }
+  # (The repeat begins with run 9's starting table too.)
+  if [ ! -f "$LOGS/run-started-combined9r.txt" ]; then
+    ua_copy makers.txt makers-after-run9.txt
+    ua_copy makers-before-run9.txt makers.txt
+  fi
   step "rest of 10 minutes"; rest 600
   title_run combined9r "$ENV9" "combined run 9 repeated after a warm (run 9 made $made pipelines): fast/combined9 $COMMIT, set combined9-env.txt; cache-place" || { step "the repeat not run: stop"; exit 5; }
   judged=combined9r
   step "the repeat: pipelines made or dropped being made: $(made_in combined9r)"
+fi
+if [ ! -f "$LOGS/run-started-combined9t.txt" ]; then
+  ua_copy makers.txt makers-after-judged.txt
+  if [ "${CARD_UA_TABLE:-run9}" = run9 ]; then
+    ua_copy makers-before-run9.txt makers.txt
+  else
+    step "card-ua table: 9t reads run 9's table (CARD_UA_TABLE=${CARD_UA_TABLE})"
+  fi
 fi
 step "rest of 10 minutes before 9t"; rest 600
 python -I "$WT/tools/bench/combined/run3.py" plan "$EXE" "$ENV9T" > "$LOGS/plan-combined9t-before.txt" 2>&1
@@ -144,6 +171,8 @@ step "plan 9t: $(grep -E 'to make|to put in' "$LOGS/plan-combined9t-before.txt" 
 plan_ok "$LOGS/plan-combined9t-before.txt" || { step "9t's plan has work: no 9t"; exit 4; }
 title_run combined9t "$ENV9T" "combined run 9t (time form of run 9): fast/combined9 $COMMIT, set combined9t-env.txt (every census and check off); cache-place; 10 min after $judged" || { step "9t not run"; exit 5; }
 step "9t: pipelines made or dropped being made over the run: $(made_in combined9t)"
+# (9t's census is off, so it wrote no table; the cache keeps what run 9 booked.)
+ua_copy makers-after-judged.txt makers.txt
 
 # The readings, after the last run.
 for label in "$judged" combined9t; do
