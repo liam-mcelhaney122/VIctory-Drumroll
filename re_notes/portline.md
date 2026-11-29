@@ -166,3 +166,19 @@ reading by address. So in this film the switch only allocates the arenas unwatch
 nobody asks about). The in-place path is not dead for the title: a top-level structure build
 reads its instances in upload memory (`memory.rs` `named_in_upload`), and a root view into
 upload memory would make a copy. Kept, untested in the title.
+
+**The joined asking over the directory and the arena** (derived by `fast/heapbufs`,
+`re_notes/heapbufs.md` `df0cc3927`: the directory `0xb353c0000` + 16 MiB ends where the arena
+`0xb363c0000` begins; the 8 MiB gap rule joins them, the kernel refuses, the range is halved).
+Checked against the misses (read): the check form compares only an asking that lies wholly in
+one announced region (`kernel_written`, `Some((region, true))`); the joined one goes to the
+kernel, is refused (nothing reset, nothing compared) and its pieces, each inside one region, are
+compared. So no comparison was made against a partial answer; the misses are the first-touch
+reports (their counts are whole regions, as the test shows). But `=1` had a flaw the joined
+asking exposes: an asking over announced regions side by side was counted `announced_partial`
+(a run-rule tripwire) and refused, some 7.6 a frame by that note's count. Fixed (`8a4f6eb1d`):
+a range wholly covered by announced regions together (`Ranges::covers`) is answered from the
+announcements. With `=1` nothing asks the kernel about this memory at all: the first askings
+take what was announced (their zero pages need nothing: the card side starts zeroed), a joined
+one likewise. The port line's counting of refused askings (`watch.rs` about 742) is
+`fast/heapbufs`'s change; not made here.
