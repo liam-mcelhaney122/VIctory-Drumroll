@@ -832,3 +832,13 @@ with this branch's fix, and `VICTORY_VIEW_PLACES_CHECK=64`, `VICTORY_TABLES_AT_F
 has, it names the kind, region, path and mover), the places line's new movers ("buffers over a
 window", "buffers released with their copy") and the epoch's moves, the fill's fall-backs by reason
 and bound as filled by phase, the creation line's ms of the title's threads.
+
+### 12.7 Tests (measured, through the machine queue)
+
+Tested tip `9e9a85c5a`: `dd367b8d6` with `fast/combined8` `5c59adcaf` merged. victory-gpu 952 passed,
+1 failed, 50 ignored: the known `timeline::report::tests::real_waits_are_recorded_with_who_ended_them`
+(alone: passed); the new `shadow::shares_tests::a_buffer_over_a_window_and_a_buffer_let_go_move_the_answers`
+passes (it fails on the code before the fix: neither case moved anything); a place's size stays at
+or under 192 bytes beside its descriptors (the check's mover stamps are 16 bits each).
+victory-loader 108 + 2 + 1; victory-hle 196 + 1 + 1, 9 ignored; xtask the two failures of the base;
+the diag build exit 0. Not tested: anything in the title.
