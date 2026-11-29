@@ -3207,6 +3207,9 @@ impl HostHeap {
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
+        if kept.is_some() {
+            crate::viewplace::made_for_table();
+        }
         if kept.is_none() {
             null_for(view, self.at(index));
         }
@@ -3253,7 +3256,7 @@ impl HostHeap {
                 }
                 let at = 2 * views.made.len() as u32;
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let kept = make_placed(&view, words, views.slot(at), Some(views.slot(at + 1)), false, true)?;
                 if crate::tablecensus::on() {
                     crate::tablecensus::view_made(words);
                 }
@@ -3430,7 +3433,7 @@ impl HostHeap {
                                 continue;
                             }
                             // (No raw twin: the heap has none.)
-                            let Some(kept) = make_twinned(&view, slot(2 * len), None) else {
+                            let Some(kept) = make_placed(&view, *words, slot(2 * len), None, false, true) else {
                                 break None;
                             };
                             if crate::tablecensus::on() {
@@ -4288,7 +4291,8 @@ impl HostHeap {
             let kept = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                let staged = !self.sampler && staged(false, 0).is_some();
+                make_placed(&view, [tag, i, generation], self.at(index), self.twin(index), staged, staged)
             };
             clock.lap(crate::viewstore::Part::Make);
             if kept.is_none() && !self.sampler {
@@ -4380,7 +4384,9 @@ impl HostHeap {
             let stale = self.note_buffer(index, Some(&view), true);
             self.quick_is(index, 0);
             self.made.set(index, key);
-            let kept = make_twinned(&view, self.at(index), self.twin(index));
+            let staged = staged(false, 0).is_some();
+            let words = [VIEW_TAG, key as u32, (key >> 32) as u32];
+            let kept = make_placed(&view, words, self.at(index), self.twin(index), staged, staged);
             if kept.is_none() {
                 null_for(&view, self.at(index));
             }
@@ -5634,6 +5640,21 @@ pub(crate) fn make_beside(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> (Kept
 /// (`crate::bindholders`).
 pub(crate) fn null_beside(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     null_view(at);
+}
+
+/// [`make_twinned`], by a copy of the view's place where one stands for it
+/// (`crate::viewplace`, `VICTORY_VIEW_PLACES`): `words` are the record that
+/// named `view`; `twin_staged`, `twin` is the thread's staged place;
+/// `cpu_only`, `at` and `twin` lie in heaps the card does not see.
+fn make_placed(
+    view: &View,
+    words: [u32; 3],
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    twin_staged: bool,
+    cpu_only: bool,
+) -> Option<Kept> {
+    crate::viewplace::made(view, words, at, twin, twin_staged, cpu_only, || make_twinned(view, at, twin))
 }
 
 fn make_twinned(

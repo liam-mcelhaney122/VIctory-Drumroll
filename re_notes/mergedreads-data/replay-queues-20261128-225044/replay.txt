@@ -1,0 +1,62 @@
+warning: field `first` is never read
+  --> crates\victory-gpu\src\texsites.rs:68:5
+   |
+60 | struct Texture {
+   |        ------- field in this struct
+...
+68 |     first: u64,
+   |     ^^^^^
+   |
+   = note: `Texture` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: methods `raw` and `len` are never used
+   --> crates\victory-gpu\src\viewstore.rs:304:19
+    |
+227 | impl<O> Store<O> {
+    | ---------------- methods in this implementation
+...
+304 |     pub(crate) fn raw(&self) -> bool {
+    |                   ^^^
+...
+387 |     pub(crate) fn len(&self) -> usize {
+    |                   ^^^
+
+warning: `victory-gpu` (lib) generated 2 warnings
+warning: function `take_totals` is never used
+   --> crates\victory-hle\src\modules\dstorage_lag.rs:266:15
+    |
+266 | pub(crate) fn take_totals() -> Totals {
+    |               ^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `victory-hle` (lib) generated 1 warning
+    Finished `release` profile [optimized + debuginfo] target(s) in 1.31s
+     Running unittests src\lib.rs (target\release\deps\victory_hle-6079d0a67fbf1b7e.exe)
+
+running 1 test
+test modules::dstorage::tests::replay_a_streaming_log ... # 38695 requests in the windows, 58 files
+window	mode	requests	batches	wall s	late batches	file reads	under 50 us %	MB read	joined n	joined ms p50/p95/max	alone n	alone ms p50/p95/max	all ms p50/p95/p99/max	batch ms p50/p95/p99/max	failed
+1795815534202-1795815554202	off	38695	555	20.0	0	38695	93.8	1309.2	0	0.0/0.0/0.0	38695	1.3/24.6/208.4	1.3/24.6/65.5/208.4	1.5/20.5/98.3/186.0	0
+1795815534202-1795815554202	mark	38695	555	20.0	0	38695	97.1	1309.2	27448	1.5/28.7/106.4	11247	0.6/12.3/175.9	1.3/20.5/57.3/175.9	1.5/16.4/98.3/170.3	0
+1795815534202-1795815554202	spread	38695	555	20.0	1	20409	90.3	1351.3	27448	1.8/65.5/267.5	11247	0.8/20.5/217.3	1.5/57.3/131.1/267.5	1.5/32.8/163.8/267.5	0
+1795815534202-1795815554202	mark	38695	555	20.0	0	38695	96.1	1309.2	27448	1.5/32.8/125.1	11247	0.9/14.3/212.8	1.3/24.6/81.9/212.8	1.5/20.5/114.7/213.4	0
+1795815534202-1795815554202	spread	38695	555	20.0	0	20409	91.6	1351.3	27448	1.5/28.7/161.6	11247	0.6/14.3/237.4	1.3/24.6/81.9/237.4	1.5/20.5/98.3/169.8	0
+1795815534202-1795815554202	off	38695	555	20.0	0	38695	96.8	1309.2	0	0.0/0.0/0.0	38695	1.3/24.6/208.3	1.3/24.6/65.5/208.3	1.5/20.5/98.3/172.7	0
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 203 filtered out; finished in 120.77s
+
+     Running tests\no_dll_planting.rs (target\release\deps\no_dll_planting-8910af6e81aff15a.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+   Doc-tests victory_hle
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

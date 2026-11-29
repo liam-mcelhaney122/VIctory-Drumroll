@@ -48,7 +48,7 @@ static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
 /// Every arena's range, looked up without a lock (the port line's arena
 /// figures, [`place_for`]).
 pub(crate) static ARENA_RANGES: crate::portline::Ranges = crate::portline::Ranges::new();
-/// Every allocation [`reserve`] made: the arenas and `crate::memory`'s.
+/// Every allocation [`reserve_with`] made: the arenas and `crate::memory`'s.
 pub(crate) static OURS: crate::portline::Ranges = crate::portline::Ranges::new();
 
 /// `VICTORY_UPLOAD_OWN`: 0 off (unset), 1 arenas in place and unwatched,
@@ -128,14 +128,21 @@ fn gap(taken: &[bool], n: usize) -> Option<usize> {
     None
 }
 
-/// Fresh zeroed memory in [4 GiB, 2^37) (where the directory of memory by
-/// address reaches, `MEMORY_PAGES`), write-watched as the title's own
-/// pools are (copies then take only written pages).
-pub(crate) fn reserve(len: usize) -> Option<usize> {
-    reserve_with(len, true)
+/// [`reserve_with`] for memory every writer of which announces its writes
+/// (`crate::watch::announce`; `crate::memory`'s): not watched with
+/// `VICTORY_MEMORY_ANNOUNCED=1`, and noted as announced memory with it on.
+pub(crate) fn reserve_announced(len: usize) -> Option<usize> {
+    let mode = crate::watch::announced_mode();
+    let at = reserve_with(len, mode != 1)?;
+    if mode != 0 {
+        crate::watch::ANNOUNCED.insert(at as u64, (at + len) as u64);
+    }
+    Some(at)
 }
 
-/// [`reserve`], write-watched if `watched`.
+/// Fresh zeroed memory in [4 GiB, 2^37) (where the directory of memory by
+/// address reaches, `MEMORY_PAGES`), write-watched if `watched`, as the
+/// title's own pools are (copies then take only written pages).
 fn reserve_with(len: usize, watched: bool) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
