@@ -475,6 +475,9 @@ pub(crate) struct State {
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
+    /// The indirect execution recorded last, if it ran and nothing was
+    /// recorded after it (`crate::indirectcall`'s repeat).
+    indirect_last: Option<crate::indirectcall::Key>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -5920,7 +5923,7 @@ impl State {
         args: &std::sync::Arc<crate::shadow::Shadow>,
         arguments: u64,
         kind: u32,
-    ) -> Option<(ID3D12Resource, u64)> {
+    ) -> Option<(ID3D12Resource, u64, bool)> {
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
         // Another host list, or this one after its reset ([`windows`]).
@@ -5935,7 +5938,7 @@ impl State {
         if let Some(b) = &mut self.batch
             && let Some(at) = b.table.place(id, offset, kind)
         {
-            return Some((b.scratch.clone(), at));
+            return Some((b.scratch.clone(), at, false));
         }
         self.batch = None;
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
@@ -5943,7 +5946,7 @@ impl State {
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
-        Some((scratch, at))
+        Some((scratch, at, true))
     }
 
     /// Indirect execution of a one-argument signature of `kind` (PC
@@ -5959,6 +5962,10 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        use crate::indirectcall::{Count, Repeat, Stage};
+        // (Taken at once: a call that does not run leaves no execution to repeat.)
+        let last = self.indirect_last.take();
+        let mut clock = crate::indirectcall::Clock::start();
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -6037,6 +6044,9 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        clock.lap(Stage::Checks);
+        clock.reached();
+        let clamp_span = crate::timeline::span("indirect: the clamp");
         // Splitting a single record with no count buffer preserves its
         // place in the list and does not read a GPU-written count twice.
         let group_base = if kind == DISPATCH && max == 1 && count.is_none() {
@@ -6050,7 +6060,10 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::bufmap::reading(crate::bufmap::Read::Indirect);
             args.refresh(list, arguments, len);
-            self.batched(list, &args, arguments, kind)
+            self.batched(list, &args, arguments, kind).map(|(scratch, at, opened)| {
+                clock.count(if opened { Count::BatchOpened } else { Count::BatchPlaced });
+                (scratch, at)
+            })
         } else {
             None
         };
@@ -6080,6 +6093,9 @@ impl State {
             .filter(|w| same(w) && offset >= w.base)
             .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
             .map(|w| (w.scratch.clone(), offset - w.base));
+        if batch.is_none() && hit.is_some() {
+            clock.count(Count::WindowHit);
+        }
         let (bounded, at) = match batch.or(hit) {
             Some(hit) => hit,
             None => {
@@ -6133,6 +6149,7 @@ impl State {
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
+                clock.count(Count::Bounded);
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
                 self.window = windowed.then(|| Window {
@@ -6147,12 +6164,37 @@ impl State {
                 (bounded, 0)
             }
         };
-        let ran = match kind {
-            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
-            DISPATCH => self.bind(list, p, true),
-            _ => false,
+        drop(clamp_span);
+        clock.lap(Stage::Clamp);
+        // The repeat (`crate::indirectcall`): right after an execution of the
+        // same pipeline, nothing recorded between, the host list as that one
+        // left it.
+        let adjacent = crate::list::thin::follows_indirect();
+        let key = crate::indirectcall::Key {
+            list: std::ptr::from_ref(list) as usize,
+            pipeline: self.pipeline,
+            pso: p.pso.as_raw() as usize,
+            kind,
         };
+        let repeat = crate::indirectcall::decide(
+            adjacent && crate::indirectcall::repeat(),
+            adjacent,
+            last,
+            key,
+            kind != DISPATCH && repeats_plainly(p, self.pipeline),
+            self.host_pipeline == key.pso && self.host_roots[0] == p.root.as_raw() as usize,
+        );
+        clock.decided(repeat, adjacent);
+        let bind_span = crate::timeline::span("indirect: the bind");
+        let ran = repeat == Repeat::Yes
+            || match kind {
+                DRAW | INDEXED => self.prepare(list, kind == INDEXED),
+                MESH => self.prepare_for(list, false, true),
+                DISPATCH => self.bind(list, p, true),
+                _ => false,
+            };
+        drop(bind_span);
+        clock.lap(Stage::Bind);
         if !ran {
             why("prepare failed");
             return false;
@@ -6166,6 +6208,8 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, true);
         }
+        clock.lap(Stage::After);
+        let execute_span = crate::timeline::span("indirect: the host's ExecuteIndirect");
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -6197,6 +6241,8 @@ impl State {
                 list.list.SetComputeRoot32BitConstant(param, 0, dword);
             }
         }
+        drop(execute_span);
+        clock.lap(Stage::Execute);
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
@@ -6213,8 +6259,30 @@ impl State {
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        self.indirect_last = Some(key);
+        clock.lap(Stage::After);
+        clock.ran();
         true
     }
+}
+
+/// Whether nothing of `p`'s bind is per execution, so that an indirect
+/// execution right after another of it needs no bind of its own
+/// (`crate::indirectcall`): no stage stores to buffers (what is stored is
+/// noted per bind for its write-back) or writes through a root view, none
+/// reads title memory by address (its directory and faults are made ready
+/// per bind), not the structure builder's, no light probe or stand-in for
+/// the indirect light (their tables are kept per bind).
+fn repeats_plainly(p: &HostPipeline, pipeline: usize) -> bool {
+    !crate::pipeline::is_builder(pipeline as This)
+        && p.stages.iter().all(|stage| {
+            let t = stage.translated();
+            !t.stores
+                && stage.root_uavs.is_empty()
+                && !t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY)
+                && stage.shader.probe.is_none()
+                && stage.shader.ambient.is_none()
+        })
 }
 
 /// `DispatchX`: the counts are threads (the console's dispatch initiator bit
@@ -6489,6 +6557,7 @@ pub(crate) fn table_line(frames: f64) {
         }
     }
     crate::tablecosts::line(frames);
+    crate::indirectcall::line(frames);
     crate::viewstore::line(frames);
     crate::tablefill::line(frames);
     crate::bindholders::line(frames);
