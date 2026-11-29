@@ -1478,6 +1478,96 @@ two known failures only; the queue's tests 8 of 8; `go test` of the reader ok. T
 unexpected failure: no build) stopped it: no build, no staging, no `run9.sh`. Not fixed here (a
 stage's code, not a merge hunk).
 
+### 15.13 The second chain, the machine turn, runs 9, 9r and 9t (measured unless marked)
+
+**Chain on `336b00c46`** (14:19-14:35 UTC): gpu with diagnostics 987 passed, 1 failed
+(`real_waits_are_recorded_with_who_ended_them`, fails alone too: it panics at `report.rs:1235`, the
+assertion that a recorded stack names the test's function; the 20 ms work and the waker assertions
+before it passed, so no wait is at fault; the stacks name only the runner's closure, likely the
+release-inherited `diag` profile inlining the test (derived)); gpu plain 859 passed, 0 failed;
+loader 108 + 2 + 1; hle 1 + 196 + 1 (9 ignored); xtask the two known; queue tests 8/8; `go test` ok;
+build exit 0.
+**Turn** (one `--all`, 14:37-15:30 UTC): run 8's binaries kept as `victory-*-a832743b8.*`, each by
+digest (exe `22f8b601...2a49`); staged `336b00c46` sha256 `1d88eb9976022148ebeb80388dfa9c444691fea2ea47c64ad0d0353ff6acc28c`,
+diagnostics text present; plans of the three sets 0 to make, 0 to put in; rest; one probe (band 10,
+1 cold second, the tool's verdict true). **Run 9** (`20261129-095346-combined9`): library `made=0
+dropped_being_made=26`, every drop before the world (frame lines 14:53:56-14:54:37; the world
+14:54:59.61), so by the brief's rule a result; by my stricter rule a warm (nothing to make) and
+**run 9r** (`20261129-100919-combined9r`; world 15:10:30.60, close request 15:13:48.74, 198.1 s,
+2,843 frames; `dropped_being_made=1`, before the world). **A fault of `run9.sh`:** the repeat used run
+9's set and so run 9's capture and timeline folders; 9r's 651 files were moved to `frames-combined9r`
+and its timeline to `tl-combined9r` by file time (9r's from 10:09 local); run 9's dense stream and
+timeline were overwritten (lost); its 135 full captures stay in `frames-combined9`. `checks9.py` on
+9r: places 0 in 225 lines, fill 0 in 225, no cases line, so **9t ran with places at creation**
+(`combined9t`, `20261129-102447-combined9t`, world 15:25:54.50, 197.0 s, 2,839 frames,
+`dropped_being_made=0`). The card-UA table: 9r and 9t began with `makers-before-run9.txt` (four runs);
+the cache now holds 9r's (`seconds 1483 runs 5`).
+**9r, read in the coordinator's order:**
+- Device kept in 9r and 9t: no ERROR, panic, removal, "no free dynamic descriptor slots".
+- Checks: places 0, fill 0, cases none; A3's check 0 differing records over 225 lines (17,069 writes,
+  3,790 binds compared; one warning at 15:14:01, after the close request); card copies 0/0/0; merge
+  check 2,199 compared, 0 differed, 0 failed; own heap lag 268/139/0/0, `heap_window_reuses` 0,
+  `heap_window_locks` 0.31 a frame (by design); land `loads_inside_unread` 0, `hits` 0, `lost` 0;
+  `announced_misses`, `_late`, `_early`, `_partial`, `_extra` 0 since the start,
+  `announced_joined_checks` 3.27 a frame, the close table "misses ... none"; `ua_heap_differences` 0;
+  `struct_checks` **0** and `struct_misses` 0 (memory.rs never asked inside the block
+  `0x964b64700+0xfa00000` in this film: its asking rows lie at 0x95ae1-0x95d9f); oracle 58 of 2,930
+  lists differ (2.0 %); **`touches_locks` 0.71 a frame, not 0**; `tex_unannounced` 1.85 a frame
+  (5,251 since the world), tiled "not left out" 4.
+- (A) a frame: `tables_at_fill` 1,333 against `tables_fell_back` 9,074 (12.8 %; 8: 21.6, 7c 4.5);
+  fall-backs no place 900, place stale 1,280, moved 2,815, outside 4,079, not filled **0** (run 8
+  5,813); `notfilled_*` 0; `outside_at_write` 1,074; `rest_outside_seen` 9,766, `rest_samplers_seen`
+  0, `rest_picked_seen` 0, `rest_pool_asks` 0.13; `root_tables_made` 1,674; `slots_mirrored` 80,037;
+  `places_served` 15,593. Start lines: A3 ON, 124 tables in slots 327,680 to 341,784 (14,104 slots,
+  `next_free_slot` 341,783, pool 360,448); notfilled 124 tables of 62 of 62 ids, 327,680 to 341,783:
+  the two readings agree. A3's line (means): outside binds 5,670, bound as written 1,043 (18 %), fell
+  back moved 2,552 (45 %), place stale 1,261, no place 815; written by our device 4,845 slots, from a
+  place 2,084, no place 1,604, stale 965; 7.1 ms of the title's threads. Places: asked 53,755, served
+  20,581, made 29,861; missed no place 23,274, **epoch moved 9,572** (run 8 3,407); movers: promotions
+  0.05, buffers over memory 55.1 (over a window 35.8, released with their copy 19.2), texture levels
+  8.6. Creation: asked 7,317, placed 4,456, there 2,764, 33.0 ms mean / 17.0 ms median of the title's
+  threads (run 8 median 14.0). Copiers: `title+0x378fb` 3 calls 288 bytes since the start; the
+  fallback still found 40 untold view records in the film (last slot 330,472, writer
+  `VCRUNTIME140.dll+0x1af11` by run 8's base): the guard's check-only condition is not met.
+- (B) a frame: `watch_asks` 79.8, refused 11.6 (8c 14.1); since the world, answered: submission over
+  the heap 36.6 (run 8 117.7), coherent 18.0, ours 6.5; memory.rs 3.5; texture 1.25 (heap); refused:
+  texture 5.5, heap-view refresh 3.8, submission 2.2 (tiled-card); `submissions_asking` 12.01 and
+  `asking_submissions` 12.01 (equal in this run); guards attempts/kept: tiled-cpu 56.2/56.2,
+  0x9b6000000 17.7/17.7, tiled-card 13.8/0.01, view heap 5.75/5.75; own heap by region (last second):
+  heap card-written 65.5, small never card-written 3.5; `0xac2420000` 227.7 and 6.5; by maker over the
+  film heap card-written 77.1 a frame (run 8 393.5), refusals by row: the heap form's check 27, the
+  title's other allocator 12, too few ended 9, size 2. Card UA: pool used 82 MB, made by "listed" 0.026
+  a frame; **`touches_locks` 0.71**, the eight named all one buffer `0x1f0c96dea00+0x3598` of way
+  `+0x226c559` flags 0x1c8d made empty, which the old table shows 12 made, 12 locked (not listed;
+  which rule took it, not shown). The 5 ways copied but never seen read are all of `+0x236eeb5` and
+  had locks in the old table: none was among the 270. Land (trip, means): left on the card 12.9 MB
+  a frame (port line), brought back 0.077 times (a title write 0.068, the title's lock 0.007, released
+  0.002, a title memcpy 0), 0 failed; tripwire hits 0. Pool 0: block known; refresh rows 49
+  (read-back family's card-copy heap-view refreshes lead); `pool0_submissions` 6.61, `pool0_only`
+  1.32. Proof: 0 lines in the film, 21 rows at the close request. `ask_submission` 61.1 (all regions).
+- (C) a frame: lists 216.5, replayed 200.1, host lists 16.4; census medians: host lists on the
+  title's threads 1,356 calls 19.3 ms in 12.4 lists; per call: close 24.8 us (run 8 132), execute_indirect
+  60.6, dispatch 96.6, dispatch_mesh 63.5, reset 46.8, draw 36.2; pass `+0x111c540` 1,101 calls 15.7 ms,
+  `+0x1353d40` 317 calls 6.4 ms (64 s); stream on list threads 225.5 ms for 27,128 calls. Oracle by
+  kind (title calls): root SRV argument 1 another value 401 + 8 + 5 + 3 + 3, host calls in number
+  48 + 6 + 5 + 2 + 1, a texture upload on one side only 46 + 6 + 5 + 2 + 1, ResourceBarrier argument 5
+  3, CopyBufferRegion argument 3 1; mapped: a table's constant buffer 226,845, indirect arguments
+  54,013, target views 5,051, cleared views 912, our root-constant words 896; own work unlike: the
+  stand-in for the indirect light 8; by list: `+0x111c540` list 0 42 of 520, `+0x1353d40` list 0 13 of
+  167.
+- Picture: cards whole and in the order of 7c (marlin card, beach, cards) about 6 s later in this
+  clock; noise frames 0 in 9r's 109 dense frames and 9t's 131; full captures at most 2.42 / 2.38.
+  **The beach**: dense region 9r 147/88/46 (orange), 9t 140/91/67 (7c's 140/91/66); full captures run
+  9 148/104/68, 9r 148/103/68, 9t 143/106/86 (7c 143.5/106/86). So the new check (=1's flow) gave the
+  orange grade and `=1` gave 7c's: the grade does not follow the switch. Sun disc and glare black in
+  both, as in 7c. The ops captures (2690-2800 frames after the world) fell at film 188-196 s in both
+  runs (this build is slower than 8b/8c): no input of the beach was captured, no diff.
+  Pictures: `combined9-readings\pictures\` 9r-4020 (beach), 9t-3989, 7c-4700, 9r-3966 (the marlin card).
+- Frame time (port line intervals; ms): run 9 61.8 / 53.1 / 39.1; **9r 71.0 / 62.4 / 48.2**; 9t 69.5 /
+  61.6 / 47.6. Load outside our process similar in all (1.2-2.2 processors, as 8b, 8c, 7c). **Runs 9
+  and 9r are the same binary and set and differ by 9 ms a frame in every stretch**: not explained
+  (run 9 came after a 15 min rest, 9r and 9t after 10 min and a warm that made nothing; the library's
+  slow list grew 849 → 850 → 854). 9t against 9r: censuses and checks off gain about 1 ms.
 ## 16. Combined run 10 (`combined10`): the host-lists series, phase 1
 
 Branch `fast/combined10` (worktree `.worktrees/combined10`, made by hand) from `fast/combined9`
