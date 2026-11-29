@@ -38,9 +38,11 @@ impl State {
                 return Rest::Not;
             }
             count(Count::SamplerBinds, 1);
+            crate::portline::add(crate::portline::Fig::RestSamplersSeen, 1);
             (Kind::Samplers, self.bind_samplers(group, compute, heap, table))
         } else if on(OUTSIDE) && in_outside(table) {
             count(Count::OutsideBinds, 1);
+            crate::portline::add(crate::portline::Fig::RestOutsideSeen, 1);
             (Kind::Outside, self.bind_outside(list, plan, group, compute, heap, table))
         } else {
             return Rest::Not;
@@ -64,6 +66,7 @@ impl State {
     /// fresh path computes them, less those the shader also names; `step` is
     /// the descriptor's size.
     fn picked(&self, group: &TableGroup, compute: bool, step: u32) -> Vec<u32> {
+        crate::portline::add(crate::portline::Fig::RestPickedSeen, 1);
         let mut slots: Vec<u32> = group
             .indexed
             .iter()

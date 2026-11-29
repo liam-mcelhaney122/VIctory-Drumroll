@@ -106,6 +106,17 @@ pub(crate) enum Fig {
     FellOutside,
     /// Sampler tables that went the old way (also in `tables_fell_back`).
     FellSamplers,
+    /// `crate::tablesrest`'s part `outside` saw something: a slot of the
+    /// outside tables' range written by our device, or a table of it bound.
+    /// 0 with the part on: the range was not found (its start line says why).
+    RestOutsideSeen,
+    /// Part `samplers` saw a table of the sampler heap at a bind.
+    RestSamplersSeen,
+    /// Part `picked` saw a table whose shader picks slots by an index.
+    RestPickedSeen,
+    /// Part `pool`: the view heap's fallback asked the watch with the pool
+    /// left out.
+    RestPoolAsks,
     // ---- (B) mirroring of title memory (`crate::watch`, `crate::host`,
     // `crate::seal`, `crate::cardonly`).
     /// Kernel askings of the write watch (`GetWriteWatch`, every caller:
@@ -256,6 +267,10 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("picked_bound", 'A'),
     ("fell_outside", 'A'),
     ("fell_samplers", 'A'),
+    ("rest_outside_seen", 'A'),
+    ("rest_samplers_seen", 'A'),
+    ("rest_picked_seen", 'A'),
+    ("rest_pool_asks", 'A'),
     ("watch_asks", 'B'),
     ("watch_kib_walked", 'B'),
     ("watch_refused", 'B'),
