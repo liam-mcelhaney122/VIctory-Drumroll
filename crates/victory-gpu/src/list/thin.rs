@@ -898,6 +898,35 @@ thread_local! {
     static FOLLOWS_INDIRECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// This thread runs the stream of a list recorded both ways (the
+    /// oracle's, never submitted).
+    static SHADOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calls being made now on this thread are the stream of a list
+/// recorded both ways, which is thrown away: our passes that keep state from
+/// frame to frame (the stand-in for the indirect light, `crate::ambient`)
+/// record nothing there, or they would take a frame's keeping twice.
+pub(crate) fn in_shadow() -> bool {
+    SHADOW.get()
+}
+
+/// Sets [`in_shadow`] for its life.
+struct Shadow(bool);
+
+impl Shadow {
+    fn enter(on: bool) -> Shadow {
+        Shadow(SHADOW.replace(on))
+    }
+}
+
+impl Drop for Shadow {
+    fn drop(&mut self) {
+        SHADOW.set(self.0);
+    }
+}
+
 /// Whether the indirect execution being run now on this thread came right
 /// after another of the same list, no call of the title's between them
 /// (`crate::indirectcall`): known only here, where a list's calls run in
@@ -918,6 +947,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool, who: &Who) -> 
     // chunk's start, so nothing repeats across one.
     let mut before = u64::MAX;
     let census = forms::census_on();
+    let _shadow = Shadow::enter(who.case.is_some());
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -929,7 +959,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool, who: &Who) -> 
         let indirect = op == Plain::EXECUTE_INDIRECT as u64;
         FOLLOWS_INDIRECT.set(indirect && before == op && !skip);
         if let Some(case) = &who.case {
-            case.title(forms::Side::Stream, op, calls == 1);
+            // (The stream's mark is the host list's `allocate_upload`.)
+            case.title(forms::Side::Stream, if op == MARK { UPLOAD } else { op }, calls == 1);
         }
         before = if skip { u64::MAX } else { op };
         let began = if census { forms::tick() } else { 0 };
@@ -1197,7 +1228,7 @@ fn host_call<R>(this: This, op: u64, call: impl FnOnce() -> R) -> R {
 /// The close of a host list on the title's thread (the host form's and the
 /// both-ways form's).
 fn host_close(this: This) -> HRESULT {
-    let closed = host_call(this, CLOSE, || super::close(this));
+    let closed = host_call(this, CLOSE, || super::close_host_form(this));
     if forms::census_on() {
         forms::flush();
         forms::list_closed(forms::HOST);
@@ -1652,5 +1683,76 @@ mod tests {
         let (found, _calls) = case.found().expect("compared");
         assert_eq!(found, Vec::<String>::new());
         drop_list(l);
+    }
+
+    /// Memory handed out by a list recorded both ways is one title call on
+    /// both sides: the host list's `allocate_upload` and the stream's mark
+    /// (run 8: "allocate_upload against allocate_upload (marked)").
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn memory_handed_out_both_ways_is_one_title_call() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let l = test_list(0, Form::Host);
+        let case = super::super::oracle::Case::new(0, None, Some(0));
+        // SAFETY: made by `test_list`, used by this thread only.
+        let list = unsafe { &mut *l.cast_mut().cast::<List>() };
+        list.form = Form::Both;
+        list.case = Some(case.clone());
+        list.thin.begin(Who { kind: 0, pass: 0, case: Some(case.clone()) }, std::ptr::null());
+        case.title(forms::Side::Host, RESET, false);
+        case.arm(forms::Side::Host, l);
+        both::stencil_ref(l, 1);
+        assert!(!both::allocate_upload(l, 64, 16).is_null());
+        both::stencil_ref(l, 2);
+        let _ = both::list_close(l);
+        let (_r, _back) = run_stream(l);
+        let (found, _) = case.found().expect("compared");
+        assert_eq!(found, Vec::<String>::new());
+        drop_list(l);
+    }
+
+    /// A host list's close on the title's thread does not wait for the
+    /// refreshes a thread of ours is still finding (run 8: the title's threads
+    /// waited at `take_coming < close < host_close`); they are taken when the
+    /// list is detached for its submission.
+    #[test]
+    fn a_host_lists_close_leaves_the_refreshes_still_coming_to_its_submission() {
+        let Some(host) = crate::host::host() else { return };
+        let list = host.new_list().unwrap();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (ran, done) = std::sync::mpsc::channel::<()>();
+        list.refreshes_coming(move || {
+            let _ = wait.recv();
+            let _ = ran.send(());
+            Vec::new()
+        });
+        let began = std::time::Instant::now();
+        list.close_leaving_coming();
+        assert!(began.elapsed() < std::time::Duration::from_secs(2), "the close did not wait");
+        assert!(done.try_recv().is_err(), "the work is still going on");
+        go.send(()).unwrap();
+        list.finish_coming();
+        assert!(done.try_recv().is_ok(), "taken before the submission");
+        list.reset();
+        list.close();
+    }
+
+    /// The stream of a list recorded both ways is run with `in_shadow` set,
+    /// and only it.
+    #[test]
+    fn only_a_shadow_stream_runs_in_the_shadow() {
+        assert!(!in_shadow());
+        {
+            let _outer = Shadow::enter(true);
+            assert!(in_shadow());
+            {
+                let _inner = Shadow::enter(false);
+                assert!(!in_shadow());
+            }
+            assert!(in_shadow());
+        }
+        assert!(!in_shadow());
     }
 }

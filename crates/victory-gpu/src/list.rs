@@ -909,6 +909,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
+        // (A host list closed on the title's thread left them.)
+        host.finish_coming();
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -981,6 +983,8 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             let Some(host) = (*list).host.replace(fresh) else {
                 continue;
             };
+            // (A host list closed on the title's thread left them.)
+            host.finish_coming();
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =
@@ -1289,6 +1293,17 @@ extern "system" fn close(this: This) -> HRESULT {
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
         host.close();
+    }
+    S_OK
+}
+
+/// The close of a host list on the title's thread: as [`close`], leaving the
+/// refreshes still being found to the submission ([`detach`]).
+#[cfg(windows)]
+fn close_host_form(this: This) -> HRESULT {
+    let _called = crate::timeline::span("the title's Close");
+    if let Some(host) = host_list(this) {
+        host.close_leaving_coming();
     }
     S_OK
 }
@@ -2073,6 +2088,7 @@ extern "system" fn clear_rtv(
             }
             host.output_views(|views| {
                 let rtv = views.rtv(Some(texture), record.desc().as_ref());
+                oracle::name(list, rtv.ptr as u64, oracle::meaning_of(&record.key()), "a cleared view");
                 list.list.ClearRenderTargetView(rtv, color, rects);
             });
         }
@@ -2119,6 +2135,7 @@ extern "system" fn clear_dsv(
         }
         host.output_views(|views| {
             let dsv = views.dsv(texture, record.depth_desc().as_ref());
+            oracle::name(list, dsv.ptr as u64, oracle::meaning_of(&record.key()), "a cleared view");
             // SAFETY: an open list, a fresh view of a live texture.
             unsafe {
                 list.list

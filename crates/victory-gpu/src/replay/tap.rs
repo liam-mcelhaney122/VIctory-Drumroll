@@ -85,8 +85,9 @@ unsafe fn note(this: Ptr, slot: u16, encode: impl FnOnce(&mut Enc)) {
     let Some((case, side)) = tap.to.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
         return;
     };
-    let mut e = Enc(Call { slot, words: Vec::with_capacity(8), ids: 0 });
+    let mut e = Enc(Call { slot, words: Vec::with_capacity(8), ids: 0, own: None });
     encode(&mut e);
+    crate::list::oracle::apply(this as usize, &mut e.0);
     case.host(side, e.0);
 }
 
@@ -557,16 +558,24 @@ pub(crate) fn disarm(list: Ptr, case: &Arc<Case>) {
 mod tests {
     use super::*;
 
-    /// A root signature with one root constant, made on `device`.
+    /// A root signature with one root constant and one root shader-resource
+    /// view, made on `device`.
     fn root_signature(device: &ID3D12Device) -> ID3D12RootSignature {
-        let parameter = D3D12_ROOT_PARAMETER {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-            Anonymous: D3D12_ROOT_PARAMETER_0 {
-                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 1 },
+        let parameters = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 1 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        };
-        let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 1, pParameters: &parameter, ..Default::default() };
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: parameters.as_ptr(), ..Default::default() };
         let mut blob = None;
         // SAFETY: a valid description, plain D3D12 object creation.
         unsafe {
@@ -647,6 +656,48 @@ mod tests {
                 assert_eq!(found.len(), 1, "{found:?}");
                 assert!(found[0].contains("SetComputeRoot32BitConstant argument 1 has another value"), "{found:?}");
             }
+        }
+    }
+
+    /// Each side's own host copies, scratch and views, told to the oracle by
+    /// what they stand for, compare equal; untold, they differ (run 8's kinds
+    /// "ExecuteIndirect argument 3 has another value", "... names something
+    /// else" for root views and target views).
+    #[test]
+    fn host_words_told_by_their_meaning_compare_by_it() {
+        use crate::list::oracle::{Case, name, name_at};
+        let Some(host) = crate::host::host() else { return };
+        let root = root_signature(&host.device);
+        let (signature, args_a, args_b) = indirect_parts(&host.device);
+        for told in [true, false] {
+            let case = Case::new(0, None, None);
+            let (a, b) = (host.new_list().unwrap(), host.new_list().unwrap());
+            // The same title call on each side, on that side's own copies:
+            // another argument buffer and offset, another root view address.
+            for (side, list, args, at, view) in [(Side::Host, &a, &args_a, 0xe0u64, 0x1000u64), (Side::Stream, &b, &args_b, 0x20, 0x2000)] {
+                assert!(arm(list.list.raw(), &case, side));
+                case.title(side, 0, false);
+                // SAFETY: open lists, live objects (the view is not run).
+                unsafe {
+                    let l = list.list.raw();
+                    l.SetComputeRootSignature(&root);
+                    let gpu = args.GetGPUVirtualAddress() + view;
+                    if told {
+                        name(list, gpu, 0x9000_0000, "a root view");
+                    }
+                    l.SetComputeRootShaderResourceView(1, gpu);
+                    if told {
+                        name_at(list, args.as_raw() as u64, at, 0x4000_0000, "indirect arguments");
+                    }
+                    l.ExecuteIndirect(&signature, 1, args, at, None, 0);
+                }
+                disarm(list.list.raw().as_raw(), &case);
+                case.side_done(side, Default::default());
+                // SAFETY: an open list of ours.
+                unsafe { list.list.raw().Close().unwrap() };
+            }
+            let (found, _) = case.found().expect("compared");
+            assert_eq!(found.is_empty(), told, "{found:?}");
         }
     }
 }
