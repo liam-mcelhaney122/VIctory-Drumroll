@@ -209,6 +209,9 @@ pub(crate) enum Fig {
     // ---- (B) the census of askings and guards (`crate::askcensus`).
     /// KiB named by refused askings (not walked).
     WatchRefusedKib,
+    /// Submissions whose own asking (`watch::ask_once`) had any range: a
+    /// submission with nothing to refresh by asking is not counted.
+    SubmissionsAsking,
     /// Answered askings by the code path of ours that made them.
     AskSubmission,
     AskAhead,
@@ -379,6 +382,7 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("announced_extra", 'B'),
     ("ours_kib_walked", 'B'),
     ("watch_refused_kib", 'B'),
+    ("submissions_asking", 'B'),
     ("ask_submission", 'B'),
     ("ask_ahead", 'B'),
     ("ask_settle", 'B'),

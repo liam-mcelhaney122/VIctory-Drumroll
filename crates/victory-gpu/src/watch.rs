@@ -1381,6 +1381,11 @@ pub(crate) fn once() -> bool {
 /// [`ask_once_end`].
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let _caller = crate::askcensus::unless_tagged(crate::askcensus::Caller::Submission);
+    // (A submission's own asking, not a settle's through it: one a submission
+    // that has anything to refresh by asking, `submissions_asking`.)
+    if !ranges.is_empty() && crate::askcensus::tag() == crate::askcensus::Caller::Submission as u8 {
+        crate::portline::add(crate::portline::Fig::SubmissionsAsking, 1);
+    }
     if !once() {
         return;
     }

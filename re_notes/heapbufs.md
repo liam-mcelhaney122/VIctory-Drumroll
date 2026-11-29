@@ -301,3 +301,78 @@ kernel asking and per guard (about 150 and 100 a frame); the detailed lines only
   every title `memcpy`) for destinations inside a pool-0 buffer object covers them without a new
   hook. The per-context vertex ring needs the bind's range copied into an upload arena of ours,
   as `VICTORY_PORT_CONSTANTS` does for constants. Neither is built.
+
+## 12. After runs 8 and 8a (revision, 2026-11-29)
+
+Run 8 (`20261129-054523-combined8`) carried the census, `VICTORY_PROOF=1` and the card-UA census;
+readings in `bench\rootlayout-exe\combined8-readings\`, the coordinator's notes `combined.md` 14.1-14.2.
+
+- **The proof switch's fault (read, my code)**: the first form kept one entry per (caller,
+  region, first 64 KiB block) and wrote each new entry at the next port line. Guards of the tile
+  pages touch a new block almost every time, so the table filled its 65,536 entries and wrote
+  65,554 warning lines through the film (about 330 a second; 165,194 more overflowed), which made
+  both runs' times unclean. **Fixed**: the counting form writes nothing while the film runs. The
+  table is one row per (caller or guard, region), at most `(CALLERS + 1) x PLACES` rows, each
+  with its count and amount and at most 32 distinct first blocks with their counts; sightings
+  beyond those are counted in the row (`other_blocks_count`, `other_blocks_kib` or
+  `_blocks`). It is written at the window's close request (`portline::close_requested`, the
+  same moment as the port line's own) and again at a normal exit (`pipeline::save_pipeline_cache`
+  through the port line's "at the run's end"): `proof row: caller=.. place=.. count=.. kib=..
+  blocks_named=.. blocks=[block:count/amount ...] other_blocks_count=.. other_blocks_kib=..`.
+  Its lock is taken once per asking or guard after the world began (about 250 a frame) and only
+  with the switch on.
+- **`memory.rs` over the write-combined heap, 3.77 a frame (read)**: not `Memory::bring_up`, which
+  refreshes our own directory and arenas (off the watch with `VICTORY_MEMORY_ANNOUNCED=1`), but
+  `Memory::bring` and `possible` (`memory.rs` about 283 and 506): the by-address reader for the
+  console's ray-tracing structures and the programs that walk them asks once a frame which title
+  pages the processor wrote before it brings them up into an arena. The pages lie in the heap
+  because the structure memory comes from `title+0x75440` (`ownheap.md` 12.5: structures are
+  written by the builder's programs on the card and read by address). **Whose**: the own-heap
+  agent's revision of the other takers: if `title+0x75440`'s memory is ours on the card at its
+  allocation, there is no title copy to bring; the packed structures the title streams in are
+  then announced at the streaming's end (`watch::filled`) rather than asked for.
+- **The card-UA table** (run 8, `card-ua-makers.txt`, 291 seconds, one run): 281 ways, 668
+  buffers. By the allocator kind in the low bits of the key's memory-flags field (**assumed**:
+  that field is the object's `+0x10` half-word, whose bits 0-1 `title+0x320090` writes as the
+  kind): kind 1 (the heap) 268 clean ways with 516 buffers and 4 locked or read with 34; kind 2
+  (pool 0) 1 clean with 3 and 7 locked or read with 72; kind 0 1 clean with 43. So
+  `VICTORY_CARD_UA=1` takes nearly all of the heap's unordered buffers and almost nothing of pool
+  0's: pool 0's unordered buffers are the read-back family (`title+0x6ebb35` from `+0x226c559`,
+  `+0x236eeb5`, `+0x35dda04`), `fast/cardua2`'s.
+
+### 12.1 What the askings would become (derived; for reading the next run's census against)
+
+Run 8, a frame since the world (measured, the census at the close request over 3,573 frames):
+
+| caller and region | run 8 | with `VICTORY_CARD_UA=1` (270 ways) | and the read-back family taken (`fast/cardua2`) | who takes the rest |
+|---|---|---|---|---|
+| submission, heap | 117.7 answered, 290 MiB | at most about 62-70: the heap's copies left are the class "never card-written, small enough" of `ownheap::left` (62 to 70 refreshes a frame in run 8), and the 4 read-back ways | the same, less the read-back ways' share | the own-heap agent: why those buffers were refused or never asked at creation (its refusals since the start); with them 0 |
+| submission, coherent region | 20.4, 35 MiB | about the same (card UA takes 1 way of 3 buffers there) | lower by the read-back family's share (7 ways, 72 buffers): not known how much | pool 0's buffers without unordered access (section 11); `ownheap::left` covers write-combined memory only, so the coherent region's split is not counted by any line |
+| submission, tiled-card (refused) | 1.74 | the same | the same | the tile stage; a refused asking walks nothing but is still a kernel call |
+| memory, heap | 3.77 | the same | the same | the own-heap agent (`title+0x75440`), above |
+| refresh by heap view, tiled-card (refused) | 3.65 | the same | the same | the tile stage |
+| texture, heap / tiled-card (refused) | 1.24 / 5.71 | the same | the same | the texture stage |
+| landing, heap / coherent | 1.78 / 1.56 | heap: towards 0 (pool buffers do not land) | coherent: towards 0 | `fast/cardua2` for the read-back family |
+| seal | 0.15 | towards 0 | towards 0 | the seals go with the refreshes they answer |
+
+- **One asking serves a whole submission's joined ranges**, so a submission stops asking only
+  when none of its refreshed ranges is left in any watched region. Which submissions those are
+  no line said in run 8. **Added for that**: `submissions_asking` on the port line, the
+  submissions whose own asking had any range (a settle's asking through `ask_once` is not
+  counted). Read against `ask_submission`: askings a submission (joined groups); against the
+  frame's submissions (about 67, `hostlists.md`): the share with something left.
+- What would leave the submissions with nothing to ask (derived from the table): a submission
+  whose lists refresh only card-UA buffers of the 270 ways, buffers the pool already takes, our
+  own memory and nothing on the tile pages. Submissions of passes that read pool 0's buffers, the
+  heap's refused ones, or textures through tables keep asking.
+
+### 12.2 Settings for the next combined run
+
+- `VICTORY_CARD_UA=1` with the census on (`VICTORY_CARD_UA_CENSUS=1`) and its cache folder's
+  `card-ua\makers.txt` from run 8 kept (that table lists the 270 ways; the heap's ways are taken
+  by the write-combined rule anyway, pool 0's one clean way only by the table);
+  `VICTORY_CARD_UA_MB=64`.
+- `VICTORY_PROOF=1` (the silent form of this revision) and `VICTORY_ASK_CENSUS=1`.
+- Read: `touches_locks` 0 for the pool's buffers; the heap's `[land] unknown` and its card-copy
+  refreshes near 0; `ask_submission` over the heap against 12.1; `submissions_asking`; the proof
+  rows at the close request.
