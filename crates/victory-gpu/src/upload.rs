@@ -48,6 +48,8 @@ static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
 /// Every arena's range, looked up without a lock (the port line's arena
 /// figures, [`place_for`]).
 pub(crate) static ARENA_RANGES: crate::portline::Ranges = crate::portline::Ranges::new();
+/// Every allocation [`reserve`] made: the arenas and `crate::memory`'s.
+pub(crate) static OURS: crate::portline::Ranges = crate::portline::Ranges::new();
 
 /// `VICTORY_UPLOAD_OWN`: 0 off (unset), 1 arenas in place and unwatched,
 /// 2 (`check`) in place and watched.
@@ -161,6 +163,9 @@ fn reserve_with(len: usize, watched: bool) -> Option<usize> {
             1,
         )
     } as usize;
+    if at != 0 {
+        OURS.insert(at as u64, (at + len) as u64);
+    }
     (at != 0).then_some(at)
 }
 

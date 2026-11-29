@@ -716,6 +716,9 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     if crate::upload::ARENA_RANGES.overlap(start, end).is_some() {
         add(Fig::ArenaKibWalked, kib);
     }
+    if crate::upload::OURS.overlap(start, end).is_some() {
+        add(Fig::OursKibWalked, kib);
+    }
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
         let mut count = (last - first) * PAGE / KERNEL_PAGE;

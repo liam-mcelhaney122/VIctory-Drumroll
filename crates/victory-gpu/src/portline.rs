@@ -126,6 +126,10 @@ pub(crate) enum Fig {
     ArenaRefreshes,
     /// Bytes they copied.
     ArenaRefreshBytes,
+    /// KiB walked by askings that overlap any memory of ours from
+    /// `crate::upload::reserve`: the upload arenas and the directory of title
+    /// memory by address with its arenas (`crate::memory`, 16 and 64 MiB).
+    OursKibWalked,
     // ---- (C) lists (`crate::list::thin`, `crate::queue`).
     /// Lists the title submitted (`ExecuteCommandLists`, non-null entries).
     ListsSubmitted,
@@ -175,6 +179,7 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("arena_kib_walked", 'B'),
     ("arena_refreshes", 'B'),
     ("arena_refresh_bytes", 'B'),
+    ("ours_kib_walked", 'B'),
     ("lists_submitted", 'C'),
     ("lists_replayed", 'C'),
     ("calls_replayed", 'C'),
