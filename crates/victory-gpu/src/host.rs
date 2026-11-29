@@ -10086,6 +10086,15 @@ impl Batch {
         let _account = crate::ownbuf::account::refreshing(shadow.account_kind(), shadow.asked_as());
         let copied = shadow.update(from, to - from);
         crate::ownbuf::account::refreshed(from, to, copied, started);
+        {
+            use crate::portline::{Fig, add};
+            add(Fig::Refreshes, 1);
+            add(Fig::RefreshBytes, copied as u64);
+            if crate::upload::ARENA_RANGES.holds(from as u64) {
+                add(Fig::ArenaRefreshes, 1);
+                add(Fig::ArenaRefreshBytes, copied as u64);
+            }
+        }
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
@@ -11388,6 +11397,7 @@ impl Meter {
         crate::copystat::presented();
         self.frames += 1;
         crate::drawcensus::presented();
+        crate::portline::presented(crate::draw::drawn());
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -11514,6 +11524,9 @@ impl Meter {
             if !five {
                 return;
             }
+                // The port's conditions (always, cheap; a bench run's last one
+                // is its end figure: its close never reaches the end of a run).
+                crate::portline::line("every five seconds");
                 tracing::info!(
                     "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                     crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)

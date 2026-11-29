@@ -67,6 +67,30 @@ const GRAPHICS: u64 = 3;
 const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
+/// The console's protection bits of GPU access (`PAGE_GRAPHICS_*`, 0x800 to
+/// 0x40000; the kit's `xmem.h` names 0x40000 at line 32, its documentation
+/// the rest).
+const GRAPHICS_PROTECTION: u32 = 0x7_f800;
+
+/// Whether memory the title asks for with XMem flags `flags` and protection
+/// `protect` can never be reached by the card: the flags' low two bits say
+/// `XMEM_CPU` (1; `XMEM_GRAPHICS` is 3, `XMEM_GRAPHICS_32BIT_ADDRESS` 7: the
+/// kit's `xmem.h` lines 59-61) and no GPU protection bit is asked. Such memory
+/// is never a host copy's, so the write watch is never asked about it for one;
+/// GPU protection is only allowed on memory allocated as graphics memory (the
+/// kit's documentation of `XMemVirtualAlloc`), so it stays so.
+fn processor_only(flags: u64, protect: u32) -> bool {
+    flags & GRAPHICS == 1 && protect & GRAPHICS_PROTECTION == 0
+}
+
+/// `VICTORY_UNWATCHED_CPU=1` (off by default): processor-only memory
+/// ([`processor_only`]) is allocated without the write watch. An asking of it
+/// is the tripwire's (`victory_gpu::title_memory_unwatched`): counted on the
+/// port line, named in the log, answered "every page written".
+fn unwatched_cpu() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_UNWATCHED_CPU").is_ok_and(|v| v.trim() == "1"))
+}
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
@@ -214,13 +238,19 @@ pub extern "system" fn XMemVirtualAlloc(
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
     // Address requirements apply to reservations at an address of our choice.
     let constrained = base.is_null();
+    let mut unwatched = false;
     if constrained {
         kind |= MEM_RESERVE;
         // The GPU side copies only the pages the title wrote since its last
         // copy (`victory_gpu`, decision 0007); placeholders cannot be
-        // watched (their physical-page views are copied whole).
+        // watched (their physical-page views are copied whole). Memory the
+        // card never reaches need not be (`VICTORY_UNWATCHED_CPU`).
         if kind & MEM_RESERVE_PLACEHOLDER == 0 {
-            kind |= MEM_WRITE_WATCH;
+            if unwatched_cpu() && processor_only(flags, asked) {
+                unwatched = true;
+            } else {
+                kind |= MEM_WRITE_WATCH;
+            }
         }
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
@@ -265,6 +295,16 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    if !at.is_null() && unwatched {
+        victory_gpu::title_memory_unwatched(at as usize, size);
+        tracing::info!(
+            at = format_args!("{at:p}"),
+            size,
+            flags = format_args!("{flags:#x}"),
+            protect = format_args!("{asked:#x}"),
+            "processor-only title memory allocated without the write watch (VICTORY_UNWATCHED_CPU)"
+        );
     }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
@@ -3129,6 +3169,25 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_memory_the_card_never_reaches_is_processor_only() {
+        use super::processor_only;
+        // As run 4's title asked: 0x9b4c00000 and 0xabce50000.
+        assert!(processor_only(0x181, 0x4));
+        // Graphics memory: 0x900000000, 0x998800000, 0xaaea00000, 0x948a00000.
+        assert!(!processor_only(0x183, 0x22004));
+        assert!(!processor_only(0x283, 0x2004));
+        assert!(!processor_only(0x283, 0x2404));
+        // 32-bit graphics memory.
+        assert!(!processor_only(0x7, 0x2004));
+        // The processor's flags with a GPU protection asked: not trusted.
+        assert!(!processor_only(0x1, 0x1004));
+        // No XMem flag at all: not known, so watched.
+        assert!(!processor_only(0x0, 0x4));
+        // A tag in the upper bits changes nothing.
+        assert!(processor_only(0x4672_6564_0000_0181, 0x4));
+    }
+
     use super::*;
 
     fn query(address: *const c_void) -> BasicInformation {

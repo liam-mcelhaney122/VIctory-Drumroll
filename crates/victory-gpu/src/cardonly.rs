@@ -1216,6 +1216,8 @@ pub(crate) fn promote(copy: &Arc<Shadow>, place: Option<crate::port_buffers::Pla
         return Err("its pages are not all committed read-write");
     }
     PROMOTED_NOW.fetch_add(1, Relaxed);
+    crate::portline::add(crate::portline::Fig::CardOnlyClosed, 1);
+    crate::portline::add(crate::portline::Fig::CardOnlyBytes, (hi - lo) as u64);
     LIVE_COUNT[usize::from(place.is_some())].fetch_add(1, Relaxed);
     per_place(place, |p| {
         p[0] += 1;

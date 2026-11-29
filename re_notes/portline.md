@@ -1,0 +1,96 @@
+# The port's conditions line, our upload arenas, processor-only memory (`fast/portline`, 2026-11-28 night)
+
+Marks: **read** (code at `fast/combined` `5da77eb12`, file:line), **measured** (named file),
+**derived** (from what), **assumed**. Nothing here was run in the title.
+
+## 1. The line (`crates/victory-gpu/src/portline.rs`)
+
+Printed by the meter thread every five seconds (`host.rs`, with the other five-second lines) and
+at a run's end (`pipeline::save_pipeline_cache`; a bench run never gets there: its last
+five-second line is its end figure). Form:
+
+```
+port conditions: world=1 frames=N since_world_s=S interval_frames=n thin=1 | A name=total/mean ... | B ... | C ... | when=every_five_seconds
+```
+
+`total` counts from the world's first frame (the first frame with 500 draws or more, the rule
+of `capture::frame_drew`, here always on; the line "port conditions: the world began" marks it);
+`mean` is per frame over the interval since the line before. Counters: per-thread cells written
+only by their thread (load and store, no locked add), summed by the line's thread; exact.
+
+| figure | counts (read at) | cannot see |
+|---|---|---|
+| A fresh_asked / fresh_again / tables_made / table_slots / root_tables_made / own_tables_read | `draw.rs` `table_count`, the same events as the per-second "descriptor tables" lines | paths `fast/nativedesc` adds (`VICTORY_VIEW_PLACES`) until it counts them |
+| A runs_bound | `State::tables`, a holder run bound (`bindholders`) | |
+| A slots_mirrored | `HostHeap::mirror(.., for_draw = true)` calls plus slots `mirror_buffers` made | heap-sync mirroring (records the title copied as bytes) |
+| A list_views_made | `make_listed`, `make_listed_all` (the `FRAME_VIEWS[0]` sites) | |
+| B watch_asks / watch_kib_walked / watch_refused | `watch::kernel_written`, every `GetWriteWatch` | how much of the walk was asked for |
+| B unwatched_asks / unwatched_kib | the tripwire in `kernel_written` | |
+| B guard_blocks / guard_blocks_tabled / guard_faults | `protect_alias`, `protect_views`, `protect_here` (tile table), `open_faulted` | diagnostics' guards (`readsites`, `writers`, `ownres` check, `cardua`), counted apart: seals, card-only |
+| B refreshes / refresh_bytes | `Prepared::update` (host.rs), bytes copied | texture refreshes (own path) |
+| B landed_{card_only, written_once, read_back, dynamic, unknown} | `watch::landing`, by `port_classes::class_at` | whether unknown or dynamic bytes are read |
+| B seals_made / seal_bytes / seal_answers / seals_opened | `seal.rs` beside `MADE[0..2]`, `OPENED` | |
+| B card_only_closed / card_only_bytes | `cardonly.rs` after a closing | |
+| B arena_kib_walked / arena_refreshes / arena_refresh_bytes | askings and refreshes touching our upload arenas | |
+| B ours_kib_walked | askings touching any allocation of `upload::reserve` (arenas, `memory.rs` directory and arenas) | |
+| C lists_submitted | `queue.rs` `execute`, non-null lists | |
+| C lists_replayed / calls_replayed | `list/thin.rs` `Recording::run` | lists replayed only in part |
+| C host_lists_submitted | nothing yet (0); `fast/hostlists` is to add | |
+
+Reader: `tools/bench/portline` (`go run . -log run.log`). Verdicts: A zero iff every A figure but
+the two sub-counts is 0; B1 watch_asks + unwatched_asks; B2 guard figures + seals_made +
+card_only_closed; B3 landed card-only + written-once (dynamic or unknown > 0 makes "not known");
+C lists_replayed = calls_replayed = 0 and host_lists_submitted = lists_submitted.
+
+## 2. Run 4 by the old lines (measured, `20261128-210448-combined4\run.log`, reader `-old`)
+
+Unweighted mean of per-second lines from the world line on (heavy and quiet stretches together,
+so higher than the inventory's quiet-stretch figures). A: 3,700 fresh tables asked, 2,559 made
+(16,170 slots), 1,661 one-view root tables, 6,380 own tables read, 4,461 list views a frame;
+mirror and holder-run counts are in no old line. B: 198 kernel askings over 794 MiB a frame
+(16.6 refused); 109 blocks guarded, 47.7 guard faults; 3.8 seals made, 4,345 answers; landed
+68 KiB card-only and 4.8 KiB written-once a frame (both "nothing reads it" by class), 341 KiB
+read-back, 697 KiB unknown. C: 213 recordings and 24,820 calls replayed a frame. Every
+condition: not zero.
+
+## 3. The region `other` is not (only) the upload arenas (derived; checked by the next run)
+
+The inventory (W3) took the 284 MB a frame walked in the account's `other` region to be the 15
+upload arenas. Against it: each arena is its own 4 MiB `VirtualAlloc2` (read: `upload.rs`), so a
+joined asking across two is refused and split, and no asking over an arena walks more than 4 MiB;
+run 4's `[watch]` row has `other.card-copy.other` at about 30 MB asked about per asking, and
+`other.none.other` 8 askings over 320 MB in one sample (measured, the 02:07:30 line). `memory.rs`
+takes write-watched memory from `upload::reserve` too: the directory of title memory by address
+(2^21 entries of 8 bytes = 16 MiB, read: `memory.rs:227`, `MEMORY_PAGES` in
+`victory-shader/src/emit/shader.rs:78`) and 64 MiB arenas (`memory.rs:393`), both card copies
+(`shadow::by_address`). Those fit 30-40 MB askings; the upload arenas do not. So the 284 MB is
+most likely `memory.rs`'s, which `VICTORY_UPLOAD_OWN` does not touch. The new line tells them
+apart (`arena_kib_walked` against `ours_kib_walked`).
+
+## 4. `VICTORY_UPLOAD_OWN` (off by default)
+
+`1`: an arena is allocated without `MEM_WRITE_WATCH` (and put in the tripwire's set), opened as a
+host heap on its own pages (`OpenExistingHeapFromAddress`, whole allocation), and the copy the
+layer keeps for it (`shadow.rs`, the lookup that makes a title buffer's copy) is a buffer placed
+over it (`Shadow::placed`, the form of `port.rs`): refreshes and sends do nothing for it. The
+title keeps the same processor address in [4 GiB, 2^37); the card reads the same pages at the
+placed buffer's host address, through every path that finds copies (root views, tables, indirect
+arguments, the directory by address). `check`: in place but still watched. A refused opening
+leaves a copy (logged); with `1` that copy's askings are the tripwire's and copy whole.
+What `allocate_upload` puts into the stream (read: `list/thin.rs` about 574 and 764): one `UPLOAD`
+op carrying the block, so its ownership goes with the recording to the host list (freed with
+`Detached` once the list ran, read: `list.rs` 190-199). It stays: in place the block must live
+until the card read it. The op resets `before`, so an indirect execution after it is not
+"following" one; that is the list path's (`fast/hostlists`), left alone.
+
+## 5. `VICTORY_UNWATCHED_CPU` (off by default)
+
+Rule (`xmem.rs` `processor_only`): XMem flags' low two bits `XMEM_CPU` (1) and no GPU protection
+bit (0x800-0x40000). Source: the kit's `xmem.h` lines 59-61 (`XMEM_CPU` 0x1, `XMEM_GRAPHICS` 0x3,
+`XMEM_GRAPHICS_32BIT_ADDRESS` 0x7) and line 32 (`PAGE_GRAPHICS_NOCACHE`). Run 4's regions by it:
+`0x9b4c00000` (20 MB) and `0xabce50000` (33 MB), 0x4 / 0x181, processor only; `0x998800000`
+(194 MB, 0x22004 / 0x183) and `0xaaea00000` (4 MB, 0x2004 / 0x283) are graphics memory the
+card may read, so they stay watched. Tripwire: an asking of an unwatched region is counted
+(`unwatched_asks`), named in the log (first 16 and at powers of two), and answered "every page
+written" if it lies in the region (refused if it crosses into other memory, as the kernel would).
+A whole release takes the region out of the set.
