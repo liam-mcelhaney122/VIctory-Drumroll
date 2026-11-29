@@ -16,7 +16,8 @@
 //! - `plan.rs`: what is to make, from the text of the list files (no file, no process);
 //! - `batches.rs`: the processes, started, listened to and replaced;
 //! - `tuning.rs`: the figures and switches (`VICTORY_WARM_*`), all at their old values unset;
-//! - `timing.rs`, `memory.rs`: the timing lines and the gate by memory, both behind switches;
+//! - `timing.rs`, `disk.rs`, `memory.rs`: the timing lines, what the drive did meanwhile, and
+//!   the gate by memory, all behind switches;
 //! - here: the step (the files, the two phases, the lines printed) and what one of its
 //!   processes does.
 //!
@@ -31,6 +32,7 @@
 //! - `VICTORY_WARM_JOBS_BY_MEMORY=1`, `VICTORY_WARM_TIMING=1`, `VICTORY_WARM_LOCK=1`.
 
 mod batches;
+mod disk;
 mod memory;
 mod plan;
 mod timing;
@@ -156,6 +158,14 @@ pub fn run(args: Args) -> Result<()> {
     }
 }
 
+/// With `VICTORY_WARM_TIMING=1`: the drive's own reads and writes timed while a phase runs
+/// (`disk.rs`), read from the book and written to a file of the step's in the same folder.
+fn watch_disk(dir: &Path, tuning: &Tuning) -> Option<disk::Probe> {
+    tuning.timing.then(|| {
+        disk::Probe::start(dir.join("known-shaders.bin"), dir.join("warm-disk-probe.tmp"), Duration::from_secs(1))
+    })
+}
+
 /// The step: what is to make, the making processes, the library processes.
 fn step(dir: &Path, args: &Args, tuning: &Tuning) -> Result<()> {
     let began = Instant::now();
@@ -196,7 +206,7 @@ fn step(dir: &Path, args: &Args, tuning: &Tuning) -> Result<()> {
     let (planned, made_before) = if tuning.verify && !args.again {
         let candidates = ask.candidates();
         let checking = Instant::now();
-        let (verdicts, sums) = check(&candidates, jobs, tuning)?;
+        let (verdicts, sums) = check(dir, &candidates, jobs, tuning, &fingerprint)?;
         let (found, checked) = plan::from_check(&candidates, &verdicts, args.limit);
         println!(
             "warm-verify asked={} in_library={} missing={} mixed={} unkept={} no_host_pipeline={} unanswered={} seconds={:.1}",
@@ -220,11 +230,12 @@ fn step(dir: &Path, args: &Args, tuning: &Tuning) -> Result<()> {
     println!("{}", plan::store_line(planned.store.len()));
     if tuning.timing {
         // Which half of the fingerprint a change is in, and what there is to work with.
-        let (translation, driver) = known::fingerprint_parts();
+        let (translation, driver, host) = known::fingerprint_parts();
         let (commit, physical) = known::free_memory().unwrap_or((0, 0));
         println!(
-            "warm-timing phase=plan fingerprint={fingerprint} translation={translation} driver={} listed_done={} listed_library={} early={} commit_free_mb={} physical_free_mb={} jobs={jobs}",
+            "warm-timing phase=plan fingerprint={fingerprint} translation={translation} driver={} host_settings={} listed_done={} listed_library={} early={} commit_free_mb={} physical_free_mb={} jobs={jobs}",
             driver.map_or_else(|| "none".to_owned(), |d| format!("{d:#x}")),
+            host.map(|n| n.to_string()).join("/"),
             done.len(),
             in_library.len(),
             early.len(),
@@ -257,6 +268,7 @@ fn step(dir: &Path, args: &Args, tuning: &Tuning) -> Result<()> {
     });
     let gate: &dyn Gate = if tuning.jobs_by_memory { &by_memory } else { &open };
     let making = Instant::now();
+    let drive = watch_disk(dir, tuning);
     batches::run_batches(
         all,
         jobs,
@@ -286,6 +298,9 @@ fn step(dir: &Path, args: &Args, tuning: &Tuning) -> Result<()> {
             Line::Times(pairs) => {
                 lock(&sums).add(&pairs[..]);
             }
+            Line::Fingerprint(theirs) => {
+                lock(&sums).add(&differing(&fingerprint, &theirs));
+            }
             Line::Probed { .. } => {}
         },
         |n, why| {
@@ -314,6 +329,9 @@ fn step(dir: &Path, args: &Args, tuning: &Tuning) -> Result<()> {
         if tuning.jobs_by_memory {
             sums.add(&by_memory.pairs());
         }
+        if let Some(drive) = drive {
+            sums.add(&drive.finish());
+        }
         println!("{}", timing::phase_line("make", making.elapsed(), times.len(), &sums));
     }
     let new_bad = new_bad.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -327,6 +345,7 @@ fn step(dir: &Path, args: &Args, tuning: &Tuning) -> Result<()> {
     let mut kept = 0;
     let mut sums = Sums::default();
     let clock = Clock::default();
+    let drive = watch_disk(dir, tuning);
     let unsaved = batches::library_batches(
         &store,
         tuning.library_at_once.min(MOST_TO_A_PROCESS),
@@ -337,7 +356,11 @@ fn step(dir: &Path, args: &Args, tuning: &Tuning) -> Result<()> {
                 println!("{count} of {} in the library, {:.0} s", store.len(), stored_from.elapsed().as_secs_f64());
             }
         },
-        |pairs| sums.add(pairs),
+        |line| match line {
+            Line::Times(pairs) => sums.add(&pairs[..]),
+            Line::Fingerprint(theirs) => sums.add(&differing(&fingerprint, &theirs)),
+            Line::Made { .. } | Line::Probed { .. } => {}
+        },
         |saved| {
             for &n in saved {
                 let _ = writeln!(library_out, "{fingerprint} {}", keys[n]);
@@ -355,6 +378,9 @@ fn step(dir: &Path, args: &Args, tuning: &Tuning) -> Result<()> {
     );
     if tuning.timing {
         sums.add(&clock.pairs());
+        if let Some(drive) = drive {
+            sums.add(&drive.finish());
+        }
         println!("{}", timing::phase_line("library", stored_from.elapsed(), store.len(), &sums));
     }
     if unsaved > 0 {
@@ -395,7 +421,14 @@ fn clear_parts(parts: &Path) {
 /// What a check of the library found of each of `candidates` (`VICTORY_WARM_VERIFY=1`):
 /// load-only processes, `jobs` at a time (they write nothing, so the library's file can have
 /// several readers), and what they spent. One a process ended on has no verdict.
-fn check(candidates: &[usize], jobs: usize, tuning: &Tuning) -> Result<(HashMap<usize, Verdict>, Sums)> {
+fn check(
+    dir: &Path,
+    candidates: &[usize],
+    jobs: usize,
+    tuning: &Tuning,
+    fingerprint: &str,
+) -> Result<(HashMap<usize, Verdict>, Sums)> {
+    let drive = watch_disk(dir, tuning);
     let verdicts = Mutex::new(HashMap::new());
     let sums = Mutex::new(Sums::default());
     let clock = Clock::default();
@@ -412,13 +445,26 @@ fn check(candidates: &[usize], jobs: usize, tuning: &Tuning) -> Result<(HashMap<
             Line::Times(pairs) => {
                 lock(&sums).add(&pairs[..]);
             }
+            Line::Fingerprint(theirs) => {
+                lock(&sums).add(&differing(fingerprint, &theirs));
+            }
             Line::Made { .. } => {}
         },
         |n, why| println!("pipeline {n}: the check ended on it ({why}); taken for missing"),
     )?;
     let mut sums = sums.into_inner().unwrap_or_else(|e| e.into_inner());
     sums.add(&clock.pairs());
+    if let Some(drive) = drive {
+        sums.add(&drive.finish());
+    }
     Ok((verdicts.into_inner().unwrap_or_else(|e| e.into_inner()), sums))
+}
+
+/// For the timing line: a process told its fingerprint (`theirs`), and whether it is another
+/// than the step's. A process finds two of the host's settings by itself
+/// (`known::fingerprint_parts`); one that differs translated and named its pipelines apart.
+fn differing(ours: &str, theirs: &str) -> [(&'static str, u64); 2] {
+    [("fingerprints_told", 1), ("fingerprints_differing", u64::from(ours != theirs))]
 }
 
 /// A process that does `role` with `these`.
@@ -471,6 +517,10 @@ fn make(dir: &Path, these: &str, role: &Role, tuning: &Tuning) -> Result<()> {
         spent.push(("host_us", opening.elapsed().as_micros() as u64));
     }
     let mut out = std::io::stdout();
+    if tuning.timing {
+        // What this process takes the fingerprint to be: the step counts those that differ.
+        let _ = writeln!(out, "fingerprint {}", known::fingerprint());
+    }
     let (mut made_us, mut pipelines, mut host_pipelines) = (0u64, 0u64, 0u64);
     known::make(dir, &these, |n, came| {
         let told = match came {
@@ -533,6 +583,12 @@ fn make(dir: &Path, these: &str, role: &Role, tuning: &Tuning) -> Result<()> {
 /// its end.
 fn leave(mut out: std::io::Stdout, mut spent: Vec<(&str, u64)>, timed: bool, code: i32) -> ! {
     if timed {
+        let (commit, physical) = known::peak_memory();
+        spent.extend([
+            ("commit_peak_bytes", commit),
+            ("commit_peak_most_bytes", commit),
+            ("memory_peak_most_bytes", physical),
+        ]);
         spent.extend(known::spent());
         let _ = writeln!(out, "{}", timing::times_line(&spent));
     }

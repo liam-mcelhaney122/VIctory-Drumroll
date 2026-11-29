@@ -360,12 +360,17 @@ pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
 }
 
-/// The two halves of [`fingerprint`], for a line that says which of them changed: the
-/// translation key's first 16 hex digits and the driver's version (0 without an adapter, `None`
-/// without a host). Opens the host.
-pub fn fingerprint_parts() -> (String, Option<i64>) {
+/// What [`fingerprint`] is made of, for a line that says which part changed: the translation
+/// key's first 16 hex digits, the driver's version (0 without an adapter, `None` without a
+/// host), and the host settings inside the translation key (`victory_shader::emit::host_settings`:
+/// widest wave, view heap limit, raw twins, RDNA bits, split group base). Two of those five are
+/// found by making descriptor heaps of 2^22 and 2^21 views (`descriptor::host::probe_view_limit`),
+/// in every process anew: a heap that is refused for want of memory gives another key. Opens the
+/// host.
+pub fn fingerprint_parts() -> (String, Option<i64>, [u32; 5]) {
+    // (The key first: it is what probes the host.)
     let translation: String = crate::shader_cache::translation()[..8].iter().map(|b| format!("{b:02x}")).collect();
-    (translation, crate::host::host().map(|host| host.driver()))
+    (translation, crate::host::host().map(|host| host.driver()), victory_shader::emit::host_settings())
 }
 
 /// Opens the host device now (it is opened by the first pipeline otherwise); whether there is one.
@@ -427,6 +432,19 @@ pub fn spent() -> Vec<(&'static str, u64)> {
 
 /// Microseconds [`make`] spent reading the book's files.
 static BOOK_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The most this process has had committed, and in physical memory, so far, in bytes.
+pub fn peak_memory() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (c.PeakPagefileUsage as u64, c.PeakWorkingSetSize as u64)
+}
 
 /// Commit headroom and available physical memory of the system, in bytes.
 pub fn free_memory() -> Option<(u64, u64)> {

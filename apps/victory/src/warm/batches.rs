@@ -27,6 +27,8 @@ pub(crate) enum Line {
     Probed { n: usize, verdict: Verdict },
     /// `times name=value ...`: what the process spent, at its end.
     Times(Vec<(String, u64)>),
+    /// `fingerprint HEX`: the fingerprint as the process itself works it out.
+    Fingerprint(String),
 }
 
 impl Line {
@@ -42,13 +44,14 @@ impl Line {
                 Some(Line::Probed { n: n.parse().ok()?, verdict: Verdict::from_word(word)? })
             }
             timing::TIMES => timing::parse_times(line).map(Line::Times),
+            "fingerprint" => Some(Line::Fingerprint(words.next()?.to_owned())),
             _ => None,
         }
     }
 
     /// Whether the line reports one pipeline done.
     fn reports_a_pipeline(&self) -> bool {
-        !matches!(self, Line::Times(_))
+        matches!(self, Line::Made { .. } | Line::Probed { .. })
     }
 }
 
@@ -102,7 +105,7 @@ fn started(run: &Run, start: impl FnOnce() -> Result<Child>) -> Result<(Child, I
 /// pipelines only when it ended well, which it does after its save; one
 /// that dies saved nothing: the pipeline it died on is `bad` and the others
 /// go to the next process. `progress` is told how many are saved or made
-/// in the process now running, `times` what a process spent. How many were made but not saved
+/// in the process now running, `other` a process's lines that are no pipeline. How many were made but not saved
 /// (a process that ended badly after making all of its own: in the save).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn library_batches(
@@ -111,7 +114,7 @@ pub(crate) fn library_batches(
     run: &Run,
     start: impl Fn(&[usize]) -> Result<Child>,
     mut progress: impl FnMut(usize),
-    mut times: impl FnMut(&[(String, u64)]),
+    mut other: impl FnMut(Line),
     mut saved: impl FnMut(&[usize]),
     mut bad: impl FnMut(usize, String),
 ) -> Result<usize> {
@@ -121,11 +124,12 @@ pub(crate) fn library_batches(
         while !rest.is_empty() {
             let (process, since) = started(run, || start(&rest)).context("could not start a library process")?;
             let mut heard = 0;
-            let outcome = child(process, since, run, |line| match line {
-                Line::Times(pairs) => times(&pairs),
-                Line::Made { .. } | Line::Probed { .. } => {
+            let outcome = child(process, since, run, |line| {
+                if line.reports_a_pipeline() {
                     heard += 1;
                     progress(committed + heard);
+                } else {
+                    other(line);
                 }
             })?;
             match outcome {
@@ -291,7 +295,8 @@ mod tests {
         assert_eq!(Line::parse("probed 9 missing"), Some(Line::Probed { n: 9, verdict: Verdict::Missing }));
         assert_eq!(Line::parse("probed 9 in"), Some(Line::Probed { n: 9, verdict: Verdict::In }));
         assert_eq!(Line::parse("times creates=2"), Some(Line::Times(vec![("creates".to_owned(), 2)])));
-        for other in ["at 7", "made 7 3.5", "made x 3.5 1", "made 7 fast 1", "probed 9 perhaps", "probed 9", "", "timesaver"] {
+        assert_eq!(Line::parse("fingerprint 29052ceff9eaa572"), Some(Line::Fingerprint("29052ceff9eaa572".to_owned())));
+        for other in ["at 7", "made 7 3.5", "made x 3.5 1", "made 7 fast 1", "probed 9 perhaps", "probed 9", "", "timesaver", "fingerprint"] {
             assert_eq!(Line::parse(other), None, "{other:?}");
         }
     }
@@ -317,7 +322,7 @@ mod tests {
                 }
             },
             |count| heard.push(count),
-            |pairs| spent.extend_from_slice(pairs),
+            |line| spent.push(line),
             |these| saved.extend_from_slice(these),
             |n, _| bad.push(n),
         )
@@ -329,7 +334,7 @@ mod tests {
         // The count starts again from what was saved when a process dies.
         assert_eq!(heard, [1, 1, 2, 3, 4]);
         // A process's last line is no pipeline: it is passed on and not counted.
-        assert_eq!(spent, [("stores".to_owned(), 2)]);
+        assert_eq!(spent, [Line::Times(vec![("stores".to_owned(), 2)])]);
         assert_eq!(clock.pairs()[0], ("processes", 3));
     }
 

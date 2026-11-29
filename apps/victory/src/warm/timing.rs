@@ -18,6 +18,13 @@
 //!   library process's save, of which `serialise_ms` and `serialised_mb`), `part_save_ms`,
 //!   `commit_ms` (waiting for the driver's commit). What is left of `made_ms` is root
 //!   signatures, descriptions and the lines themselves.
+//! - A process's memory at its end: `commit_peak_mb` (the most each had committed, added up:
+//!   divide by `processes`), `commit_peak_most_mb` and `memory_peak_most_mb` (the largest one's
+//!   commit and physical memory). Words with `_most_` or `_worst_` are the largest of their
+//!   kind, not sums.
+//! - `fingerprints_told`, `fingerprints_differing`: processes that told their own fingerprint,
+//!   and those whose fingerprint is another than the step's (must be none).
+//! - `disk_*`: the drive meanwhile (`disk.rs`).
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -58,7 +65,14 @@ pub(crate) struct Sums(BTreeMap<String, u64>);
 impl Sums {
     pub(crate) fn add<S: AsRef<str>>(&mut self, pairs: &[(S, u64)]) {
         for (name, value) in pairs {
-            *self.0.entry(name.as_ref().to_owned()).or_insert(0) += value;
+            let name = name.as_ref();
+            let so_far = self.0.entry(name.to_owned()).or_insert(0);
+            // The largest of its kind is kept, not added up.
+            if name.contains("_most_") || name.contains("_worst_") {
+                *so_far = (*so_far).max(*value);
+            } else {
+                *so_far += value;
+            }
         }
     }
 
@@ -105,6 +119,14 @@ mod tests {
         sums.add(&[("create_us", 1000u64), ("creates", 2)]);
         sums.add(&[("create_us".to_owned(), 500u64), ("serialised_bytes".to_owned(), 3 << 20)]);
         assert_eq!((sums.get("create_us"), sums.get("creates"), sums.get("nothing")), (1500, 2, 0));
+        // The largest of its kind is not a sum.
+        let mut most = Sums::default();
+        most.add(&[("commit_peak_most_bytes", 5u64), ("disk_read_worst_us", 9), ("commit_peak_bytes", 5)]);
+        most.add(&[("commit_peak_most_bytes", 3u64), ("disk_read_worst_us", 12), ("commit_peak_bytes", 3)]);
+        assert_eq!(
+            (most.get("commit_peak_most_bytes"), most.get("disk_read_worst_us"), most.get("commit_peak_bytes")),
+            (5, 12, 8)
+        );
         let line = phase_line("make", Duration::from_millis(12_340), 51, &sums);
         assert_eq!(line, "warm-timing phase=make wall_s=12.3 pipelines=51 create_ms=1 creates=2 serialised_mb=3");
     }
