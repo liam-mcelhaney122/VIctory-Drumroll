@@ -313,3 +313,66 @@ draw is readiness (5.5), not descriptors.
   per draw, if the transitions follow the title's own barriers or a per-resource last use. Whether
   the title's own barriers are enough to drive that is not read here (a question for stages C and
   B).
+
+## 7. The proposed run (one, riding in a combined run; not made)
+
+- Set: the combined run's own (run 5's `combined5-env.txt` or its successor), plus
+  `VICTORY_VIEW_PLACES_CHECK=64`, and `VICTORY_VIEW_PLACES` named in `VICTORY_AB` (with other
+  switches named there the phases cycle through their combinations: read by bit). The places can
+  alternate: each making reads the switch, places made in an on phase are only served while their
+  epoch holds, so nothing of an off phase depends on an on phase.
+- Read, by bit, in the quiet-driver stretches:
+  1. `view places per frame`: served by a copy against made and placed; misses by reason; the
+     epoch's moves a frame; the check (compared; bytes, twins, resource, not made: **must be 0**).
+  2. `condition (A) per frame`: host descriptors made for draws' tables, on against off (the fall
+     is what the places took); copies; tables made afresh; tables hashed.
+  3. The bind split's tables part and the indirect cost line's bind; the list threads' running
+     time (`list::thin`); the path behind the present in the timeline windows.
+  4. Private bytes and left to commit (a place holds its resource up to 4 frames).
+  5. Captured frames of on and off phases at the same film places.
+- What each outcome means:
+  - check not 0: something a making depends on is not in the epoch; the first logged difference
+    names the view; places stay off until it is in.
+  - served small and "the same view at another epoch" large: the global epoch (copies let go 20-29
+    times a frame) throws places away faster than views repeat; places help only with per-copy
+    validity (5.5) or with stage B.
+  - served large, makings for tables down, list threads unchanged: the making is not where the
+    list threads' time is; the per-slot bookkeeping (look, note, keep) and readiness are, as
+    `viewstore.md` 4 found for its store.
+  - private bytes up by more than a few hundred MB: lower `VICTORY_VIEW_PLACES_CELLS`.
+- The frame is read and reported, not expected to move: stage A is judged by the condition (A)
+  line, and the places alone do not bring it to 0 (made-afresh tables and hashing stay until the
+  ring form of 5.2-5.4).
+
+## 8. Concerns about the existing code (separate from the result)
+
+1. **`make_listed_all` with `VICTORY_FRAME_VIEWS`** (`descriptor/host.rs`, the `full` loop at about
+   3404-3430): when the thread's views fill inside a table, `views.made.clear()` runs and new views
+   are made from position 0 while `from[k]` of the table's earlier slots still point at positions
+   that now hold other views. A wrong picture if that switch is ever on. Known since 11-26
+   (`plan.md` W8 note) and still there. Sure (read).
+2. **`host::copies_gone` is one count for every host copy** (`host.rs` 724-739, bumped by every
+   `retire`, and by `levels_changed`): `ListViews::stays`, bindholders' store and these places all
+   treat any copy let go anywhere as "every descriptor may be stale". Correct but coarse; it is why
+   `VICTORY_FRAME_VIEWS` kept only about 30 % (`tables.md` 10). A per-copy generation would let each
+   view's descriptor stand until its own copy goes. Sure of the coarseness, not of its cost.
+3. **A texture made whole from the store did not move any validity count** (`texture.rs` at
+   `copy.prefilled.store`): a descriptor made before it shows fewer levels; `mirror`'s quick path
+   keeps such a slot until something else remakes it. I added `viewplace::changed()` there for
+   the places only; whether slots made before need remaking too is not checked. Medium.
+4. **`mirror(.., for_draw = true)` is also called by the heap passes** (`draw.rs` 1341, 3840-3884)
+   and `mirror_after`: "for a draw" in the code means "now, not later", not "by a draw's tables".
+   Counts that use it as "for a draw" mix the two (I count by `State::tables`' scope instead).
+   Sure (read); naming only.
+5. **Two notes disagree on how fast the ring turns**: `tables.md` 15 ("about once a second", from
+   slot parts) against `alloc.md` 3.1 (the pool read whole: about 2.5 frames). Design work that
+   took the first (the fold of 15) rests on the wrong figure. Sure (both read).
+6. **The only cost split of the tables is a day-old line of another switch set** (11-27,
+   `VICTORY_TABLE_COSTS`); this design's sizes and the earlier agents' rest on it. Run 5's split
+   should replace it before anyone sizes stage A's remainder.
+7. **`HostHeap::mirror` holds the slot's stripe lock through the making and `note_buffer`**
+   (`descriptor/host.rs` 4142-4300), which takes the heap's `textures` mutex: title threads wait
+   behind one another there (`bindholders.md` 10.29 measured 2-10 ms a frame). The places shorten
+   the hold on a hit, not the design. Sure (read and measured by others).
+8. **Places hold resources** (mine): up to `VICTORY_VIEW_PLACES_CELLS` resources for up to 4 frames
+   after last use, which can delay `let_go_idle` by that long. Bounded, untested in the title.
