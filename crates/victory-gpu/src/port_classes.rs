@@ -714,6 +714,10 @@ struct Kind {
     /// Reads of its buffers by the title's processor that `crate::readsites` saw (its windows
     /// only; `crate::cardua`'s census).
     reads: AtomicU64,
+    /// Title copies (`memcpy`, `memmove` through the layer's wrapper) out of
+    /// its buffers, when they are booked ([`title_copied`]): what the title
+    /// reads whether or not the bytes are landed.
+    copied: AtomicU64,
     /// Whether the place lost its class.
     demoted: AtomicBool,
     #[cfg(feature = "diagnostics")]
@@ -872,6 +876,10 @@ impl Table {
         let kind = self.kind(made, told);
         let row = &self.kinds[kind as usize];
         let combined = crate::shadow::is_write_combined(start, u64::from(len).max(1));
+        if made.usage & UNORDERED != 0 {
+            UA_LOW.fetch_min(start, Relaxed);
+            UA_HIGH.fetch_max(start.saturating_add(u64::from(len)), Relaxed);
+        }
         row.memory.fetch_or(if combined { 1 } else { 2 }, Relaxed);
         row.count.fetch_add(1, Relaxed);
         row.alive.fetch_add(1, Relaxed);
@@ -1372,7 +1380,12 @@ impl Table {
                 continue;
             }
             let kind = &self.kinds[entry.kind as usize];
-            if kind.made.path == u32::MAX || entry.seen.load(Relaxed) & SEEN_LOCKED != 0 || kind.locks.load(Relaxed) != 0 || kind.reads.load(Relaxed) != 0 {
+            if kind.made.path == u32::MAX
+                || entry.seen.load(Relaxed) & SEEN_LOCKED != 0
+                || kind.locks.load(Relaxed) != 0
+                || kind.reads.load(Relaxed) != 0
+                || kind.copied.load(Relaxed) != 0
+            {
                 continue;
             }
             let why = match class_now(self, entry) {
@@ -1422,14 +1435,70 @@ pub(crate) fn processor_read(at: usize) {
 }
 
 /// Every way of making with unordered access the table holds: (the way, buffers made, buffers
-/// the title locked, reads by the processor seen) (`crate::cardua`'s census).
+/// the title locked, reads by the processor seen: the read census's and the title copies booked
+/// out of it, [`title_copied`]) (`crate::cardua`'s census).
 pub(crate) fn ways_unordered() -> Vec<(Made, u64, u64, u64)> {
     with(|table| {
         table
             .kinds
             .iter()
             .filter(|k| k.made.usage & UNORDERED != 0 && k.made.path != u32::MAX)
-            .map(|k| (k.made, k.count.load(Relaxed), k.locks.load(Relaxed), k.reads.load(Relaxed)))
+            .map(|k| (k.made, k.count.load(Relaxed), k.locks.load(Relaxed), k.reads.load(Relaxed) + k.copied.load(Relaxed)))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// The card's addresses buffers with unordered access were made in, lowest
+/// and highest (they only grow): [`title_copied`]'s first look.
+static UA_LOW: AtomicU64 = AtomicU64::new(u64::MAX);
+static UA_HIGH: AtomicU64 = AtomicU64::new(0);
+
+/// A title copy (`memcpy`, `memmove`, the layer's wrapper) reads `[at, at + n)`
+/// (the processor's addresses): each buffer with unordered access there
+/// counts it for its way ([`Kind::copied`]). Booked whether the bytes are
+/// landed or not, so that a way is "unread" only if the title copies nothing
+/// out of it either (`crate::landread`, census and check forms).
+pub(crate) fn title_copied(at: usize, n: usize) {
+    if !ANY.load(Relaxed) || n == 0 {
+        return;
+    }
+    let t = translation();
+    let (from, to) = (card_address(at as u64, t), card_address((at + n - 1) as u64, t) + 1);
+    if from >= UA_HIGH.load(Relaxed) || to <= UA_LOW.load(Relaxed) {
+        return;
+    }
+    with(|table| table.book_copy(from, to));
+}
+
+impl Table {
+    /// [`title_copied`] of the card's `[from, to)`: the ways booked.
+    fn book_copy(&self, from: u64, to: u64) -> usize {
+        let mut booked = 0;
+        for start in self.over(from, to.max(from + 1)) {
+            if let Some(entry) = self.by_start.get(&start) {
+                let kind = &self.kinds[entry.kind as usize];
+                if kind.made.usage & UNORDERED != 0 {
+                    kind.copied.fetch_add(1, Relaxed);
+                    booked += 1;
+                }
+            }
+        }
+        booked
+    }
+}
+
+/// Ways with unordered access the title copied out of whose buffers the read
+/// census never saw read: (the way as the log says it, copies booked), at most
+/// `most` (`crate::landread`'s report).
+pub(crate) fn copied_unseen(most: usize) -> Vec<(String, u64)> {
+    with(|table| {
+        table
+            .kinds
+            .iter()
+            .filter(|k| k.made.usage & UNORDERED != 0 && k.made.path != u32::MAX && k.reads.load(Relaxed) == 0 && k.copied.load(Relaxed) != 0)
+            .take(most)
+            .map(|k| (said(&k.made), k.copied.load(Relaxed)))
             .collect()
     })
     .unwrap_or_default()
@@ -2157,6 +2226,24 @@ mod tests {
         t.insert(0x20_0000, 0x100, 5, Made { place: 0x1111, ..made }, None, 0);
         t.by_start[&0x20_0000].class.store(Class::WrittenOnce as u8, Relaxed);
         assert_eq!(t.unread_runs(0x20_0000, 0x20_0100, 0), [(0x20_0000, 0x20_0100, Unread::WrittenOnce)]);
+    }
+
+    /// A title copy out of a buffer with unordered access is booked for its
+    /// way, landed or not, and the way is no longer unread; a copy out of a
+    /// buffer without unordered access books nothing.
+    #[test]
+    fn a_title_copy_out_of_a_way_makes_it_read() {
+        let mut t = Table::default();
+        let ua = Made { path: 0x1234, place: 0x5678, usage: 0x88, flags: 0, init: 0, table: 0 };
+        let plain = Made { place: 0x9999, usage: 0x8, ..ua };
+        t.insert(0x10_0000, 0x1000, 1, ua, None, 0);
+        t.insert(0x10_1000, 0x1000, 2, ua, None, 0);
+        t.insert(0x10_2000, 0x1000, 3, plain, None, 0);
+        assert_eq!(t.unread_runs(0x10_0000, 0x10_2000, 0), [(0x10_0000, 0x10_2000, Unread::Unknown)]);
+        assert_eq!(t.book_copy(0x10_0100, 0x10_0200), 1, "one buffer of the way");
+        assert_eq!(t.unread_runs(0x10_0000, 0x10_2000, 0), [], "the way is read: both of its buffers");
+        assert_eq!(t.book_copy(0x10_2000, 0x10_2100), 0, "no unordered access: not booked");
+        assert_eq!(t.kinds[t.by_start[&0x10_0000].kind as usize].copied.load(Relaxed), 1);
     }
 
     /// Off (the default): nothing is kept and nothing is answered.
