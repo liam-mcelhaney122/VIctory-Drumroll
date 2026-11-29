@@ -64,6 +64,8 @@ mod thunks;
 #[cfg(windows)]
 mod tls;
 #[cfg(windows)]
+pub use tls::title_index as title_tls_index;
+#[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]
 mod windows;
