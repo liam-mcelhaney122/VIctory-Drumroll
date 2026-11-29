@@ -109,6 +109,21 @@ fn pool_bytes() -> u64 {
     *N.get_or_init(|| number("VICTORY_CARD_UA_MB", 64).clamp(1, 1024) << 20)
 }
 
+/// The pool's size with the heap's switch (`VICTORY_OWN_HEAP`,
+/// `crate::ownheap`), when it also takes the buffers only the title's
+/// processor writes: `VICTORY_OWN_HEAP_MB` (512; 64 to 4095).
+fn heap_pool_bytes() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| number("VICTORY_OWN_HEAP_MB", 512).clamp(64, 4095) << 20)
+}
+
+/// The biggest buffer without unordered access the pool takes with the heap's
+/// switch: `VICTORY_OWN_HEAP_MOST` in KiB (16384).
+pub(crate) fn heap_most() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| number("VICTORY_OWN_HEAP_MOST", 16 << 10) << 10)
+}
+
 /// Buffers of a way that must have ended, none locked, before the way's next
 /// one is ours: `VICTORY_CARD_UA_AFTER` (3).
 pub(crate) fn after() -> u64 {
@@ -126,12 +141,12 @@ pub(crate) fn most() -> u64 {
 /// hooks (`crate::port_classes`, `crate::port_locks`): with the switch, or
 /// for a census.
 pub fn wanted() -> bool {
-    mode() != 0 || census()
+    mode() != 0 || census() || crate::ownheap::wanted()
 }
 
 /// Whether the launcher is to patch the allocation and the free.
 pub fn patch_wanted() -> bool {
-    mode() != 0
+    mode() != 0 || crate::ownheap::wanted()
 }
 
 /// `VICTORY_CARD_UA_CENSUS=1` (diagnostics builds): the census. Nothing is
@@ -290,6 +305,30 @@ pub(crate) fn decide(usage: u16, bytes: u64, way: Option<&WaySoFar>, listed: boo
     Ok(Rule::Ended)
 }
 
+/// Whether a buffer of `bytes` bytes **without unordered access** (usage word
+/// `usage`), made the way `way` says, is the pool's with the heap's switch
+/// (`VICTORY_OWN_HEAP`, `crate::ownheap`). Pure.
+///
+/// Shaders cannot write such a buffer: every byte of it is one the title's
+/// processor stored. In card memory the processor maps, the card reads what
+/// the title wrote with nothing in between, and a read by the title's
+/// processor gets its own bytes back (through the bus: slow, never wrong). So
+/// neither a lock of the title's (its way of writing a buffer) nor a row that
+/// names the place dynamic keeps it out; only the size does, and a creation
+/// the layer was not told of.
+pub(crate) fn decide_written(usage: u16, bytes: u64, way: Option<&WaySoFar>, most: u64) -> Result<Rule, Refusal> {
+    if usage & UNORDERED != 0 {
+        return Err(Refusal::NotUnordered);
+    }
+    if way.is_none() {
+        return Err(Refusal::NotTold);
+    }
+    if bytes == 0 || bytes > most {
+        return Err(Refusal::Size);
+    }
+    Ok(Rule::Written)
+}
+
 /// Which rule made a buffer ours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -300,6 +339,9 @@ pub(crate) enum Rule {
     WriteCombined = 1,
     /// Buffers of its way ended, none locked, in this run.
     Ended = 2,
+    /// No unordered access: only the title's processor writes it
+    /// ([`decide_written`], with the heap's switch).
+    Written = 3,
 }
 
 /// What a census learned of the title's ways of making buffers with
@@ -397,11 +439,29 @@ pub(crate) struct Pool {
     free: BTreeMap<u64, u64>,
     given: HashMap<u64, u64>,
     pub(crate) used: u64,
+    /// Of the buffers given, those only the title's processor writes
+    /// ([`Rule::Written`]), by offset, with their lengths; and their bytes.
+    written: BTreeMap<u64, u64>,
+    pub(crate) written_used: u64,
 }
 
 impl Pool {
     pub(crate) fn new(len: u64) -> Pool {
-        Pool { free: BTreeMap::from([(0, len)]), given: HashMap::new(), used: 0 }
+        Pool { free: BTreeMap::from([(0, len)]), given: HashMap::new(), used: 0, written: BTreeMap::new(), written_used: 0 }
+    }
+
+    /// The buffer given at `at` is one only the title's processor writes.
+    pub(crate) fn note_written(&mut self, at: u64) {
+        if let Some(&len) = self.given.get(&at)
+            && self.written.insert(at, len).is_none()
+        {
+            self.written_used += len;
+        }
+    }
+
+    /// Whether `at` lies in a buffer only the title's processor writes.
+    pub(crate) fn in_written(&self, at: u64) -> bool {
+        self.written.range(..=at).next_back().is_some_and(|(&start, &len)| at < start + len)
     }
 
     /// The offset of `bytes` (rounded up to [`ALIGN`]) of free room, the
@@ -423,6 +483,9 @@ impl Pool {
     pub(crate) fn give(&mut self, at: u64) -> Option<u64> {
         let len = self.given.remove(&at)?;
         self.used -= len;
+        if self.written.remove(&at).is_some() {
+            self.written_used -= len;
+        }
         let (mut start, mut end) = (at, at + len);
         if let Some((&before, &n)) = self.free.range(..start).next_back()
             && before + n == start
@@ -447,7 +510,7 @@ impl Pool {
 /// copy in place that stands for it.
 struct Made {
     _heap: ID3D12Heap,
-    _buffer: ID3D12Resource,
+    buffer: ID3D12Resource,
     mapped: usize,
     len: u64,
     shadow: Arc<Shadow>,
@@ -473,7 +536,16 @@ static HOOKED: AtomicBool = AtomicBool::new(false);
 /// by then); `None` if it cannot be.
 fn made() -> Option<&'static Made> {
     MADE.get_or_init(|| {
-        let made = make(pool_bytes());
+        // With the heap's switch the pool is the larger one, if the card's
+        // budget holds it beside the rest of the run (`crate::ownheap::pool_size`
+        // says why not, once); else the pool of this module's own switch, or
+        // none.
+        let bytes = match crate::ownheap::pool_size(heap_pool_bytes()) {
+            Some(bytes) => bytes,
+            None if mode() != 0 => pool_bytes(),
+            None => return None,
+        };
+        let made = make(bytes);
         match &made {
             Some(m) => {
                 *POOL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Pool::new(m.len));
@@ -547,7 +619,7 @@ fn make(bytes: u64) -> Option<Made> {
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let placed = crate::inplace::Placed { buffer: buffer.clone(), heap: heap.clone(), gpu, bias: 0 };
     let shadow = Arc::new(Shadow::owned(placed, mapped as u64, bytes));
-    Some(Made { _heap: heap, _buffer: buffer, mapped, len: bytes, shadow })
+    Some(Made { _heap: heap, buffer, mapped, len: bytes, shadow })
 }
 
 /// Since the last line: buffers made in the pool and their bytes; given back
@@ -557,11 +629,14 @@ fn make(bytes: u64) -> Option<Made> {
 static MADE_N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static GIVEN_BACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static LOCKS: AtomicU64 = AtomicU64::new(0);
+/// Since the last line: the title's locks of pool buffers only its processor
+/// writes ([`Rule::Written`]).
+static LOCKS_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static WRITES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static REFUSED: [AtomicU64; REFUSALS] = [const { AtomicU64::new(0) }; REFUSALS];
 static ASKED: AtomicU64 = AtomicU64::new(0);
 /// Since the last line: of those made, by rule ([`Rule`]).
-static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static MADE_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Since the start: frees of pool memory that was not a buffer's start.
 static STRAY_FREES: AtomicU64 = AtomicU64::new(0);
 
@@ -602,9 +677,21 @@ pub extern "system" fn allocating(kept: *const [usize; 15], _stack: usize) {
     }
     ASKED.fetch_add(1, Relaxed);
     let (object, usage, bytes) = (kept[RSI], kept[RBP] as u16, (kept[R8] & 0xffff_ffff) as u64);
-    let way = (usage & UNORDERED != 0).then(|| crate::port_classes::way_so_far(object)).flatten();
-    let listed = way.as_ref().is_some_and(|w| makers().is_some_and(|m| m.listed(&w.made, census_seconds())));
-    let rule = match decide(usage, bytes, way.as_ref(), listed, after(), most()) {
+    // With the heap's switch (`VICTORY_OWN_HEAP`) the buffers without
+    // unordered access are asked about too ([`decide_written`]); those with
+    // it as ever, and only with this module's own switch.
+    let written = usage & UNORDERED == 0;
+    let heap = crate::ownheap::wanted();
+    let way = (if written { heap } else { mode() != 0 }).then(|| crate::port_classes::way_so_far(object)).flatten();
+    let decided = if written {
+        if heap { decide_written(usage, bytes, way.as_ref(), heap_most()) } else { Err(Refusal::NotUnordered) }
+    } else if mode() != 0 {
+        let listed = way.as_ref().is_some_and(|w| makers().is_some_and(|m| m.listed(&w.made, census_seconds())));
+        decide(usage, bytes, way.as_ref(), listed, after(), most())
+    } else {
+        Err(Refusal::NotTold)
+    };
+    let rule = match decided {
         Ok(rule) => rule,
         Err(why) => {
             REFUSED[why as usize].fetch_add(1, Relaxed);
@@ -623,6 +710,11 @@ pub extern "system" fn allocating(kept: *const [usize; 15], _stack: usize) {
     MADE_N[0].fetch_add(1, Relaxed);
     MADE_N[1].fetch_add(bytes, Relaxed);
     MADE_BY[rule as usize].fetch_add(1, Relaxed);
+    if rule == Rule::Written
+        && let Some(pool) = POOL.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        pool.note_written(offset);
+    }
     kept[RAX] = m.mapped + offset as usize;
 }
 
@@ -663,9 +755,26 @@ pub extern "system" fn freeing(kept: *const [usize; 15], _stack: usize) {
 
 /// Whether `[address, address + len)` lies in the pool.
 #[inline]
-fn inside(address: u64, len: u64) -> bool {
+pub(crate) fn inside(address: u64, len: u64) -> bool {
     let hi = RANGE.0[1].load(Relaxed);
     hi != 0 && address >= RANGE.0[0].load(Relaxed) && address.saturating_add(len.max(1)) <= hi
+}
+
+/// The pool's range as the title addresses it (`[lo, hi)`; zeros: none yet).
+#[inline]
+pub(crate) fn span() -> (u64, u64) {
+    (RANGE.0[0].load(Relaxed), RANGE.0[1].load(Relaxed))
+}
+
+/// For `crate::ownheap`: the pool's buffer and the offset in it of
+/// `[address, address + len)`, if all of it lies in the pool (where the card
+/// finds the bytes the title's processor wrote there).
+pub(crate) fn place(address: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+    if !inside(address, len) {
+        return None;
+    }
+    let m = MADE.get()?.as_ref()?;
+    Some((m.buffer.clone(), address - m.mapped as u64))
 }
 
 /// The copy for `[address, address + len)` if it lies in the pool: the pool
@@ -700,6 +809,14 @@ pub(crate) fn shader_wrote(id: u64, len: u64) {
 /// through the bus; the way is never ours again, [`decide`]).
 pub(crate) fn locked(at: usize, len: usize) {
     if !inside(at as u64, len as u64) {
+        return;
+    }
+    // A buffer only the title's processor writes ([`Rule::Written`]): the lock
+    // is its way of writing it, and what it reads there are its own bytes.
+    // Counted apart, and not a touch.
+    let offset = at as u64 - RANGE.0[0].load(Relaxed);
+    if POOL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|p| p.in_written(offset)) {
+        LOCKS_WRITTEN.fetch_add(1, Relaxed);
         return;
     }
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -805,7 +922,7 @@ pub(crate) fn frame() {
 fn say(n: f64) {
     let per = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / n;
     let refused: Vec<String> = REFUSED.iter().zip(REFUSAL_NAMES).map(|(r, name)| format!("{name} {:.1}", per(r))).collect();
-    let used = POOL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |p| p.used);
+    let (used, written_used) = POOL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or((0, 0), |p| (p.used, p.written_used));
     let sites = if checking() {
         let by = BY_SITE.lock().unwrap_or_else(|e| e.into_inner());
         let mut all: Vec<(usize, u64)> = by.as_ref().map(|m| m.iter().map(|(&k, &v)| (k, v)).collect()).unwrap_or_default();
@@ -817,10 +934,19 @@ fn say(n: f64) {
     tracing::info!(
         made = format_args!("{:.1}", per(&MADE_N[0])),
         made_kb = format_args!("{:.1}", per(&MADE_N[1]) / 1024.0),
-        made_by_rule = format_args!("listed {:.1}, write-combined {:.1}, ended {:.1}", per(&MADE_BY[0]), per(&MADE_BY[1]), per(&MADE_BY[2])),
+        made_by_rule = format_args!(
+            "listed {:.1}, write-combined {:.1}, ended {:.1}, written by the processor only (VICTORY_OWN_HEAP) {:.1}",
+            per(&MADE_BY[0]),
+            per(&MADE_BY[1]),
+            per(&MADE_BY[2]),
+            per(&MADE_BY[3])
+        ),
         given_back = format_args!("{:.1}", per(&GIVEN_BACK[0])),
         given_back_kb = format_args!("{:.1}", per(&GIVEN_BACK[1]) / 1024.0),
         pool_used_kb = used >> 10,
+        pool_used_written_kb = written_used >> 10,
+        locks_of_written = format_args!("{:.1}", per(&LOCKS_WRITTEN)),
+        pool_kb = (RANGE.0[1].load(Relaxed) - RANGE.0[0].load(Relaxed)) >> 10,
         shader_writes = format_args!("{:.1}", per(&WRITES[0])),
         shader_writes_kb = format_args!("{:.1}", per(&WRITES[1]) / 1024.0),
         touches_locks = format_args!("{:.2}", per(&LOCKS)),
@@ -924,6 +1050,49 @@ mod tests {
         assert_eq!(p.used, 0);
         assert_eq!(p.free.len(), 1, "all joined");
         assert_eq!(p.take(4096), Some(0));
+    }
+
+    #[test]
+    fn a_buffer_only_the_processor_writes_is_the_pools_whatever_the_title_locked() {
+        const MOST: u64 = 16 << 20;
+        // Vertex, index, constant, shader resource and their mixes: taken, also of a way the
+        // title locked, of one a row names dynamic, of one new to the table.
+        for usage in [0x01u16, 0x02, 0x04, 0x08, 0x09, 0x0c] {
+            assert_eq!(decide_written(usage, 4096, Some(&way(0, 0, Class::Unknown)), MOST), Ok(Rule::Written), "{usage:#x}");
+            assert_eq!(decide_written(usage, 4096, Some(&way(0, 7, Class::Dynamic)), MOST), Ok(Rule::Written), "{usage:#x}");
+        }
+        // Unordered access is the other rule's ([`decide`]).
+        assert_eq!(decide_written(0x88, 4096, Some(&way(9, 0, Class::Unknown)), MOST), Err(Refusal::NotUnordered));
+        assert_eq!(decide_written(0x80, 4096, Some(&way(9, 0, Class::Unknown)), MOST), Err(Refusal::NotUnordered));
+        // A creation the layer was not told of; no bytes; too many.
+        assert_eq!(decide_written(0x01, 4096, None, MOST), Err(Refusal::NotTold));
+        assert_eq!(decide_written(0x01, 0, Some(&way(0, 0, Class::Unknown)), MOST), Err(Refusal::Size));
+        assert_eq!(decide_written(0x01, MOST, Some(&way(0, 0, Class::Unknown)), MOST), Ok(Rule::Written));
+        assert_eq!(decide_written(0x01, MOST + 1, Some(&way(0, 0, Class::Unknown)), MOST), Err(Refusal::Size));
+        // And the first rule still refuses what has no unordered access.
+        assert_eq!(decide(0x01, 4096, Some(&way(9, 0, Class::Unknown)), true, 3, MOST), Err(Refusal::NotUnordered));
+    }
+
+    #[test]
+    fn the_pool_knows_its_buffers_only_the_processor_writes() {
+        let mut pool = Pool::new(1 << 20);
+        let (a, b, c) = (pool.take(1000).unwrap(), pool.take(300).unwrap(), pool.take(4096).unwrap());
+        assert_eq!((a, b, c), (0, 1024, 1536));
+        pool.note_written(a);
+        pool.note_written(c);
+        // (Twice is once; an offset that is no buffer's start is nothing.)
+        pool.note_written(c);
+        pool.note_written(c + 256);
+        assert_eq!(pool.written_used, 1024 + 4096);
+        // Anywhere in such a buffer, to its last byte; not in the one between, not behind.
+        assert!(pool.in_written(a) && pool.in_written(a + 1023) && pool.in_written(c) && pool.in_written(c + 4095));
+        assert!(!pool.in_written(b) && !pool.in_written(b + 511) && !pool.in_written(c + 4096));
+        // Given back, it is no longer one; the room is the pool's again.
+        assert_eq!(pool.give(a), Some(1024));
+        assert!(!pool.in_written(a) && pool.in_written(c));
+        assert_eq!((pool.written_used, pool.used), (4096, 512 + 4096));
+        assert_eq!(pool.take(1024), Some(0));
+        assert!(!pool.in_written(0), "a new buffer where one of them was is not one until noted");
     }
 
     #[test]

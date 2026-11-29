@@ -71,8 +71,26 @@ impl Placed {
     /// Whether the card takes the source out of the owned buffer's mapping
     /// and the destination's title memory may be left to the landing
     /// (`crate::ownbuf::placed_lands`).
+    ///
+    /// The same out of the pool of buffers in card memory, with the heap's
+    /// switch (`crate::ownheap`): the processor would read it through the bus.
     pub(super) fn source_on_card(&self) -> bool {
-        self.from.is_none() && crate::ownbuf::placed_lands(self.src, self.len)
+        self.from.is_none() && (crate::ownbuf::placed_lands(self.src, self.len) || crate::ownheap::holds(self.src as u64, self.len as u64))
+    }
+
+    /// At submission, for a copy whose destination is card memory the title
+    /// maps (`crate::ownheap`): the list's upload memory takes the source's
+    /// bytes if the card copies from there, and nothing else is done (title
+    /// memory at the destination is what the card's copy writes). Gives the
+    /// bytes if it took them.
+    pub(super) fn take_source(&self) -> Option<Vec<u8>> {
+        let to = self.from?;
+        let mut bytes = vec![0u8; self.len];
+        // (What is not there reads as zeros, as any copy's source.)
+        copy_mapped(bytes.as_mut_ptr(), self.src as *const u8, self.len, false);
+        // SAFETY: the list's own upload memory of that many bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
+        Some(bytes)
     }
 
     /// Whether flights that write `written` are waited for.
@@ -353,8 +371,14 @@ pub(crate) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList)
 /// And the owned buffer, with `VICTORY_OWN_BUFFER_COPIES_CARD`: the card
 /// copies out of it at the copy's place, so the layer does not read the
 /// source on the processor (`crate::ownbuf::copies_card`).
+///
+/// And the pool of buffers in card memory, with the heap's switch
+/// (`crate::ownheap`), always: what the card wrote there is nowhere else, and
+/// the processor would read it through the bus, maybe before the card has
+/// written it.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
-    crate::shadow::peek(src as u64, len as u64).filter(|s| (s.written() && !s.in_place()) || crate::ownbuf::copies_card(src as u64, len as u64))
+    crate::shadow::peek(src as u64, len as u64)
+        .filter(|s| (s.written() && !s.in_place()) || crate::ownheap::is_heap(s.id()) || crate::ownbuf::copies_card(src as u64, len as u64))
 }
 
 impl HostList {
@@ -367,7 +391,19 @@ impl HostList {
         let Some(host) = host() else {
             return false;
         };
-        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
+        // (A destination in place is title memory itself and is copied at
+        // submission, as before; but the pool of buffers in card memory, with
+        // the heap's switch, `crate::ownheap`, is the card's: the copy is done
+        // there at its place, and never by the processor.)
+        let found = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place() || crate::ownheap::is_heap(s.id()));
+        // Out of that pool into memory with no host copy yet: one is made, so
+        // that the processor does not read the pool through the bus at
+        // submission (the bytes land in title memory like a shader's).
+        let found = match found {
+            None if crate::ownheap::holds(src as u64, len as u64) => crate::shadow::find(dst as u64, len as u64).filter(|s| !s.in_place()),
+            found => found,
+        };
+        let Some(to) = found else {
             crate::ownbuf::beside(crate::ownbuf::Beside::PlacedIn, dst as u64, src as u64, len as u64);
             return false;
         };

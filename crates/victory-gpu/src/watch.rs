@@ -2842,6 +2842,8 @@ impl std::hash::Hasher for PageHash {
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
     crate::ownbuf::beside(crate::ownbuf::Beside::Landing, at as u64, 0, len as u64);
+    // (Into the pool of buffers in card memory, with the heap's switch: counted, `crate::ownheap`.)
+    crate::ownheap::landing(at, len);
     crate::ownbuf::account::landed(at, len);
     #[cfg(feature = "diagnostics")]
     crate::readsites::landing(at, len);

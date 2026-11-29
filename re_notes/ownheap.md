@@ -1,4 +1,4 @@
-# The title's write-combined general heap onto card memory of ours (`fast/ownheap`, 2026-11-28)
+# The title's write-combined general heap: its buffers onto card memory of ours (`fast/ownheap`, 2026-11-28)
 
 Started from `fast/submitpath` `84780e92c`. Marks: **read** (code or the title's image, by
 address), **measured** (named file), **derived** (from what), **assumed**. Addresses are
@@ -38,8 +38,13 @@ image offsets of build 1.0.2.1 (`title+0x...`); nothing of the image is copied h
     of the object's byte `+0x10`; 2 and 3 go to `title+0x24746d0`), by `title+0x248e070` and
     by `title+0x75440`.
   - `title+0x2474690` has two callers: **the buffer creation `title+0x6dc20`** (the call at
-    `title+0x6dce2`, 16-byte alignment) and **the texture creation `title+0x193de10`** (a
-    texture laid out from bytes at its making).
+    `title+0x6dce2`, 16-byte alignment) and **the texture creation `title+0x193de10`**. The
+    texture creation takes the pool's memory for every texture it is handed no memory for and
+    that is not made by the device alone: render targets and depth buffers (usage bits 0x20,
+    0x40) as well as textures filled from bytes at their making (the fill is `title+0x16f7100`).
+    One kind of depth buffer asks the system itself (`XMemVirtualAlloc(0, size, 0x20003000,
+    0x283, 0x2004)`, not write-combined). So **the pool holds textures beside the buffers**,
+    mixed by one allocator; section 3 says what that costs.
   - `title+0x5b67c80` takes one block directly; `title+0x2472ef0`, `title+0x2482c60` and
     `title+0x56a6db0` give memory back; `title+0x291a00`, `title+0xbfaea0` and `title+0x54933c0`
     only ask whether a pointer is the pool's (function at `+0xc0`).
@@ -92,88 +97,170 @@ image offsets of build 1.0.2.1 (`title+0x...`); nothing of the image is copied h
   entry: the slow form that made 10.6 to 12.2 million entries a film before the reservation
   got its span (the comment at `descriptor.rs:1199`). The heap needs a span of its own.
 
-## 3. Three things the plan of submitpath.md 9 did not have
+## 3. What decides the route: the textures in the heap (found after the first plan)
 
-1. **The host device does not exist when the heap is allocated.** `combined3` `run.log`: the
-   heap's call is logged at 00:49:21.880, the host adapter at 00:49:22.397. `host::host()`
-   makes the device on first use, so the answer at the allocation makes it half a second
-   earlier, on the title's thread, inside the title's start-up. **Not run.**
-2. **Our own 40-bit record** (section 2).
-3. **A second owned region already exists.** `cardua.rs` (`VICTORY_CARD_UA`) is a pool in card
-   memory the processor maps, answered by one copy in place, with a seam of four lines in
-   `shadow.rs`. So a second region does not need the 66 functions of `ownbuf` made generic:
-   most of them serve the mirror (tellings, arenas, the check), which a region the title
-   writes itself never uses. What it needs is listed in section 5.
+The first version of these notes chose the whole range as one buffer in card memory, answered at
+the pool's `XMemVirtualAlloc`. I wrote most of it and then read the layer's own reads of the heap
+by caller, which the earlier notes had not done. That reading rejects the whole-range route.
 
-## 4. What really sets the size: the processor-side consumers lose their order
+- **Measured** (`bench/rootlayout-exe/combined3-census.txt`, the last lines; one window of 20
+  frames; callers resolved with the run's binary `victory-52d48490a.exe` and its PDB): of the
+  pages of the heap that a copy of the layer's own touched first in a frame, 52,364 are named by
+  caller. By what they are:
+  - **texture uploads, 21,244 (41 %)**: `host::read_plain < host::copy_mapped_as <
+    texture::with_read` in `texture::Staging::refresh_timed` 20,640, at the line of its
+    write-watched branch (`texture.rs:1524` of that binary: the watch said the texture's pages
+    were written, so it is read whole); `texture::readable < texture::mapped_bytes` 604;
+  - refreshes of host copies, 26,512 (51 %): `host::copy_mapped_as < shadow::Shadow::copy <
+    shadow::Shadow::take` 19,628; `Shadow::take_landed` 6,052 (two places); another caller of
+    `Shadow::copy` 832;
+  - landings, 4,096 (8 %): `safecopy::merge < land::piece < Shadow::land_card` 2,844,
+    `Shadow::merge_under_writes` 1,252;
+  - the rest (512): `memory::Memory::bring` 300, `Host::submit` (fills and copies) 212.
+  The window's frames say "the layer's copies touched 1,353 to 3,266 pages first" each, so the
+  texture uploads are of the order of a thousand 4 KiB pages, 4 MB, a frame in that window.
+  **Not known**: which textures, how large, and whether the title wrote them or only their
+  neighbours on the same pages (the write watch is by page).
+- **Read** (`texture.rs`, `Staging::refresh_timed`): a texture is read whole from title memory
+  on the processor and turned into the host's layout (`detile`) when the write watch says its
+  pages were written; where memory cannot be watched the texture is guarded instead, and where
+  neither works it is **hashed whole at every check**.
+- **Derived**: a mapping of card memory can be neither watched nor guarded (the system refuses
+  a change of its protection, error 87, ownbuffer.md), and the processor reads it at 13 to 42
+  MB/s (measured, submitpath.md 9). With the whole heap there, every sampled texture of the
+  heap is read whole through the bus at every check: 4 MB alone is 95 to 300 ms. The route
+  would be correct and unusable. Moving the uploads onto the card needs the title's texture
+  layouts undone by a shader of ours, a job of its own with nothing built for it.
+
+So the heap cannot leave the mirroring as a range. **Its buffers can leave it one by one**, and
+the code that does it exists.
+
+## 4. What exists: the buffer creation's allocation is already ours to answer
+
+`cardua.rs` with `victory_loader::card_ua` (`VICTORY_CARD_UA`, off in the combined set): the
+title's allocation of a buffer object's memory (`title+0x6dce2`, the call to `title+0x2474690`
+inside the creation `title+0x6dc20`) is pointed at a thunk that asks the layer first; the title's
+free of such memory (`title+0x1086b0`) is filtered by range and gives the room back after the
+submissions sent before it have run (`host::retire_after_submissions`). The memory is a pool in
+card memory the processor maps (one heap, one buffer over it, one copy in place for every ask,
+256-byte alignment a buffer). Its rule takes only buffers with unordered access that the title
+never reads back, up to 1 MiB each, in a pool of 64 MB (**read**; the reading of the two places
+is the earlier agent's, `victory-loader/src/card_ua.rs`, not repeated by me).
+
+What that module does not have, because a shader-written buffer seldom needs it: the layer's own
+processor-side steps for memory that exists on the card alone (section 5).
+
+## 5. The processor-side consumers lose their order
 
 With the mirror, a step of ours that reads title memory on the processor (a constant fill, a
-title copy done at submission, a texture upload) is made right by the flights: writes of the
-card are declared, landed into title memory, and the step waits for them. That wait is the
-blamed wait of submitpath.md 3. With the heap in card memory nothing is declared and nothing
-lands, so:
+title copy done at submission) is made right by the flights: writes of the card are declared,
+landed into title memory, and the step waits for them. That wait is the blamed wait of
+submitpath.md 3. A buffer in the pool has no title memory apart from the card's; nothing is
+declared and nothing lands, so:
 
-- a processor read of the heap at submission is **slow** (0.8-3.4 us a load) and **can be
-  early**: the card may not have run the earlier submissions that write those bytes;
-- a processor write into the heap at submission (what `Placed::prepare` does for a title copy)
-  **is seen by lists still in the air**, which on the console read the old bytes.
+- a processor read of it at submission is **slow** (0.8-3.4 us a load) and **can be early**: the
+  card may not have run the earlier submissions that write those bytes (a title copy on the card);
+- a processor write into it at submission (what `Placed::prepare` does for a title copy) **is
+  seen by lists still in the air**, which on the console read the old bytes.
 
-So every such step has to move into the queue's order. This is the work, not the count of
-`ownbuf` call sites. For each consumer:
+Every such step moves into the queue's order:
 
-| consumer | today | with the heap on the card |
+| consumer | today (buffer in the heap) | buffer in the pool, with the switch |
 |---|---|---|
-| constant fill out of the heap | processor copy at submission, waits for flights | a copy on the card in a list of ours ahead of the submission's lists (after every earlier flight by the queue's order); if a title copy of the same submission writes its source, taken from that copy's source instead |
-| title copy into the heap | on the card at its place, and title memory written at submission | on the card at its place only; nothing written at submission |
-| title copy out of the heap | source read on the processor, or on the card if shaders wrote it | always on the card at its place; the destination lands like any shader's write |
-| refresh, write watch, guard, landing, send | per range | none: the copy is the heap |
-| texture upload out of the heap | processor read | processor read through the bus: counted, to be 0 or moved out at creation |
-| the title's own reads | ordinary memory | through the bus after its own fence wait: 3.5 pages a frame in one window |
+| constant fill out of it | processor copy at submission, waits for flights | a copy on the card in a list of ours ahead of the submission's lists; if a title copy of the same submission writes its source, taken from that copy's source instead |
+| title copy into it | on the card at its place, and title memory written at submission | on the card at its place only; nothing written at submission |
+| title copy out of it | source read on the processor, or on the card if shaders wrote it | always on the card at its place; the destination lands like any shader's write |
+| refresh, write watch, guard, landing, send | per range | none: the copy is the pool |
+| a view's own bytes (`shadow::exact`), the heap pass | refreshed from title memory | copied from the pool on the card |
+| a view of placed memory | named whole in its record | named whole by a span of its own (the pool lies past 1 TiB; else a table entry each) |
+| the title's own reads | ordinary memory | through the bus: of the 3.5 pages a frame of section 1, the 1.0 outside landed ranges |
 
-## 5. The routes, weighed
+## 6. The routes, weighed again
 
-**A. The `ownbuf` places made generic over regions.** Removes everything, but rewrites the
-reservation's working code for a region that needs a twelfth of it. Rejected.
+**A. The `ownbuf` places made generic over regions.** Rewrites the reservation's working code
+for a region that needs a twelfth of it. Rejected, as before.
 
-**B. The whole range as one owned buffer, answered at the title's own allocation call
-(chosen).** The title's `XMemVirtualAlloc` for the pool is answered with the mapping of one
-buffer in card memory the processor maps; the title's allocator runs on it unchanged (section
-1). This is also the "title takes card memory we hand out" route in its smallest form: the
-one call is where the title asks, and no instruction of the title's is changed.
-- Removes: refreshes, sends, write watch, guards and landings for the range; the waits for
-  flights before fills (nothing in the range is ever in the air).
-- Leaves: the fills themselves (a copy on the card each, until constants are bound in place);
-  the title's own reads through the bus.
-- Can go wrong: section 4's order; a title pointer cut to 40 bits; the early host device;
-  textures or other classes the layer reads on the processor (counted from the first run);
-  one resource used for reading and writing in one list (as the reservation's `B` already is).
-- Card memory: 1,278 MB on series-s (**measured**, the test of submitpath.md 9), 2,199 MB on
-  the other model (**derived** from the size table). `combined3` peaked at 7,911 MB in use of
-  an 11,316 MB budget (**measured**, `summary.txt`); plus the heap 9,189 MB, plus 440 MB for
-  the top texture level (the earlier agent's figure, not verified) 9,629 MB. Host copies of
-  the heap's buffers that lie in card memory today go away; how many MB is not measured.
-- Work: stage 1 below is built; stages 2 and 3 are each a few hundred lines and a run.
+**B. The whole range as one buffer of ours, answered at the pool's allocation.** Rejected
+(section 3): the pool's textures. What I had built of it (the answer in `xmem`, the tripwire for
+40-bit pointers, the early host device) is taken out again and is in no commit.
 
-**C. A patch of the title's allocation by use** (the buffer creation's call at
-`title+0x6dce2`, as `VICTORY_CARD_UA` does for one class). Leaves the watch and the landings
-for everything not taken, needs a rule per class, and the first such rule gained little
-(ownres.md 19). Kept as **the exit for a class that reads too much through the bus**: such a
-class is answered with ordinary memory at its creation and stays mirrored.
+**C. The buffer creation's allocation, widened to every buffer only the processor writes
+(chosen).** `VICTORY_OWN_HEAP=1` makes `cardua`'s pool larger (`VICTORY_OWN_HEAP_MB`, 512) and
+gives it every buffer **without unordered access**, up to `VICTORY_OWN_HEAP_MOST` KiB (16,384)
+each (`cardua::decide_written`). Shaders cannot write such a buffer, so the card reads what the
+title's processor wrote with nothing in between, and a read by the title's processor gets its
+own bytes back: slow, never wrong. That is why neither the title's lock (its way of writing a
+buffer) nor a row that names the place dynamic keeps a buffer out, where the first rule had to
+refuse both. Buffers with unordered access keep the first rule and its own switch.
+- Removes, for every buffer taken: host copy, refresh, send, write watch, guard, landing, and
+  the wait for flights before a fill of it (nothing of it is ever in the air). The blamed waits
+  were fills of constant buffer objects that a title copy on the card writes (card_steps.rs,
+  `holder`): constant buffers have no unordered access and are taken.
+- Leaves in the heap, mirrored as today: the textures; buffers with unordered access (unless
+  `VICTORY_CARD_UA=1` takes them); buffers refused for size or a full pool; whatever
+  `title+0x248e070`, `title+0x75440` and `title+0x5b67c80` allocate (not read by me). The write
+  watch still walks the heap for those; how much less is the run's to say.
+- Can go wrong:
+  - the title frees a buffer's memory by another way than `title+0x1086b0`. The earlier reading
+    names that routine's five callers; I have not read `title+0x248e070` and `title+0x75440`
+    (other takers of the pool's memory), nor whether a lock that discards gives a buffer new
+    memory. A pool pointer in the title's own free would be an address outside its pool: the
+    title's pointer checks (`title+0x291a00`, `title+0xbfaea0`, `title+0x54933c0`) decide what
+    happens then. The film through films of `VICTORY_CARD_UA` shows it for shader-written
+    buffers only;
+  - the title writes a buffer the card has yet to read. On the console the card reads the
+    title's memory itself, so the title already waits for its fences; that holds here while
+    the layer tells the title of a submission only after the host ran it. The owned buffer of
+    the reservation lives by the same rule in every combined run;
+  - the title's processor reads more of its buffers than the one census window says;
+  - a view of 12-byte elements that starts at a buffer's first byte is on an element of the
+    title's buffer but, two times in three, not of the pool (256 is no multiple of 12): it gets
+    a copy of its own bytes, made on the card at each list (`from_heap`). Counted.
+- Card memory: the pool's size, 512 MB by default, against a peak of 7,911 MB in use of an
+  11,316 MB budget in combined3 (**measured**, its `summary.txt`). The pool is refused when the
+  budget cannot hold it beside `VICTORY_OWN_HEAP_REST_MB` (8,400: that peak plus 440 MB for the
+  top texture level, the earlier agent's figure, not verified). How many MB of buffers the film
+  holds at once is **not known**: a full pool refuses further buffers (counted), which stay in
+  the heap. Host copies of the taken buffers that lie in card memory today go away.
+- Work: built (section 7). What a run may ask for next is listed in section 8.
 
-**D. Only the classes that put waits on the path.** The waits are fills of constant buffer
-objects written by a title copy on the card. Their makers are not known without a census run.
-Route B removes the same waits without knowing them.
+**D. Only the classes that put waits on the path.** Route C takes them without knowing their
+makers.
 
-## 6. Stages
+## 7. What is built (`fast/ownheap`)
 
-1. **Built** (section 7): the module, the answer at the allocation with its fall-backs, the
-   lookups, the record span, the title's later calls on the mapping, fills and copies in the
-   queue's order, counters of everything the layer still reads out of the range.
-2. After the first run: whatever the counters name (textures, copies left to the processor),
-   and the fills bound in place where the address allows (`constplace`, `rootlayout`).
-3. Classes the title reads too much: ordinary memory at their creation (route C's hook).
+One stage, behind `VICTORY_OWN_HEAP=1`, off by default. Without the switch no path changes:
+every seam asks `ownheap::wanted()` or a span that is empty.
 
-## 7. What is built
+- `cardua.rs`: `decide_written` (pure, tested); the pool's size and biggest buffer with the
+  switch; the pool remembers which of its buffers only the processor writes, so that the title's
+  lock of one is counted apart and not as a touch (pure, tested); `place` and `span` for the
+  consumers; the patches are asked for by either switch.
+- `ownheap.rs`: the pool's size against the card's budget (`fits`, pure, tested) and what it
+  leans on (the card's steps and the copies at their place must be on, else nothing is taken);
+  the fills (`fill`, `plan`: pure, tested, with chains of copies); the copies (`copied_into`,
+  `copied_out`, `step_copy`); other copies over the pool (`from_heap`, `coming`,
+  `card_refresh`); the list of copies ahead of a submission (`take_batch`, `sent`, `record`:
+  tested on the card); the counters and the three lines a frame-rate line.
+- Seams: `host.rs` (`root_constants_held` never fills early out of the pool; `run_deferred`'s
+  fill, placed copy and copy steps; `take_coming`; the batch behind the owned buffer's in
+  `submit`; `copy_mapped_as` and `read_into` count reads of the pool); `host/place.rs`
+  (`place_copy` takes a destination in the pool and makes a host copy for a destination that
+  has none when the source is the pool; `shaders_own`; `Placed::take_source`,
+  `Placed::source_on_card`); `shadow.rs` (`Shadow::refresh` for a view's own bytes,
+  `gpu_writes`' count); `descriptor.rs` (the pool's span in a placed view's record, tested);
+  `texture.rs`, `watch.rs` (counts); `ownbuf.rs` (`card_place`, for a fill behind a copy out of
+  the reservation).
 
-See the commits on `fast/ownheap` and the module's own documentation
-(`crates/victory-gpu/src/ownheap.rs`). This section is filled in as the stages land.
+Tests and builds as run are in the report of this branch and the commit messages.
+
+## 8. After the first run
+
+1. Whatever the counters name: fills left to the processor, copies done by the processor, reads
+   through the bus, shader writes on other copies over the pool, frees that are no buffer's
+   start.
+2. The pool's size from "pool full" and the bytes in use.
+3. Constant buffers of the pool bound where they lie (`constplace`, raw views): no fill at all.
+4. Views of 12-byte elements, if their copies are many: three more buffers over the pool's heap,
+   64 KiB apart, give every such start an element (65,536 is 4 past a multiple of 12).
+5. The title's own readers, if a census of the pool shows more than the one known.
