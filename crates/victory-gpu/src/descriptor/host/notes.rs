@@ -168,6 +168,13 @@ impl Notes {
     /// Notes `note` for slot `index`. `queued` says whether the slot may be
     /// in the queue (`Queued::may`); a removal of one that is not, with no
     /// note waiting, is nothing.
+    ///
+    /// The word is set before the mark: a drain between the two does not
+    /// see the note. A writer of the same slot in the form of before (under
+    /// the lock, which drains first) could then apply its own operation
+    /// before this earlier one, which the next drain applies after it. Only
+    /// a process that alternates `VICTORY_HEAP_NOTES` (`VICTORY_AB`) has
+    /// such writers beside notes; with the switch fixed, none.
     pub(super) fn post(&self, index: u32, note: Note, queued: impl Fn() -> bool) -> Posted {
         let Some(word) = self.words.get(index as usize) else {
             return Posted::Nothing;
