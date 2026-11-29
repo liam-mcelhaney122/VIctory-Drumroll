@@ -184,3 +184,62 @@ textures` against all long calls: `bh-v1` 208 s 4.62 of 74.05 (6 %), 200 s 7.32 
 `bh-l1` 216 s 2.00 of 144.78 (1 %); with the other list threads' waits behind its lock
 (`texture_slot_since` and the like, 1 to 3 ms a frame) and the call it lies in, it is most of the
 few calls over 5 ms. Left to the texture uploads agent.
+
+## 6. How to read what this branch adds (for whoever reads the run)
+
+**The cost line** (with every frame line, only with `VICTORY_INDIRECT_COSTS=1`; target
+`victory_gpu::indirectcall`). Every figure is per frame: the sums since the line before divided
+by the frames since then. Each list thread hands its sums over every 256 calls, so a line can
+lack up to 255 calls a thread and the next one has them: read lines over a phase, not one line.
+Word by word:
+
+- `VICTORY_INDIRECT_REPEAT now on|off`: the repeat switch at the moment the line was written (under
+  `VICTORY_AB` the line just after a switch still holds calls of the other set: drop the first
+  line of each phase).
+- `all calls X ms (N calls, U us each)`: N indirect executions that got past the checks (a host
+  pipeline of the right kind, argument and count buffers found, a host signature); X the sum of
+  their five stages, U = X / N. Calls refused before that are not counted at all (the frame line's
+  "dropped ... and N indirect" counts those). Not inside X: `list.rs`'s prologue (the signature's
+  layout, the buffers' pointers, the list's state mutex), so X is a little under the timeline's
+  list-call time for the same calls.
+- `checks`: from the start of `State::execute_indirect` to the clamp: pipeline lookup, kind,
+  `shadow::find_any` for arguments and count, `host_signature`.
+- `clamp`: the arguments' refresh and their clamp: a place in the open batch, a new batch's pass,
+  a window hit, or a clamp pass of its own.
+- `bind`: `prepare` / `prepare_for` / `bind` (0 for a repeated call, apart from the decision).
+- `the host's ExecuteIndirect`: the driver call (two for a dispatch split past 65,535 groups).
+- `after`: two pieces summed: the diagnostics' notes and the mesh scissor before the driver call,
+  and `drew`, the counters and the mesh scissor after it.
+- `of them of 50 us or more X ms (N calls, U us each): ...`: the same five stages for the calls
+  whose five stages add up to 50 us or more: the part of the timeline's "a long list call" made
+  of indirect executions. This is the stage split of the long calls.
+- `counts:` (per frame):
+  - `right after another`: calls the thin recorder ran directly after another indirect execution
+    of the same list, no call between (counted whether the repeat is on or not). This bounds what
+    the repeat can ever take; compare it with `calls` (N above).
+  - `repeated without a bind`: of those, recorded with no bind (repeat on only).
+  - `not repeated: the pipeline is per bind`: same key as the call before, but the pipeline has a
+    stage that stores to buffers or has root unordered views, reads title memory by address, is
+    the structure builder, or has a light probe or the ambient stand-in. Widening here means
+    making those per-bind pieces (write-back notes, the memory directory's faults) safe to keep
+    for a repeated draw; dispatches are not offered at all and land here.
+  - `not repeated: a clamp pass`: this call recorded a clamp pass (a new batch, a window, a split
+    dispatch, a count buffer), which replaced the host list's pipeline. Widening here means
+    setting the title's pipeline back after our pass and reusing the rest of the bind, or
+    clamping without a pass of ours.
+  - `not repeated: another pipeline or list before`: the call before was of another title
+    pipeline, host pipeline object, host list or kind, or did not run. Widening here is a
+    different design: reusing tables between draws that differ, not a repeat.
+  - (Repeat off: only `right after another` and the clamp counts move; the three refusals and
+    `repeated` stay 0.)
+  - `batch passes opened`, `places in a batch`, `window hits`, `clamp passes of their own`: how
+    each call's arguments were clamped. A pass opened or of its own is a compute dispatch of
+    ours with its barriers, and makes the next bind set the pipeline again.
+  - `dropped`: counted calls that did not run after all (the clamp or the bind failed).
+
+**The timeline spans** (always built in; kept when 5 us or more, like every span): `indirect: the
+clamp`, `indirect: the bind`, `indirect: the host's ExecuteIndirect`, on the list threads, nested
+inside "a long list call". Sum them over the calls they lie in (same thread, inside the call's
+time) to split the long calls by stage within a timeline window, and to see which stage the
+present's chain passes through. Spans under 5 us are not kept, and checks and after have no span,
+so for complete sums by stage use the cost line; the spans are for placing a stage in time.
