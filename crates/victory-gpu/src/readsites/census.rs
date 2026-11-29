@@ -178,6 +178,18 @@ pub(super) fn said(frames: u64, distinct: u64, name: impl Fn(usize) -> String) -
         handler_ns as f64 / 1e6 / f,
         arming_ns as f64 / 1e6 / armed.max(1) as f64,
     )];
+    // The decision rule's figures for these reads (`re_notes/submitpath.md` 7).
+    let p = all as f64 / f;
+    out.push(format!(
+        "read census, the rule: {p:.1} pages a frame from card memory cost {:.2} to {:.2} ms at one load a page and {:.1} to {:.1} ms at 256 \
+         (0.8 to 3.4 us a load); break-even for 6 ms of the chain is {:.0} to {:.0} loads a frame",
+        p * 0.8 / 1e3,
+        p * 3.4 / 1e3,
+        p * 256.0 * 0.8 / 1e3,
+        p * 256.0 * 3.4 / 1e3,
+        loads_at_break_even(6000.0, 3.4),
+        loads_at_break_even(6000.0, 0.8),
+    ));
     for (instruction, caller, counts) in pairs.iter().take(20) {
         let by: Vec<String> = WHOSE.iter().zip(counts).filter(|(_, n)| **n > 0).map(|(w, n)| format!("{w} {:.2}", *n as f64 / f)).collect();
         out.push(format!(
