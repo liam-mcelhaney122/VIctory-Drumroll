@@ -170,6 +170,21 @@ fn mirror(handle: u64) {
     }
 }
 
+/// `f` with the host heap of the shader-visible heap of the title's whose
+/// slot `handle` is (`crate::tablesfill`: a table's fill, on the title's
+/// thread), while the heaps' list is held; `None` if there is none yet.
+#[cfg(windows)]
+pub(crate) fn with_heap_at<R>(handle: u64, f: impl FnOnce(&host::HostHeap) -> R) -> Option<R> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let &(_, _, at) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle))?;
+    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes the
+    // `SHADER_HEAPS` lock held here.
+    let heap = unsafe { &*(at as *const Heap) };
+    heap.index(handle)?;
+    let host = heap.host.get()?.as_ref()?;
+    Some(f(host))
+}
+
 /// Whether [`sync_heaps`] is done (`VICTORY_HEAP_SYNC=0`: not).
 #[cfg(windows)]
 fn sync_on() -> bool {

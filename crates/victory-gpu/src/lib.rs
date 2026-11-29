@@ -110,6 +110,8 @@ pub mod port_descriptors;
 #[cfg(windows)]
 pub mod tablefill;
 #[cfg(windows)]
+pub mod tablesfill;
+#[cfg(windows)]
 mod bindholders;
 #[cfg(windows)]
 mod tablereads;

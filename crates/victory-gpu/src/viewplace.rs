@@ -346,6 +346,76 @@ pub(crate) fn made(
     made
 }
 
+/// What a table's fill found for one record (`crate::tablesfill`).
+pub(crate) enum AtFill {
+    /// The place's descriptor was copied into the destination: the view it
+    /// was made from and the resource it holds (both cloned out of the cell).
+    Copied(View, Kept),
+    /// No place for this record's key in its cell.
+    Empty,
+    /// A place for it, made at another epoch.
+    Epoch,
+    /// The cell holds another record's place.
+    Other,
+    /// Not a view's record, or not a kind that is placed (a constant buffer,
+    /// a sampler), or the store is not there.
+    Unplaced,
+}
+
+/// For a table's fill (`crate::tablesfill`): the host descriptor of the view
+/// the record `words` names, copied from its place into `to` (a slot of a
+/// heap the card sees, written by this caller alone: the title's fill), if a
+/// place of form 0 (no twin) stands for it at the epoch now. No view is made
+/// and no view is looked up: the cell is the key's ([`cell_of`]), and the view
+/// of a key is fixed for its life (a views-table entry and its generation, or
+/// a view named whole by its record), so the place's own view is the
+/// record's. The cell's lock is held for the compare and the copy only.
+pub(crate) fn fill_into(words: [u32; 3], to: D3D12_CPU_DESCRIPTOR_HANDLE) -> AtFill {
+    let Some(key) = key_of(words) else {
+        return AtFill::Unplaced;
+    };
+    let Some(store) = store() else {
+        return AtFill::Unplaced;
+    };
+    let form = form(false, false);
+    let cell = cell_of(key, form, store.cells.len());
+    let epoch = epoch();
+    let mut held = store.lock(cell);
+    match held.as_mut() {
+        Some(e) if e.key == key && e.form == form && e.epoch == epoch => {
+            if !placeable(&e.view) {
+                return AtFill::Unplaced;
+            }
+            copy(to, store.place(cell, 0));
+            e.seen = crate::frame::current();
+            AtFill::Copied(e.view.clone(), e.kept.clone())
+        }
+        Some(e) if e.key == key && e.form == form => AtFill::Epoch,
+        Some(_) => AtFill::Other,
+        None => AtFill::Empty,
+    }
+}
+
+/// For the check of a table's fill (`VICTORY_TABLES_AT_FILL_CHECK`): the bytes
+/// and the resource of the place that stands for `words` at the epoch now, if
+/// one does.
+pub(crate) fn placed_bytes(words: [u32; 3]) -> Option<([u8; 32], Option<usize>)> {
+    let key = key_of(words)?;
+    let store = store()?;
+    let form = form(false, false);
+    let cell = cell_of(key, form, store.cells.len());
+    let epoch = epoch();
+    let held = store.lock(cell);
+    let e = held.as_ref().filter(|e| e.key == key && e.form == form && e.epoch == epoch)?;
+    Some((bytes_at(store.place(cell, 0)), e.kept.as_ref().map(|k| k.as_raw() as usize)))
+}
+
+/// The first 32 bytes of a descriptor of a heap the card does not see (the
+/// check of a table's fill).
+pub(crate) fn descriptor_bytes(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> [u8; 32] {
+    bytes_at(at)
+}
+
 /// The check of a hit: the old making into the caller's places, compared with
 /// the place's bytes and resource.
 fn checked(
