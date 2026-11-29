@@ -112,8 +112,12 @@ pub(crate) fn key_of(words: [u32; 3]) -> Option<u64> {
 /// The cell of `key` in `form` among `cells` (a power of two).
 pub(crate) fn cell_of(key: u64, form: u8, cells: usize) -> usize {
     debug_assert!(cells.is_power_of_two());
-    let h = (key ^ u64::from(form).rotate_right(3)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    ((h ^ (h >> 29)) >> 16) as usize & (cells - 1)
+    // (Every bit of the key and the form reaches every bit of the cell: a
+    // finaliser of SplitMix64.)
+    let mut h = key ^ u64::from(form).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (h ^ (h >> 31)) as usize & (cells - 1)
 }
 
 /// Whether a view of this kind is placed: views of resources and of placed
@@ -535,6 +539,10 @@ mod tests {
         assert!(differ > 4900, "{differ}");
         // Neighbouring entries of the views table spread over the cells.
         let used: std::collections::HashSet<usize> = (0..1024u64).map(|i| cell_of(1 << 32 | i, 0, cells)).collect();
+        assert!(used.len() > 600, "{}", used.len());
+        // And records that differ only in their second word (a generation, a
+        // placed view's shape and high address bits).
+        let used: std::collections::HashSet<usize> = (0..1024u64).map(|g| cell_of(g << 32 | 7, 0, cells)).collect();
         assert!(used.len() > 600, "{}", used.len());
     }
 
