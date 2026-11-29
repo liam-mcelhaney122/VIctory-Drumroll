@@ -366,15 +366,6 @@ pub(crate) fn lap(part: Part) {
     OWN.with_borrow_mut(|sums| sums.spent[kind as usize][part as usize] += now.wrapping_sub(last));
 }
 
-/// Time since the last lap is no part's (left out of the sums).
-#[inline]
-pub(crate) fn skip() {
-    let (kind, last, depth) = OPEN.get();
-    if last != 0 {
-        OPEN.set((kind, cycles(), depth));
-    }
-}
-
 /// `n` of `what` for the open bind (nothing if none is open).
 #[inline]
 pub(crate) fn count(what: Count, n: u64) {
