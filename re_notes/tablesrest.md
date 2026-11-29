@@ -268,3 +268,70 @@ pass, the adjusted `tablesfill` test passes); victory-loader 108 + 2 + 1; victor
 exit 0. Not tested: anything in the title, and the bind paths of `draw/rest.rs` (no unit test
 reaches `State::tables` with a sampler heap or the outside range; covered only by type-checking and
 the pure rules).
+
+## 10. Revision after run 8 (`20261129-054523-combined8`; A3 did nothing in the film)
+
+### 10.1 Why the range came out as one slot (read again in the image; run 8's start lines)
+
+- `+0x5cabe50` (run once: `+0x1a0e030` <- `+0x1a0ddb0` <- `+0x1eb9fd0`, one caller each) takes the
+  range from the view heap's linear allocator and makes a **bump allocator** over it at
+  `image+0x75e7c18`: `[+0]` the heap object, `[+8]` = `[image+0x75e7c20]` the **next free handle**,
+  `[+0x10]` = `[image+0x75e7c28]` the end (the shape `+0x156c240` bumps with a compare-exchange on
+  `[+8]`). Section 1.1 called `[+8]` the start: it is the start only until the first object takes its
+  table. Right after, in the same function, the 62 ids' 124 objects take theirs (`+0x1a0df50` ->
+  `+0x156c190` -> `+0x156c1c0`, table at `[object+0x10]` by `mov [rsi+0x10], rax` at `+0x156c1fd`),
+  each moving `[+8]` on.
+- Run 8 read the globals at 10:45:27.45, a second after the host heap was laid out (10:45:26.45), at
+  the first device write into the heap after that (what triggers the read: `device_wrote`, from
+  `descriptor::record`/`copy_simple`): set-up done, all tables taken, so `[+8]` stood one slot short
+  of the end (341,783 against 341,784). Derived: the sum `+0x1a0e040` rounds every table up to four
+  slots, the bump aligns only where a table begins, so the last table's padding is what is left.
+- So the read was not too early but of the wrong global: no moment after the set-up gives the start
+  from `[image+0x75e7c20]`.
+
+### 10.2 Why the other parts read 0 too (run 8's port line, last line, totals since the world)
+
+- `sampler_tables_bound=0`, `fell_samplers=0`: every sampler-heap table that reaches the bind either
+  binds or falls back, both counted on the port line (exact per-thread cells). **So no draw of the
+  film read a sampler table** (measured), with the part on ("in use yes" on its line). The title's
+  samplers reach shaders as static samplers or through the whole sampler heap (2.1), not as tables.
+  The range's failure did not gate this part (the parts were independent in the code already).
+- `picked_bound=0`, `fell_index=0`: **not known whether index-picked tables occurred.** In
+  `bind_filled` the picks are computed first, but a table that A2 did not note falls back as
+  `NotFilled` before its picked slots are judged; with `VICTORY_TABLES_AT_FILL_STOP` 2,377 fills a
+  frame were stopped at their first slot and `fell_not_filled` was 5,813 a frame, so picked tables,
+  if any, hide there. Places made at creation (`VICTORY_VIEW_PLACES_AT_CREATE`) change what a
+  place lookup finds (`fill_slot`'s outcome), not whether a part of this branch runs.
+- The frame line's own figures were 0 even where something happened, for a second reason: the
+  per-thread sums were handed to the shared ones only every 512 counts; the fallback counts once in
+  eight frames on the submitting thread, so its "asked 0.00 times" never left that thread (derived;
+  `guard_view_heap` 5.08 a frame shows it did ask). The port line's figures do not have this flaw.
+
+### 10.3 Fixed
+
+- **The range** (`tablesrest::span`, rule `span_of_tables`, pure): read once the set-up has stored 1
+  into `[image+0x765118c]` (`mov byte [rip+0x5c43299], 1` at `+0x1a0deec`, after the loop over all
+  62 ids); its end `[image+0x75e7c28]`, its start the lowest of the objects' tables (array at
+  `image+0x7650d90`, `lea r14, [rip+0x5c42f8f]` at `+0x1a0ddfa`, 124 qwords: id `n` at `16 n` and
+  `16 n + 8`), each table's slots from its layout (`[object+8] & !3`, set by `+0x156c230`; `u16` at
+  `+8`). Every table on 0x80 bytes, 1 to 1,024 slots, inside the range; the next free handle between
+  the last table's end and the range's end; then inside the heap below the pool. Four code windows
+  compared in the mapped image first (`+0x5cabe50` whole, `+0x1a0ddfa..+0x1a0de2d`,
+  `+0x1a0dee4..+0x1a0def3`, `+0x156c1c0..+0x156c201`); every title read through `host::read_into`.
+  Before the flag: asked again at the next write; a rule that fails: the part off for the run, said
+  once with the rule.
+- **A start line per part** (`tablesrest::tell_parts`, when the heap is laid out): `part outside ON,
+  its range is read once ... | part samplers ON | part picked ON | part pool ON, unless
+  VICTORY_ALLOC_HEAP ...`, or `OFF (not asked)`, `OFF (VICTORY_TABLES_AT_FILL not in use)`, samplers
+  `OFF (VICTORY_TITLE_ROOTS ...)`. The range's own line: `tables rest, part outside: ON: the N tables
+  given from outside lie in the title's slots A to B` with `tables`, `table_slots`,
+  `next_free_slot`; or `part outside: OFF for the run: <rule>`.
+- **A figure per part on the port line, non-zero whenever the part is on and saw anything**:
+  `rest_outside_seen` (slots of the range our device wrote, plus its tables at a bind),
+  `rest_samplers_seen` (sampler-heap tables at a bind), `rest_picked_seen` (tables whose shader
+  picks by an index, counted when the index is computed, before any other rule), `rest_pool_asks`
+  (the fallback's asks with the pool left out). The Go reader knows them.
+- **The frame line's counts** go to the shared sums at least once a frame per thread.
+- Tests: `the_code_windows_name_the_globals_read` (every `[rip+d]` of the four windows reaches the
+  global it is read for), `the_range_is_the_objects_tables_up_to_the_end` (the rule, and run 8's
+  reading reproduced as what gave a short range).
