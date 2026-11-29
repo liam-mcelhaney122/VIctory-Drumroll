@@ -1338,3 +1338,27 @@ region, written at the close request and at a normal exit) and the port line's
 127 and 127 in the same order; the Go reader's `Figs` and `NAMES` name the same 127 figures.
 `make_env9.py` needs no change: the `proof` stage puts `VICTORY_PROOF=1` in run 9, and
 `VICTORY_ASK_CENSUS=1` comes from 8b's set; the time form takes both out.
+
+### 15.7 The seventh merge: `fast/pool0` `64e838804`
+
+Merge `f372252dd`. **Conflicts in three files, each two additions at the same place, both kept
+(ours first)** with a scratchpad script that refuses anything but pure additions: `host.rs` (the
+batch refresh: cardua2's `uaheap::refreshed` beside pool0's `pool0::refreshed`), `portline.rs` (the
+`Fig` enum and `NAMES`: cardua2's three `UaHeap*` beside pool0's nine) and the reader's `parse.go`
+(the same figures). After it (read): `Fig` and `NAMES` 136 and 136 in the same order; the reader's
+figures and `NAMES` name the same 136; `parse_test.go` checks the line's count against `len(Figs)`,
+so it follows. pool0 adds **nine** figures, one more than the brief listed: `struct_pages`.
+`struct_misses` is in the reader's `RunRule` and in its B1 verdict (`parse.go` 12, 311).
+
+**`asking_submissions` (pool0) and `submissions_asking` (heapbufs) are not one figure (read):**
+pool0's counts at one call site, the submission's own asking before `watch::ask_once`
+(`host.rs` 6700, `pool0::submission`), with the census on and any range; heapbufs' counts inside
+`ask_once` for every caller whose census tag is "submission" with any range, and `unless_tagged`
+gives that tag to an untagged caller, so the six other callers of `ask_once` (`host.rs` 6521,
+6531, 13119, 13498; `watch.rs` 5133, 7059) count too when they come untagged, while the main site
+does not count when it runs under another tag. They agree only where the main submission is the
+only asker. Both kept for run 9; their difference in run 9 is the share of the other askers.
+
+**Switches:** `make_env9.py`'s new `pool0` stage asserts `VICTORY_PORT_CLASSES=1` and adds
+`VICTORY_POOL0_CENSUS=1` and `VICTORY_STRUCTURE_MEMORY=check` to run 9; the time form takes both
+out. A trial set of the stages merged so far: run 9 128 switches, 9t 107.
