@@ -1165,3 +1165,99 @@ frames). Readings `combined8c-readings\`.
 and `beach-8b-dense-4567-film162.25.png` (the same moment by pose, dense frames at full size; the two
 full captures at "163 s" are different moments, so the dense pair is given), `noise-8b-dense-4578-before-film163.40.png`,
 `noise-8b-dense-4579-film163.46.png`.
+
+## 15. Combined run 9 (`combined9`) and its time form (`combined9t`): phase 1, the scripts
+
+Branch `fast/combined9` from `fast/combined8` `5c59adcaf` (worktree `.worktrees/combined9`, made by
+hand). Marks as before: **measured** (in a named run's log or a test here), **read** (in the code
+or a script), **derived**, **assumed**. Nothing merged and nothing run in the title in phase 1.
+
+### 15.1 The queue: a waiting `--all` goes first (`8477a20c3`)
+
+**Read** in `tools/bench/cargo_slot.py` (the same copy, sha256 `bd1e88d3d6dc...`, in all 38
+worktrees): the script does have an order, by tickets in `queue/` since `3731ad2c5`: a build waits
+for benchmark runs that asked before it, and a benchmark run waited for the builds **and** runs that
+asked before it. So a run that asked while a line of suites waited stood behind the whole line
+(8c's half hour: that rule, not chance; the wording "no order" in 14.4 and the brief is wrong).
+Change, interface unchanged (`<cargo args>` or `--all -- <command>`): from its start until it holds
+every slot, `take_all` keeps `all-waiting-<pid>-<time>.marker` in the slots folder (its process id
+and creation time, written aside and renamed); it waits only for benchmark runs before it; a build
+(`take`) does not try for a slot while a marker of a live process exists (`OpenProcess`; a process
+of that id with another creation time counts as gone); markers of gone processes and unreadable
+ones are removed by the next build that looks. Once the run holds the gate, builds of older copies
+of the script wait too (their gate check), so the change acts in every worktree from the moment
+the run has the gate; before that only copies with the marker keep off.
+**Measured:** `test_cargo_slot.py` 8 tests, 8 passed (the order test turned round: a run goes
+before a build that asked first; a live marker keeps a build off free slots; markers of a gone id,
+of a reused id and junk are removed). Process test with dummy commands (a Go stand-in `cargo.exe`
+that sleeps and logs, in a slots folder of its own via TEMP/TMP; script in the scratchpad): A and B
+hold both slots 12 s, build C asks at +1 s, `--all` X at +2 s, a dead process's marker lies there
+from the start: new script start order B A **X C** (X 55 ms after A and B ended, C 1.9 s after X
+ended), dead marker removed, none left; the old script (combined8's copy) B A **C X**.
+
+### 15.2 The scripts and where they depart from run 8's
+
+| run 9 | from | departures and why |
+|---|---|---|
+| `make_env9.py` | `make_env8*.py` | one script, two forms (`judged` = run 9, `time` = 9t) from **8b's set** (`combined8b-env.txt`), the brief's base, not from 7's by stages; each phase-2 stage added only when named (`places`, `rest`, `hostlists=`, `textures=`, `proof`, `cardua`, `announced=<judged>[/<time>]`, `land=`), plus `judged:K=V` / `both:K=V` for the start lines and censuses a stage's report asks for (the notfilled census among them, its name not known yet); prints every change against 8b and every switch the time form takes out, with why |
+| `chain9.sh` | `chain8a.sh` | own log folder; xtask failures other than the two known are named `XTASK-UNEXPECTED` (8a only printed them); an unexpected failure that passes alone is named `UNEXPECTED-PASSED-ALONE` (8a went on with only an exit line); the queue's tests added |
+| `stage9.sh` | `stage8.sh` | keeps run 8's binaries (`a832743b8`, sha256 `22f8b601...2a49`, **measured** now as staged) as `victory-*-a832743b8.*`, each copy's digest checked, and checks `staged-commit.txt` and the kept exe's digest against run 8's; a missing diagnostics text stops (8 warned); the plan of **both** sets |
+| `run9.sh` | `run8.sh`, `run8c.sh` | sources changed since the tested commit **stop** the turn (run 8 re-ran only the diagnostics suites inside the `--all` and built even if they failed); **one** read probe after the rest, for the record (8's five took up to 22 min after the rest; none has passed since run 6, and a probe warms its own band: 14.3); two runs, each noted before it starts and never repeated; if run 9's library line counts a pipeline made or dropped being made, a warm, both plans and run 9 once more (`combined9r`), said in the log; 10 min rest and 9t's plan again (the save at close may have written) before 9t; readings of both runs after the last (port line reader, `densenoise.py`, `fullcolour.py` into `combined9-readings`) |
+| `turn9.sh` | `turn8.sh` | names only |
+
+**The two forms (read in the code, figures from notes 14.4).** Kept fixed in both: the fill (A2)
+with `_STOP=1` and `_BLOCKS=144` (the code's `DEFAULT_BLOCKS` is 144, `tablesfill.rs:60`; 8b's set
+does not name it, so this changes nothing), the places, the own heap, `VICTORY_SAVE_AT_CLOSE=1`,
+the full captures, the dense capture 160-172 s, the timeline with `VICTORY_TIMELINE_WORLD=1`.
+**The time form takes out:** the ask, card-UA, places-miss and list censuses, the port descriptors'
+copiers count, the read census with its four companions, the own heap check, the fill, rest and
+places checks (64 each), the merge check, the card-copies check, the host-list oracle, the proof,
+textures `observe`. **It keeps, and why:** the stages themselves (places at creation, A3, host
+lists if named, `VICTORY_CARD_UA=1`, textures `=1` if named, the land rule as `=1`); the per-second
+lines `VICTORY_TEXWAIT`, `VICTORY_STREAM_LAG=1`, `VICTORY_DSTORAGE_LINE`, `VICTORY_OWN_BUFFER_POOL_LINES`
+(one line a second each; their cost is assumed small, **not measured**; they are in every run since
+6a, so 9t stays comparable to 6a and 7c); `VICTORY_D3D12_DRED=light` (likewise); the dense capture
+(it lies between the stretches, 160-172 s against 155-178 s, and the picture question needs the
+beach shot); the timeline (8 frames at 135 s, inside the second stretch: 8 of about 800 frames, so
+the stretch median is not moved by it, **derived**). The announced form of 9t is given at phase 2
+(the brief: whichever form does not ask the kernel twice).
+
+**`VICTORY_LAND_READ_ONLY`:** 8b's set has `check`, not `=1` (the brief says "kept from 8b: =1").
+`=1` leaves the landings out and checks nothing. For run 9 the script takes `trip` (read in
+`landread.rs`: `=1` with the read census marking what is left out; a hit is counted and named and
+the buffer's bytes are brought back at the frame's end: "a tripwire, for a check run, not a cure");
+it needs the read census, which run 9 keeps. 9t takes `=1`. `land=1` on the command line gives run
+9 the brief's form instead.
+
+### 15.3 Concerns about the old code and scripts (whether or not they touch run 9)
+
+- The brief's "kept from 8b's set" names three switches 8b's set does not have:
+  `VICTORY_LAND_READ_ONLY=1` (8b: `check`), `VICTORY_TABLES_AT_FILL_BLOCKS=144` (default 144, so
+  harmless) and `VICTORY_PORT_DESCRIPTORS_COPIERS=1` (it does not exist on `fast/combined8`: it comes
+  with `fast/nativedesc` `86b2e0bb7`, read in `git diff fast/combined8...fast/nativedesc`).
+- 14.4 and the brief say the queue "has no order"; it had a first-come order that put runs behind
+  waiting builds (15.1).
+- `run8.sh`: when sources had changed it ran the gpu, loader and hle suites with diagnostics only
+  (no plain gpu suite) inside the `--all`, logged their first result line and **built and ran
+  whatever they said**.
+- `chain8a.sh`: the xtask step's exit is printed, never judged (a third failure would pass); an
+  unexpected test failure that passes alone continues with only its exit line in the log.
+- `stage8.sh`: a staged binary without the diagnostics text was a warning, not a stop.
+- `run3.py plan` drops every switch beginning `VICTORY_READ_SITES`, `VICTORY_DSTORAGE_LINE`,
+  `VICTORY_TIMELINE`, `VICTORY_CAPTURE` from the plan's set: harmless if those switches never
+  change which pipelines are planned (assumed, not checked).
+- The port line reader's "asked to close" parse (named in the brief) is already fixed: the reader
+  matches only `port conditions: world=` and `d4b9bf5be` pins the close and world messages as not
+  port lines (read).
+- The probe design (14.3): a probe warms its own band, so cold seconds fall within a probe; five
+  probes with five-minute rests cost up to 22 min of a machine turn for a verdict no run has passed
+  since run 6.
+- `run8*.sh`'s quiet wait treats any `victory*.exe` as busy (the installed one too) and gives up
+  after 45 min without a run; restartable because the start marker is written later.
+- The library line counts "since the start": a pipeline made at the start screen counts as made
+  for run 9's repeat rule, which is stricter than the rule (inside the film); kept strict on purpose.
+- `densenoise.py` calls a frame noise above 5 times the stream's median: a frame partly noisy can
+  stay under it (only whole-frame noise is sure to be found).
+- My own change: a marker whose process id now belongs to a process whose creation time cannot be
+  read (another user's, protected) counts as alive until that process ends (rare: the id must be
+  reused in between).
