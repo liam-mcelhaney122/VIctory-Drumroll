@@ -474,6 +474,7 @@ pub(crate) fn behind_line(frames: f64) {
     crate::tiletable::line(frames);
     if behind::on() {
         crate::list::thin::line(frames);
+        crate::list::forms::line(frames);
         behind::line(frames);
     }
 }
@@ -579,6 +580,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        crate::portline::add(crate::portline::Fig::ListsSubmitted, lists.iter().filter(|l| !l.is_null()).count() as u64);
         if behind::on() && !this.is_null() {
             behind::submit(this, lists);
             return;
@@ -1025,6 +1027,7 @@ extern "system" fn present(
         );
         called.end();
         crate::cardonly::frame();
+        crate::landread::frame();
         #[cfg(feature = "diagnostics")]
         frame_ends();
         return S_OK;
@@ -1071,6 +1074,8 @@ extern "system" fn present(
     called.end();
     #[cfg(windows)]
     crate::cardonly::frame();
+    #[cfg(windows)]
+    crate::landread::frame();
     #[cfg(all(windows, feature = "diagnostics"))]
     frame_ends();
     S_OK

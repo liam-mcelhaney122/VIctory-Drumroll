@@ -1,0 +1,33 @@
+record cost: 67 submissions, 331 lists, 89573 host calls; 10 rounds, 5 threads
+one thread: 19.53 ms a frame, 218 ns a call (with the lists' own open and close); lists opened and closed empty: 3.14 ms, 9.5 us a list
+one thread, calls alone: 183 ns a call
+by kind (one round, a clock read around each call; the clock's pair, 61 ns, taken off):
+  Pipeline           4090 calls      787 ns a call     3.22 ms
+  Barriers           2238 calls     1435 ns a call     3.21 ms
+  RootView          41157 calls        0 ns a call     0.00 ms
+  Constants         18330 calls       57 ns a call     1.05 ms
+  Indirect           7447 calls      196 ns a call     1.46 ms
+  Dispatch           2411 calls      430 ns a call     1.04 ms
+  Table              7773 calls        0 ns a call     0.00 ms
+  CopyBuffer          217 calls     1859 ns a call     0.40 ms
+  RootSignature      2641 calls       61 ns a call     0.16 ms
+  DispatchMesh       1209 calls      186 ns a call     0.22 ms
+  CopyTexture          84 calls     2623 ns a call     0.22 ms
+  Targets             143 calls     1003 ns a call     0.14 ms
+  WriteImmediate       68 calls     1680 ns a call     0.11 ms
+  ClearDepth           35 calls     3241 ns a call     0.11 ms
+  CopyResource         17 calls     5897 ns a call     0.10 ms
+  Heaps               102 calls      790 ns a call     0.08 ms
+  ClearTarget          32 calls     2445 ns a call     0.08 ms
+  Draw                229 calls      175 ns a call     0.04 ms
+  Scissors            145 calls      239 ns a call     0.03 ms
+  Viewports           133 calls      236 ns a call     0.03 ms
+  VertexBuffers        97 calls      229 ns a call     0.02 ms
+  DepthBounds         161 calls       97 ns a call     0.02 ms
+  IndexBuffer         297 calls       12 ns a call     0.00 ms
+  Topology             93 calls       74 ns a call     0.01 ms
+  StencilRef          237 calls        0 ns a call     0.00 ms
+  DrawIndexed          82 calls       75 ns a call     0.01 ms
+  BlendFactor         105 calls        0 ns a call     0.00 ms
+5 threads: 6.68 ms from the first start to the last end (thread start included), the busiest thread 6.32 ms, all threads 24.31 ms: 271 ns a call
+exit 0

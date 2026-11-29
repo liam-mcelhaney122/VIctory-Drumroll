@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, R
 /// Whether the patch is asked for (at start): for itself, or for the draw
 /// census (`crate::drawcensus`), which it tells too.
 pub fn wanted() -> bool {
-    own_wanted() || crate::drawcensus::wanted() || crate::bindholders::wanted()
+    own_wanted() || crate::drawcensus::wanted() || crate::bindholders::wanted() || crate::tablesfill::wanted()
 }
 
 /// Whether the table fill itself is asked for (at start).
@@ -74,6 +74,7 @@ pub fn hooked(base: usize, patched: usize, of: usize) {
     let all = patched == of && patched > 0;
     WORKING.store(all, Relaxed);
     crate::bindholders::hooked(all);
+    crate::tablesfill::fills_hooked(all);
     if own_wanted() {
         if all {
             tracing::info!(patched, "table fill: the title's table filler tells the layer what it filled (VICTORY_TABLE_FILL)");
@@ -268,6 +269,9 @@ extern "system" fn filled(table: u64, layout: u64, context: u64, kind: u32) {
     if own_wanted() {
         note_now(table, layout, kind);
     }
+    // (First: the host table is written while the title's records are still
+    // in the processor's cache.)
+    crate::tablesfill::filled(table, layout, kind);
     crate::drawcensus::filled(table, layout, context, kind);
     crate::bindholders::filled(table, layout, context, kind);
     if let Some(began) = began {

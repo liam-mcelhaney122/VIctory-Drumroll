@@ -81,6 +81,9 @@ pub mod port_buffers;
 pub mod port_classes;
 #[cfg(windows)]
 pub mod ownres;
+/// Textures brought up to date by announced writes only (`VICTORY_OWN_TEXTURES`).
+#[cfg(windows)]
+mod owntex;
 #[cfg(windows)]
 pub mod cardua;
 /// The title's memory regions by its own declaration (`XMemVirtualAlloc`), for the account.
@@ -110,6 +113,8 @@ pub mod port_descriptors;
 #[cfg(windows)]
 pub mod tablefill;
 #[cfg(windows)]
+pub mod tablesfill;
+#[cfg(windows)]
 mod bindholders;
 #[cfg(windows)]
 mod tablereads;
@@ -133,6 +138,8 @@ pub mod port_writes;
 mod port_journal;
 #[cfg(windows)]
 mod land;
+#[cfg(windows)]
+mod landread;
 pub mod list;
 pub mod object;
 pub mod pipeline;
@@ -187,6 +194,8 @@ mod bindsplit;
 #[cfg(windows)]
 mod viewstore;
 #[cfg(windows)]
+mod viewplace;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 mod switch;
@@ -204,6 +213,8 @@ pub mod timeline;
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
+#[cfg(windows)]
+mod portline;
 #[cfg(windows)]
 mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -254,7 +265,7 @@ pub use shadow::title_memory_write_combined;
 pub use declared::title_memory_declared;
 #[cfg(windows)]
 pub use watch::{
-    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
+    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_unwatched, title_memory_reading, title_memory_remapped,
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
     filled as title_memory_filled, writing as kernel_will_write,
 };

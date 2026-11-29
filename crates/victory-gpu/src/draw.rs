@@ -3692,6 +3692,8 @@ impl State {
                     continue;
                 }
                 crate::texwait::lean_count(crate::texwait::LEAN_CHANGED);
+                // `check`: whether anything announced it (`crate::owntex`).
+                crate::owntex::look_changed(at, len);
                 if crate::texwait::lean_would_miss(done, true) && own() {
                     let on = crate::texwait::recheck_lean();
                     crate::texwait::lean_count(if on { crate::texwait::LEAN_MISSED_ON } else { crate::texwait::LEAN_MISSED_OFF });
@@ -3892,12 +3894,16 @@ impl State {
                     at_once();
                 }
                 let again = partly.map(|mapped| (frame + 1, mapped));
-                let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
+                // (Not for a texture whose memory's writes are announced:
+                // `crate::owntex`.)
+                let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None }
+                    .filter(|&(at, len)| crate::owntex::looks_after_upload(at, len));
                 match memory {
                     Some((at, len)) => {
                         #[cfg(feature = "diagnostics")]
                         let printed = std::time::Instant::now();
                         let print = crate::texture::fingerprint(at, len);
+                        crate::owntex::printed(at, len);
                         #[cfg(feature = "diagnostics")]
                         {
                             tex_census(8, 1);
@@ -4030,7 +4036,8 @@ impl State {
                 crate::texture::staged_memory(resource)
             } else {
                 None
-            };
+            }
+            .filter(|&(at, len)| crate::owntex::looks_after_upload(at, len));
             crate::texture::unstage(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
@@ -4048,6 +4055,7 @@ impl State {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
+                    crate::owntex::printed(at, len);
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                 }
                 None => host.texture_slot_done(index, write, again),
@@ -4801,6 +4809,77 @@ impl State {
         (texture_class(&view), deps)
     }
 
+    /// The table `group` reads as the title's fill wrote it into the host's
+    /// slots (`crate::tablesfill`): bound at the title's own offset (the
+    /// caller's default for a table not in `made`), so nothing of it is read,
+    /// made or hashed here; what the draw reads through it is made ready in
+    /// the list from the view each slot shows as made (stage B's work, as
+    /// `table_entry` and `bind_run` do it). `Ok(false)`: the slot holds no
+    /// table; `Err`: it goes the old way, for that reason.
+    fn bind_filled(&mut self, list: &HostList, plan: &TablePlan, group: &TableGroup, compute: bool) -> Result<bool, crate::tablesfill::Why> {
+        use crate::tablesfill::{Count, Why, count};
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+            return Ok(false);
+        };
+        count(Count::Binds, 1);
+        if !plan.rooted || group.has_cbv {
+            return Err(Why::Constants);
+        }
+        if !group.indexed.is_empty() {
+            return Err(Why::Indexed);
+        }
+        let notes = crate::tablesfill::notes().ok_or(Why::Heap)?;
+        let heap = self.heap_of(table).ok_or(Why::Heap)?;
+        if heap.samplers() || heap.start != notes.start {
+            return Err(Why::Heap);
+        }
+        let host = heap.host().ok_or(Why::Heap)?;
+        let first = heap.index(table).filter(|_| (table - heap.start) % 32 == 0).ok_or(Why::Heap)?;
+        let n = group.max_dword / 8 + 1;
+        if first + n > host.count() || first + n > notes.count() {
+            return Err(Why::Heap);
+        }
+        let (note, moved) = notes.first(first);
+        crate::tablesfill::rule(
+            note,
+            moved,
+            group.entries.iter().map(|u| (notes.slot(first + u.table_offset_dwords / 8), u.kind == ResourceType::Cbv)),
+        )?;
+        // The check: the table's records as the title has them now against
+        // what each slot shows as made.
+        if crate::tablesfill::check_bind_now() {
+            count(Count::CheckedBinds, 1);
+            for u in group.entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                let at = first + u.table_offset_dwords / 8;
+                let words = crate::ownbuf::record_words(table + u64::from(u.table_offset_dwords) * 4);
+                let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+                if words[0] != crate::descriptor::VIEW_TAG || key != host.shown_key(at) {
+                    count(Count::CheckRecords, 1);
+                    crate::tablesfill::fill_once!(at, ?words, shown = host.shown_key(at), "VICTORY_TABLES_AT_FILL_CHECK: a slot bound as the fill wrote it shows another record than the title's table");
+                }
+            }
+        }
+        let reads_once = crate::listcost::on();
+        for u in group.entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+            let at = first + u.table_offset_dwords / 8;
+            let (view, words) = host.shown_view(at).ok_or(Why::Changed)?;
+            count(Count::EntriesReadied, 1);
+            if reads_once {
+                if known_ready(&self.known, list, u.kind, words, || Some(view.clone())).is_none() {
+                    readable_noted(&mut self.known, list, u.kind, words, &view);
+                }
+            } else {
+                readable(list, u.kind, &view);
+            }
+            if crate::descriptor::host::is_texture_view(&view) {
+                host.texture_slot_tabled(at, true);
+            } else {
+                host.slot_tabled(at);
+            }
+        }
+        Ok(true)
+    }
+
     /// Binds the table `group` reads by the run the title's fill left of it
     /// (`crate::bindholders`): its first `n` descriptors copied into dynamic
     /// slots of the list in one go, held by the list until it gives them
@@ -4982,6 +5061,7 @@ impl State {
         let host = heap.host()?;
         let mut hash = RecordHash::default();
         let mut shown = true;
+        let mut hashed = 0u64;
         for u in &group.entries {
             let handle = table + u64::from(u.table_offset_dwords) * 4;
             let index = heap.index(handle)?;
@@ -4989,12 +5069,14 @@ impl State {
             // SAFETY: a descriptor slot of a bound heap, in title memory.
             let words = crate::ownbuf::record_words(handle);
             hash.add(words);
+            hashed += 1;
             shown &= if words[0] == crate::descriptor::VIEW_TAG {
                 host.shows_record(index, u64::from(words[2]) << 32 | u64::from(words[1]))
             } else {
                 host.shows_none(index)
             };
         }
+        crate::viewplace::table_hashed(hashed);
         Some((hash.0, shown))
     }
 
@@ -5281,6 +5363,7 @@ impl State {
         compute: bool,
     ) -> Few<(u8, u32), 16> {
         use crate::tablecosts::Part;
+        let _proof = crate::viewplace::in_tables();
         let mut clock = crate::tablecosts::Clock::start();
         let census = crate::tablecensus::on().then(std::time::Instant::now);
         let (mut census_making, mut census_plain) = (0u64, 0u64);
@@ -5316,12 +5399,36 @@ impl State {
                 if let Some(offset) = self.bind_run(list, plan, group, compute) {
                     mapped[usize::from(group.slot / 64)] |= 1u64 << (group.slot % 64);
                     run_made.push((group.slot, offset));
+                    crate::portline::add(crate::portline::Fig::RunsBound, 1);
                 }
             }
             for (f, m) in fresh.iter_mut().zip(mapped) {
                 *f &= !m;
             }
             crate::bindholders::count(crate::bindholders::Count::BindCycles, crate::bindholders::cycles().wrapping_sub(began));
+        }
+        // Tables the title's fill wrote into the host's slots
+        // (`crate::tablesfill`): bound at the title's own offset, what they
+        // read made ready, and nothing below goes through them.
+        if crate::tablesfill::used() {
+            let began = crate::tablesfill::cycles();
+            for group in &plan.groups {
+                if selected_slot(&mapped, group.slot) {
+                    continue;
+                }
+                match self.bind_filled(list, plan, group, compute) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        mapped[usize::from(group.slot / 64)] |= 1u64 << (group.slot % 64);
+                        crate::tablesfill::bound_at_fill();
+                    }
+                    Err(why) => crate::tablesfill::fell_back(why),
+                }
+            }
+            for (f, m) in fresh.iter_mut().zip(mapped) {
+                *f &= !m;
+            }
+            crate::tablesfill::count(crate::tablesfill::Count::BindCycles, crate::tablesfill::cycles().wrapping_sub(began));
         }
         clock.lap(Part::Runs);
         // Who reads, and as what, as far as [`readable`] goes by it.
@@ -5462,6 +5569,7 @@ impl State {
                     }
                 }
                 let n = host.mirror_buffers(&slots);
+                crate::portline::add(crate::portline::Fig::SlotsMirrored, n as u64);
                 crate::moved::count(crate::moved::Count::SlotsBatched, n as u64);
             }
             clock.lap(Part::OwnMirror);
@@ -5583,6 +5691,7 @@ impl State {
                         h.add(words);
                     }
                 }
+                crate::viewplace::table_hashed(u64::from(n));
                 (if anywhere { 0 } else { table }, n, h.0)
             };
             table_count(TableCount::Asked, 1);
@@ -5932,6 +6041,7 @@ impl State {
                 crate::tablecosts::table_at(index, heap.slots(), host.count());
             }
             table_count(TableCount::Made, 1);
+            crate::viewplace::table_made();
             crate::bindsplit::worked();
             table_count(TableCount::Constants, u64::from(constants));
             table_count(TableCount::Slots, u64::from(n));
@@ -6811,6 +6921,19 @@ thread_local! {
 }
 
 fn table_count(what: TableCount, n: u64) {
+    // (The port's conditions, `crate::portline`: every count, exact.)
+    let fig = match what {
+        TableCount::Asked => Some(crate::portline::Fig::FreshAsked),
+        TableCount::Again => Some(crate::portline::Fig::FreshAgain),
+        TableCount::Made => Some(crate::portline::Fig::TablesMade),
+        TableCount::Slots => Some(crate::portline::Fig::TableSlots),
+        TableCount::RootMade => Some(crate::portline::Fig::RootTablesMade),
+        TableCount::OwnAsked => Some(crate::portline::Fig::OwnTablesRead),
+        _ => None,
+    };
+    if let Some(fig) = fig {
+        crate::portline::add(fig, n);
+    }
     TABLE_COUNTING.with(|c| {
         let mut counts = c.get();
         counts[what as usize] += n;
@@ -6878,7 +7001,9 @@ pub(crate) fn table_line(frames: f64) {
     crate::indirectcall::line(frames);
     crate::bindsplit::line(frames);
     crate::viewstore::line(frames);
+    crate::viewplace::line(frames);
     crate::tablefill::line(frames);
+    crate::tablesfill::line(frames);
     crate::bindholders::line(frames);
     #[cfg(feature = "diagnostics")]
     crate::descriptor::views_line(frames);

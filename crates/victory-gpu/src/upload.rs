@@ -12,6 +12,23 @@
 //! of memory by address ([`crate::memory`]) keeps the copy it found at an
 //! address for good, so the same addresses must stay the same copy.
 //! `VICTORY_UPLOAD_LOW=0`: from the process heap, as before.
+//!
+//! `VICTORY_UPLOAD_OWN` (off by default) makes an arena what a PC renderer
+//! hands out for this: upload memory the processor writes and the card reads
+//! where it lies, with nothing watched or refreshed. The arena is allocated
+//! without the write watch and opened as a host heap on its own pages
+//! (`OpenExistingHeapFromAddress`, `crate::inplace`); the host copy of it
+//! (`crate::shadow`, where every draw, dispatch and the directory of memory by
+//! address find title buffers) is a buffer placed over the arena, the form
+//! `crate::port` uses for the 32-bit heap. The address the title gets is the
+//! same processor address in [4 GiB, 2^37); what it writes there the card
+//! reads at the list's run, as the console's card does (a copy took the bytes
+//! at the submission instead). `1`: so. `check`: in place, but the arenas
+//! keep the write watch: an asking of them stays an ordinary one, so a run
+//! tells "in place reads right" (the picture, `arena_refreshes` 0 on the port
+//! line) apart from "unwatched" (the tripwire, `unwatched_asks`). An arena the
+//! host will not open stays a copy; with `1` its askings are the tripwire's
+//! and are answered "all written" (counted, named, never silent).
 
 use std::sync::{Mutex, OnceLock};
 
@@ -27,6 +44,63 @@ struct Arena {
 }
 
 static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
+
+/// Every arena's range, looked up without a lock (the port line's arena
+/// figures, [`place_for`]).
+pub(crate) static ARENA_RANGES: crate::portline::Ranges = crate::portline::Ranges::new();
+/// Every allocation [`reserve_with`] made: the arenas and `crate::memory`'s.
+pub(crate) static OURS: crate::portline::Ranges = crate::portline::Ranges::new();
+
+/// `VICTORY_UPLOAD_OWN`: 0 off (unset), 1 arenas in place and unwatched,
+/// 2 (`check`) in place and watched.
+pub(crate) fn own() -> u8 {
+    static OWN: OnceLock<u8> = OnceLock::new();
+    *OWN.get_or_init(|| own_of(std::env::var("VICTORY_UPLOAD_OWN").ok().as_deref()))
+}
+
+/// [`own`] of the switch's value.
+fn own_of(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("check") => 2,
+        _ => 0,
+    }
+}
+
+/// The host buffer over the arena that starts at `start` and holds `len`
+/// bytes, opened on the arena's own pages, if [`own`] and the host opens it.
+/// (No lock of ours: the caller holds the copies' map, which
+/// [`Upload::new`] takes under [`ARENAS`].)
+pub(crate) fn place_for(start: u64, len: u64) -> Option<crate::inplace::Placed> {
+    if own() == 0 {
+        return None;
+    }
+    let (arena, whole) = ARENA_RANGES.overlap(start, start + len.max(1))?;
+    if !whole || arena.0 != start {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let opened = crate::inplace::open(&host.device, crate::inplace::From::Region(start as usize))
+        .and_then(|heap| Ok((crate::inplace::place(&host.device, &heap, 0, arena.1 - arena.0)?, heap)));
+    match opened {
+        Ok((buffer, heap)) => {
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            tracing::info!(
+                at = format_args!("{start:#x}"),
+                bytes = arena.1 - arena.0,
+                gpu = format_args!("{gpu:#x}"),
+                watched = own() == 2,
+                "an upload arena in place: the card reads it where the title writes it (VICTORY_UPLOAD_OWN)"
+            );
+            Some(crate::inplace::Placed { buffer, heap, gpu, bias: 0 })
+        }
+        Err(error) => {
+            tracing::warn!(at = format_args!("{start:#x}"), %error, "an upload arena could not be opened as a host heap: a copy, as before");
+            None
+        }
+    }
+}
 
 /// Upload memory of one request, zeroed, given back when dropped.
 pub(crate) struct Upload(Kind);
@@ -54,10 +128,22 @@ fn gap(taken: &[bool], n: usize) -> Option<usize> {
     None
 }
 
+/// [`reserve_with`] for memory every writer of which announces its writes
+/// (`crate::watch::announce`; `crate::memory`'s): not watched with
+/// `VICTORY_MEMORY_ANNOUNCED=1`, and noted as announced memory with it on.
+pub(crate) fn reserve_announced(len: usize) -> Option<usize> {
+    let mode = crate::watch::announced_mode();
+    let at = reserve_with(len, mode != 1)?;
+    if mode != 0 {
+        crate::watch::ANNOUNCED.insert(at as u64, (at + len) as u64);
+    }
+    Some(at)
+}
+
 /// Fresh zeroed memory in [4 GiB, 2^37) (where the directory of memory by
-/// address reaches, `MEMORY_PAGES`), write-watched as the title's own
-/// pools are (copies then take only written pages).
-pub(crate) fn reserve(len: usize) -> Option<usize> {
+/// address reaches, `MEMORY_PAGES`), write-watched if `watched`, as the
+/// title's own pools are (copies then take only written pages).
+fn reserve_with(len: usize, watched: bool) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
         PAGE_READWRITE, VirtualAlloc2,
@@ -78,12 +164,15 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
             std::ptr::null_mut(),
             std::ptr::null(),
             len,
-            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            MEM_RESERVE | MEM_COMMIT | if watched { MEM_WRITE_WATCH } else { 0 },
             PAGE_READWRITE,
             &mut parameter,
             1,
         )
     } as usize;
+    if at != 0 {
+        OURS.insert(at as u64, (at + len) as u64);
+    }
     (at != 0).then_some(at)
 }
 
@@ -99,9 +188,14 @@ impl Upload {
             Some(place) => place,
             None => {
                 let blocks = n.max(ARENA / BLOCK);
-                let at = reserve(blocks * BLOCK)?;
+                let unwatched = own() == 1;
+                let at = reserve_with(blocks * BLOCK, !unwatched)?;
+                ARENA_RANGES.insert(at as u64, (at + blocks * BLOCK) as u64);
+                if unwatched {
+                    crate::watch::UNWATCHED.insert(at as u64, (at + blocks * BLOCK) as u64);
+                }
                 crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
-                tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
+                tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, watched = !unwatched, "memory for lists' uploads, where shaders reach it by address");
                 arenas.push(Arena { at, taken: vec![false; blocks] });
                 (arenas.len() - 1, 0)
             }
@@ -167,6 +261,36 @@ mod tests {
         // SAFETY: the bytes were handed out.
         unsafe { d.start().add(ARENA).write(1) };
         drop(b);
+    }
+
+    #[test]
+    fn the_switch_names_off_on_and_check() {
+        assert_eq!(own_of(None), 0);
+        assert_eq!(own_of(Some("0")), 0);
+        assert_eq!(own_of(Some(" 1 ")), 1);
+        assert_eq!(own_of(Some("check")), 2);
+        assert_eq!(own_of(Some("yes")), 0);
+    }
+
+    #[test]
+    fn an_unwatched_arena_is_refused_by_the_write_watch() {
+        use windows_sys::Win32::System::Memory::{GetWriteWatch, MEM_RELEASE, VirtualFree};
+        let at = reserve_with(BLOCK, false).unwrap();
+        assert!((at as u64) >= 1 << 32);
+        let (mut found, mut count, mut granularity) = ([0usize; 16], 16usize, 0u32);
+        // SAFETY: our own fresh memory; the answer buffer holds `count`.
+        let refused = unsafe { GetWriteWatch(0, at as *const _, BLOCK, found.as_mut_ptr().cast(), &mut count, &mut granularity) } != 0;
+        assert!(refused, "the kernel refuses memory allocated without the watch");
+        let watched = reserve_with(BLOCK, true).unwrap();
+        count = 16;
+        // SAFETY: as above.
+        let answered = unsafe { GetWriteWatch(0, watched as *const _, BLOCK, found.as_mut_ptr().cast(), &mut count, &mut granularity) } == 0;
+        assert!(answered);
+        // SAFETY: both ours, nothing else names them.
+        unsafe {
+            VirtualFree(at as *mut _, 0, MEM_RELEASE);
+            VirtualFree(watched as *mut _, 0, MEM_RELEASE);
+        }
     }
 
     #[test]

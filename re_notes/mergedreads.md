@@ -229,6 +229,70 @@ Reading:
 - Episodes come and go within a phase (10 s bad, 30 s good), so a single 60 s sample can catch
   either.
 
+## 6b. Revision after combined run 4 (2026-11-28 night)
+
+Run 4 (`fast/combined` re_notes/combined.md §8): identity held (0 differences, 0 failed joined reads).
+Joined requests' submit-to-done was 3.6/24.6 ms (p50/p95) against 2.0/20.5 ms for single requests.
+The integrator read that as the serial decode of a join's requests on one worker.
+
+What changed [code]:
+- A join's first start is its read only (`merge::read_span`, a buffer of its own shared by an
+  `Arc`). Its requests then go back to the scheduler (`Lanes::joined_read` → `lane.ready`) and any
+  worker decodes them as single requests. `start` takes ready requests before any new read.
+- The buffer's staging stays held until the last of them has finished (`Lanes::joins`), so the
+  32 MiB limit still bounds joins in flight.
+- The fan-out is bounded by the workers (six), as for any request.
+- A request in a page-list wait or in scattered-write retries now holds only its own worker. The
+  rest of its join goes on, and the status entry waits for it as it waits for any earlier request
+  (unchanged `Lane::flush`). A failed joined read leaves every request of it to read alone, now in
+  parallel.
+- `VICTORY_DSTORAGE_MERGE_SERIAL=1` keeps the old serial decode for comparison.
+- Check line: also at least every 10 s while comparisons come.
+- Test forcing is a thread-local guard (`merge::Forced`), so it is scoped to the test thread that
+  submits.
+- Merged `fast/combined` at `9e2a8fcff` (`0ba50d433`): it brought only the integrator's `-refonly`
+  probe for `writetail`; no streaming code changed.
+
+New measure without the title [log]: `dstorage.rs` `replay_a_streaming_log` (release build, one
+`--all` entry each).
+- It replays st-base's requests through our real queues and workers: real files, offsets and
+  codecs, decoded into our own memory, with page destinations made plain buffers.
+- One thread per title queue submits its batches at their logged times and waits for each.
+- It times all requests, joined against single, and whole batches (submit to status done, polled
+  at 1 ms as the title does).
+- Data: `mergedreads-data/replay-queues-*`.
+
+1. Six different windows (21:26): serial joined 1.8/28.7 against single 0.8/12.3, the run-4 gap
+   reproduced. Spread joined 0.6-0.8/12.3 against single 0.1-0.4/7.2-163.8. Windows differ in
+   content, so this is not a comparison.
+2. One window (world 150-170 s, 38,695 requests, 555 batches) under each mode (21:31 and 22:01, two
+   repeats):
+
+| mode | all requests p50/p95/p99 ms | batches p50/p95/p99 ms | joined p50/p95 | others p50/p95 |
+|---|---|---|---|---|
+| off (5 passes) | 1.0-1.3 / 20.5-24.6 / 57-82 | 1.5 / 16.4-20.5 / 82-131 | - | 1.0-1.3 / 20.5-24.6 |
+| serial (4) | 1.0-1.3 / 20.5-24.6 / 57-66 | 1.5 / 16.4-20.5 / 82-115 | 1.3 / 24.6-28.7 | 0.6-0.8 / 10.2-14.3 |
+| spread (4) | 1.0-1.3 / 20.5-24.6 / 66 | 1.5 / 16.4-20.5 / 82-98 | 1.3-1.5 / 24.6-28.7 | 0.6-0.8 / 12.3-14.3 |
+
+3. Mode mark (22:50) plans the joins but reads nothing for them, so every request reads alone and
+   the would-be-joined ones are counted apart. Those requests read singly take 1.5/28.7-32.8 against
+   0.6-0.9/12.3-14.3 for the others, the same gap as when joined.
+   - Spread: one pass 1.5-1.8/28.7-65.5, batches p95 32.8, one late batch (a disturbance, not
+     repeated: the second spread pass was 1.3/24.6, batches 1.5/20.5/98.3).
+   - Off: 1.3/24.6, batches 1.5/20.5.
+
+Reading:
+- The joined-against-single gap is the population: the requests that join are those of large
+  batches of neighbouring ranges, which queue behind each other. Reading them singly shows the same
+  gap, so it is not a cost of joining. Run 4's comparison of the two classes cannot judge merging.
+- What the title waits for, all requests and whole batches, is the same off, serial and spread on
+  this window. That holds in the drive's good state with 90-97 % of reads answered by the file cache
+  (real offsets of data today's runs had read); the reads were not drive-bound here.
+- The replay shows merging costs nothing in the good state, with either decode form; it cannot show
+  the gain under the slow state.
+- Judge future runs by all requests and batches in read-bound seconds, on against off, not by
+  joined against single.
+
 ## 7. Concerns about the existing code
 
 See the report of this date; the same list.

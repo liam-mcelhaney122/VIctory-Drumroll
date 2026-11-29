@@ -698,9 +698,55 @@ fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
+/// Memory of ours whose writers announce their writes ([`ANNOUNCED`],
+/// `VICTORY_MEMORY_ANNOUNCED`) is answered from the announcements instead.
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    // The tripwire of memory allocated without the write watch
+    // (`VICTORY_UNWATCHED_CPU`): an asking of it is counted and named, and
+    // answered "every page written", never "nothing" (one that also covers
+    // watched memory crosses allocations: the kernel would refuse it).
+    let (start, end) = ((first * PAGE) as u64, (last * PAGE) as u64);
+    if let Some((region, whole)) = UNWATCHED.overlap(start, end) {
+        return unwatched_asked(first, last, region, whole);
+    }
+    match announced_mode() {
+        1 => {
+            if let Some((region, whole)) = ANNOUNCED.overlap(start, end) {
+                return announced_asked(first, last, region, whole);
+            }
+        }
+        2 => {
+            if let Some((region, true)) = ANNOUNCED.overlap(start, end) {
+                let kernel = kernel_walk(first, last);
+                let announced = take_announced(first, last);
+                let landed = take_landed_ours(first, last);
+                let kernel = kernel?;
+                let (misses, extra) = announced_compare(&kernel, &announced, &landed);
+                announced_checked(first, last, region, &misses, extra);
+                // (The kernel's answer, with every announcement in it.)
+                return Some(merge_parts(&kernel, &announced));
+            }
+        }
+        _ => {}
+    }
+    kernel_walk(first, last)
+}
+
+/// [`kernel_written`]'s kernel asking.
+fn kernel_walk(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    let (start, end) = ((first * PAGE) as u64, (last * PAGE) as u64);
+    use crate::portline::{Fig, add};
+    let kib = ((last - first) * (PAGE >> 10)) as u64;
+    add(Fig::WatchAsks, 1);
+    add(Fig::WatchKibWalked, kib);
+    if crate::upload::ARENA_RANGES.overlap(start, end).is_some() {
+        add(Fig::ArenaKibWalked, kib);
+    }
+    if crate::upload::OURS.overlap(start, end).is_some() {
+        add(Fig::OursKibWalked, kib);
+    }
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
         let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -732,6 +778,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             REFUSED_HERE.set(REFUSED_HERE.get() + 1);
         }
         if failed {
+            add(Fig::WatchRefused, 1);
             // (On the timeline: how many askings the kernel refuses.)
             crate::timeline::span("asking refused").end();
             return None;
@@ -762,6 +809,201 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         }
         Some(pages)
     })
+}
+
+/// Regions the layer allocated without the write watch
+/// (`victory_hle`'s `XMemVirtualAlloc`, `VICTORY_UNWATCHED_CPU`; our upload
+/// arenas, `VICTORY_UPLOAD_OWN`).
+pub(crate) static UNWATCHED: crate::portline::Ranges = crate::portline::Ranges::new();
+
+/// The runtime allocated title memory `[at, at + len)` without the write
+/// watch: an asking of it is the tripwire's ([`kernel_written`]).
+pub fn title_memory_unwatched(at: usize, len: usize) {
+    if !UNWATCHED.insert(at as u64, (at + len) as u64) {
+        tracing::warn!(at = format_args!("{at:#x}"), len, "unwatched memory: the set is full, this region's askings are not told apart");
+    }
+}
+
+/// [`kernel_written`] of pages `[first, last)`, which overlap the unwatched
+/// `region` (`whole`: lie in it): counted, named the first times and at
+/// powers of two, answered every page written if whole, refused if not.
+fn unwatched_asked(first: usize, last: usize, region: (u64, u64), whole: bool) -> Option<Vec<(usize, u16)>> {
+    use crate::portline::{Fig, add};
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    add(Fig::UnwatchedAsks, 1);
+    add(Fig::UnwatchedKib, ((last - first) * (PAGE >> 10)) as u64);
+    let n = TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::warn!(
+            asked = format_args!("{:#x}+{:#x}", first * PAGE, (last - first) * PAGE),
+            region = format_args!("{:#x}+{:#x}", region.0, region.1 - region.0),
+            whole,
+            n,
+            "unwatched memory asked about (tripwire): answered every page written",
+        );
+    }
+    whole.then(|| (first..last).map(|page| (page, WHOLE)).collect())
+}
+
+/// Memory of ours every writer of which announces what it writes
+/// ([`announce`]): `crate::memory`'s directory of title memory by address and
+/// its arenas. With `VICTORY_MEMORY_ANNOUNCED` an asking of it is answered
+/// from the announcements (`1`: the memory is not watched and the kernel is
+/// never asked; `check`: it is, and the kernel's answer is compared with the
+/// announcements).
+pub(crate) static ANNOUNCED: crate::portline::Ranges = crate::portline::Ranges::new();
+
+/// Per 64 KiB page of [`ANNOUNCED`] memory, the 4 KiB parts announced written
+/// since an asking last took them.
+static ANNOUNCED_PARTS: Mutex<std::collections::BTreeMap<usize, u16>> = Mutex::new(std::collections::BTreeMap::new());
+/// The same for what landings wrote there (`check`: such a page is no miss).
+static LANDED_OURS: Mutex<std::collections::BTreeMap<usize, u16>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// `VICTORY_MEMORY_ANNOUNCED`: 0 off (unset), 1 announced and unwatched,
+/// 2 (`check`) announced and watched, compared.
+pub(crate) fn announced_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| announced_mode_of(std::env::var("VICTORY_MEMORY_ANNOUNCED").ok().as_deref()))
+}
+
+fn announced_mode_of(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("check") => 2,
+        _ => 0,
+    }
+}
+
+/// The 64 KiB pages `[at, at + len)` touches and the 4 KiB parts of each, in
+/// order.
+fn parts_of(at: usize, len: usize) -> Vec<(usize, u16)> {
+    let mut out: Vec<(usize, u16)> = Vec::new();
+    if len == 0 {
+        return out;
+    }
+    let (a, b) = (at / KERNEL_PAGE, (at + len - 1) / KERNEL_PAGE);
+    for k in a..=b {
+        let (page, part) = (k * KERNEL_PAGE / PAGE, 1u16 << (k * KERNEL_PAGE % PAGE / KERNEL_PAGE));
+        match out.last_mut() {
+            Some((p, parts)) if *p == page => *parts |= part,
+            _ => out.push((page, part)),
+        }
+    }
+    out
+}
+
+fn mark(map: &Mutex<std::collections::BTreeMap<usize, u16>>, at: usize, len: usize) {
+    let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
+    for (page, parts) in parts_of(at, len) {
+        *m.entry(page).or_insert(0) |= parts;
+    }
+}
+
+fn take_between(map: &Mutex<std::collections::BTreeMap<usize, u16>>, first: usize, last: usize) -> Vec<(usize, u16)> {
+    let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
+    let pages: Vec<usize> = m.range(first..last).map(|(&p, _)| p).collect();
+    pages.into_iter().filter_map(|p| Some((p, m.remove(&p)?))).collect()
+}
+
+/// A writer of [`ANNOUNCED`] memory wrote `[at, at + len)` (before an asking
+/// of it can come: the same thread, under its own lock).
+pub(crate) fn announce(at: usize, len: usize) {
+    if announced_mode() == 0 || !ANNOUNCED.holds(at as u64) {
+        return;
+    }
+    crate::portline::add(crate::portline::Fig::AnnouncedWrites, 1);
+    mark(&ANNOUNCED_PARTS, at, len);
+}
+
+fn take_announced(first: usize, last: usize) -> Vec<(usize, u16)> {
+    take_between(&ANNOUNCED_PARTS, first, last)
+}
+
+fn take_landed_ours(first: usize, last: usize) -> Vec<(usize, u16)> {
+    take_between(&LANDED_OURS, first, last)
+}
+
+/// `a` and `b` (pages in order, each once) as one, parts joined.
+fn merge_parts(a: &[(usize, u16)], b: &[(usize, u16)]) -> Vec<(usize, u16)> {
+    let mut m: std::collections::BTreeMap<usize, u16> = a.iter().copied().collect();
+    for &(p, parts) in b {
+        *m.entry(p).or_insert(0) |= parts;
+    }
+    m.into_iter().collect()
+}
+
+/// What the kernel found written that neither an announcement nor a landing
+/// covers (page, parts), and how many announced pages the kernel did not
+/// find (an announcement of bytes that did not change: harmless).
+fn announced_compare(kernel: &[(usize, u16)], announced: &[(usize, u16)], landed: &[(usize, u16)]) -> (Vec<(usize, u16)>, usize) {
+    let covered = merge_parts(announced, landed);
+    let told: std::collections::BTreeMap<usize, u16> = covered.into_iter().collect();
+    let found: std::collections::BTreeMap<usize, u16> = kernel.iter().copied().collect();
+    let misses = kernel
+        .iter()
+        .filter_map(|&(p, parts)| {
+            let left = parts & !told.get(&p).copied().unwrap_or(0);
+            (left != 0).then_some((p, left))
+        })
+        .collect();
+    let extra = announced.iter().filter(|(p, _)| !found.contains_key(p)).count();
+    (misses, extra)
+}
+
+/// Says where in memory of ours `page` lies: the directory or which arena.
+fn announced_place(page: usize, region: (u64, u64)) -> String {
+    let at = page * PAGE;
+    format!("{:#x}, offset {:#x} of {:#x}+{:#x}", at, at as u64 - region.0, region.0, region.1 - region.0)
+}
+
+/// `check`: the kernel's answer compared (see [`announced_compare`]).
+fn announced_checked(first: usize, last: usize, region: (u64, u64), misses: &[(usize, u16)], extra: usize) {
+    use crate::portline::{Fig, add};
+    add(Fig::AnnouncedChecks, 1);
+    add(Fig::AnnouncedExtra, extra as u64);
+    if misses.is_empty() {
+        return;
+    }
+    let parts: u64 = misses.iter().map(|m| u64::from(m.1.count_ones())).sum();
+    add(Fig::AnnouncedMisses, parts);
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        // (The kernel names no writer: an unannounced write is one of the
+        // directory's or arenas' writers that does not call `announce`.)
+        tracing::warn!(
+            asked = format_args!("{:#x}+{:#x}", first * PAGE, (last - first) * PAGE),
+            first_missed = %announced_place(misses[0].0, region),
+            pages = misses.len(),
+            parts_4k = parts,
+            n,
+            "memory of ours written with no announcement (VICTORY_MEMORY_ANNOUNCED=check): a writer of crate::memory does not announce"
+        );
+    }
+}
+
+/// `1`: an asking of [`ANNOUNCED`] memory, answered from the announcements
+/// (`whole`), or refused as the kernel would refuse one that crosses into
+/// other memory; counted, the first ones named.
+fn announced_asked(first: usize, last: usize, region: (u64, u64), whole: bool) -> Option<Vec<(usize, u16)>> {
+    use crate::portline::{Fig, add};
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !whole {
+        add(Fig::AnnouncedPartial, 1);
+        let n = TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_power_of_two() {
+            tracing::warn!(
+                asked = format_args!("{:#x}+{:#x}", first * PAGE, (last - first) * PAGE),
+                region = format_args!("{:#x}+{:#x}", region.0, region.1 - region.0),
+                n,
+                "an asking crosses announced memory of ours and other memory: refused, as the kernel would (VICTORY_MEMORY_ANNOUNCED)"
+            );
+        }
+        return None;
+    }
+    add(Fig::AnnouncedAnswers, 1);
+    add(Fig::AnnouncedKib, ((last - first) * (PAGE >> 10)) as u64);
+    Some(take_announced(first, last))
 }
 
 /// Ranges of one submission closer than this are asked about together:
@@ -2845,6 +3087,10 @@ pub(crate) fn landing(at: usize, len: usize) {
     // (Into the pool of buffers in card memory, with the heap's switch: counted, `crate::ownheap`.)
     crate::ownheap::landing(at, len);
     crate::ownbuf::account::landed(at, len);
+    crate::portline::add(crate::portline::landed_fig(crate::port_classes::class_at(at as u64).map(|c| c as u8)), len as u64);
+    if announced_mode() == 2 && ANNOUNCED.holds(at as u64) {
+        mark(&LANDED_OURS, at, len);
+    }
     #[cfg(feature = "diagnostics")]
     crate::readsites::landing(at, len);
     {
@@ -3328,6 +3574,7 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     PROTECTED.set(block);
     if crate::tiletable::lazy(block * BLOCK) {
         // No view: read-only as it is ([`protect_here`]).
+        crate::portline::add(crate::portline::Fig::GuardBlocksTabled, 1);
         g.protected.insert(block);
         return true;
     }
@@ -3336,6 +3583,9 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     let started = std::time::Instant::now();
     // SAFETY: title view memory; only its protection changes.
     let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
+    if done {
+        crate::portline::add(crate::portline::Fig::GuardBlocks, 1);
+    }
     #[cfg(feature = "diagnostics")]
     {
         tally(5, 1);
@@ -3373,6 +3623,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             end += 1;
         }
         if lazy {
+            crate::portline::add(crate::portline::Fig::GuardBlocksTabled, (end - at) as u64);
             (at..end).for_each(|block| PROTECTED.set(block));
             g.protected.insert_all(at..end);
             g.clean.insert_all(at..end);
@@ -3433,6 +3684,9 @@ fn protect_views(g: &Guards, from: usize, to: usize) {
             // SAFETY: as above.
             unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old) };
             done = false;
+        }
+        if done {
+            crate::portline::add(crate::portline::Fig::GuardBlocks, (to - from) as u64);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -3620,6 +3874,8 @@ pub fn filled(at: usize, len: usize) {
     }
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
+    // Its bytes are there (`crate::owntex`).
+    crate::owntex::announce(at, len);
 }
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
@@ -3634,6 +3890,8 @@ pub struct KernelWrite(usize, usize);
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     crate::ownres::ours_wrote(at, len);
+    // (Again when the write is done: `KernelWrite`'s drop.)
+    crate::owntex::announce(at, len);
     // As in [`writing`].
     crate::cardonly::kernel_write(at, len);
     crate::tiletable::map_all(at, len);
@@ -3670,6 +3928,8 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
+        // The kernel's bytes are there (`crate::owntex`).
+        crate::owntex::announce(self.0 * BLOCK, (self.1 - self.0) * BLOCK);
         let mut g = guards();
         if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
             g.kernel.swap_remove(i);
@@ -3731,6 +3991,13 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         return;
     }
     crate::ownres::ours_wrote(at, len);
+    // The bytes are there (`crate::owntex`), whatever is done below; with
+    // the switch on, the texture slots there are due again too (taken ones
+    // are not looked at after their upload).
+    crate::owntex::announce(at, len);
+    if crate::owntex::on() {
+        crate::descriptor::host::remapped(at, len);
+    }
     // Written through another view (or by the kernel): a card-only copy
     // there gives the rest of its bytes back (`crate::cardonly`).
     crate::cardonly::kernel_write(at, len);
@@ -3772,6 +4039,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     if crate::cardonly::any() {
         for (at, n) in crate::inplace::views_of_section(section, offset, len) {
             crate::cardonly::touch(at, n, "a second view of its pages was mapped");
+            crate::landread::touch(at, n);
         }
     }
     if !view_guard() {
@@ -4039,7 +4307,9 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::ownres::remapped(at, len, crate::ownres::side_of(at));
+    crate::owntex::announce(at, len);
     crate::cardonly::touch(at, len, "the runtime maps title memory");
+    crate::landread::touch(at, len);
     #[cfg(feature = "diagnostics")]
     crate::bufmap::remapped(at, len);
     crate::texback::remapped(at, len);
@@ -4053,6 +4323,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::ownres::remapped(at, len, 3);
+    // (What the addresses show changes: `crate::owntex`.)
+    crate::owntex::announce(at, len);
     // A card-only copy there gives its bytes back first (`crate::cardonly`):
     // its pages may be mapped again elsewhere.
     crate::cardonly::runtime(at, len, "the runtime unmaps title memory");
@@ -4081,6 +4353,10 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // (A whole allocation released: no longer ours to leave unwatched.)
+    if len == 0 {
+        UNWATCHED.remove_at(at as u64);
+    }
     // A card-only copy there is opened, with its bytes, and forgotten
     // (`crate::cardonly`); a free of the whole allocation names no length.
     if crate::cardonly::any() {
@@ -4301,8 +4577,11 @@ pub(crate) fn install() {
             #[cfg(feature = "diagnostics")]
             let waited = _waited;
             if opened != 0 {
+                crate::portline::add(crate::portline::Fig::GuardFaults, 1);
                 // Renderer port #2's fallback says who wrote a block of the heap.
                 crate::port_descriptors::faulted(at, r.ExceptionAddress as usize);
+                // The writer of a texture's block, for the check (`crate::owntex`).
+                crate::owntex::faulted(at, r.ExceptionAddress as usize);
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);
@@ -4430,6 +4709,49 @@ mod parts_tests {
         // A page never written before: what was not named was never written.
         assert_eq!(j.note(9, 0b100, 9), 0);
         assert_eq!(j.parts_since(9, 5), 0b100);
+    }
+}
+
+#[cfg(test)]
+mod announced_tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_names_off_on_and_check() {
+        assert_eq!(announced_mode_of(None), 0);
+        assert_eq!(announced_mode_of(Some("1")), 1);
+        assert_eq!(announced_mode_of(Some("check")), 2);
+        assert_eq!(announced_mode_of(Some("2")), 0);
+    }
+
+    #[test]
+    fn a_write_is_booked_to_its_pages_and_4k_parts() {
+        assert_eq!(parts_of(PAGE + 8, 8), [(1, 1)]);
+        assert_eq!(parts_of(PAGE + KERNEL_PAGE - 4, 8), [(1, 0b11)]);
+        assert_eq!(parts_of(2 * PAGE - KERNEL_PAGE, KERNEL_PAGE + 1), [(1, 0x8000), (2, 1)]);
+        assert!(parts_of(PAGE, 0).is_empty());
+    }
+
+    #[test]
+    fn a_page_the_kernel_found_and_nobody_announced_is_a_miss() {
+        let kernel = [(1, 0b0111), (2, 0b1), (5, 0b10)];
+        let announced = [(1, 0b0011), (3, 0b1)];
+        let landed = [(5, 0b10)];
+        let (misses, extra) = announced_compare(&kernel, &announced, &landed);
+        assert_eq!(misses, [(1, 0b0100), (2, 0b1)]);
+        assert_eq!(extra, 1, "page 3 announced, not found: harmless");
+        assert_eq!(merge_parts(&kernel, &announced), [(1, 0b0111), (2, 1), (3, 1), (5, 0b10)]);
+    }
+
+    #[test]
+    fn announcements_are_taken_once_by_the_asking_of_their_pages() {
+        let m: Mutex<std::collections::BTreeMap<usize, u16>> = Mutex::new(Default::default());
+        mark(&m, 10 * PAGE + 4, 4);
+        mark(&m, 10 * PAGE + KERNEL_PAGE, 4);
+        mark(&m, 20 * PAGE, 4);
+        assert_eq!(take_between(&m, 10, 11), [(10, 0b11)]);
+        assert!(take_between(&m, 10, 11).is_empty(), "taken");
+        assert_eq!(take_between(&m, 0, 100), [(20, 1)]);
     }
 }
 
