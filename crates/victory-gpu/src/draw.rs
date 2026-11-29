@@ -1119,8 +1119,9 @@ pub(crate) static HEAP_TEXTURES_AWAY: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURES_TABLED: AtomicU64 = AtomicU64::new(0);
 /// The queue of textures picked by index at the last pass
 /// (`TextureQueue::census`): slots in it, due, waiting for their memory,
-/// uploaded in part, and the frames the oldest due one has waited.
-pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// uploaded in part, the frames the oldest due one has waited, and uploaded
+/// whole waiting only for a look again.
+pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Since the start: looks at a slot uploaded in part that found no more of
 /// its memory mapped; uploads of textures not all mapped; and of those,
 /// the ones whose first page was not there (asked by the first page alone,
@@ -3524,15 +3525,47 @@ impl State {
                     tex_census(4, looked.elapsed().as_nanos() as u64);
                     tex_census(if as_it_was { 2 } else { 3 }, 1);
                 }
+                crate::texwait::lean_count(crate::texwait::LEAN_LOOKED);
+                // (This look is the slot's `looks + 1`-th.) Whether its memory
+                // is the title's at no other address: asked only where the
+                // lean form decides or counts (`crate::texwait::recheck_lean`).
+                let done = looks.saturating_add(1);
+                let own = || crate::inplace::other_views(at as usize & !0xffff, (at + len) as usize, 1).is_empty();
                 if as_it_was {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    match RECHECK_FRAMES.get(usize::from(looks) + 1) {
+                    let lean = crate::texwait::recheck_lean();
+                    let ends = lean
+                        && done >= crate::texwait::LEAN_LOOKS
+                        && crate::texwait::lean_ends(lean, index, done, own(), crate::texwait::lean_sample());
+                    match RECHECK_FRAMES.get(usize::from(looks) + 1).filter(|_| !ends) {
                         Some(wait) => {
                             host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
                         }
-                        None => host.texture_slot_done(index, write, None),
+                        None => {
+                            if ends {
+                                crate::texwait::lean_count(crate::texwait::LEAN_ENDED);
+                            }
+                            host.texture_slot_done(index, write, None)
+                        }
                     }
                     continue;
+                }
+                crate::texwait::lean_count(crate::texwait::LEAN_CHANGED);
+                if crate::texwait::lean_would_miss(done, true) && own() {
+                    let on = crate::texwait::recheck_lean();
+                    crate::texwait::lean_count(if on { crate::texwait::LEAN_MISSED_ON } else { crate::texwait::LEAN_MISSED_OFF });
+                    static MISSES: AtomicU64 = AtomicU64::new(0);
+                    if MISSES.fetch_add(1, Ordering::Relaxed) < 100 {
+                        tracing::warn!(
+                            slot = index,
+                            address = format_args!("{at:#x}"),
+                            bytes = len,
+                            look = done,
+                            frames_after_upload = frame.saturating_sub(uploaded),
+                            lean = on,
+                            "a texture on memory of its own changed after the lean form's last look (VICTORY_RECHECK_LEAN would miss it)"
+                        );
+                    }
                 }
                 if recheck_soon() {
                     again_in = 1;

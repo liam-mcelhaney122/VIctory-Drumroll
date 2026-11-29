@@ -61,6 +61,85 @@ pub(crate) fn kick_flips() {
     }
 }
 
+/// The looks again at a texture picked by index after its whole upload
+/// (`draw.rs` `RECHECK_FRAMES`: 4, 12, 40, 120, 400 frames on), made lean
+/// (`VICTORY_RECHECK_LEAN=1`; off; may be named in `VICTORY_AB`): a slot
+/// whose memory the title shows at no other address ends its looks after
+/// the first [`LEAN_LOOKS`] found it as it was; a slot whose memory is shown
+/// elsewhere too keeps every look. What the looks are for: a texture whose
+/// bytes change with no view written, no mapping told and no write behind
+/// the guards (a staging buffer made for one upload is not watched,
+/// `texture.rs` `once`). Of the changes the looks found in the runs read
+/// (the first 200 logged of each), 371 of 381 were of memory shown at other
+/// addresses; of the rest, two were found at the fourth look (120 frames),
+/// which the lean form misses: it misses any change of a texture on memory
+/// of its own made after its second look and told of by nothing.
+///
+/// With it on, one slot in [`lean_sample`] keeps every look all the same,
+/// and a change such a look finds past the lean end is counted as one the
+/// lean form missed ([`lean_line`]); with it off, the same changes are
+/// counted, of every slot.
+pub(crate) fn recheck_lean() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_RECHECK_LEAN") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_LEAN").is_some_and(|v| v == "1"))
+}
+
+/// Looks a slot on memory of its own gets with [`recheck_lean`] (4 and 12
+/// frames after its upload).
+pub(crate) const LEAN_LOOKS: u8 = 2;
+
+/// One slot in this many keeps every look with [`recheck_lean`] on, for its
+/// check (`VICTORY_RECHECK_LEAN_SAMPLE`; 16; 0: none).
+pub(crate) fn lean_sample() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_RECHECK_LEAN_SAMPLE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16)
+    })
+}
+
+/// What happens after a look at slot `index` (its `looks_done`-th, counted
+/// from 1) found it as it was, on memory shown elsewhere too or not
+/// (`own`): whether its looks end here, with the lean form `lean` and one
+/// slot in `sample` kept whole.
+pub(crate) fn lean_ends(lean: bool, index: u32, looks_done: u8, own: bool, sample: u32) -> bool {
+    lean && own && looks_done >= LEAN_LOOKS && !(sample != 0 && index.is_multiple_of(sample))
+}
+
+/// Whether a change found by a slot's `looks_done`-th look, on memory of its
+/// own or not, is one the lean form would have missed.
+pub(crate) fn lean_would_miss(looks_done: u8, own: bool) -> bool {
+    own && looks_done > LEAN_LOOKS
+}
+
+/// Since the last [`lean_line`]: looks made, looks found changed, slots
+/// whose looks the lean form ended, changes it would have missed found with
+/// it on (sampled slots) and with it off (all slots).
+static LEAN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+pub(crate) const LEAN_LOOKED: usize = 0;
+pub(crate) const LEAN_CHANGED: usize = 1;
+pub(crate) const LEAN_ENDED: usize = 2;
+pub(crate) const LEAN_MISSED_ON: usize = 3;
+pub(crate) const LEAN_MISSED_OFF: usize = 4;
+
+pub(crate) fn lean_count(at: usize) {
+    LEAN[at].fetch_add(1, Relaxed);
+}
+
+/// The lean form's counts since the last call, as a line.
+pub(crate) fn lean_line() {
+    let [looked, changed, ended, missed_on, missed_off] = LEAN.each_ref().map(|c| c.swap(0, Relaxed));
+    tracing::info!(
+        "looks at textures after their whole upload, a second: {looked} made, {changed} found changed; VICTORY_RECHECK_LEAN {}: \
+         {ended} slots on memory of their own ended their looks after {LEAN_LOOKS}; changes past that found on such memory \
+         (the lean form misses them): {missed_on} in sampled slots with it on, {missed_off} with it off",
+        if recheck_lean() { "on" } else { "off" }
+    );
+}
+
 /// What a slot of the queue is, by what is known of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -236,11 +315,54 @@ pub(crate) fn line(reasons: &Reasons, flips: &Flips) {
         if flip_at_landing() { "on" } else { "off" },
         if phase == u32::MAX { "none".to_string() } else { phase.to_string() },
     );
+    lean_line();
+}
+
+/// What the frame line's "waiting" of textures picked by index is, in words
+/// after it (the word itself stays, for the scripts that read it): the
+/// queue's `queued` slots, of which `due`, `away` (memory not mapped at the
+/// last look), `partly` (uploaded in part), `rechecks` (uploaded whole and
+/// shown, waiting for a look), and the rest: written slots not due yet,
+/// most of them a table's slots in their grace, which the draw that reads
+/// them uploads.
+pub(crate) fn queue_words(queued: u64, due: u64, away: u64, partly: u64, rechecks: u64) -> String {
+    let rest = queued.saturating_sub(due + away + partly + rechecks);
+    format!(
+        "the waiting are the queue's slots, not textures missing: {due} due, {away} memory away, {partly} uploaded in part, \
+         {rechecks} uploaded and shown awaiting a look, {rest} written and not due yet (tables' slots in their grace)"
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lean_form_ends_only_own_memory_after_its_looks() {
+        // Off: never.
+        assert!(!lean_ends(false, 1, 5, true, 16));
+        // Memory shown elsewhere: never.
+        assert!(!lean_ends(true, 1, 5, false, 16));
+        // Own memory: after the second look, not the first.
+        assert!(!lean_ends(true, 1, 1, true, 16));
+        assert!(lean_ends(true, 1, 2, true, 16));
+        // A sampled slot keeps every look; with no sample, none does.
+        assert!(!lean_ends(true, 32, 2, true, 16));
+        assert!(lean_ends(true, 32, 2, true, 0));
+        // What it would miss: a change on own memory at the third look on.
+        assert!(!lean_would_miss(2, true));
+        assert!(lean_would_miss(3, true));
+        assert!(!lean_would_miss(5, false));
+    }
+
+    #[test]
+    fn the_queue_words_add_up() {
+        let words = queue_words(100, 10, 20, 5, 40);
+        assert!(words.contains("10 due, 20 memory away, 5 uploaded in part, 40 uploaded and shown"), "{words}");
+        assert!(words.contains("25 written and not due yet"), "{words}");
+        // A count read at another moment than the others never goes below 0.
+        assert!(queue_words(3, 2, 2, 0, 0).contains("0 written"));
+    }
 
     #[test]
     fn kinds_follow_the_entry() {

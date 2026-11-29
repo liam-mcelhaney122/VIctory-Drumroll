@@ -1433,12 +1433,8 @@ impl TextureQueue {
         self.slots.get(&index).map_or(0, |w| w.mapped)
     }
 
-    /// For the frame line: slots in the queue; of them due at `frame`;
-    /// waiting for their memory (looked at, never uploaded); uploaded in
-    /// part; and the frames the oldest due one has waited since its write.
-    /// Why each slot waits at `frame`, `now` (ms) ([`crate::texwait::Reasons`]):
-    /// unlike [`TextureQueue::census`], a slot uploaded whole and waiting
-    /// for a look again is not counted with those whose memory was away.
+    /// Why each slot waits at `frame`, `now` (ms) ([`crate::texwait::Reasons`]),
+    /// with the age of the oldest not shown whole.
     fn reasons(&self, frame: u64, now: u64) -> crate::texwait::Reasons {
         let mut r = crate::texwait::Reasons::default();
         for (index, w) in &self.slots {
@@ -1448,10 +1444,18 @@ impl TextureQueue {
         r
     }
 
-    fn census(&self, frame: u64) -> [u64; 5] {
-        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
+    /// For the frame line: slots in the queue; of them due at `frame`;
+    /// waiting for their memory (looked at, never uploaded); uploaded in
+    /// part; the frames the oldest due one has waited since its write; and
+    /// uploaded whole, waiting only for a look that they are as they were.
+    /// (The last were counted with those waiting for their memory: a whole
+    /// upload's look sets `looks` too.)
+    fn census(&self, frame: u64) -> [u64; 6] {
+        let mut c = [self.slots.len() as u64, 0, 0, 0, 0, 0];
         for w in self.slots.values() {
-            if w.mapped > 0 {
+            if w.checked.2 != 0 {
+                c[5] += 1;
+            } else if w.mapped > 0 {
                 c[3] += 1;
             } else if w.looks > 0 {
                 c[2] += 1;
@@ -2302,7 +2306,7 @@ impl HostHeap {
     /// with its write number, in the order to serve them
     /// ([`TextureQueue::due`]), and the queue's counts
     /// ([`TextureQueue::census`]).
-    pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
+    pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 6]) {
         let (due, census) = {
             let textures = self.queue_all();
             (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
@@ -7308,7 +7312,7 @@ void main() {
         // newest, oldest, newest, oldest, and so on
         assert_eq!(order, [5, 10, 17, 11, 16, 12, 15, 13, 14]);
         assert_eq!(q.due(9, 2).len(), 2);
-        assert_eq!(q.census(9), [9, 9, 0, 0, 8]);
+        assert_eq!(q.census(9), [9, 9, 0, 0, 8, 0]);
         // Slot 17's memory is not mapped: again next frame, then in 2, 4, 4.
         let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
         let w17 = write(&q, 17);
@@ -7321,6 +7325,11 @@ void main() {
             assert_eq!(q.due(frame, 100)[0].0, 17);
         }
         assert_eq!(q.census(9)[2], 1);
+        // Uploaded whole and waiting for a look: not "waiting for its memory".
+        let w14 = write(&q, 14);
+        q.recheck(14, w14, 30, (0x1000, 0x1000), 7, 0, 9);
+        assert_eq!((q.census(9)[2], q.census(9)[5]), (1, 1));
+        q.done(14, w14);
         q.done(17, w17);
         assert!(!q.due(u64::MAX, 100).iter().any(|d| d.0 == 17));
         // Uploaded with part of its memory there: kept, with what was there.

@@ -165,3 +165,105 @@ show texture detail; the full-size set (14 seconds) was not taken at cuts.
   (fails alone too; asserts the faulting instruction lies within 4 KiB of `write_at`, which the code
   layout of that profile decides; neither file is touched here). Same profile as heaplocks' run: clean.
 - Not built: the application binary; not staged; no title run.
+
+# Round 2 (2026-11-28 evening)
+
+## 8. The looks again after a whole upload (`RECHECK_FRAMES`), and the lean form
+
+**What they protect against (read).** A texture picked by index is uploaded from a staging buffer
+made for that one upload, which is not watched (`texture.rs` `once`, `VICTORY_TEXTURE_ONCE`: asking
+the write watch would guard the texture's blocks). After the upload the slot is made due again
+only by: a write of its view (`queue_texture`); the runtime's word of memory mapped, unmapped or
+written under it (`texture_slots_remapped`: mappings and DirectStorage writes, `REMAPPED`); writes
+behind the guards (`PAGE_WRITTEN`, with `VICTORY_PAGE_WRITES` bit 2); a level left without tiles
+(`texture_slots_waiting`). Nothing tells of a **processor write by the title** into the texture's
+memory, nor of a write **through another address of the same pages** (the title maps physical
+pages at several addresses; the write watch and the guards work per address). The looks (a 48 KiB
+fingerprint at 4, 12, 40, 120, 400 frames, and every frame once a slot was found changed,
+`VICTORY_RECHECK_SOON`) are the only thing that catches those.
+
+**What they find (measured; run.log logs the first 200 changes of a run).** topmip-2: 200 logged
+(79 slots), 197 on memory with blocks shown at other addresses, 3 on memory of its own (found at
+looks 1, 3, 3, counted from 0). Run 27: 181 logged (85 slots), 176 shown elsewhere, 5 own (looks 0
+four times, 1 once). Changes on memory shown elsewhere are found at every look, 0 to 4. The
+diagnostics line "the pass per frame": 15-582 looks a frame, 0-4 found changed, 0.3-7.7 ms of
+fingerprinting a frame.
+
+**Built: `VICTORY_RECHECK_LEAN=1`** (off; A/B-able, `texwait::recheck_lean`, asked at each look):
+a slot whose memory the title shows at no other address (`inplace::other_views(.., 1)` empty,
+asked when its second look found it as it was) ends its looks there (4 and 12 frames); a slot
+shown elsewhere keeps all five, and the every-frame look after a change.
+**What it can miss:** a change of a texture on memory of its own made more than 12 frames (of the
+pass's frame counter) after its upload by anything other than a view write, a mapping, a
+DirectStorage write or a guarded write; and pages that come to be shown elsewhere only after the
+second look are judged by what was known then. In the changes logged: 2 of 381 (topmip-2, both at
+the fourth look; none in run 27).
+**Check mode, always with it:** one slot in 16 (`VICTORY_RECHECK_LEAN_SAMPLE`; 0: none) keeps all
+five looks; a change such a look finds past the second look on memory of its own is counted
+("in sampled slots with it on") and logged (first 100, warning "...VICTORY_RECHECK_LEAN would miss
+it"). With it off the same is counted over every slot ("with it off"). The line, a second with
+`VICTORY_TEXWAIT=1`: looks made, found changed, slots whose looks were ended, both miss counts.
+Saving (derived, not measured): three of the five looks of each slot on memory of its own; their
+share is what the line will say.
+
+## 9. Moving the pass off the list thread: design, not built
+
+**Where it runs now (read).** `heap_buffers` (in a draw, on the thread recording that list) and
+`early_textures` (the frame's first draw with a heap; bake draws). Each upload is recorded into
+that list (`readable` then `texture::upload_from`: barriers and `CopyTextureRegion`; the detiling
+is deferred to the list's submission, `defer_texture`, so it runs on the submitting thread). With
+`VICTORY_SHOW_AFTER=1` a slot shows a *new* texture or a *sharper level* only once the submission
+holding its upload has finished (flips): for those, the list's order does not matter.
+
+**What needs the list (read).** (1) Re-uploads into a host copy slots already show (a look found
+it changed; memory remapped or written under an existing copy; page writes): draws in flight and
+later read that very texture, and in the list the copy lands after the list's earlier draws and
+before its later ones. (2) Bake draws (`bake_exact`): the bake samples the bytes at once.
+(3) Resource states: barriers track a texture's state per list (`list::ensure_state`); a copy
+queue needs the common state, which is why the uploads-ahead queue (`texture/ahead.rs`,
+`VICTORY_UPLOAD_AHEAD`, off) takes only textures no list has used.
+
+**The move.** A thread of its own, woken at each present and by the landing, runs the pass
+without a list. First uploads and sharper levels (new host copies) go to the uploads-ahead copy
+queue (read and detiled on its threads, shown by flips). Bakes keep running in their list. Table
+slots are untouched (their draw uploads them, as now). Re-uploads into shown copies need one of:
+(a) a hand-over queue drained by the next `heap_buffers` on a list thread (recording only);
+(b) the copy queue, with the draw queue waiting for its fence at the next submission: a
+cross-queue wait put in on the **submitting thread**, `fast/submitpath`'s subject, so stopped here;
+(c) a fresh host copy and a flip (twice the card memory of each such texture while it flips).
+
+**Why not built: not contained.** It needs the uploads-ahead path to take textures that lists
+have used (the state hand-over between the draw queue and the copy queue), the pass running
+beside the list threads' `mirror` on the same slots (the heaplocks notes make the writes
+lock-free, not the pass's own lock takes), and one of (a)-(c). Contained steps that exist today:
+`VICTORY_UPLOAD_AHEAD=1` (first uploads only, their detiling off the submitting thread too;
+committed off after "blips found while the camera moves", 350c68648, not re-measured here) and
+`VICTORY_TEXTURE_STAGE_MS` (the pass's time cap, 250 ms, read once). The `VICTORY_TEXWAIT` line
+counts passes stopped at their time, so a lower cap's cost in delayed uploads can be read.
+
+## 10. The frame line's wording (built)
+
+The frame line keeps "... N waiting, M passed over unmapped" (parsed by `tools/bench/bench.py` and
+`tools/bench/rootlayout/tex_lines.py`; both regexes still match) and adds after it: "(the waiting
+are the queue's slots, not textures missing: D due, A memory away, P uploaded in part, R uploaded
+and shown awaiting a look, G written and not due yet (tables' slots in their grace))". The queue
+line says "R uploaded whole and shown, waiting only for a look", and its "waiting for their
+memory" no longer counts those (`TextureQueue::census`, a sixth count). `bench.py`'s summary label
+is now "texture queue slots (not textures missing)" (same key `tex_waiting`).
+
+## 11. "VRAM: spilled into shared system memory" (read; one moment measured)
+
+`bench.py` gives that label to `shared_used_mb`, which is DXGI's `QueryVideoMemoryInfo` NON_LOCAL
+`CurrentUsage` for our process (`host.rs` `video_memory`): every resource of ours in the PC's memory
+that the card can reach, not textures the system moved out of the card's memory. With
+`VICTORY_WINDOWS_VRAM=late` (installed) the **windows of title memory** (host copies of title
+buffers the shaders read and write) are made in the shared memory first (`window_buffer`: custom
+heap, L0, write-back) and in the card's memory only when that is refused. One memory line of
+topmip-2 in the world (measured): shared in use 6,840 MB; windows of title memory alive 826,
+3,644 MB; staging blocks 832 MB; list scratch 82 MB; send memory 40 MB (4,598 MB named); about
+2,240 MB not named by these lines (upload buffers, flights' fetch buffers, the own buffer:
+assumed). So about 3.6 GB of title buffers that shaders use are read by the card over the bus while
+its own memory stands ~3.8 GB under budget. Whether that costs card time is not measured here.
+The existing switch is `VICTORY_WINDOWS_VRAM` unset (=2: the card first, up to 85 % of its budget),
+read once (two runs); the processor reads a window back where shaders wrote it, and card memory is
+slow to read back (0.8-3.4 us a load on this PC, earlier measurement).
