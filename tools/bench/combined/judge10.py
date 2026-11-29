@@ -70,6 +70,9 @@ world = False
 made_in_film = []
 dropped_in_film = []
 census_last = None
+census_lines = [0]
+unknown = []
+UNKNOWN = re.compile(r"none known host (\d+)/([\d.]+) ms stream (\d+)/([\d.]+) ms")
 with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
     for raw in log:
         line = ESC.sub("", raw).rstrip("\n")
@@ -97,6 +100,11 @@ with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
                 stage_bad.append(line[:300])
             if "list calls per frame (VICTORY_LIST_CENSUS):" in line and world:
                 census_last = line
+                census_lines[0] += 1
+                # (Lists of no known pass: the census counts their calls and time, not the lists,
+                # and names the pass only among the 12 costliest of the line.)
+                if (u := UNKNOWN.search(line)) is not None:
+                    unknown.append((int(u.group(1)), float(u.group(2)), int(u.group(3)), float(u.group(4))))
         if ORACLE in line:
             oracle_line = line
         elif MAPPED in line:
@@ -159,6 +167,12 @@ else:
                 notes.append(f"made table rewritten: {kind} {n}")
             else:
                 ends.append(f"oracle kind '{kind}' {n}")
+if census_lines[0]:
+    if unknown:
+        print("lists of no known pass, census medians a frame over the {} of {} film seconds that name them: host {} calls {} ms, stream {} calls {} ms (their number of lists is not counted)".format(
+            len(unknown), census_lines[0], *(median([x[i] for x in unknown]) for i in range(4))))
+    else:
+        print(f"lists of no known pass: not among the census's 12 costliest passes in any of {census_lines[0]} film seconds")
 if census_last:
     print(f"census (last line in the film): {census_last[census_last.index('list calls per frame'):][:2500]}")
 if ends:

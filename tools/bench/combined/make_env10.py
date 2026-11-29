@@ -49,13 +49,22 @@ for key, value in need.items():
     assert base.get(key) == value, (key, base.get(key), value)
 assert "VICTORY_AB" not in base and "VICTORY_HOST_TEXTURES_LATE" not in base
 assert not any(k.startswith("VICTORY_WARM_") for k in base)
+# 11a (the coordinator's, run last whatever step the series ended at): 10a's host lists with stage
+# A's per-copy rule of moves deciding, its check every 64th table, and the outside tables' reuse
+# check (fast/tablemoves 67dc9df5d). VICTORY_VIEW_PLACES_CHECK is in run 9's set already.
+EXTRA = {"combined11a": {"VICTORY_TABLE_MOVES": "1", "VICTORY_TABLE_MOVES_CHECK": "64", "VICTORY_OUTSIDE_REUSE": "check"}}
+STEPS.append(("combined11a", STEPS[0][1]))
+assert base.get("VICTORY_VIEW_PLACES_CHECK") == "64", base.get("VICTORY_VIEW_PLACES_CHECK")
+for key in EXTRA["combined11a"]:
+    assert key not in base, key
 for label, lists in STEPS:
     env = dict(base)
     env["VICTORY_HOST_LISTS"] = lists
+    env.update(EXTRA.get(label, {}))
     env["VICTORY_CAPTURE"] = str(folder / f"frames-{label}")
     env["VICTORY_TIMELINE"] = f"135,8,{folder / f'tl-{label}' / 'timeline.json'}"
-    changes = [f"{k}={env[k]} (was {base[k]})" for k in env if env[k] != base[k]]
-    assert list(env) == list(base)
+    changes = [f"{k}={env[k]} (was {base[k]})" for k in base if env[k] != base[k]] + [f"+ {k}={env[k]}" for k in env if k not in base]
+    assert list(env)[: len(base)] == list(base)
     path = out_dir / f"{label}-env.txt"
     path.write_text("".join(f"{k}={v}\n" for k, v in env.items()), encoding="utf-8", newline="\n")
     print(f"{label}: {len(env)} switches, against combined9-env.txt: " + ("; ".join(changes) or "none"))

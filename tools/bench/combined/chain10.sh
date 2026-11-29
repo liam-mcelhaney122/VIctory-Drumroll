@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The combined10 chain (chain9.sh with its own log folder and the brief's known list) before the runs (chain8a.sh with its own log folder; a known failure that
+# The combined10 chain (chain9.sh with its own log folder; a third xtask failure stops it) before the runs (chain8a.sh with its own log folder; a known failure that
 # fails alone too is marked KNOWN-FAILS-ALONE in the log, so a report cannot pass it unnamed): the three crates' suites (victory-gpu with and without
 # diagnostics), the xtask checks and the port line reader's go test through the machine queue (one
 # slot each; go test as a whole-queue entry, since the queue runs only cargo otherwise), a failure
@@ -20,9 +20,9 @@ if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
 fi
 step "commit $COMMIT"
 SLOT="python -I $WT/tools/bench/cargo_slot.py"
-# (The run 10 brief's list: the writers test that fails alone too, and five timing-dependent tests
-# that pass alone. chain9's other five names are not on it: a failure of one is unexpected here.)
-KNOWN="writers::tests::the_first_write_to_each_page_is_noted_with_its_callers list::tests::pooled_lists_are_reopened_handed_out_and_freed_when_idle timeline::report::tests::real_waits_are_recorded_with_who_ended_them watch::tests::a_block_just_written_rests watch::tests::a_refresh_leaves_open_what_the_kernel_is_writing texture::ahead::tests::a_placed_texture_is_filled_ahead_of_the_lists"
+# (chain9's known list as it stands, on the coordinator's word of phase 1: it holds
+# kernel_reads_into_guarded_blocks_after_opening; real_waits_... fails alone in the diag profile.)
+KNOWN="writers::tests::the_first_write_to_each_page_is_noted_with_its_callers list::tests::pooled_lists_are_reopened_handed_out_and_freed_when_idle timeline::report::tests::real_waits_are_recorded_with_who_ended_them watch::tests::kernel_reads_into_guarded_blocks_after_opening watch::tests::what_is_put_in_beside_the_guards_is_told_at_every_view watch::tests::a_block_just_written_rests watch::tests::a_refresh_leaves_open_what_the_kernel_is_writing watch::tests::a_write_opens_the_view_it_goes_through watch::tests::what_the_kernel_writes_through_is_not_guarded_for_another_view list::tests::a_list_parked_past_the_bound_gives_its_host_list_to_the_pool"
 fatal=0
 for which in victory-gpu:diagnostics victory-gpu:plain victory-loader:diagnostics victory-hle:diagnostics; do
   crate="${which%%:*}"; form="${which##*:}"
@@ -55,10 +55,13 @@ for which in victory-gpu:diagnostics victory-gpu:plain victory-loader:diagnostic
 done
 step "xtask repository checks"
 $SLOT test -p xtask > "$LOGS/test-xtask.txt" 2>&1
-step "xtask exit $?: $(grep -E '^test .* FAILED$' "$LOGS/test-xtask.txt" | tr '\n' ' ')"
+xcode=$?
+step "xtask exit $xcode: $(grep -E '^test result:' "$LOGS/test-xtask.txt" | tr '\n' ' ') $(grep -E '^test .* FAILED$' "$LOGS/test-xtask.txt" | tr '\n' ' ')"
+# (A failing exit with no test named FAILED: xtask did not build or run.)
+if [ $xcode -ne 0 ] && ! grep -qE '^test .* FAILED$' "$LOGS/test-xtask.txt"; then step "XTASK-UNEXPECTED: exit $xcode without a failing test named (stops the chain before the build)"; fatal=1; fi
 # (Two failures are known: repository_passes_policy, documented_switches_are_read. Any other is named.)
 other="$(grep -E '^test .* FAILED$' "$LOGS/test-xtask.txt" | grep -vE '^test (policy::tests::repository_passes_policy|switches::documented_switches_are_read) ' | tr '\n' ' ')"
-[ -n "$other" ] && step "XTASK-UNEXPECTED: $other"
+[ -n "$other" ] && { step "XTASK-UNEXPECTED: $other (stops the chain before the build)"; fatal=1; }
 step "the queue script's tests"
 python -I -m unittest discover -s "$WT/tools/bench" -p "test_cargo_slot.py" > "$LOGS/test-cargo-slot.txt" 2>&1
 step "queue tests exit $?: $(grep -E '^(Ran|OK|FAILED)' "$LOGS/test-cargo-slot.txt" | tr '\n' ' ')"

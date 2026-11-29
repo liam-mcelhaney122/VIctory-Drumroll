@@ -52,15 +52,18 @@ quiet() {
 log_of() { echo "$(ls -d "$B/"*-"$1" 2>/dev/null | tail -1)/run.log"; }
 finish() { step "$1"; echo "$(date -u +%FT%TZ) $1" > "$LOGS/series-done.txt"; }
 STEPS="combined10a combined10b combined10c combined10d combined10e combined10f"
+# (Every set planned; 11a runs after the series whatever step it ended at.)
+PLANS="$STEPS combined11a"
 cd "$WT" || exit 1
 COMMIT="$(git rev-parse --short=9 HEAD)"
 step "the word's series at $COMMIT"
-[ -f "$LOGS/series-end.txt" ] && { step "the series ended before: $(cat "$LOGS/series-end.txt"); nothing to do"; exit 0; }
+[ -f "$LOGS/verdict-combined11a.txt" ] && { step "11a was run before: $(cat "$LOGS/verdict-combined11a.txt"); nothing to do"; exit 0; }
+[ -f "$LOGS/series-end.txt" ] && step "the host-list series ended before: $(cat "$LOGS/series-end.txt"); only 11a is left"
 [ -n "$(git status --porcelain --untracked-files=no)" ] && { step "tracked files changed: stop"; exit 1; }
-for s in $STEPS; do
+for s in $PLANS; do
   git ls-files --error-unmatch "tools/bench/combined/$s-env.txt" > /dev/null 2>&1 || { step "$s-env.txt is not committed: stop"; exit 1; }
 done
-for f in judge10.py picture10.py stage10.sh; do
+for f in judge10.py picture10.py stage10.sh check11.py checks9.py; do
   git ls-files --error-unmatch "tools/bench/combined/$f" > /dev/null 2>&1 || { step "$f is not committed: stop"; exit 1; }
 done
 export CARGO_BUILD_JOBS=6
@@ -93,7 +96,7 @@ warm_and_plan() {
   python -I "$WT/tools/bench/combined/run3.py" plan "$EXE" "$(env_of "$3")" warm > "$LOGS/warm-$2.txt" 2>&1
   step "warm exit $?; library after $(stat -c %s "$lib" 2>/dev/null) bytes"
   local ok=0 s
-  for s in $STEPS; do
+  for s in $PLANS; do
     python -I "$WT/tools/bench/combined/run3.py" plan "$EXE" "$(env_of "$s")" > "$LOGS/plan-$s-$2.txt" 2>&1
     step "plan $s again: $(grep -E 'to make|to put in' "$LOGS/plan-$s-$2.txt" | tr '\n' ' ')"
     plan_ok "$LOGS/plan-$s-$2.txt" || ok=1
@@ -176,6 +179,8 @@ end_series() { echo "$(date -u +%FT%TZ) $1" > "$LOGS/series-end.txt"; step "THE 
 step "rest of 10 minutes before the first step"; rest 600
 first=1
 for s in $STEPS; do
+  # (After the series' end no further step of it; 11a below still runs.)
+  [ -f "$LOGS/series-end.txt" ] && [ ! -f "$LOGS/verdict-$s.txt" ] && break
   if [ -f "$LOGS/verdict-$s.txt" ]; then
     step "$s judged before: $(cat "$LOGS/verdict-$s.txt")"; first=0; continue
   fi
@@ -210,6 +215,44 @@ for s in $STEPS; do
   echo "go ($label)" > "$LOGS/verdict-$s.txt"
   step "$s: go on ($label judged)"
 done
+# 11a, last, whatever step the series ended at (the coordinator's): 10a's set with the per-copy
+# rule of moves, its check and the outside reuse check. It ends nothing; its own lines
+# (check11.py), the places and fill checks (checks9.py), judge10.py for the record, and the picture
+# against 10a's judged run. A pipeline made: a warm and 11a once more (11ar), as for the steps.
+s=combined11a
+if [ ! -f "$LOGS/verdict-$s.txt" ]; then
+  REF10="$(sed -nE 's/^[a-z]+ \((combined10ar?)\).*/\1/p' "$LOGS/verdict-combined10a.txt" 2>/dev/null)"
+  [ -n "$REF10" ] || REF10=combined10a
+  step "rest of 5 minutes before $s"; rest 300
+  note="combined run 10, step 11a: fast/combined10 $COMMIT, set $s-env.txt (10a's set with VICTORY_TABLE_MOVES=1, _CHECK=64, VICTORY_OUTSIDE_REUSE=check); cache-place"
+  label=$s
+  [ -f "$LOGS/run-started-$s.txt" ] || title_run "$s" "$(env_of "$s")" "$note" || { step "$s not run: stop, restartable"; ua_copy makers-before-run10.txt makers.txt; exit 5; }
+  [ -f "$LOGS/run-started-${s}r.txt" ] && label=${s}r
+  readings "$label"
+  python -I "$WT/tools/bench/combined/judge10.py" "$(cygpath -w "$(log_of "$label")")" > "$READ/judge-$label.txt" 2>&1
+  j=$?
+  if [ $j -eq 3 ] && [ "$label" = "$s" ]; then
+    step "$s made pipelines: a warm and $s once more (${s}r)"
+    if warm_and_plan "$s made pipelines" "after-$s" "$s"; then
+      step "rest of 5 minutes"; rest 300
+      label=${s}r
+      title_run "$label" "$(env_of "$s")" "$note; repeated after a warm ($s made pipelines)" || { step "$label not run: stop, restartable"; ua_copy makers-before-run10.txt makers.txt; exit 5; }
+      readings "$label"
+      python -I "$WT/tools/bench/combined/judge10.py" "$(cygpath -w "$(log_of "$label")")" > "$READ/judge-$label.txt" 2>&1
+      j=$?
+    else
+      step "$s: a plan still has work after the warm: no repeat"
+    fi
+  fi
+  step "$label judge (for the record) exit $j: $(tail -1 "$READ/judge-$label.txt" | cut -c1-600)"
+  python -I "$WT/tools/bench/combined/check11.py" "$(cygpath -w "$(log_of "$label")")" > "$READ/check11-$label.txt" 2>&1
+  step "$label own lines: $(tr '\n' ' ' < "$READ/check11-$label.txt" | cut -c1-900)"
+  python -I "$WT/tools/bench/combined/checks9.py" "$(cygpath -w "$(log_of "$label")")" > "$READ/checks-$label.txt" 2>&1
+  step "$label places and fill checks exit $?: $(tr '\n' ' ' < "$READ/checks-$label.txt" | cut -c1-900)"
+  python -I "$WT/tools/bench/combined/picture10.py" "$(cygpath -w "$R/frames-$REF10")" "$(cygpath -w "$R/frames-$label")" > "$READ/picture-$label.txt" 2>&1
+  step "$label picture against $REF10 exit $?: $(grep -E '^summary:' "$READ/picture-$label.txt" | cut -c1-300); $(tail -1 "$READ/picture-$label.txt" | cut -c1-600)"
+  echo "done ($label; judge exit $j)" > "$LOGS/verdict-$s.txt"
+fi
 # The cache keeps the table the series started from (run 9's turn's).
 ua_copy makers-before-run10.txt makers.txt
-finish "done: $(for s in $STEPS; do [ -f "$LOGS/verdict-$s.txt" ] && printf '%s %s; ' "$s" "$(cat "$LOGS/verdict-$s.txt")"; done)"
+finish "done: $(for s in $PLANS; do [ -f "$LOGS/verdict-$s.txt" ] && printf '%s %s; ' "$s" "$(cat "$LOGS/verdict-$s.txt")"; done)"
