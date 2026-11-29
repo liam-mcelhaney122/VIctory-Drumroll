@@ -397,6 +397,23 @@ impl Ranges {
         None
     }
 
+    /// Whether `[start, end)` lies wholly in the ranges together (ranges
+    /// side by side join).
+    pub(crate) fn covers(&self, start: u64, end: u64) -> bool {
+        let mut at = start;
+        // (Each step passes a range's end: at most one step a range.)
+        for _ in 0..=RANGES {
+            if at >= end {
+                return true;
+            }
+            match self.overlap(at, at + 1) {
+                Some((range, _)) => at = range.1,
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// Whether `at` lies in one of the ranges.
     #[inline]
     pub(crate) fn holds(&self, at: u64) -> bool {
@@ -619,12 +636,17 @@ mod tests {
         assert_eq!(r.overlap(0x2000, 0x4000), Some(((0x1000, 0x3000), false)));
         assert_eq!(r.overlap(0x3000, 0x8000), None, "ends are open");
         assert!(r.holds(0x8fff) && !r.holds(0x9000));
+        // Side by side, as the directory and the arena after it.
+        assert!(r.insert(0x3000, 0x5000));
+        assert!(r.covers(0x2000, 0x4800) && r.covers(0x1000, 0x5000));
+        assert!(!r.covers(0x2000, 0x5001) && !r.covers(0x4000, 0x8800), "a hole is not covered");
+        assert!(r.remove_at(0x3000).is_some());
         assert_eq!(r.remove_at(0x1000), Some((0x1000, 0x3000)));
         assert_eq!(r.remove_at(0x1000), None);
         assert!(!r.holds(0x2000));
         // The free slot is used again.
         assert!(r.insert(0x20000, 0x30000));
-        assert_eq!(r.used.load(Relaxed), 2);
+        assert_eq!(r.used.load(Relaxed), 3, "two, and the side-by-side one taken out");
         assert!(r.holds(0x2ffff));
         for i in 0..(RANGES as u64 - 2) {
             assert!(r.insert(0x100000 + i * 16, 0x100000 + i * 16 + 8));

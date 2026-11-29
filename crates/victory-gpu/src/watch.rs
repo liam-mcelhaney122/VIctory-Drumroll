@@ -712,7 +712,10 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     match announced_mode() {
         1 => {
             if let Some((region, whole)) = ANNOUNCED.overlap(start, end) {
-                return announced_asked(first, last, region, whole);
+                // (A joined asking over regions of ours side by side, the
+                // directory and the arena after it, is all announced memory:
+                // answered, not refused.)
+                return announced_asked(first, last, region, whole || ANNOUNCED.covers(start, end));
             }
         }
         2 => {
