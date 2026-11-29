@@ -1459,3 +1459,17 @@ second timing-dependent test; `a_block_just_written_rests` was on it); each is r
 **How the turn is started:** `turn9.sh`'s two steps as two background tasks, `chain9.sh`, then
 `cargo_slot.py --all -- bash run9.sh` (what `turn9.sh` runs), because one task could pass the tool's
 two-hour limit (run 8: chain 9-67 min, machine turn 43 min; run 9 adds a run and maybe a repeat).
+
+### 15.12 The chain on `d1bb5fdca`: stopped before the build (measured, `combined9-chain\chain.txt`)
+
+14:10:51-14:17:47 UTC. victory-gpu with diagnostics **987 passed, 1 failed** (50 ignored): the known
+`timeline::report::tests::real_waits_are_recorded_with_who_ended_them`, which **failed alone too**
+(`KNOWN-FAILS-ALONE`; run 8's chain had the same). victory-gpu plain: **did not compile** (exit 101,
+no test named): `error[E0433]: cannot find capture in crate` at `crates\victory-gpu\src\viewplace.rs:920`
+(`let world = crate::capture::world_began().is_some();` in `note_case`), the module being
+`#[cfg(all(windows, feature = "diagnostics"))] mod capture;` (`lib.rs` 32-33). The line is
+`fast/nativedesc`'s own (`dd367b8d6`, present at its tip `3d129a6a1`), not a merge hunk: every build
+without diagnostics fails. loader 108 + 2 + 1 passed; hle 1 + 196 + 1 passed (9 ignored); xtask the
+two known failures only; the queue's tests 8 of 8; `go test` of the reader ok. The chain's rule (an
+unexpected failure: no build) stopped it: no build, no staging, no `run9.sh`. Not fixed here (a
+stage's code, not a merge hunk).
