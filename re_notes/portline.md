@@ -94,3 +94,34 @@ card may read, so they stay watched. Tripwire: an asking of an unwatched region 
 (`unwatched_asks`), named in the log (first 16 and at powers of two), and answered "every page
 written" if it lies in the region (refused if it crosses into other memory, as the kernel would).
 A whole release takes the region out of the set.
+
+## 6. `memory.rs`'s memory out of the watch: `VICTORY_MEMORY_ANNOUNCED` (off by default)
+
+Who asks, and why (read): `Memory::bring_up` (`memory.rs` about 746) calls `Shadow::refresh`
+over the directory's whole span (16 MiB) and over every arena (64 MiB each) for every list that
+reads memory by address; the copies are `shadow::by_address` card copies whose processor side is a
+separate staging buffer, so a refresh asks the write watch which pages of our memory changed to
+copy and send only those. That memory is written by nobody but `memory.rs` itself: the directory
+by `fill`/`close` (`map`, `hold`, `opens`) and the zeroing in `gone`; the arena pages by `take`
+and by `bring` (`merge`). Before this branch only `take` (and `place`'s entry) announced, through
+`watch::wrote`, which the journal drops unless a submission's asking stands (`watch.rs` `wrote`):
+not a record a refresh can be answered from.
+
+What is done: every one of those writers calls `watch::announce`; the memory comes from
+`upload::reserve_announced` and is noted in `watch::ANNOUNCED`; `kernel_written` answers an
+asking wholly inside it from the parts announced since the last asking of those pages (`1`: the
+memory is allocated without the watch and the kernel is never asked; an asking that crosses into
+other memory is refused, as the kernel would refuse it, counted `announced_partial` and named).
+`check` keeps the watch, asks the kernel, and compares: a 4 KiB part the kernel found and no
+announcement (nor a landing there) covers is a miss, counted `announced_misses`, the first ones
+named by address and offset in the region; the kernel names no writer, so "named" is the place;
+the answer given is the kernel's joined with the announcements. Port line: `announced_answers`,
+`announced_kib`, `announced_partial`, `announced_writes`, `announced_checks`,
+`announced_misses`, `announced_extra`; with `1`, `ours_kib_walked` minus `arena_kib_walked` is
+the walk left over this memory and should read 0.
+
+What the next run must confirm: that `ours_kib_walked` (without the switch) is about the old
+`other` row's 278 MiB a frame and `arena_kib_walked` small, which settles section 3; with the
+switch, `ours_kib_walked - arena_kib_walked` 0 and the picture whole. The account's `[watch]`
+text now says that a kernel asking is booked whole to its first page's region (a per-region split
+was not done: region boundaries are not cheap to walk per asking).
