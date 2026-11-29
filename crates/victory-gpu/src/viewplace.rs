@@ -183,6 +183,51 @@ fn generation_of(resource: usize) -> &'static AtomicU32 {
     &GENS[mix(resource as u64) as usize & (GENERATIONS - 1)]
 }
 
+/// A copy token (`crate::tablemoves`): which host copy a descriptor names and
+/// that copy's generation when the descriptor was made, in one word. 0: not
+/// known. [`NO_COPY`]: the descriptor names no copy of ours (a null view),
+/// which no copy going can stale.
+pub(crate) const NO_COPY: u64 = 1 << 63;
+const TOKEN_KNOWN: u64 = 1 << 62;
+
+/// The token of a descriptor naming the copy at `copy` (its resource's
+/// address; 0 for none) made at `generation` (pure but for the bucket's
+/// calculation, which is [`generation_of`]'s).
+pub(crate) fn token_of(copy: usize, generation: u32) -> u64 {
+    if copy == 0 {
+        return NO_COPY;
+    }
+    let bucket = (mix(copy as u64) as usize & (GENERATIONS - 1)) as u64;
+    TOKEN_KNOWN | bucket << 32 | u64::from(generation)
+}
+
+/// Whether a descriptor of token `token` still names a copy that a making
+/// would name: `None` the token is not known, else whether the copy's
+/// generation is the one it was made at. One load and a comparison.
+#[inline]
+pub(crate) fn token_valid(token: u64) -> Option<bool> {
+    if token == NO_COPY {
+        return Some(true);
+    }
+    if token & TOKEN_KNOWN == 0 {
+        return None;
+    }
+    let bucket = ((token >> 32) as usize) & (GENERATIONS - 1);
+    Some(GENS[bucket].load(Relaxed) == token as u32)
+}
+
+/// The token of `resource` as it is now (tests: a descriptor made now of it).
+#[cfg(test)]
+pub(crate) fn token_now(resource: Option<&ID3D12Resource>) -> u64 {
+    match resource {
+        None => NO_COPY,
+        Some(r) => {
+            let at = r.as_raw() as usize;
+            token_of(at, generation_of(at).load(Relaxed))
+        }
+    }
+}
+
 /// The host copy whose resource is `resource` is no longer what a making
 /// finds for its memory or its title texture (taken out of the tables,
 /// replaced, let go, made whole from the store): the places whose descriptor
@@ -526,8 +571,10 @@ pub(crate) fn made(
 /// What a table's fill found for one record (`crate::tablesfill`).
 pub(crate) enum AtFill {
     /// The place's descriptor was copied into the destination: the view it
-    /// was made from and the resource it holds (both cloned out of the set).
-    Copied(View, Kept),
+    /// was made from and the resource it holds (both cloned out of the set),
+    /// and the copy token of the place ([`token_of`]: the copy it names and
+    /// that copy's generation when the place was made).
+    Copied(View, Kept, u64),
     /// No place for this record's key: its view was not made since its copy
     /// came (or its set was full when it was: counted at the making).
     Empty,
@@ -565,7 +612,7 @@ pub(crate) fn fill_into(words: [u32; 3], to: D3D12_CPU_DESCRIPTOR_HANDLE) -> AtF
             }
             copy(to, store.place(set, way, 0));
             e.seen = crate::frame::current();
-            AtFill::Copied(e.view.clone(), e.kept.clone())
+            AtFill::Copied(e.view.clone(), e.kept.clone(), token_of(e.copy, e.generation))
         }
         Some((_, false)) => AtFill::Epoch,
         None => AtFill::Empty,
@@ -1294,6 +1341,27 @@ mod tests {
         // (The entries hold no resource: nothing to retire.)
     }
 
+    /// The token a table's slot keeps (`crate::tablemoves`): stale only when
+    /// its own copy goes, never by another copy or the global epoch; a token
+    /// of no copy never; an unknown token is not taken for valid.
+    #[test]
+    fn a_slots_copy_token_goes_stale_with_its_copy_only() {
+        let (a, b) = (0x7a7b_0000_1000usize, 0x7a7b_0000_2000usize);
+        assert!(!std::ptr::eq(generation_of(a), generation_of(b)));
+        let on_a = token_of(a, generation_of(a).load(Relaxed));
+        let on_b = token_of(b, generation_of(b).load(Relaxed));
+        assert_eq!(token_valid(on_a), Some(true));
+        assert_eq!(token_valid(on_b), Some(true));
+        assert_eq!(token_valid(token_of(0, 7)), Some(true));
+        assert_eq!(token_valid(0), None);
+        changed();
+        assert_eq!(token_valid(on_a), Some(true), "the global epoch does not stale a token");
+        copy_gone_at(a);
+        assert_eq!(token_valid(on_a), Some(false), "a slot whose copy went");
+        assert_eq!(token_valid(on_b), Some(true), "another copy's slot");
+        assert_eq!(token_valid(token_of(a, generation_of(a).load(Relaxed))), Some(true), "made after the copy went");
+    }
+
     /// A live place is never put out for another view; a stale or unused one
     /// is, and a view's own stale place first.
     #[test]
@@ -1500,7 +1568,8 @@ mod tests {
             Some(None)
         });
         match fill_into(words, slot(1)) {
-            AtFill::Copied(v, kept) => {
+            AtFill::Copied(v, kept, token) => {
+                assert_eq!(token, NO_COPY, "a place of no resource stands for no copy");
                 assert_eq!(v, view);
                 assert!(kept.is_none());
                 assert_eq!(bytes_at(slot(0)), bytes_at(slot(1)));

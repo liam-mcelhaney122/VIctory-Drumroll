@@ -229,7 +229,23 @@ impl State {
             return Err(Why::Picked);
         }
         let read = || group.entries.iter().filter(|u| u.kind != ResourceType::Cbv).map(|u| u.table_offset_dwords / 8).chain(picked.iter().copied());
-        crate::tablesrest::outside_rule(read().map(|k| notes.outside(first + k)))?;
+        // (Moved since the write: with `crate::tablemoves` asked, judged after
+        // the notes' rule, by the global sum of any slot read or per copy of
+        // the slots read; without it, as before, slot by slot.)
+        if crate::tablemoves::wanted() {
+            let mut global = false;
+            crate::tablesrest::outside_rule(read().map(|k| {
+                let (note, moved) = notes.outside(first + k);
+                global |= moved;
+                (note, false)
+            }))?;
+            if crate::tablemoves::moved(host, global, read().map(|k| first + k)) {
+                return Err(Why::Moved);
+            }
+            crate::tablemoves::taken(host, read().map(|k| first + k));
+        } else {
+            crate::tablesrest::outside_rule(read().map(|k| notes.outside(first + k)))?;
+        }
         if crate::tablesrest::check_now(crate::tablesrest::Turn::Bind) {
             Self::check_shown(host, table, first, 32, read());
         }
@@ -241,6 +257,12 @@ impl State {
         }
         if !picked.is_empty() {
             crate::tablesrest::picked_bound(picked.len() as u64);
+        }
+        // (For `VICTORY_OUTSIDE_REUSE=check`: the slots this list reads, up to
+        // the farthest, with their write counts now.)
+        let reach = read().max().map_or(0, |k| k + 1);
+        if let Some(sum) = crate::tablemoves::outside_bound(first, reach) {
+            list.outside_read(first, reach, sum);
         }
         Ok(())
     }

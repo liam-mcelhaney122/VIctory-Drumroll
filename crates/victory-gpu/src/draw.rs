@@ -4886,12 +4886,23 @@ impl State {
             return Err(Why::Heap);
         }
         let (note, moved) = notes.first(first);
+        // (Moved since the fill: with `crate::tablemoves` asked, judged after
+        // the notes say every slot read is the fill's, by the global sum or
+        // per copy of the slots read; without it, as before, first.)
+        let per_copy = crate::tablemoves::wanted();
         crate::tablesfill::rule(
             note,
-            moved,
+            moved && !per_copy,
             group.entries.iter().map(|u| (notes.slot(first + u.table_offset_dwords / 8), u.kind == ResourceType::Cbv)),
         )?;
         Self::picks_filled(notes, host, first, note, &picked)?;
+        if per_copy {
+            let reads = || group.entries.iter().filter(|u| u.kind != ResourceType::Cbv).map(|u| first + u.table_offset_dwords / 8).chain(picked.iter().map(|&k| first + k));
+            if crate::tablemoves::moved(host, moved, reads()) {
+                return Err(Why::Moved);
+            }
+            crate::tablemoves::taken(host, reads());
+        }
         // The check: the table's records as the title has them now against
         // what each slot shows as made.
         if crate::tablesfill::check_bind_now() {
@@ -7074,6 +7085,7 @@ pub(crate) fn table_line(frames: f64) {
     crate::tablefill::line(frames);
     crate::tablesfill::line(frames);
     crate::tablesrest::line(frames);
+    crate::tablemoves::line(frames);
     crate::bindholders::line(frames);
     #[cfg(feature = "diagnostics")]
     crate::descriptor::views_line(frames);

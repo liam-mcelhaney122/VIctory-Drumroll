@@ -7240,6 +7240,11 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let mut map = buffers();
     buffer_changed(start);
     let other = shares(&map, start, start + len, resource, true);
+    // (With the per-copy rule of tables, `crate::tablemoves`: the copy that
+    // answered for this memory before is named, as every other mover names
+    // its copy; it stales that copy's views elsewhere too, which only sends
+    // them the old way once.)
+    let answered = other.filter(|_| crate::tablemoves::wanted()).and_then(|(key, _)| map.get(&key).and_then(|e| e.shadow.clone()));
     map.insert(
         (start, resource),
         Entry {
@@ -7251,6 +7256,9 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
         ANSWERS_MOVED.fetch_add(1, Ordering::AcqRel);
     }
     drop(map);
+    if let Some(copy) = answered {
+        crate::viewplace::copy_gone(&copy.buffer);
+    }
     if let Some(other) = other {
         answer_said(true, (start, resource), len, other);
     }

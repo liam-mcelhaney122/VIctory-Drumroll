@@ -3050,6 +3050,12 @@ impl OnDemand {
         };
         let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room(crate::host::host().and_then(|h| h.video_memory())));
         if changed {
+            // (The texture's descriptors show another first level: named as
+            // its copy going for the per-copy rule of tables,
+            // `crate::tablemoves`; the places have the global count.)
+            if crate::tablemoves::wanted() {
+                crate::viewplace::copy_gone(&self.0.texture);
+            }
             crate::descriptor::host::levels_changed(memory);
         }
         if waiting {
@@ -3063,6 +3069,9 @@ impl OnDemand {
         if let Some(tiled) = &self.0.tiled
             && tiled.card_wrote(&self.0.texture, levels)
         {
+            if crate::tablemoves::wanted() {
+                crate::viewplace::copy_gone(&self.0.texture);
+            }
             crate::descriptor::host::levels_changed(memory);
         }
     }
