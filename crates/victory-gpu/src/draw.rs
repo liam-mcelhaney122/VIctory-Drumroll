@@ -1133,8 +1133,9 @@ pub(crate) static HEAP_TEXTURES_AWAY: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURES_TABLED: AtomicU64 = AtomicU64::new(0);
 /// The queue of textures picked by index at the last pass
 /// (`TextureQueue::census`): slots in it, due, waiting for their memory,
-/// uploaded in part, and the frames the oldest due one has waited.
-pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// uploaded in part, the frames the oldest due one has waited, and uploaded
+/// whole waiting only for a look again.
+pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Since the start: looks at a slot uploaded in part that found no more of
 /// its memory mapped; uploads of textures not all mapped; and of those,
 /// the ones whose first page was not there (asked by the first page alone,
@@ -3534,6 +3535,14 @@ impl State {
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
             count.store(now, Ordering::Relaxed);
         }
+        // Why they wait, a line a second (`VICTORY_TEXWAIT=1`).
+        let texwait = crate::texwait::on();
+        if texwait {
+            crate::texwait::count(crate::texwait::PASSES, 1);
+            if crate::texwait::due(crate::host::now_ms()) {
+                crate::texwait::line(&host.texture_reasons(frame), &crate::descriptor::host::flips_waiting());
+            }
+        }
         // Where the card's memory is, and what the due slots would need
         // (`VICTORY_CARD_ACCOUNTING=1`; a line when the card first has no
         // room, and every five seconds after it).
@@ -3610,6 +3619,14 @@ impl State {
         let mut served = true;
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+                if texwait {
+                    let at = if SPENT.load(Ordering::Relaxed) >= bytes_at_most {
+                        crate::texwait::STOP_BYTES
+                    } else {
+                        crate::texwait::STOP_TIME
+                    };
+                    crate::texwait::count(at, 1);
+                }
                 served = false;
                 break;
             }
@@ -3649,15 +3666,47 @@ impl State {
                     tex_census(4, looked.elapsed().as_nanos() as u64);
                     tex_census(if as_it_was { 2 } else { 3 }, 1);
                 }
+                crate::texwait::lean_count(crate::texwait::LEAN_LOOKED);
+                // (This look is the slot's `looks + 1`-th.) Whether its memory
+                // is the title's at no other address: asked only where the
+                // lean form decides or counts (`crate::texwait::recheck_lean`).
+                let done = looks.saturating_add(1);
+                let own = || crate::inplace::other_views(at as usize & !0xffff, (at + len) as usize, 1).is_empty();
                 if as_it_was {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    match RECHECK_FRAMES.get(usize::from(looks) + 1) {
+                    let lean = crate::texwait::recheck_lean();
+                    let ends = lean
+                        && done >= crate::texwait::LEAN_LOOKS
+                        && crate::texwait::lean_ends(lean, index, done, own(), crate::texwait::lean_sample());
+                    match RECHECK_FRAMES.get(usize::from(looks) + 1).filter(|_| !ends) {
                         Some(wait) => {
                             host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
                         }
-                        None => host.texture_slot_done(index, write, None),
+                        None => {
+                            if ends {
+                                crate::texwait::lean_count(crate::texwait::LEAN_ENDED);
+                            }
+                            host.texture_slot_done(index, write, None)
+                        }
                     }
                     continue;
+                }
+                crate::texwait::lean_count(crate::texwait::LEAN_CHANGED);
+                if crate::texwait::lean_would_miss(done, true) && own() {
+                    let on = crate::texwait::recheck_lean();
+                    crate::texwait::lean_count(if on { crate::texwait::LEAN_MISSED_ON } else { crate::texwait::LEAN_MISSED_OFF });
+                    static MISSES: AtomicU64 = AtomicU64::new(0);
+                    if MISSES.fetch_add(1, Ordering::Relaxed) < 100 {
+                        tracing::warn!(
+                            slot = index,
+                            address = format_args!("{at:#x}"),
+                            bytes = len,
+                            look = done,
+                            frames_after_upload = frame.saturating_sub(uploaded),
+                            lean = on,
+                            "a texture on memory of its own changed after the lean form's last look (VICTORY_RECHECK_LEAN would miss it)"
+                        );
+                    }
                 }
                 if recheck_soon() {
                     again_in = 1;
@@ -3741,6 +3790,9 @@ impl State {
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
                     refused += 1;
+                    if texwait {
+                        crate::texwait::count(crate::texwait::REFUSED_ROOM, 1);
+                    }
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass
@@ -3766,6 +3818,9 @@ impl State {
             // (`VICTORY_RESIDENCY=1`: no new host texture or staging while
             // commit is short; after the unmapped slots above were let go.)
             if !crate::residency::admit_texture_pass(required) {
+                if texwait {
+                    crate::texwait::count(crate::texwait::STOP_GUARD, 1);
+                }
                 served = false;
                 break;
             }
@@ -3894,6 +3949,9 @@ impl State {
             if ahead.is_none()
                 && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
             {
+                if texwait {
+                    crate::texwait::count(crate::texwait::STOP_GUARD, 1);
+                }
                 served = false;
                 break;
             }
@@ -3901,6 +3959,12 @@ impl State {
                 use crate::texlate::{Kind, note};
                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
                 note(Kind::Noticed, away);
+                // Of a slot that waited for its memory: whether the runtime's
+                // word of the mapping made it due, or a timed look found it.
+                if texwait && waited && partly.is_none() {
+                    let looked = host.texture_slot_looks(index) > 0;
+                    crate::texwait::count(if looked { crate::texwait::UP_LOOKED } else { crate::texwait::UP_TOLD }, 1);
+                }
             }
             if shows_other && let Some(handle) = heap.handle(index) {
                 host.texture_slot_flip(list, index, handle);
@@ -3976,6 +4040,10 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+            if texwait {
+                crate::texwait::count(if again.is_some() { crate::texwait::UP_PARTLY } else { crate::texwait::UP_WHOLE }, 1);
+                crate::texwait::count(crate::texwait::UP_BYTES, bytes);
+            }
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {

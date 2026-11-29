@@ -320,23 +320,52 @@ impl Io {
 struct Files {
     first: std::fs::File,
     others: Box<[OnceLock<Option<std::fs::File>>]>,
+    /// One for each read-ahead thread (`ahead`; none while that is off).
+    ahead: Box<[OnceLock<Option<std::fs::File>>]>,
     io: Io,
 }
 
 impl Files {
     fn new(first: std::fs::File, io: Io) -> Files {
+        Files::with_ahead(first, io, ahead::threads())
+    }
+
+    fn with_ahead(first: std::fs::File, io: Io, ahead: usize) -> Files {
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
             Io::Handles | Io::Direct => workers,
         };
-        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io }
+        Files {
+            first,
+            others: (0..others).map(|_| OnceLock::new()).collect(),
+            ahead: (0..ahead).map(|_| OnceLock::new()).collect(),
+            io,
+        }
     }
 
     #[cfg(test)]
     fn open_for_test(path: &str, io: Io) -> Files {
         Files::new(std::fs::File::open(path).unwrap(), io)
+    }
+
+    #[cfg(test)]
+    fn open_for_test_ahead(path: &str, io: Io, ahead: usize) -> Files {
+        Files::with_ahead(std::fs::File::open(path).unwrap(), io, ahead)
+    }
+
+    /// A read for read-ahead thread `k`, through a buffered handle of its
+    /// own (a synchronous handle does one read at a time: the workers'
+    /// handles are left to them).
+    fn read_ahead(&self, k: usize, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        let Some(slot) = self.ahead.get(k % self.ahead.len().max(1)) else {
+            return Err(std::io::Error::other("no read-ahead handle"));
+        };
+        match slot.get_or_init(|| reopen(&self.first, 0)) {
+            Some(file) => file.seek_read(out, offset),
+            None => Err(std::io::Error::other("the file could not be opened again")),
+        }
     }
 
     /// Reads at `offset`; as [`FileExt::seek_read`].
@@ -495,11 +524,17 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let done = status_result(this, index) != E_PENDING;
-    if done && stream_log::on() {
+    if done && (stream_log::on() || lag::on()) {
         // SAFETY: as above.
         let written = &unsafe { &*this }.state.written;
         if let Some(at) = written.get(index as usize).map(|w| w.swap(0, Ordering::Relaxed)).filter(|&at| at != 0) {
-            stream_log::line(format_args!("P\t{:x}\t{at}\t{}", this as usize, stream_log::now()));
+            let now = stream_log::now();
+            if stream_log::on() {
+                stream_log::line(format_args!("P\t{:x}\t{at}\t{now}", this as usize));
+            }
+            if lag::on() {
+                lag::seen(now.saturating_sub(at));
+            }
         }
     }
     done
@@ -566,6 +601,9 @@ struct Lanes {
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
+    /// The joining limits for a batch submitted now, `None` while merged
+    /// reads are off ([`merge::now`]; tests set their own).
+    merge: fn() -> Option<merge::Limits>,
 }
 
 /// A queue's requests in the scheduler.
@@ -582,6 +620,11 @@ struct Lane {
     statuses: VecDeque<(u64, Status)>,
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
+    /// Merged reads ([`merge`]): by the number of a join's first request
+    /// (which waits in `reads`), the joined range and the join's other
+    /// requests, which start with it; `following` counts those others.
+    followers: HashMap<u64, (merge::Span, Vec<(u64, Read)>)>,
+    following: usize,
     closed: bool,
 }
 
@@ -597,6 +640,10 @@ struct Job {
     request: Request,
     note: Note,
     staging: u64,
+    /// A join's first request: the range read once for all, and the join's
+    /// other requests (their `staging` 0: the first holds the buffer's).
+    span: Option<merge::Span>,
+    members: Vec<Job>,
 }
 
 // SAFETY: as for `Lane`.
@@ -624,6 +671,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     refused: 0,
                     bcpack: Default::default(),
                     since: None,
+                    merge: merge::now,
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -639,7 +687,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn({
+                        let i = *i;
+                        move || work(scheduler, i)
+                    })
                     .is_ok()
             })
             .count();
@@ -852,21 +903,31 @@ mod steps {
         fn GetCurrentThread() -> *mut std::ffi::c_void;
     }
 
-    /// The calling thread's cycle count (0 unless the log is on).
+    /// Whether steps are timed: the streaming log or the lag line is on.
+    pub(super) fn on() -> bool {
+        super::stream_log::on() || super::lag::on()
+    }
+
+    /// The calling thread's cycle count (0 unless steps are timed).
     pub(super) fn cycles() -> u64 {
-        if !super::stream_log::on() {
+        if !on() {
             return 0;
         }
+        thread_cycles()
+    }
+
+    /// The calling thread's cycle count.
+    pub(super) fn thread_cycles() -> u64 {
         let mut cycles = 0;
         // SAFETY: the pseudo handle of this thread and a place for the count.
         unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
         cycles
     }
 
-    /// Runs `f`, adding its time to `step` while the log is on.
+    /// Runs `f`, adding its time to `step` while steps are timed.
     #[inline]
     pub(super) fn timed<R>(step: usize, f: impl FnOnce() -> R) -> R {
-        if !super::stream_log::on() {
+        if !on() {
             return f();
         }
         let started = std::time::Instant::now();
@@ -892,40 +953,94 @@ mod steps {
     }
 }
 
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+/// A worker: runs the next read of the most deserving queue (with merged
+/// reads, a join: its range read once, then each of its requests in queue
+/// order).
+fn work(scheduler: &'static Scheduler, number: usize) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
         let started = std::time::Instant::now();
-        let traced = Traced::start(&job);
-        let cycles = steps::cycles();
-        let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
-        reading.end();
-        if stream_log::on() {
-            let wall = started.elapsed();
-            let cycles = steps::cycles().wrapping_sub(cycles);
-            let (times, path) = steps::take();
-            stream_log::request(&job, started, &result);
-            stream_log::steps(&job, wall, cycles, times, path);
-        }
-        walls_request(&job.request, &result, started);
-        if let Some(traced) = traced {
-            traced.end(&job, &result);
-        }
+        let done: Vec<(Job, Result<(), HRESULT>, std::time::Instant)> = match job.span.take() {
+            None => {
+                let result = run(&job, number, started, started, false);
+                vec![(job, result, started)]
+            }
+            Some(span) => {
+                let members = std::mem::take(&mut job.members);
+                let joined = victory_gpu::timeline::span("streaming: a joined read");
+                merge::with_span(span, |served| {
+                    joined.end();
+                    let mut done = Vec::with_capacity(members.len() + 1);
+                    // The first counts the joined read in its busy time.
+                    let result = run(&job, number, started, started, served);
+                    done.push((job, result, started));
+                    for member in members {
+                        let own = std::time::Instant::now();
+                        let result = run(&member, number, started, own, served);
+                        done.push((member, result, own));
+                    }
+                    done
+                })
+            }
+        };
         lanes = scheduler.lock();
-        lanes.finish(&job, result);
-        lanes.count(&job, started);
+        for (job, result, started) in &done {
+            lanes.finish(job, *result);
+            lanes.count(job, *started);
+        }
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
     }
+}
+
+/// Runs one request on this worker, with its logs and counts: `group` is
+/// when its join's read began (or its own start), `started` its own start;
+/// `joined` whether its source is served from a joined read.
+fn run(job: &Job, number: usize, group: std::time::Instant, started: std::time::Instant, joined: bool) -> Result<(), HRESULT> {
+    if lag::on() {
+        lag::started(job.note.submitted, group);
+    }
+    let traced = Traced::start(job);
+    let cycles = steps::cycles();
+    let reading = victory_gpu::timeline::span("streaming: a request");
+    let result = execute(&job.request);
+    reading.end();
+    if steps::on() {
+        let wall = started.elapsed();
+        let cycles = steps::cycles().wrapping_sub(cycles);
+        let (times, path) = steps::take();
+        if stream_log::on() {
+            stream_log::request(job, group, &result);
+            stream_log::steps(job, wall, cycles, times, path);
+        }
+        if lag::on() {
+            let from_file = job.request.options & MEMORY_SOURCE == 0;
+            lag::finished(lag::Finished {
+                submitted: job.note.submitted,
+                started: group,
+                failed: result.is_err(),
+                bytes_out: u64::from(job.request.destination_size),
+                bytes_in: if from_file { u64::from(job.request.source_size) } else { 0 },
+                worker: number,
+                wall_ns: wall.as_nanos() as u64,
+                cycles,
+                steps: [times[steps::READ], times[steps::INFLATE], times[steps::BCPACK]],
+                joined,
+            });
+        }
+    }
+    walls_request(&job.request, &result, started);
+    if let Some(traced) = traced {
+        traced.end(job, &result);
+    }
+    result
 }
 
 impl Lanes {
@@ -990,7 +1105,8 @@ impl Lanes {
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
         let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
+        // A join holds its buffer, the whole range, while it runs.
+        let staging = lane.followers.get(&seq).map_or_else(|| staging_bytes(&request), |(span, _)| span.len);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
@@ -999,7 +1115,24 @@ impl Lanes {
         lane.reads.pop_front();
         lane.running.insert(seq);
         self.staged += staging;
-        let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        let (span, members) = match lane.followers.remove(&seq) {
+            Some((span, followers)) => {
+                lane.following -= followers.len();
+                let members: Vec<Job> = followers
+                    .into_iter()
+                    .map(|(seq, Read { request, note })| {
+                        lane.running.insert(seq);
+                        Job { lane: id, seq, request, note, staging: 0, span: None, members: Vec::new() }
+                    })
+                    .collect();
+                (Some(span), members)
+            }
+            None => (None, Vec::new()),
+        };
+        let size = std::iter::once(&request)
+            .chain(members.iter().map(|m| &m.request))
+            .map(|r| u64::from(r.destination_size.max(r.source_size)).max(1))
+            .sum::<u64>();
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
@@ -1010,6 +1143,8 @@ impl Lanes {
             request,
             note,
             staging,
+            span,
+            members,
         })
     }
 
@@ -1046,13 +1181,56 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        let reads = || {
+            lane.unsubmitted.iter().filter_map(|c| match c {
+                Command::Read(read) => Some(&read.request),
+                Command::Status(_) => None,
+            })
+        };
+        if lag::on() {
+            lag::submitted(reads().count() as u64);
+        }
+        if ahead::threads() > 0 {
+            let ranges: Vec<(usize, u64, u32)> = reads()
+                .filter(|r| r.options & MEMORY_SOURCE == 0)
+                .map(|r| (r.source as usize, r.offset, r.source_size))
+                .collect();
+            ahead::offer(&ranges);
+        }
+        let commands = std::mem::take(&mut lane.unsubmitted);
+        let limits = (self.merge)();
+        let roles = match limits {
+            Some(limits) => merge::roles(&commands, limits),
+            None => vec![merge::Role::Alone; commands.len()],
+        };
+        if lag::on() {
+            let joins = roles.iter().filter(|r| matches!(r, merge::Role::First(_))).count() as u64;
+            let joined = roles.iter().filter(|r| !matches!(r, merge::Role::Alone)).count() as u64;
+            let reads = commands.iter().filter(|c| matches!(c, Command::Read(_))).count() as u64;
+            lag::merging(limits.is_some(), reads, joins, joined);
+        }
+        // A command's number is its place on the queue.
+        let first_seq = self.next_seq;
+        for (command, role) in commands.into_iter().zip(roles) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
                 Command::Read(mut read) => {
                     read.note.submitted(&read.request, early);
-                    lane.reads.push_back((seq, read));
+                    match role {
+                        merge::Role::Alone => lane.reads.push_back((seq, read)),
+                        merge::Role::First(span) => {
+                            lane.followers.insert(seq, (span, Vec::new()));
+                            lane.reads.push_back((seq, read));
+                        }
+                        merge::Role::Other(first) => match lane.followers.get_mut(&(first_seq + first as u64)) {
+                            Some((_, followers)) => {
+                                followers.push((seq, read));
+                                lane.following += 1;
+                            }
+                            None => lane.reads.push_back((seq, read)),
+                        },
+                    }
                 }
                 Command::Status(status) => lane.statuses.push_back((seq, status)),
             }
@@ -1072,13 +1250,15 @@ impl Lane {
             statuses: VecDeque::new(),
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
+            followers: HashMap::new(),
+            following: 0,
             closed: false,
         }
     }
 
     /// Requests and status entries held, submitted or not.
     fn entries(&self) -> usize {
-        self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len()
+        self.unsubmitted.len() + self.reads.len() + self.following + self.statuses.len() + self.running.len()
     }
 
     /// Writes the status entries whose earlier reads have all finished.
@@ -1095,9 +1275,11 @@ impl Lane {
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
-            if stream_log::on() {
+            if stream_log::on() || lag::on() {
                 let at = stream_log::now();
-                stream_log::line(format_args!("S\t{:x}\t{seq}\t{}\t{at}", status.array as usize, status.enqueued));
+                if stream_log::on() {
+                    stream_log::line(format_args!("S\t{:x}\t{seq}\t{}\t{at}", status.array as usize, status.enqueued));
+                }
                 status.written().store(at, Ordering::Relaxed);
             }
             status
@@ -1131,7 +1313,12 @@ fn close_lane(id: u64) {
     };
     lane.closed = true;
     lane.unsubmitted.clear();
+    if lag::on() {
+        lag::dropped((lane.reads.len() + lane.following) as u64);
+    }
     lane.reads.clear();
+    lane.followers.clear();
+    lane.following = 0;
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
@@ -1217,7 +1404,7 @@ struct Note {
 impl Note {
     fn enqueued(request: &Request) -> Note {
         match trace() {
-            0 if stream_log::on() => Note { enqueued: Some(std::time::Instant::now()), ..Note::default() },
+            0 if stream_log::on() || lag::on() => Note { enqueued: Some(std::time::Instant::now()), ..Note::default() },
             0 => Note::default(),
             _ => Note {
                 enqueued: Some(std::time::Instant::now()),
@@ -1229,7 +1416,7 @@ impl Note {
 
     fn submitted(&mut self, request: &Request, early: bool) {
         self.early = early;
-        if trace() > 0 || stream_log::on() {
+        if trace() > 0 || stream_log::on() || lag::on() {
             self.submitted = Some(std::time::Instant::now());
         }
         if trace() > 0 {
@@ -1942,6 +2129,10 @@ fn read_into_now(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
+    // Merged reads: the bytes of the joined read this worker holds.
+    if merge::serve(request.source as usize, request.offset, out) {
+        return Ok(());
+    }
     // SAFETY: a file object we created; the title keeps it open.
     let files = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
@@ -1980,6 +2171,9 @@ fn read_into_now(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         victory_gpu::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if lag::on() {
+        lag::file_read(out.len() as u64, false, started.elapsed(), result.is_ok());
+    }
     result
 }
 
@@ -2637,6 +2831,7 @@ mod tests {
             refused: 0,
             bcpack: Default::default(),
             since: None,
+            merge: || None,
         }
     }
 
@@ -2721,6 +2916,169 @@ mod tests {
         assert_eq!(results(), (E_PENDING, E_PENDING));
         l.finish(&jobs[1], Err(INVALID_DATA));
         assert_eq!(results(), (INVALID_DATA, S_OK));
+    }
+
+    fn read_from(lanes: &mut Lanes, id: u64, options: u64, file: usize, offset: u64, size: u32) {
+        let mut r = request(options, 0x1000 as *mut c_void, size as usize, file as *const c_void, offset, size as usize);
+        r.intermediate_size = 0;
+        let lane = lanes.lanes.get_mut(&id).unwrap();
+        lane.unsubmitted.push(Command::Read(Read { request: r, note: Note::default() }));
+    }
+
+    #[test]
+    fn merged_reads_start_a_join_together_and_statuses_wait_for_all_of_it() {
+        let mut l = lanes(STAGING);
+        l.merge = || Some(merge::Limits { gap: 64 << 10, most: 1 << 20 });
+        l.lanes.insert(0, Lane::new(0, 64));
+        let array = status_array(2).cast::<Instance<StatusArray>>();
+        let status = |index| {
+            add_ref_instance(array);
+            Command::Status(Status { array, index, enqueued: 0 })
+        };
+        let (a, b) = (0x10_0000, 0x20_0000);
+        read_from(&mut l, 0, ZLIB, a, 200, 100); // seq 0: joins with 1 (first in queue order)
+        read_from(&mut l, 0, 0, a, 0, 100); // seq 1
+        read_from(&mut l, 0, ZLIB, b, 0, 100); // seq 2: alone (another file)
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(0)); // seq 3
+        read_from(&mut l, 0, 0, a, 300, 100); // seq 4: after the status, so not with 0 and 1
+        read_from(&mut l, 0, MEMORY_SOURCE, a, 400, 100); // seq 5: from memory, never joined
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(1)); // seq 6
+        // SAFETY: an array we created.
+        for entry in unsafe { &(*array).state.entries }.iter() {
+            entry.store(E_PENDING, Ordering::Release);
+        }
+        l.submit(0, false);
+        let lane = &l.lanes[&0];
+        assert_eq!((lane.reads.len(), lane.following, lane.entries()), (4, 1, 7), "a follower still holds its place on the queue");
+
+        let join = l.start().unwrap();
+        let span = join.span.unwrap();
+        assert_eq!((join.seq, span.file, span.offset, span.len), (0, a, 0, 300));
+        assert_eq!(join.members.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![1]);
+        assert_eq!((join.staging, join.members[0].staging), (300, 0), "the join holds its buffer once");
+        let alone: Vec<Job> = (0..3).map(|_| l.start().unwrap()).collect();
+        assert_eq!(alone.iter().map(|j| (j.seq, j.span.is_some())).collect::<Vec<_>>(), vec![(2, false), (4, false), (5, false)]);
+        assert!(l.start().is_none());
+
+        let results = || (result(array.cast(), 0), result(array.cast(), 1));
+        l.finish(&alone[0], Ok(()));
+        l.finish(&alone[1], Ok(()));
+        l.finish(&alone[2], Ok(()));
+        assert_eq!(results(), (E_PENDING, E_PENDING), "both wait for the join (every earlier read)");
+        l.finish(&join, Ok(()));
+        assert_eq!(results(), (E_PENDING, E_PENDING), "the join's other request still runs");
+        l.finish(&join.members[0], Err(INVALID_DATA));
+        assert_eq!(results(), (INVALID_DATA, S_OK));
+        assert_eq!((l.staged, l.lanes[&0].entries()), (0, 0));
+    }
+
+    #[test]
+    fn merged_reads_off_leave_every_request_alone() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        read_from(&mut l, 0, 0, 0x10_0000, 0, 100);
+        read_from(&mut l, 0, 0, 0x10_0000, 100, 100);
+        l.submit(0, false);
+        let jobs: Vec<Job> = (0..2).map(|_| l.start().unwrap()).collect();
+        assert!(jobs.iter().all(|j| j.span.is_none() && j.members.is_empty()));
+    }
+
+    /// A batch of raw and zlib requests over two neighbourhoods of one file
+    /// and one far range; the bytes each request should get.
+    fn merged_batch(file: *mut c_void, plain: &[u8], packed: &[(u64, Vec<u8>, std::ops::Range<usize>)]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Request>) {
+        let mut outs: Vec<Vec<u8>> = Vec::new();
+        let mut wants: Vec<Vec<u8>> = Vec::new();
+        let mut asks: Vec<(u64, u64, usize, usize)> = Vec::new(); // options, offset, source, destination
+        for (offset, len) in [(5000u64, 1000usize), (6500, 500), (400_000, 1000), (7000, 4000)] {
+            asks.push((0, offset, len, len));
+            wants.push(plain[offset as usize..offset as usize + len].to_vec());
+        }
+        for (offset, stream, range) in packed {
+            asks.push((ZLIB, *offset, stream.len(), range.len()));
+            wants.push(plain[range.clone()].to_vec());
+        }
+        for &(_, _, _, destination) in &asks {
+            outs.push(vec![0u8; destination]);
+        }
+        let requests = asks
+            .iter()
+            .zip(outs.iter_mut())
+            .map(|(&(options, offset, source, destination), out)| request(options, out.as_mut_ptr().cast(), destination, file, offset, source))
+            .collect();
+        (outs, wants, requests)
+    }
+
+    #[test]
+    fn merged_reads_give_the_title_the_same_bytes_and_statuses() {
+        merge::FORCE.store(true, Ordering::Relaxed);
+        let plain = pattern(600_000);
+        let (first, second) = (compress_zlib(&plain[..200_000]), compress_zlib(&plain[200_000..300_000]));
+        let mut contents = plain.clone();
+        let at1 = contents.len() as u64;
+        contents.extend_from_slice(&first);
+        let at2 = contents.len() as u64;
+        contents.extend_from_slice(&second);
+        let (_dir, file) = file_with(&contents);
+        let packed = [(at1, first, 0..200_000), (at2, second, 200_000..300_000)];
+        let (mut outs, wants, requests) = merged_batch(file, &plain, &packed);
+        let (queue, array) = (new_queue(0), status_array(1));
+        let served = merge::SERVED.load(Ordering::Relaxed);
+        for r in &requests {
+            enqueue(queue, r);
+        }
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        for (i, (out, want)) in outs.iter_mut().zip(&wants).enumerate() {
+            assert!(out == want, "request {i}");
+        }
+        // Three at 5000-11000 and the two streams join; the far one reads alone.
+        assert!(merge::SERVED.load(Ordering::Relaxed) >= served + 5);
+        void(queue, 0x40);
+    }
+
+    #[test]
+    fn a_failed_joined_read_falls_back_to_single_reads_with_their_own_errors() {
+        merge::FORCE.store(true, Ordering::Relaxed);
+        let contents = pattern(4096);
+        let (_dir, file) = file_with(&contents);
+        merge::FAIL_FILE.store(file as usize, Ordering::Relaxed);
+        let (queue, array) = (new_queue(0), status_array(2));
+        let mut buffers = [[0u8; 16]; 4];
+        let [first, second, past, after] = buffers.each_mut().map(|b| b.as_mut_ptr().cast());
+        let failed = merge::JOINED_FAILED.load(Ordering::Relaxed);
+        // Stretch 0: two good reads and one past the end, all near.
+        enqueue(queue, &request(0, first, 16, file, 0, 16));
+        enqueue(queue, &request(0, past, 16, file, 4090, 16));
+        enqueue(queue, &request(0, second, 16, file, 100, 16));
+        enqueue_status(queue, array, 0);
+        // Stretch 1: good reads only.
+        enqueue(queue, &request(0, after, 16, file, 200, 16));
+        enqueue(queue, &request(0, std::ptr::null_mut(), 16, file, 300, 16)); // no destination: fails alone, never joined
+        enqueue_status(queue, array, 1);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 1), E_INVALIDARG);
+        assert_eq!(result(array, 0), END_OF_FILE, "the read past the end fails as it does alone");
+        assert_eq!(buffers[0], contents[..16]);
+        assert_eq!(buffers[1], contents[100..116]);
+        assert_eq!(buffers[3], contents[200..216]);
+        assert!(merge::JOINED_FAILED.load(Ordering::Relaxed) > failed, "the joined read failed and its requests read alone");
+        merge::FAIL_FILE.store(0, Ordering::Relaxed);
+        void(queue, 0x40);
+    }
+
+    #[test]
+    fn the_check_compares_a_slice_with_the_requests_own_read() {
+        let contents = pattern(10_000);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        std::fs::write(&path, &contents).unwrap();
+        let files = Files::open_for_test(path.to_str().unwrap(), Io::Handles);
+        assert_eq!(merge::check::compare(&files, 100, &contents[100..200]), Some(true));
+        let mut wrong = contents[100..200].to_vec();
+        wrong[7] ^= 1;
+        assert_eq!(merge::check::compare(&files, 100, &wrong), Some(false));
+        assert_eq!(merge::check::compare(&files, 9_990, &[0u8; 20]), None, "past the end");
     }
 
     #[test]
@@ -3129,5 +3487,14 @@ mod census_bench;
 
 #[path = "dstorage_store.rs"]
 mod store;
+
+#[path = "dstorage_lag.rs"]
+pub(crate) mod lag;
+
+#[path = "dstorage_ahead.rs"]
+mod ahead;
+
+#[path = "dstorage_merge.rs"]
+mod merge;
 
 pub use store::condition;

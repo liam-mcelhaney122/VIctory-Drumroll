@@ -603,6 +603,7 @@ pub(crate) fn note_drop(this: This) {
 #[cfg(windows)]
 pub(crate) fn creation_report() {
     tracing::info!("{}", make::creation_line());
+    library_counts("since the start");
 }
 
 /// Counts a draw or dispatch dropped for `why` (diagnostics).
@@ -917,6 +918,26 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 pub fn save_pipeline_cache() {
     library::save(true);
     known::flush();
+    library_counts("at the end of the run");
+}
+
+/// The pipeline library's counts since the start, printed whether or not
+/// anything was saved (the save's own line is printed only when a pipeline
+/// was added or the early list changed): with the five-second lines, and at
+/// the end of a run that ends through the title's suspension. A run stopped
+/// from outside (the bench harness's close ends the process without that
+/// path) has its last five-second line as its end figure.
+#[cfg(windows)]
+pub(crate) fn library_counts(when: &str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    tracing::info!(
+        made = library::MADE.load(Relaxed),
+        loaded = library::LOADED.load(Relaxed),
+        dropped_being_made = make::CREATION[make::DROPPED_BEING_MADE].load(Relaxed),
+        started_early = library::EARLY.load(Relaxed),
+        last_save_bytes = library::SAVED.load(Relaxed),
+        "host pipeline library counts {when}"
+    );
 }
 
 #[cfg(test)]
