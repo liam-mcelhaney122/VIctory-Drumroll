@@ -223,12 +223,17 @@ impl Blob {
         if next.exists() && std::fs::rename(&next, &path).is_err() {
             tracing::warn!("the host pipeline library saved last could not take the old one's place");
         }
+        Blob::at(&path)
+    }
+
+    /// The file at `path`, mapped or read as the library's file is.
+    fn at(path: &std::path::Path) -> Blob {
         if mapped()
-            && let Some(file) = Mapped::open(&path)
+            && let Some(file) = Mapped::open(path)
         {
             return Blob::Mapped(file);
         }
-        match std::fs::read(&path) {
+        match std::fs::read(path) {
             Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
             _ => Blob::None,
         }
@@ -326,6 +331,89 @@ fn static_samplers_kept() -> bool {
 thread_local! {
     /// Whether this thread compiled a pipeline the library did not have since [`take_made`].
     static MADE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What [`pipeline`] came to on this thread since [`take_seen`] (the `SEEN_*` bits).
+    static SEEN: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+// The bits of `take_seen`. A pipeline of the title can ask `pipeline` more than once (a form the
+// host refuses, then another), so they add up.
+
+/// Loaded from the library's file.
+pub(crate) const SEEN_LOADED: u8 = 1;
+/// Loaded from a warm worker's part ([`use_parts`]) and stored in the library.
+pub(crate) const SEEN_PART: u8 = 2;
+/// Compiled and stored in the library.
+pub(crate) const SEEN_MADE: u8 = 4;
+/// Not in the library, and not compiled because only loads were asked for ([`probe_only`]).
+pub(crate) const SEEN_MISSING: u8 = 8;
+/// Never kept in the library: static samplers under `VICTORY_LIBRARY_STATIC_SAMPLERS=0`, or
+/// (not when only loads were asked for) no library at all.
+pub(crate) const SEEN_UNKEPT: u8 = 16;
+
+fn seen(bit: u8) {
+    SEEN.set(SEEN.get() | bit);
+}
+
+/// What [`pipeline`] came to on this thread since the last asking, as `SEEN_*` bits: for
+/// `victory warm`, which asks before and after each pipeline it makes.
+pub(crate) fn take_seen() -> u8 {
+    SEEN.replace(0)
+}
+
+/// Only loads from now on, in this process: [`pipeline`] gives what the library's file holds and
+/// refuses what it does not, without compiling or storing anything. For `victory warm`'s check
+/// of a library against what a run of this build would ask it for (`VICTORY_WARM_VERIFY=1`).
+static PROBE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn probe_only() {
+    PROBE.store(true, Ordering::Relaxed);
+}
+
+/// Microseconds and counts of this process's library work since its start, for `victory warm`'s
+/// timing lines ([`spent`]); the places are the `SPENT_*` numbers.
+static SPENT: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+const SPENT_NAMES: [&str; 12] = [
+    "open_us",
+    "load_us",
+    "loads",
+    "part_load_us",
+    "part_loads",
+    "create_us",
+    "creates",
+    "store_us",
+    "stores",
+    "serialise_us",
+    "serialised_bytes",
+    "missing",
+];
+const SPENT_OPEN_US: usize = 0;
+const SPENT_LOAD_US: usize = 1;
+const SPENT_LOADS: usize = 2;
+const SPENT_PART_LOAD_US: usize = 3;
+const SPENT_PART_LOADS: usize = 4;
+const SPENT_CREATE_US: usize = 5;
+const SPENT_CREATES: usize = 6;
+const SPENT_STORE_US: usize = 7;
+const SPENT_STORES: usize = 8;
+const SPENT_SERIALISE_US: usize = 9;
+const SPENT_SERIALISED_BYTES: usize = 10;
+const SPENT_MISSING: usize = 11;
+
+fn spend(what: usize, since: std::time::Instant) {
+    SPENT[what].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+fn count(what: usize, by: u64) {
+    SPENT[what].fetch_add(by, Ordering::Relaxed);
+}
+
+/// The library work of this process so far, by name: opening the library's file (`open_us`),
+/// loads asked of it (`load_us`, `loads`: every asking, found or not), loads from warm parts
+/// that found the pipeline, compiles in the driver (`create_us`, `creates`: also those of
+/// pipelines never kept), stores, and writing a library or a part out (`serialise_us`,
+/// `serialised_bytes`); `missing` counts what a load-only process did not find.
+pub(crate) fn spent() -> Vec<(&'static str, u64)> {
+    SPENT_NAMES.iter().zip(&SPENT).map(|(name, n)| (*name, n.load(Ordering::Relaxed))).collect()
 }
 
 /// Whether this thread compiled a pipeline the library did not load since the last asking.
@@ -534,8 +622,10 @@ fn library() -> Option<&'static Library> {
         .get_or_init(|| {
             let _opening = crate::timeline::span("pipeline: open the host pipeline library");
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
+            let began = std::time::Instant::now();
             let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
             let library = open(&device, blob);
+            spend(SPENT_OPEN_US, began);
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
             }
@@ -601,17 +691,31 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
 
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
+///
+/// `load` may be asked twice: of the library, then of a warm worker's part ([`use_parts`]).
+/// With [`probe_only`] nothing is made: what the library does not load is an error.
 pub(crate) fn pipeline(
     name: &str,
-    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let create = || {
         let _creating = crate::timeline::span("pipeline: create a PSO in the driver");
-        create()
+        let began = std::time::Instant::now();
+        let made = create();
+        spend(SPENT_CREATE_US, began);
+        count(SPENT_CREATES, 1);
+        made
     };
     let wide = HSTRING::from(name);
+    let probing = PROBE.load(Ordering::Relaxed);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+        if probing {
+            // Without a library nothing can be said to be in it: missing, so that it is made.
+            seen(if STATIC_SAMPLERS.get() { SEEN_UNKEPT } else { SEEN_MISSING });
+            return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+        }
+        seen(SEEN_UNKEPT);
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
@@ -624,11 +728,14 @@ pub(crate) fn pipeline(
         loading.next("pipeline: load a PSO from the driver library");
         load(&library.library, PCWSTR(wide.as_ptr()))
     };
+    spend(SPENT_LOAD_US, began);
+    count(SPENT_LOADS, 1);
     // The load read the library's file (see `trim`).
     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
     TRIMMED.store(false, Ordering::Relaxed);
     let refused = match loaded {
         Ok(pso) => {
+            seen(SEEN_LOADED);
             LOADED.fetch_add(1, Ordering::Relaxed);
             let ms = began.elapsed().as_millis() as u64;
             if ms >= SLOW_LOAD_MS {
@@ -643,11 +750,24 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
+    if probing {
+        seen(SEEN_MISSING);
+        count(SPENT_MISSING, 1);
+        return Err(refused);
+    }
+    // What a warm worker compiled and kept as a part is loaded from there and stored, not
+    // compiled again (`VICTORY_WARM_ONCE=1`; no parts otherwise).
+    if let Some(pso) = from_part(name, &wide, &load) {
+        seen(SEEN_PART);
+        store(library, name, &wide, &pso);
+        return Ok(pso);
+    }
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
         create()?
     };
+    seen(SEEN_MADE);
     MADE.fetch_add(1, Ordering::Relaxed);
     MADE_HERE.set(true);
     crate::host::trail(|| {
@@ -657,6 +777,13 @@ pub(crate) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
+    store(library, name, &wide, &pso);
+    Ok(pso)
+}
+
+/// Stores `pso` in the library under `name`.
+fn store(library: &Library, name: &str, wide: &HSTRING, pso: &ID3D12PipelineState) {
+    let began = std::time::Instant::now();
     let mut storing = crate::timeline::span("pipeline: acquire library store guards");
     let _all = one_call();
     let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
@@ -664,10 +791,150 @@ pub(crate) fn pipeline(
     storing.next("pipeline: store a PSO in the driver library");
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
+        count(SPENT_STORES, 1);
+        if let Some(names) = STORED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            names.push(name.to_owned());
+        }
     }
-    Ok(pso)
+    spend(SPENT_STORE_US, began);
+}
+
+/// A library a `victory warm` worker serialised ([`save_part`]): the pipelines it compiled.
+struct Part {
+    library: ID3D12PipelineLibrary1,
+    /// The bytes the library was made from: they must outlive it.
+    _blob: Blob,
+}
+
+// SAFETY: as for `Library`: D3D12 objects are free-threaded, and loads of one name are
+// serialised by `same_name`.
+unsafe impl Send for Part {}
+// SAFETY: as above.
+unsafe impl Sync for Part {}
+
+/// The parts this process loads from ([`use_parts`]) and, by pipeline name, which holds it.
+struct Parts {
+    parts: Vec<Part>,
+    by_name: std::collections::HashMap<String, usize>,
+}
+
+static PARTS: OnceLock<Parts> = OnceLock::new();
+/// The names stored in the library since [`record_stored`]; `None`: not kept.
+static STORED: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+const PART_EXTENSION: &str = "part";
+const NAMES_EXTENSION: &str = "names";
+
+/// Opens every part in `dir` (`*.part` with its `*.names`, both written by [`save_part`]) so that
+/// [`pipeline`] loads from them what the library does not hold, instead of compiling it. Once
+/// per process; how many parts the host took (one of another driver or adapter is left out, and
+/// its pipelines are compiled as without parts).
+pub(crate) fn use_parts(dir: &std::path::Path) -> usize {
+    let parts = PARTS.get_or_init(|| {
+        let mut all = Parts { parts: Vec::new(), by_name: std::collections::HashMap::new() };
+        let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
+            return all;
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else { return all };
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == PART_EXTENSION))
+            .collect();
+        files.sort();
+        for path in files {
+            // (The names are written first: a part without them is one being written.)
+            let Ok(names) = std::fs::read_to_string(path.with_extension(NAMES_EXTENSION)) else { continue };
+            let blob = Blob::at(&path);
+            if blob.bytes().is_empty() {
+                continue;
+            }
+            // SAFETY: the bytes outlive the library (kept beside it, and never dropped).
+            let made: windows::core::Result<ID3D12PipelineLibrary1> =
+                unsafe { device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(blob.bytes()) }.and_then(|l| l.cast());
+            let Ok(library) = made else {
+                tracing::info!(part = %path.display(), "a warm part the host rejects is left out");
+                continue;
+            };
+            let at = all.parts.len();
+            for name in names.lines().filter(|l| !l.is_empty()) {
+                all.by_name.insert(name.to_owned(), at);
+            }
+            all.parts.push(Part { library, _blob: blob });
+        }
+        tracing::info!(parts = all.parts.len(), pipelines = all.by_name.len(), "warm parts opened");
+        all
+    });
+    parts.parts.len()
+}
+
+/// The pipeline `name` from the part that holds it, if one does and the host loads it there
+/// (the same description, driver and adapter).
+fn from_part(
+    name: &str,
+    wide: &HSTRING,
+    load: &impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+) -> Option<ID3D12PipelineState> {
+    let parts = PARTS.get()?;
+    let part = parts.parts.get(*parts.by_name.get(name)?)?;
+    let began = std::time::Instant::now();
+    let _one = same_name(name);
+    let _call = call("load from a part", name);
+    let loaded = load(&part.library, PCWSTR(wide.as_ptr())).ok();
+    spend(SPENT_PART_LOAD_US, began);
+    if loaded.is_some() {
+        count(SPENT_PART_LOADS, 1);
+    }
+    loaded
+}
+
+/// From now on the names of the pipelines stored in this process's library are kept, for
+/// [`save_part`].
+pub(crate) fn record_stored() {
+    *STORED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+}
+
+/// Writes this process's library out as a part at `path` (`*.part`), with the names stored since
+/// [`record_stored`] beside it (`*.names`): what a `victory warm` worker compiled, for the
+/// library process to load and store instead of compiling it again. Nothing is written when
+/// nothing was stored. False when there is no library or the files could not be written; the
+/// part's name appears only once it is whole.
+pub(crate) fn save_part(path: &std::path::Path) -> bool {
+    let Some(library) = library() else { return false };
+    // No store between asking the size and writing.
+    let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
+    let names = STORED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    if names.is_empty() {
+        return true;
+    }
+    if let Some(dir) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        tracing::warn!(error = %e, "warm part not saved");
+        return false;
+    }
+    let tmp = path.with_extension("tmp");
+    // SAFETY: a plain query.
+    let size = unsafe { library.library.GetSerializedSize() };
+    let began = std::time::Instant::now();
+    let _call = call("serialise", "a warm part");
+    let written = serialise(&library.library, &tmp, size)
+        .and_then(|()| write_atomically(&path.with_extension(NAMES_EXTENSION), names.join("\n").as_bytes()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    spend(SPENT_SERIALISE_US, began);
+    match written {
+        Ok(()) => {
+            count(SPENT_SERIALISED_BYTES, size as u64);
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "warm part not saved");
+            let _ = std::fs::remove_file(&tmp);
+            false
+        }
+    }
 }
 
 /// Writes the library and the early list if pipelines were added since the
@@ -710,11 +977,15 @@ pub(crate) fn save(now: bool) -> bool {
             let size = unsafe { library.library.GetSerializedSize() };
             let _call = call("serialise", "the whole library");
             let _writing = crate::timeline::span("pipeline: serialize the library to disk");
-            if let Err(e) = serialise(&library.library, &tmp, size) {
+            let began = std::time::Instant::now();
+            let serialised = serialise(&library.library, &tmp, size);
+            spend(SPENT_SERIALISE_US, began);
+            if let Err(e) = serialised {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
                 let _ = std::fs::remove_file(&tmp);
                 return false;
             }
+            count(SPENT_SERIALISED_BYTES, size as u64);
             library.added.store(0, Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
             size
@@ -1110,6 +1381,109 @@ mod tests {
         let missing: windows::core::Result<ID3D12PipelineState> =
             unsafe { reopened.library.LoadComputePipeline(PCWSTR(other.as_ptr()), &desc) };
         assert!(missing.is_err());
+    }
+
+    /// What `VICTORY_WARM_ONCE=1` rests on: a pipeline a worker compiled and serialised in its
+    /// own library (a part) is loaded from that part by another library's owner, stored there,
+    /// and loads from that library's saved file. (Two libraries of one device here; the warm
+    /// step's are in two processes, which only a warm run shows.)
+    #[test]
+    fn a_pipeline_goes_from_a_part_into_the_library() {
+        let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
+            return; // no host GPU here
+        };
+        let dxc = match std::env::var_os("VICTORY_PC_DXC") {
+            Some(p) => PathBuf::from(p),
+            None => match victory_shader::emit::validator::Validator::default_path() {
+                Some(v) => v.with_file_name("dxc.exe"),
+                None => return,
+            },
+        };
+        if !dxc.exists() {
+            eprintln!("no PC dxc.exe; skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (hlsl, out) = (dir.path().join("cs.hlsl"), dir.path().join("cs.dxil"));
+        std::fs::write(&hlsl, "RWByteAddressBuffer o : register(u0);\n[RootSignature(\"DescriptorTable(UAV(u0))\")]\n[numthreads(4, 1, 1)] void main(uint i : SV_DispatchThreadID) { o.Store(i * 4, i + 7); }\n").unwrap();
+        let built = std::process::Command::new(&dxc)
+            .args(["-nologo", "-T", "cs_6_0", "-E", "main", "-Fo"])
+            .arg(&out)
+            .arg(&hlsl)
+            .status()
+            .unwrap();
+        assert!(built.success(), "dxc failed");
+        let code = std::fs::read(&out).unwrap();
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        let name = HSTRING::from(name("compute", b"", &[&code], "part"));
+        // The worker: compiled, stored in its own library, serialised as a part.
+        let part_file = dir.path().join("1-0.part");
+        {
+            let worker = open(&device, Blob::None).expect("an empty library");
+            // SAFETY: the description points at live data.
+            let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&desc) }.expect("made");
+            // SAFETY: a live pipeline and library.
+            unsafe { worker.library.StorePipeline(PCWSTR(name.as_ptr()), &pso) }.expect("stored");
+            // SAFETY: a plain query.
+            let size = unsafe { worker.library.GetSerializedSize() };
+            serialise(&worker.library, &part_file, size).unwrap();
+        }
+        // The library process: loaded from the part, stored in the library, saved.
+        {
+            let part = open(&device, Blob::at(&part_file)).expect("the part");
+            assert!(!matches!(part._blob, Blob::None), "the host refused the part");
+            // SAFETY: as above.
+            let loaded: ID3D12PipelineState =
+                unsafe { part.library.LoadComputePipeline(PCWSTR(name.as_ptr()), &desc) }.expect("loaded from the part");
+            let library = open(&device, Blob::None).expect("an empty library");
+            // SAFETY: as above.
+            unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), &loaded) }
+                .expect("a pipeline loaded from a part is stored in another library");
+            // SAFETY: a plain query.
+            let size = unsafe { library.library.GetSerializedSize() };
+            let tmp = dir.path().join(LIBRARY_FILE).with_extension("tmp");
+            serialise(&library.library, &tmp, size).unwrap();
+            replace_library(dir.path(), &tmp).unwrap();
+        }
+        // A run: the library's file alone.
+        let reopened = open(&device, Blob::of(dir.path())).expect("the saved library");
+        assert!(!matches!(reopened._blob, Blob::None), "the host refused the saved file");
+        // SAFETY: as above.
+        let loaded: windows::core::Result<ID3D12PipelineState> =
+            unsafe { reopened.library.LoadComputePipeline(PCWSTR(name.as_ptr()), &desc) };
+        assert!(loaded.is_ok(), "the pipeline did not load from the library: {loaded:?}");
+    }
+
+    /// The bits a thread's library calls leave are taken once.
+    #[test]
+    fn what_a_thread_saw_is_taken_once() {
+        let _ = take_seen();
+        seen(SEEN_LOADED);
+        seen(SEEN_MISSING);
+        assert_eq!(take_seen(), SEEN_LOADED | SEEN_MISSING);
+        assert_eq!(take_seen(), 0);
+        // A pipeline with static samplers that skips the library is one never kept.
+        let _guard = with_static_samplers(true);
+        let _ = pipeline("never kept", |_, _| Err(windows::core::Error::empty()), || Err(windows::core::Error::empty()));
+        assert_eq!(take_seen(), SEEN_UNKEPT);
+    }
+
+    #[test]
+    fn the_work_counted_has_a_name_each() {
+        let all = spent();
+        assert_eq!(all.len(), SPENT.len());
+        assert_eq!(all[SPENT_SERIALISED_BYTES].0, "serialised_bytes");
+        assert_eq!(all[SPENT_MISSING].0, "missing");
+        assert_eq!(all[SPENT_OPEN_US].0, "open_us");
+        assert_eq!(all[SPENT_PART_LOAD_US].0, "part_load_us");
+        assert_eq!(all[SPENT_PART_LOADS].0, "part_loads");
+        assert_eq!((all[SPENT_LOAD_US].0, all[SPENT_LOADS].0), ("load_us", "loads"));
+        assert_eq!((all[SPENT_CREATE_US].0, all[SPENT_CREATES].0), ("create_us", "creates"));
+        assert_eq!((all[SPENT_STORE_US].0, all[SPENT_STORES].0), ("store_us", "stores"));
+        assert_eq!(all[SPENT_SERIALISE_US].0, "serialise_us");
     }
 
     #[test]
