@@ -3118,6 +3118,30 @@ static NEWER_BOTH_FUNCTIONS: Table<160> = Table(thin::both_table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The slots of the newer titles' table at the title's call sites the
+    /// pass reading names (`re_notes/passkinds.md` 8), by the console
+    /// header's count (d3d12_xs.h, lines in the comments of [`METHODS`]).
+    #[test]
+    fn the_newer_table_has_the_headers_methods_at_the_titles_call_sites() {
+        let t = list_table(true);
+        let at = |offset: usize| t[offset / 8];
+        assert_eq!(at(0x48), close as *const (), "Close");
+        assert_eq!(at(0x1e8), execute_indirect as *const (), "ExecuteIndirect");
+        assert_eq!(at(0x230), state::depth_bounds as *const (), "OMSetDepthBoundsX");
+        assert_eq!(at(0x238), write32 as *const (), "Write32BitValueBottomOfPipeX");
+        assert_eq!(at(0x240), write64 as *const (), "Write64BitValueBottomOfPipeX");
+        assert_eq!(at(0x248), wait_value as *const (), "Wait32BitValueX");
+        assert_eq!(at(0x250), wait_value64 as *const (), "Wait64BitValueX");
+        assert_eq!(at(0x328), driver_hint as *const (), "DriverHintX");
+        assert_eq!(at(0x408), state::dispatch_mesh as *const (), "DispatchMesh");
+        assert_eq!(at(0x458), reset_x as *const (), "ResetX");
+        assert_eq!(at(0x490), barrier_groups as *const (), "Barrier");
+        assert_eq!(at(0x4a0), allocate_upload as *const (), "AllocateFromCommandAllocatorX");
+        // The older layout's offsets of the same methods, for older titles.
+        let old = list_table(false);
+        assert_eq!((old[0x230 / 8], old[0x240 / 8]), (write64 as *const (), wait_value64 as *const ()));
+    }
     use crate::object::slot;
 
     #[test]
