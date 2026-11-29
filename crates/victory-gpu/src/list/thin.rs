@@ -1512,7 +1512,7 @@ mod tests {
         if crate::host::host().is_none() || !crate::queue::cuts() {
             return;
         }
-        let value = Box::new(0u64);
+        let value = Box::new([0u64; 2]);
         let at = std::ptr::from_ref(&*value) as u64;
         let host_list = test_list(0, Form::Host);
         host::wait_value64(host_list, at, 7, 1);
@@ -1556,6 +1556,7 @@ mod tests {
         list.form = Form::Both;
         list.case = Some(case.clone());
         list.thin.begin(Who { kind: 0, pass: 0, case: Some(case.clone()) }, std::ptr::null());
+        case.title(forms::Side::Host, RESET, false);
         case.arm(forms::Side::Host, l);
         both::stencil_ref(l, 5);
         both::draw(l, 3, 1, 0, 0);
@@ -1577,7 +1578,7 @@ mod tests {
         if crate::host::host().is_none() || !crate::queue::cuts() {
             return;
         }
-        let value = Box::new(0u64);
+        let value = Box::new([0u64; 2]);
         let at = std::ptr::from_ref(&*value) as u64;
         for writer_streams in [true, false] {
             let (writer, waiter) = if writer_streams {
@@ -1585,18 +1586,19 @@ mod tests {
             } else {
                 (test_list(0, Form::Host), test_list(0, Form::Stream))
             };
-            // Some work first, so that the wait cuts the waiting list.
+            // Work first (a write held for after the run: state calls alone
+            // do not count, `HostList::untouched`), so that the wait cuts.
             if writer_streams {
                 write64(writer, at, 9, 0, 0);
                 let _ = list_close(writer);
-                host::stencil_ref(waiter, 1);
+                host::write32(waiter, at + 8, 1, 0, 0);
                 host::wait_value64(waiter, at, 7, 9);
                 host::stencil_ref(waiter, 2);
                 let _ = host::list_close(waiter);
             } else {
                 host::write64(writer, at, 9, 0, 0);
                 let _ = host::list_close(writer);
-                stencil_ref(waiter, 1);
+                write32(waiter, at + 8, 1, 0, 0);
                 wait_value64(waiter, at, 7, 9);
                 stencil_ref(waiter, 2);
                 let _ = list_close(waiter);
@@ -1613,6 +1615,7 @@ mod tests {
             assert_eq!(written[0].writes, vec![(at, "Value(9)".to_owned(), 8)], "streams: {writer_streams}");
             assert_eq!(waiting.len(), 2, "cut at the wait: {waiting:?}");
             assert_eq!((waiting[0].waits.len(), &waiting[1].waits), (0, &vec![(at, 7, 9, true)]));
+            assert_eq!(waiting[0].writes, vec![(at + 8, "Value(1)".to_owned(), 4)], "the write before the cut stays in its part");
             drop(recordings);
             drop_list(writer);
             drop_list(waiter);
@@ -1636,6 +1639,7 @@ mod tests {
         list.form = Form::Both;
         list.case = Some(case.clone());
         list.thin.begin(Who { kind: 2, pass: 0, case: Some(case.clone()) }, std::ptr::null());
+        case.title(forms::Side::Host, RESET, false);
         case.arm(forms::Side::Host, l);
         both::compute_constant(l, 0, 7, 0);
         both::compute_view(l, 1, 0);

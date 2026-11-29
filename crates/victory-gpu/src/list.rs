@@ -1222,6 +1222,8 @@ fn reset_title(this: This, allocator: This, pipeline: This) -> HRESULT {
             set_form(list, Form::Both);
             list.case = Some(case.clone());
             thin::begin(this, Who { kind, pass: place, case: Some(case.clone()) }, pipeline);
+            // (The stream's side marks its `RESET` as a title call too.)
+            case.title(forms::Side::Host, thin::RESET_OP, false);
             case.arm(forms::Side::Host, this);
             result
         }

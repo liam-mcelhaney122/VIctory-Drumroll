@@ -208,3 +208,110 @@ What to read, and what each outcome means:
 - The replay loop (`victory replay`, `VICTORY_REPLAY_RECORD_COST`) was not used: it replays
   captured host calls, below the title's list methods, so it cannot exercise either form's
   conversion or the mixed submission.
+
+## 6. Revision for C1 (2026-11-29, after `re_notes/passkinds.md` on `fast/passkinds` `a118e1ddf`)
+
+### 6.1 The candidates' methods in the host form against the stream (read; tested where named)
+
+The host form calls, slot by slot, the very function the stream's run calls (test
+`the_host_forms_methods_are_the_direct_ones_slot_by_slot`). What can differ is when, and on which
+thread, a call converts.
+
+| method (newer slot) | host form against stream |
+|---|---|
+| compute root bindings: table 0x118, constants 0x128/0x138, views 0x148/0x158/0x168 | the same `state::compute_*`. Constants and addresses are taken at the call in both; table records are read at the dispatch, on the title's thread at the call or later on a list thread (the study's "read later" risk) |
+| root signatures 0x108 / 0x110 | ignored in both (`ignored_state`, outside both tables' recorded slots) |
+| `Dispatch` 0x70, `DispatchX` 0x280, `DispatchMesh` 0x408 | the same functions |
+| compute `ExecuteIndirect` 0x1e8 (`title+0x248ca90`, `+0x248cbe0`) | the same `execute_indirect`. "Follows another indirect execution" comes from the list's last call in the host form, and is decided afresh every 1,024 words in the stream (concern 3 of section 4) |
+| clears 0x198 / 0x1a0 | the same; the stream copies the view's record at the call, the host form reads it at the call |
+| barrier groups 0x490 | the same `barrier_groups`; both pass on only the count (one unordered-access barrier) |
+| `Write32BitValueBottomOfPipeX` 0x238, `Write64...` 0x240 | `defer_write` on the list's own host list, in both. Test `waits_and_writes_go_with_their_lists_across_the_forms` |
+| `Wait32/64BitValueX` 0x248 / 0x250 | `wait_for` → `cut` on the list object, in both: a wait before any work joins the current part's gate, a later one cuts. Tests `a_list_that_holds_only_a_wait_stands_at_it_in_both_forms` and the one above |
+| `DriverHintX` 0x328, `SetPixelShaderDepthForceZOrderX` 0x258, `OMSetSampleMaskX` 0x470, `RSSetShadingRate` 0x3f0 | nothing recorded, in both (the same table entries) |
+| `RSSetShadingRateImage` 0x3f8 | the missing-method entry in both (logged once with its caller, nothing done) |
+| state after `ResetX` 0x458 | nothing is carried over in either form. `ResetX` → `reset_title` → `reset_own` starts the draw state from empty and resets the host list; the stream's `RESET` op does the same on its list of ours. Re-binding is the title's (its context's dirty bits). Test `a_list_begun_in_the_middle_of_a_pass_inherits_nothing_in_either_form` |
+
+The tests' write and wait go into the submission in the title's order, held by their lists. That
+the line then holds the waiting part until the writing list has run is the line's own logic
+(`queue/behind.rs` `Job::Value`, its tests), not tested here against both forms on the card.
+
+### 6.2 Slots (read in the header, checked by a test)
+
+- Counted with a script over `d3d12_xs.h` (tables nested from `D3D12GraphicsCommandList_Function_Table`
+  at line 18606 through `..8_Function_Table`; no preprocessor lines inside them). Every slot the
+  newer table fills names the header's method of that slot. The title's call sites:
+  - 0x48 `Close` (18610)
+  - 0x238 `Write32BitValueBottomOfPipeX` (18970)
+  - 0x240 `Write64BitValueBottomOfPipeX` (18977)
+  - 0x248 `Wait32BitValueX` (18984)
+  - 0x250 `Wait64BitValueX` (18992)
+  - 0x458 `ResetX` (27718)
+  - 0x490 `Barrier` (27956)
+  - 0x4a0 `AllocateFromCommandAllocatorX` (27999)
+- **The one-slot question is settled by the header's own count**: `Barrier` is slot 146 = 0x490, as
+  the title calls it. 0x488 is `SetComputeShaderLaunchParametersX` (27750). The reading's count put
+  `Barrier` one slot early.
+- The two slots the older layout lacks are `InsertGpuMarker` 0x1d8 and `InsertTimingMarker` 0x1e0
+  (18900, 18906): `newer_slot`'s shift holds.
+- No method is bound to a neighbour's slot in either form: the three tables share `list_table`'s
+  slots and replace only the recorded ones at the same slots.
+- Fixed: the comments of `METHODS`, `MORE_METHODS` and `NEWER_METHODS` gave the older layout's
+  offsets only. They now give the older offset, the newer offset, and the header's name and line.
+  Also `newer_slot`'s and `NEWER_METHODS`' text. Test
+  `the_newer_table_has_the_headers_methods_at_the_titles_call_sites`.
+
+### 6.3 The oracle with split lists
+
+- **Every list is a case of its own**: each `ResetX` of a chosen list is one choice, and the
+  every-n-th counter counts those. At n = 16 the cases are a uniform sample of the chosen passes'
+  lists, fragments included. A job of pass 21 with a prologue list and the rest gives two lists,
+  either of which may be sampled.
+- **Waits no longer end a case** (they would have ended every case of pass 21, whose lists open
+  with the prologue's wait). With the queue's cuts on, which the line needs, waits,
+  bottom-of-pipe writes and syncs are recorded by the stream shadow too; they stay in its own list,
+  which is never submitted.
+  - A cut moves the case to the new host list (`list::rearm`, a mark in the log).
+  - At each side's end its parts are compared: the waits each stands at and the writes each holds
+    (`list::tail_of`, `oracle::compare_tails`).
+  - Still not compared: lists with queries or copies (`copy_memory` touches shared bookkeeping),
+    counted under "not compared" by that call. Per the reading, the three candidates have none.
+- A list holding only a wait is a case with no host call and one part with one wait: it is counted
+  as compared and equal if the stream's part is the same.
+- **Its report** of a new kind of difference names the pass (`title+<offset>`), the list's place
+  in its job (`list_in_job`: 0 for the job's first list) and the first differing call. The place
+  is read as the context at TLS +0x12a8 with its job generation at `ctx+0x12194`, which the job
+  increments (`ff 87 94 21 01 00` at `title+0x43c4466`, byte-checked with the others; the call
+  right after it, at +0x43c4476, lands on the open at +0x4e8a350). It is counted per thread over
+  the lists reset in the same (context, generation).
+- The compute test:
+  - on real D3D12 lists through the tap: a root signature, a root constant, `Dispatch`, and
+    `ExecuteIndirect` with each side's own argument buffer compare equal; a constant of another
+    value differs, named;
+  - at the title level, the title's compute calls both ways without a pipeline (a translated
+    pipeline is out of a test's reach): the same host calls.
+
+### 6.4 What C1's run must show, and the starting set
+
+- **Must show** (in addition to section 3):
+  - the line "the title's pass is read at list resets" (all four byte runs matched);
+  - the census by pass with the three functions under their offsets, and "none known" small;
+  - host lists at submission about the three passes' lists a frame, with "left out" 0;
+  - the oracle with cases compared for each pass (the warnings carry `pass` and `list_in_job`) and
+    "not compared" only for reasons the reading allows (none for these three; any "query" or "copy"
+    reason contradicts it);
+  - parts in number and parts' waits equal (the prologue wait);
+  - the device kept;
+  - the shadow maps and the depth in the picture.
+- **Against starting with all three:**
+  - pass 21 is 22.1 % of the draws and binds 1.9 tables and 8.8 slots a draw (the reading,
+    counted), about as many as a G-buffer pass. The brief's own condition was not to move passes
+    that bind many tables before stage A: with pass 21 the table conversion of a fifth of the
+    frame's draws runs on the title's recording threads, the failure the stream was built to end
+    (`thin.rs` header: 160-190 ms a frame there before it);
+  - pass 21 also brings the prologue wait, compute dispatches through the draw loop, and the most
+    jobs (about 8 a frame);
+  - starting with `pass=0x111c540,pass=0x1353d40` moves 7 % of the draws (the cascades in 14 % of
+    the film's frames), tests the same kinds of method except the prologue wait (cascade 0 has it
+    too, when the cascades run), and leaves the frame's recording cost nearly as it is.
+  - My recommendation: start with the two, and add pass 21 when the census shows the title
+    threads' cost a host call for the two passes.
