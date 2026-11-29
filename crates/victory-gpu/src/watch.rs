@@ -3878,7 +3878,7 @@ pub fn filled(at: usize, len: usize) {
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
     // Its bytes are there (`crate::owntex`).
-    crate::owntex::announce(at, len);
+    crate::owntex::announce(at, len, crate::owntex::Source::Filled);
 }
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
@@ -3893,8 +3893,6 @@ pub struct KernelWrite(usize, usize);
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     crate::ownres::ours_wrote(at, len);
-    // (Again when the write is done: `KernelWrite`'s drop.)
-    crate::owntex::announce(at, len);
     // As in [`writing`].
     crate::cardonly::kernel_write(at, len);
     crate::tiletable::map_all(at, len);
@@ -3931,8 +3929,9 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
-        // The kernel's bytes are there (`crate::owntex`).
-        crate::owntex::announce(self.0 * BLOCK, (self.1 - self.0) * BLOCK);
+        // The kernel's bytes are there (`crate::owntex`): once, at the end. A
+        // texture read while they were coming is read again after this.
+        crate::owntex::announce(self.0 * BLOCK, (self.1 - self.0) * BLOCK, crate::owntex::Source::KernelEnd);
         let mut g = guards();
         if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
             g.kernel.swap_remove(i);
@@ -3995,10 +3994,10 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     }
     crate::ownres::ours_wrote(at, len);
     // The bytes are there (`crate::owntex`), whatever is done below; with
-    // the switch on, the texture slots there are due again too (taken ones
-    // are not looked at after their upload).
-    crate::owntex::announce(at, len);
-    if crate::owntex::on() {
+    // textures taken, the texture slots there are due again too (taken ones
+    // are not looked at after their upload). Not when only observing.
+    crate::owntex::announce(at, len, crate::owntex::Source::Written);
+    if crate::owntex::acting() {
         crate::descriptor::host::remapped(at, len);
     }
     // Written through another view (or by the kernel): a card-only copy
@@ -4310,7 +4309,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::ownres::remapped(at, len, crate::ownres::side_of(at));
-    crate::owntex::announce(at, len);
+    crate::owntex::announce(at, len, crate::owntex::Source::Remapped);
     crate::cardonly::touch(at, len, "the runtime maps title memory");
     crate::landread::touch(at, len);
     #[cfg(feature = "diagnostics")]
@@ -4327,7 +4326,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::ownres::remapped(at, len, 3);
     // (What the addresses show changes: `crate::owntex`.)
-    crate::owntex::announce(at, len);
+    crate::owntex::announce(at, len, crate::owntex::Source::Unmapping);
     // A card-only copy there gives its bytes back first (`crate::cardonly`):
     // its pages may be mapped again elsewhere.
     crate::cardonly::runtime(at, len, "the runtime unmaps title memory");

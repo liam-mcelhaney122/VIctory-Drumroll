@@ -209,6 +209,10 @@ pub(crate) enum Fig {
     TexChangesAnnounced,
     /// `check`: changes the old path found that nothing announced (named in the log).
     TexUnannounced,
+    /// KiB of tiled-heap memory the title locked, left on the old path.
+    TexExcludedKib,
+    /// Announcements repeated at another address showing the same bytes.
+    TexAnnouncedElsewhere,
     // ---- (B) the pool of buffers read live by the card (`crate::ownheap`,
     // `VICTORY_OWN_HEAP_CHECK`; all zero without the check). Not seen: a write
     // outside any lock to bytes no compared range holds.
@@ -304,6 +308,8 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("tex_looks", 'B'),
     ("tex_changes_announced", 'B'),
     ("tex_unannounced", 'B'),
+    ("tex_excluded_kib", 'B'),
+    ("tex_announced_elsewhere", 'B'),
     ("heap_window_locks", 'B'),
     ("heap_window_reuses", 'B'),
     ("heap_compared", 'B'),
@@ -548,6 +554,9 @@ pub(crate) fn line(when: &str) {
     kept.last_frames = frames;
     drop(kept);
     tracing::info!("{text} | when={}", when.replace(' ', "_"));
+    // The texture announcements' own line beside it (`crate::owntex`).
+    #[cfg(windows)]
+    crate::owntex::line(when);
 }
 
 /// The figures whose rule is "zero over the run", not over the film: a
