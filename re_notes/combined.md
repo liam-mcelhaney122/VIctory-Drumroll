@@ -1568,3 +1568,94 @@ the cache now holds 9r's (`seconds 1483 runs 5`).
   and 9r are the same binary and set and differ by 9 ms a frame in every stretch**: not explained
   (run 9 came after a 15 min rest, 9r and 9t after 10 min and a warm that made nothing; the library's
   slow list grew 849 → 850 → 854). 9t against 9r: censuses and checks off gain about 1 ms.
+
+### 15.14 The rest of run 9's reading (logs on disk; measured unless marked)
+
+**1. The frame time.**
+(a) Library (`cache-place\pipelines`, the chain log's states and the files now): `host-pipelines.bin`
+300,948,748 bytes, written 2026-11-28 16:22 local, unchanged before 8c and after run 9, the warm,
+9r and 9t. The early list 3,272 lines, 108,008 bytes in all states, but rewritten (same size)
+during the start of run 9 (14:54:26 UTC, 33 s before its world) and of 9r (15:10:03, 27 s before);
+not in 9t; `known-*`, `warm-*` unchanged since 11-28. The slow list 849 → 850 (run 9) → 854 (9r),
+9t none. The warm wrote nothing (`warm-after9.txt`: 0 made in 1 s, 0 disk reads, 0 disk writes).
+(b) The driver's background (the port line reader's per-interval figure, ms of the driver's threads
+a frame, frame-weighted by stretch; busy = 1 ms or more): 8c 0.29 / 0.00 / 0.00 (busy 4 of 17, 0 of
+7, 0 of 5); run 9 0.36 / 0.00 / 0.25 (3/17, 0/7, 1/4); 9r 0.36 / 0.00 / 0.23 (2/17, 0/7, 1/4); 9t
+0.29 / 0.00 / 0.00 (3/17, 0/7, 0/4). Quiet in all four alike. Load outside the process (the
+streaming line, processors): 9 1.45 / 1.27 / 1.84, 9r 1.54 / 1.19 / 2.25, 9t 1.58 / 1.54 / 2.21, 8c 1.38
+/ 1.39 / 1.44.
+(c) The timeline (8 frames at film 135 s, `threads, per frame` summed by group, `tlgroups.py`):
+frame 8c 55.7 ms, 9t 56.6, 9r 75.5. Running a frame: the title's threads 166.7 / 218.6 / 220.7 (8c /
+9t / 9r); list threads 163.4 / 130.0 / 141.4; submission 26.2 / 27.3 / 33.9; landing jobs 36.0 / 24.0 /
+32.0; aside 25.5 / 22.6 / 21.7; streaming 35.9 / 41.9 / 37.6. Our spans on the title's threads: tables
+at fill 5.4 / 17.7 / 33.2, a view written into a descriptor slot 3.2 / 14.2 / 21.8, list calls (host
+form) 0 / 18.5 / 18.5, the title's Present 9.0 / 5.2 / 15.7. **What it cannot show:** these 8 frames
+are not slower in 9t than in 8c, so they do not place the stretches' 9-13 ms; no timeline covers the
+first or the calm stretch, and none covers run 9.
+(d) On the title's threads, a frame over 9r's film (median, mean in brackets), against 8c: the fill
+19.0 (19.7) ms (8c 11.3) and its binds 8.1 (10.9) (8c 3.3); places at creation 17.0 (33.0) (8c none);
+host-form calls 19.3 (8c none); A3's writes 6.7 (7.1) (8c none); the land rule's bring-backs 0.135 ms
+mean (0.077 times); the pool's mapped reads: the heap form's `streamed_ms` 0.002, `touches_locks` 0.71
+locks (no milliseconds counted for them). Sum of the measured ones ≈ 70 ms against ≈ 15 in 8c, which
+matches the timeline's +52 ms of the title's threads running; whether those threads bound the frame
+the logs do not say (derived).
+(e) **Verdict:** 9r's and 9t's times were taken with the driver quiet and the library unchanged, but
+the same binary, set and library gave 61.8 / 53.1 / 39.1 ms in run 9 and 71.0 / 62.4 / 48.2 in 9r, so
+the build's time is not yet a result: it must be taken again, at least twice, before one figure is
+named.
+
+**2. The missing parts (9r, a frame unless marked).**
+(A) `tables_made` 0, `root_tables_made` 1,674.3, `list_views_made` 0, `slots_mirrored` 80,037.2,
+`own_tables_read` 7,017.1, `outside_at_write` 1,074.4, `rest_outside_seen` 9,765.6, `rest_picked_seen`
+0, `rest_pool_asks` 0.13. The not-filled census: every figure 0 over the film (it counts binds that
+fall back as not filled, and there are none with A3's range), so it says nothing of how often one
+outside table is bound or how old its first slot's write is.
+(B) Ask census since the world (2,843 frames; answered / refused a frame): submission: heap 36.6 / 0,
+coherent 18.0 / 0, ours 6.5 / 0, tiled-card 0 / 2.22; ahead: heap 0.44 / 0, `0xac2420000` 0 / 0.11;
+memory.rs: heap 3.46 / 0; refresh_heap_view: tiled-card 0 / 3.78, coherent and heap 1 each in all;
+landing: coherent 1.37, heap 0.53; seal: coherent 0.05, heap 0.01; texture: heap 1.25 / 0, tiled-card
+0 / 5.50; other: tiled-card 0 / 1 in all; refresh_table, refresh_other, ahead over tiled-card:
+refused only before the world. Guards since the world (attempts / kept / faults a frame), 9r against
+run 8: tiled-cpu 56.2 / 56.2 / 33.0 (54.8 / 54.8 / 34.8), `0x9b6000000` 17.7 / 17.7 / 0 (15.6 / 15.6
+/ 0), tiled-card 13.75 / 0.008 / 0 (15.3 / 0 / 0), view heap 5.75 / 5.75 / 5.74 (5.5 / 5.5 / 5.5);
+`guard_blocks` 79.6 (77.0). Own heap: by region in 15.13; by maker, sums: heap card-written 77.07 a
+frame (558 MB asked, 398 KB copied a frame), never card-written small 3.77, bigger 0.00;
+`0xac2420000` card-written 199.29 (nothing copied), small 22.43. The heap's 33 rows are in
+`combined9-readings\close-request-combined9r.txt` (in full); the largest card-written rows:
+`+0x1d47e2e` flags 0x1505 1-16 MiB 9.75, `+0x226c559` 0x168d 64 KiB-1 MiB 8.05, `+0x1d47e2e` 0x1685
+6.63, `+0x5701e63` 0x1385 above 16 MiB 5.93, `+0xcc4112` 0x1685 4.60, `+0xcc4148` above 16 MiB 3.87;
+refusals summed: the heap form's check 27 rows, 55 buffers, 112,417 KB; the title's other
+allocator 12 rows, 7,727 buffers, 18,120 KB; too few of its way ended 9 rows, 72 buffers, 1,107 KB;
+size 2 rows, 2 buffers, 70,575 KB. The heap form's check line (since the world): refreshes 201,549
+(70.9 a frame, not the about 540 its notes expect), landings 27,514, locks read-back 2,835 and
+rotating 23,468, memcpy reads 2,835 (17,596 KB), reads the census saw 79, differences 0 and 0,
+`streamed_ms` 0.002. Pool 0 at the close request: block `0x964b64700+0xfa00000 known=true`; 49 refresh
+rows (in the file), led by the read-back family `+0x6ebb35 < +0x236eeb5` card-copy heap-view
+refreshes (flags 0x1696 30,460, 18,244 and 13,755; 0x1396 12,573; 0x139e 7,243; 0x1f16 7,153; 0x1516
+5,270); memory-asking rows: "bring" no buffer 7,879 askings and `+0x226c559` 0x168d 2,631, "possible"
+5 and 1, all in `x948a00000-gfx-wc` below the structure block; `pool0_only` 1.32 of `pool0_submissions`
+6.61. The proof's 21 rows (askings since the world): submission tiled-card 6,319, coherent 51,154,
+heap 104,032, ours 18,582; ahead heap 1,238, `0xac2420000` 315; memory heap 9,832; refresh_heap_view
+tiled-card 10,748, coherent 1, heap 1; landing coherent 3,902, heap 1,498; seal coherent 143, heap
+34; texture tiled-card 15,636, heap 3,554; other tiled-card 1; guards: res-low 2,465 (16,337 blocks),
+tiled-cpu 159,701, tiled-card 6,353 (32,696 blocks), `0x9b6000000` 50,271. Land rule's bring-backs by
+cause (a frame, means): a title write 0.068, the title's lock 0.007, released 0.002, another copy 0,
+a reader of ours 0, a tripwire 0, a title memcpy 0; 0 failed.
+(C) This build has no single stage C line (the "chosen but kept in the stream" line is
+`fast/hostlists1`'s): its lines are the selection (`passes: [17941824, 20266304]`, i.e. `+0x111c540`,
+`+0x1353d40`), the pass reading (TLS +0x10e8, bytes of 1.0.2.1 checked), the oracle's every 16th, the
+list census and the port line's (C). The second oracle line: mapped by meaning: a table's constant
+buffer 226,845, indirect arguments 54,013, a target's view 5,051, a cleared view 912, our word among
+root constants 896; own work unlike: the stand-in for the indirect light 8; cases by pass and list
+place: `+0x111c540` list 0 42 of 520, 1 1 of 137, 2 0 of 79, 3+ 2 of 1,431; `+0x1353d40` list 0 13 of
+167, 1 0 of 29, 2 0 of 20, 3+ 0 of 547. First root-view instance (15:10:27, before the world):
+`execute_indirect`, `SetGraphicsRootShaderResourceView` argument 1, title call 1576, pass
+`+0x1353d40`, list 0 in the job: host list slot 40 words [3, 0x1f0af619470] against the stream's
+[3, 0].
+
+**3. Dropped draws in the film** (frame lines, "without a host pipeline", median / most; "being
+made" most): 9r 164.5 / 1,300, 0; 9t 152.0 / 1,359, 0; 8c 153.5 / 1,627, 0; run 9 145.0 / 1,519, 0.
+
+**4. The beach** (dense frames whose region is the beach's grade): 9r frames 4006-4035, the capture's
+world 1792, so **2214 to 2243** after it; 9t 3974-4004, world 1735, **2239 to 2269**. (8b about
+2780-2810 and 8c 2685-2700 by the coordinator's figures: the frame count shifts with the frame rate.)
