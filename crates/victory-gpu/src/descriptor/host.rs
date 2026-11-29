@@ -3261,6 +3261,7 @@ impl HostHeap {
                     crate::tablecensus::view_made(words);
                 }
                 FRAME_VIEWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::portline::add(crate::portline::Fig::ListViewsMade, 1);
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
@@ -3439,6 +3440,7 @@ impl HostHeap {
                                 crate::tablecensus::view_made(*words);
                             }
                             FRAME_VIEWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::portline::add(crate::portline::Fig::ListViewsMade, 1);
                             let listed = Listed {
                                 kind: crate::draw::view_kind(&view),
                                 texture: is_texture_view(&view),
@@ -4111,6 +4113,9 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        if for_draw {
+            crate::portline::add(crate::portline::Fig::SlotsMirrored, 1);
+        }
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.

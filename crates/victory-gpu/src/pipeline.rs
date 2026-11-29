@@ -919,6 +919,7 @@ pub fn save_pipeline_cache() {
     library::save(true);
     known::flush();
     library_counts("at the end of the run");
+    crate::portline::line("at the run's end");
 }
 
 /// The pipeline library's counts since the start, printed whether or not

@@ -228,3 +228,47 @@ checked by `picdiff.py` and sheets, census 0 disagreements) and the `next-all` r
 (`faults.md`, `refreshes.md`: set named, no picture check of it recorded). No record shows it over
 a whole film on a set like run 3's or 4's, and none says why it was left out of them (`plan.md`
 only "not in run 3's set"). So the condition of the brief is not met.
+
+**Chain (measured, `bench\rootlayout-exe\combined5-chain\chain.txt`):** suites on `9e2a8fcff`
+(crates = the run's): victory-gpu 855 passed, 1 failed, 50 ignored; the failure
+`watch::tests::what_is_put_in_beside_the_guards_is_told_at_every_view` (not in the known list;
+`watch.rs` unchanged by this run's commits) passed alone; victory-loader 105 + 2 + 1; victory-hle
+195 + 1 + 1, 8 ignored; xtask the two known failures (the switch check now also names
+`VICTORY_OWN_HEAP`, from `submitpath.md`). Build diag + diagnostics exit 0. The first try of
+`run5.sh` (02:33) staged `5da77eb12` (keep-copies `victory-3cbacc9b6.*`, checked), plan 0 to make
+and 0 to put in the library, rested 02:34-02:49, probe 1 (band 10) had 0 cold seconds; the host's
+tool server restarted at about 02:54 and ended it, no title run. The second try stopped at its own
+staged-binary check (it expected `e2ff6910...`, found the first try's `beeb71a0...`); the third
+(`a75f40287`) kept `victory-5da77eb12.*` (checked), staged `a75f40287` = sha256
+`beeb71a0952e9571ecb239855ab4e762e8a3820d4a3f97ad6bb03e3d243427d8`, plan 0 to make, 0 to put in;
+rest 03:05:17-03:20:18; probes: band 11 11 cold seconds, 88 reads/s, p95 349.4 ms, worst 500.8,
+disk 101.7 ms a read (fail); band 12 0 cold seconds (fail); band 13 1 cold second, p95 357.1,
+worst 362.7 (fail); band 14 1 cold second, 4,461 reads/s, p95 3.6, worst 47.4 (pass, 03:37:26).
+Run `20261128-223727-combined5` from 03:37:27, first present 03:37:31.7, world 69.3 s later, 327 s.
+Written: frames 446 MB, timeline 36 MB, run folder 22 MB.
+
+**Result (measured, `combined5-ab5.txt`, `combined5-ab5-113-155.txt`, `combined5-timeline-rank*.txt`,
+`combined5-texwait.txt`, `sheets-combined5\` beside the staged binary; census phases 11, 22, 28,
+30, 36 left out of medians and pairs):** device kept; 0 draws dropped "being made"; library
+`made=0 loaded=3267 dropped_being_made=0`; driver quiet (0-4 ms a frame) at film 21.2-161.4 s and
+177.1-243.5 s, busy 5.4-15.7 s (49-76) and 166.7-172.0 s (48-53); film whole at 155-190 s against
+run 4 by sheet; read-bound: one second at 160.3 s (p95 1,049 ms). Frame phase medians at 113-155 s
+45.4-48.0 ms.
+
+Split (indirect executions, off phases, medians of 10 phases, ms a frame over all threads): 75.65
+in 3,329 binds (23.7 us each): tables 52.29, root views 7.15, tables' constant views 5.47,
+signature and pipeline 3.18, early textures 2.12, words 1.45, the heap pass 1.36, targets 1.06,
+vertex 0.44, memory 0.39, root UAVs 0.21, heaps 0.13, index 0.13; against the cost line's bind
+stage 76.31 (99.1 %). Direct draws 17.41 (tables 7.52, early textures 4.88); dispatches 23.89
+(tables 14.44, heap pass 5.58). Counts (indirect, off): stages with tables 5,160, able to be taken
+again 4,052, same inputs and nothing changed 101, list changed 11, other inputs 3,938; root view
+sets 12,056 of which same address 5,717; root constant sets 4,660, same 75; signatures kept 2,202
+of 3,359; pipelines kept 1,725 of 3,360; index sets 48.6, same 40.1.
+
+Shortcut: taken 100 a frame (indirect) and 170 (direct draws) in on phases; check 0 differences,
+0 warnings; checked walks with entry work: indirect 0, direct draws 2.5 (sum over the world's
+lines of a-frame rates; checked 32.2 on the same measure). Frame on/off over 12 quiet pairs 1.000
+(5 lower), at 113-155 s 3 pairs 1.002; indirect bind stage 0.934 (8 of 12 lower) and list threads
+0.964 (9 of 12 lower), but on phases had fewer stages (4,980 against 5,160): content, not the
+switch, by the size of what it takes (**derived**: 100 stages at about 10 us, 52.29 ms / 5,160, is
+about 1 ms a frame at most).

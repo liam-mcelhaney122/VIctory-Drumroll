@@ -202,6 +202,8 @@ pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
+mod portline;
+#[cfg(windows)]
 mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod writers;
@@ -251,7 +253,7 @@ pub use shadow::title_memory_write_combined;
 pub use declared::title_memory_declared;
 #[cfg(windows)]
 pub use watch::{
-    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
+    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_unwatched, title_memory_reading, title_memory_remapped,
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
     filled as title_memory_filled, writing as kernel_will_write,
 };
