@@ -483,6 +483,7 @@ static HIT_NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether a landing of `[at, at + len)` is one `1` would leave out (by
 /// class: whether its copy would be the only one is not asked here).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn would_leave(at: usize, len: usize) -> bool {
     mode() == Mode::Check && !crate::port_classes::unread_runs(at, at.saturating_add(len)).is_empty()
 }
@@ -490,6 +491,7 @@ pub(crate) fn would_leave(at: usize, len: usize) -> bool {
 /// From the read census's fault handler: the title's `instruction` read
 /// (`write`: wrote) the page at `at` first in a frame, and the page is
 /// marked. No lock, no allocation.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn hit(at: usize, instruction: usize, write: bool) {
     count(if write { stat::HIT_WRITE } else { stat::HIT_READ }, 1);
     let slot = (instruction as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize >> 59;
