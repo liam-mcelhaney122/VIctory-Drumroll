@@ -5316,6 +5316,7 @@ impl State {
                 if let Some(offset) = self.bind_run(list, plan, group, compute) {
                     mapped[usize::from(group.slot / 64)] |= 1u64 << (group.slot % 64);
                     run_made.push((group.slot, offset));
+                    crate::portline::add(crate::portline::Fig::RunsBound, 1);
                 }
             }
             for (f, m) in fresh.iter_mut().zip(mapped) {
@@ -5462,6 +5463,7 @@ impl State {
                     }
                 }
                 let n = host.mirror_buffers(&slots);
+                crate::portline::add(crate::portline::Fig::SlotsMirrored, n as u64);
                 crate::moved::count(crate::moved::Count::SlotsBatched, n as u64);
             }
             clock.lap(Part::OwnMirror);
@@ -6811,6 +6813,19 @@ thread_local! {
 }
 
 fn table_count(what: TableCount, n: u64) {
+    // (The port's conditions, `crate::portline`: every count, exact.)
+    let fig = match what {
+        TableCount::Asked => Some(crate::portline::Fig::FreshAsked),
+        TableCount::Again => Some(crate::portline::Fig::FreshAgain),
+        TableCount::Made => Some(crate::portline::Fig::TablesMade),
+        TableCount::Slots => Some(crate::portline::Fig::TableSlots),
+        TableCount::RootMade => Some(crate::portline::Fig::RootTablesMade),
+        TableCount::OwnAsked => Some(crate::portline::Fig::OwnTablesRead),
+        _ => None,
+    };
+    if let Some(fig) = fig {
+        crate::portline::add(fig, n);
+    }
     TABLE_COUNTING.with(|c| {
         let mut counts = c.get();
         counts[what as usize] += n;

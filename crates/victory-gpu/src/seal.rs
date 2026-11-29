@@ -592,6 +592,7 @@ fn open(seals: &mut Seals, keys: &[(usize, u64)], why: Why) -> usize {
         }
     }
     OPENED[why as usize].fetch_add(gone.len() as u64, Relaxed);
+    crate::portline::add(crate::portline::Fig::SealsOpened, gone.len() as u64);
     gone.len()
 }
 
@@ -814,6 +815,8 @@ impl Seal {
         if seals.holds(first, id) && flag.state.compare_exchange(SEALING, SEALED, AcqRel, Acquire).is_ok() {
             MADE[0].fetch_add(1, Relaxed);
             MADE[1].fetch_add((hi - lo) as u64, Relaxed);
+            crate::portline::add(crate::portline::Fig::SealsMade, 1);
+            crate::portline::add(crate::portline::Fig::SealBytes, (hi - lo) as u64);
             MADE[5].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
             drop(seals);
             // Diagnostics: what the copy holds now is what title memory holds,
@@ -859,6 +862,7 @@ pub(crate) fn census_of(seal: &Seal) -> (bool, usize, usize, bool) {
 pub(crate) fn answered() {
     #[cfg(feature = "diagnostics")]
     MADE[2].fetch_add(1, Relaxed);
+    crate::portline::add(crate::portline::Fig::SealAnswers, 1);
 }
 
 /// A refresh of title memory in place was left out (for the line).

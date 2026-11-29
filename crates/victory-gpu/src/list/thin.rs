@@ -246,6 +246,7 @@ impl Recording {
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            crate::portline::add(crate::portline::Fig::CallsReplayed, calls);
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
@@ -256,6 +257,7 @@ impl Recording {
                 drop(inner);
                 give_back(kept);
                 STATS[2].fetch_add(1, Relaxed);
+                crate::portline::add(crate::portline::Fig::ListsReplayed, 1);
                 crate::queue::line_moved();
             }
         }
