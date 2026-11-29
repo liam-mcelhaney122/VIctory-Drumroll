@@ -646,3 +646,64 @@ staged binary is the warm's.
 What this says of the cause (derived): the warm ran the same tree and set as run 7 (A2 on, pool 144
 blocks) and the title did not draw the pipeline; the first use in run 7 is the title's own variation
 by this one comparison, not a fixed effect of A2.
+
+### 13.2 Run 7's repeat (`combined7c`, run `20261129-041633-combined7c`): run 7's result
+
+Marks as before. Readings beside the staged binary: `combined7c-portline.txt` (reader `-close`),
+`combined7c-counts.txt` (`tools/bench/combined/agg7.py`), `combined7c-frame.txt` (frame6),
+`combined7c-cardnoise.txt`, chain `combined7c-chain\chain.txt`; first run's: `combined7-portline.txt`,
+`combined7-counts.txt`, `combined7-cardnoise.txt`.
+
+**What ran (read):** the staged binary as the warm left it, sha256 `cf5b3b2c...0cd3`, built from
+`f3d5a261f`; its crates differ from run 7's binary (`7babb6c70`, `cf37b7cb...`) by `f3d5a261f` alone
+(`VICTORY_SAVE_AT_CLOSE`: `pipeline.rs` `save_at_close`, the WM_CLOSE test in `lifecycle.rs`;
+`chain7a.sh` in the same commit is a tool). Set `combined7c-env.txt` = run 7's set +
+`VICTORY_SAVE_AT_CLOSE=1`, capture and timeline into their own folders. Plan 0 to make; rest
+08:38:52-08:53:54 UTC; probes bands 15, 0, 1, 2, 3: cold seconds 0, 1, 1, 2, 2, none passed; run
+09:16:33, world 09:17:51.5 (frame 1697), the harness's close 09:21:14.4 (the save-at-close line,
+measured: film 202.9 s), 331.4 s in all.
+
+**Read in the brief's order (measured; per frame from the world to the close unless said):**
+1. Pool patch and heap: as run 7 (216 asked, 144 granted, 950,272 = views plus pool, 49,727 dynamic).
+2. Device kept; "no free dynamic descriptor slots" 0; dynamic tables refused 0.
+3. Library `made=0 loaded=3269 dropped_being_made=0 started_early=3276`; the three frame lines with
+   pipelines "being made" are before the world (09:16:50-09:17:21). Two mesh pipelines were made in
+   the film without a drop (mesh `99daf52a34e3b6a4`/pixel `4479187af47f2660` at 09:18:29, mesh
+   `adb3ace598f95ee2`/pixel `84fa3f0e36ec63f4` at 09:19:37); run 7's mesh `dd7a65a2d5c70fe4` was not
+   drawn. Driver background 26-82 ms a frame at film 0-10 s, 0-4 ms after but 11 ms at about film 166
+   (the dense window). The close's save wrote the early list (3,272 lines, rewritten) and
+   `slow-pipelines.txt` (848 to 849 lines); the library file unchanged.
+4. A2's check: 18,459 fills (26,955 slots) checked, bytes 0, resource 0, not made 0; 1,432 binds,
+   records 0. View places' check 38,711 compared, all 0.
+5. Port line (run 7's first run / 6a): `tables_at_fill` 499 (534 / -) against `tables_fell_back`
+   10,702 (11,124): 4.5 % taken; `fell_not_filled` 5,031 (47.0 %), `fell_no_place` 3,922 (36.6 %),
+   `fell_place_stale` 966 (9.0 %), `fell_moved` 783 (7.3 %), `fell_shader` 0, `fell_other` 0.
+   `tables_made` 0 (0 / 2,623), `root_tables_made` 1,598 (1,702 / 1,738), `list_views_made` 0
+   (0 / 4,559), `own_tables_read` 8,613 (8,990 / 6,674), `slots_mirrored` 48,201 (49,400 / 30,727).
+   View places: missed another view in the cell 188 a frame (407 / run 6 1,245 at 2^16 cells).
+   (B): watch_asks 158.0 (161.5 in 6a), refused 13.7 (14.1), guard_blocks 72.7 (69.4), guard_faults
+   41.2 (36.9), refreshes 678 (691), tex_old_path 38.8 (39.3), landed_unread 1.25 MB, left 0,
+   brought back 0. (C): 215.7 lists submitted, 214.7 replayed, 24,848 calls (25,994), host lists 0.
+   Every condition not zero.
+6. Own heap: lag 0/1/2/3+ frames 66,050 / 7,525 / 0 / 0; heap_window_locks 0.31, reuses 0; what the
+   pool did not take 597.1 refreshes and 1,115.3 KB a frame = the account's write-combined rows
+   (380.3 + 216.8 refreshes, 1,115.3 KB).
+7. Time on the title's threads in the fill: median 28.5 ms a frame (binds served 3.3 ms). List
+   census: 215.7 lists, 26,145 calls, 226.8 ms on our list threads; passes by ms +0x657280 44.8 (16.8 %
+   of calls), +0x47df60 42.5 (18.9 %), +0x111c540 10.4 (4.7 %), the rest under 5.4 ms; "none known"
+   never in a world line's top 12. Title fence waits 0.8 a frame, 5.5 us mean, 0.06 timeouts.
+8. `VICTORY_LAND_READ_ONLY=check`: census hits on marked pages up to 0.33 reads and 0.27 writes a
+   frame in the census windows, by title+0x501eb50 (7), 0x7ffbe50caf42 (11) and title+0x3afd37 (1):
+   not 0, so `=1` is not shown safe.
+9. Picture: the dense window 148 frames, card noise at most 3.32 (6a 3.36); by eye at full size the
+   deer card with "Animation Technology Direction" at film 164.0-165.4 s, then the shark card with
+   "Graphics and VFX Technology Direction" at 166.3-167.5 s: run 5's and 6a's order and content.
+   Full captures: none of the world's over 3.2 MB, sizes as 6a's (no sheet comparison made beyond
+   this).
+10. Frame (frame6: the port line's intervals, quiet driver, up to the close): film 21-113 s median
+   51.3 ms (17 intervals), 113-155 s 49.4 ms (7), 178 s to the close 34.7 ms (4); 6a 48.8 / 43.9 /
+   34.2. Slow intervals with a quiet driver: 97.9-113.6 s (65-78 ms; the census window at 112 s),
+   134.1-139.7 s (71.3 ms, the timeline window at 135 s), 160.6-165.9 s (105.8 ms, the dense window).
+   Timeline, 8 frames from film 136.0 s (asked 135, `VICTORY_TIMELINE_WORLD=1`): 68.9 ms a frame;
+   the chain per frame: indirect bind 10.6, a landing's job 7.5, the card running 6.9, the heap
+   pass's textures 6.7, woken not running 4.0, recording inside our list calls 3.0.
