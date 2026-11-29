@@ -55,12 +55,34 @@ pub(crate) struct Selection {
     not_passes: Vec<usize>,
 }
 
+/// Sets of the title's passes by kind for `set=<name>` (build 1.0.2.1: the
+/// functions at the pass records' +0x8, read in the image by
+/// `re_notes/passkinds.md` 3, ids in brackets), so that a run can fix a set
+/// for a whole film in the order stage C takes them.
+pub(crate) const SETS: [(&str, &[usize]); 5] = [
+    // Local-light shadow faces (21), depth pre-pass (65), sun cascades
+    // (23-26), the depth-only pass after them (48).
+    ("depth", &[0x657280, 0x1353d40, 0x111c540, 0x132b9a0]),
+    // The scene view's G-buffer buckets (69, 67, 76, 70, 75, 73, 71, 77, 68)
+    // and the two bucket passes with no entries (67).
+    ("gbuffer", &[0xdc0120, 0xfd2d80, 0xf08d20, 0xdc05c0, 0xe50c80, 0xd606a0, 0xd8b440, 0xec9f30, 0xd85520, 0xfc5720, 0xc4b6c0]),
+    // The rest of the scene group: colour passes binding other sets (74, 79,
+    // 81), set-up passes (72, 80, 67's empty one), its compute (66, 82).
+    ("scene", &[0x11ce190, 0x1191bf0, 0xd01b10, 0x96a610, 0x7e5be0, 0x7e8bf0, 0xcef7e0, 0xc4ce50]),
+    // The two mixed passes: copies, queries (1 only), compute indirect at
+    // volume, many lists a job (1, 11).
+    ("mixed", &[0x15b4aa0, 0x1258ad0]),
+    // Passes with tables and no draws in the draw census (83-85 and 88, 78
+    // and 37, 36, 58).
+    ("compute", &[0x47df60, 0x93cd10, 0xd3ac60, 0xc02530]),
+];
+
 impl Selection {
     /// `VICTORY_HOST_LISTS`: terms between commas, `all`, `kind=<n>` (the
     /// list's type: 0 direct, 2 compute, 3 copy), `pass=<offset>` (lists
     /// recorded inside the title's pass whose function is at `title+<offset>`,
-    /// hex with or without `0x`), and either of the last two after `!` to
-    /// leave lists out. Empty: none.
+    /// hex with or without `0x`), `set=<name>` (the passes of [`SETS`]), and
+    /// any of the last three after `!` to leave lists out. Empty: none.
     pub(crate) fn parse(text: &str) -> Result<Selection, String> {
         let mut s = Selection::default();
         for term in text.split(',').map(str::trim).filter(|t| !t.is_empty()) {
@@ -86,7 +108,14 @@ impl Selection {
                     let at = usize::from_str_radix(hex, 16).map_err(|_| format!("'{value}' is not an offset"))?;
                     if not { s.not_passes.push(at) } else { s.passes.push(at) }
                 }
-                other => return Err(format!("'{other}' is not kind or pass")),
+                "set" => {
+                    let name = value.trim();
+                    let Some((_, passes)) = SETS.iter().find(|(n, _)| *n == name) else {
+                        return Err(format!("'{name}' is not a set of passes"));
+                    };
+                    if not { s.not_passes.extend_from_slice(passes) } else { s.passes.extend_from_slice(passes) }
+                }
+                other => return Err(format!("'{other}' is not kind, pass or set")),
             }
         }
         Ok(s)
@@ -514,6 +543,27 @@ pub(crate) fn list_closed(form: usize) {
 /// our list threads), lists submitted as host lists, and lists submitted
 /// without a recording (left out of their submission).
 static SUBMITTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Since the start: lists chosen to be host lists that stayed in the stream
+/// for want of a host list (`list::reset_title`, `list::new_list`).
+static STAYED: AtomicU64 = AtomicU64::new(0);
+
+/// A list chosen to be a host list stays in the stream: no host list.
+pub(crate) fn stayed_in_stream() {
+    STAYED.fetch_add(1, Relaxed);
+}
+
+/// Since the start: submissions of which every list was left out
+/// ([`missing`]): nothing of them reached the line.
+static EMPTY: AtomicU64 = AtomicU64::new(0);
+
+/// A submission with lists was left out whole (`queue::behind::submit`).
+pub(crate) fn submission_left_out(lists: usize) {
+    let n = EMPTY.fetch_add(1, Relaxed);
+    if n < 16 || n % 1000 == 0 {
+        tracing::error!(lists, left_out = n + 1, "a submission is left out whole: none of its lists had anything to run");
+    }
+}
 const REPLAYED: usize = 0;
 const HOST_LISTS: usize = 1;
 const MISSING: usize = 2;
@@ -579,11 +629,26 @@ pub(crate) fn line(frames: f64) {
     let was = std::mem::replace(&mut *BEFORE.lock().unwrap_or_else(|e| e.into_inner()), now);
     let rate = ticks_a_second();
     let frames = frames.max(1e-9);
+    // Textures of host lists brought up to date at submission
+    // (`crate::texture::Late`), per frame.
+    static LATE_BEFORE: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+    let late = crate::texture::late_counts();
+    let late_was = std::mem::replace(&mut *LATE_BEFORE.lock().unwrap_or_else(|e| e.into_inner()), late);
+    let late: [f64; 4] = std::array::from_fn(|i| late[i].saturating_sub(late_was[i]) as f64 / frames);
+    static STAYED_BEFORE: AtomicU64 = AtomicU64::new(0);
+    let stayed = STAYED.load(Relaxed);
+    let stayed_frame = stayed.saturating_sub(STAYED_BEFORE.swap(stayed, Relaxed)) as f64 / frames;
     let stage = format!(
-        "lists replayed by list threads {:.1}, host lists at submission {:.1}, left out without a recording {:.2}",
+        "lists replayed by list threads {:.1}, host lists at submission {:.1}, left out without a recording {:.2} (submissions left out whole since the start {}), chosen but kept in the stream {:.2}; textures of host lists decided at submission {:.1} (copied {:.1}, held {:.1}), at the bind {:.2}",
         (now.replayed - was.replayed) as f64 / frames,
         (now.host_lists - was.host_lists) as f64 / frames,
         (now.missing - was.missing) as f64 / frames,
+        EMPTY.load(Relaxed),
+        stayed_frame,
+        late[0],
+        late[1],
+        late[2],
+        late[3],
     );
     // The oracle's, every fifth line.
     static LINES: AtomicU64 = AtomicU64::new(0);
@@ -681,6 +746,26 @@ mod tests {
         assert!(Selection::parse("kind=x").is_err());
         assert!(Selection::parse("pass=zz").is_err());
         assert!(Selection::parse("!all").is_err());
+    }
+
+    /// A set names its passes as `pass=` terms would, either way.
+    #[test]
+    fn a_set_names_its_passes() {
+        let s = Selection::parse("set=depth").unwrap();
+        assert_eq!(s, Selection::parse("pass=0x657280,pass=0x1353d40,pass=0x111c540,pass=0x132b9a0").unwrap());
+        let s = Selection::parse("set=gbuffer,set=mixed,!pass=0x1258ad0").unwrap();
+        assert!(s.picks(0, Some(0xdc0120)) && s.picks(2, Some(0x15b4aa0)));
+        assert!(!s.picks(0, Some(0x1258ad0)), "left out");
+        assert!(!s.picks(0, Some(0x657280)), "not named");
+        assert!(Selection::parse("all,!set=compute").unwrap().names_passes());
+        assert!(Selection::parse("set=nothing").is_err());
+        // No pass in two sets.
+        let mut seen = std::collections::BTreeSet::new();
+        for (_, passes) in SETS {
+            for p in passes {
+                assert!(seen.insert(*p), "{p:#x} twice");
+            }
+        }
     }
 
     #[test]

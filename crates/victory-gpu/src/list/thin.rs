@@ -46,10 +46,19 @@ const CHUNK: usize = 1024;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        wanted() && crate::host::host().is_some() && crate::queue::line_on() && {
-            start();
-            true
+        if !wanted() {
+            return false;
         }
+        // Decided once, at the first list made: say why it is off if it is
+        // asked for (a run with no stream and no host lists otherwise looks
+        // like one with them; `re_notes/hostlists1.md` 4).
+        let (host, line) = (crate::host::host().is_some(), crate::queue::line_on());
+        if !(host && line) {
+            tracing::error!(host, line, "VICTORY_THIN=1 is asked for but off for the whole run: the host or the line of submissions was not up at the first list made");
+            return false;
+        }
+        start();
+        true
     })
 }
 
@@ -912,6 +921,21 @@ pub(crate) fn in_shadow() -> bool {
     SHADOW.get()
 }
 
+thread_local! {
+    /// This thread is inside a host-form method: the title's call is being
+    /// recorded onto its host list now ([`host_call`]).
+    static HOST_FORM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calls being made now on this thread record a title call of a
+/// host-form list at the title's call (on its recording thread), not later
+/// on a list thread: what such a list reads of title memory that the title
+/// may still write before submission is brought up to date at submission
+/// (`crate::texture::Late`).
+pub(crate) fn host_form_now() -> bool {
+    HOST_FORM.get()
+}
+
 /// Sets [`in_shadow`] for its life.
 struct Shadow(bool);
 
@@ -1217,7 +1241,9 @@ fn host_call<R>(this: This, op: u64, call: impl FnOnce() -> R) -> R {
     let census = forms::census_on();
     let began = if census { forms::tick() } else { 0 };
     FOLLOWS_INDIRECT.set(follows);
+    let was = HOST_FORM.replace(true);
     let result = call();
+    HOST_FORM.set(was);
     FOLLOWS_INDIRECT.set(false);
     if census {
         forms::counted(forms::HOST, op, kind, pass, forms::tick().wrapping_sub(began));

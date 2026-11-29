@@ -535,7 +535,35 @@ pub(crate) fn arm(list: &ID3D12GraphicsCommandList, case: &Arc<Case>, side: Side
         *tap.to.lock().unwrap_or_else(|e| e.into_inner()) = Some((case.clone(), side));
         tap.armed.store(true, Ordering::Release);
     }
+    crate::list::oracle::naming_begins();
     true
+}
+
+/// Our own work on `list` that records no call (`oracle::told_own`): written
+/// down as a call that only carries that mark, if the list is armed.
+pub(crate) fn note_own(list: &ID3D12GraphicsCommandList, kind: &'static str, title: u64) {
+    let p = list.as_raw();
+    // SAFETY: a live list; its state is ours only if its table is.
+    unsafe {
+        if !hook::ours(p) {
+            return;
+        }
+        let tap = hook::state::<Tap>(p);
+        if !tap.armed.load(Ordering::Acquire) {
+            return;
+        }
+        let Some((case, side)) = tap.to.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return;
+        };
+        case.host(side, Call { slot: u16::MAX, words: Vec::new(), ids: 0, own: Some((kind, title)) });
+    }
+}
+
+/// Whether `list` is armed for a case now.
+pub(crate) fn armed(list: &ID3D12GraphicsCommandList) -> bool {
+    let p = list.as_raw();
+    // SAFETY: a live list; its state is ours only if its table is.
+    unsafe { hook::ours(p) && hook::state::<Tap>(p).armed.load(Ordering::Acquire) }
 }
 
 /// The list is armed no more (if it still is for `case`).
@@ -699,5 +727,143 @@ mod tests {
             let (found, _) = case.found().expect("compared");
             assert_eq!(found.is_empty(), told, "{found:?}");
         }
+    }
+    /// A root signature of four constants, a root unordered-access view and a
+    /// table of one raw view, made on `device`.
+    fn uav_signature(device: &ID3D12Device) -> ID3D12RootSignature {
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 1,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let parameters = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 3, pParameters: parameters.as_ptr(), ..Default::default() };
+        let mut blob = None;
+        // SAFETY: a valid description, plain D3D12 object creation.
+        unsafe {
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut blob, None).unwrap();
+            let blob = blob.unwrap();
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            device.CreateRootSignature(0, bytes).unwrap()
+        }
+    }
+
+    /// What each side of a case is told for one call of the three mapped
+    /// kinds (stage C part 2): a root unordered-access view's host address,
+    /// a root view's table slot, and root constants of which word 0 is the
+    /// list's own and word 1 the title's.
+    #[derive(Clone, Copy)]
+    struct Told {
+        uav_title: Option<u64>,
+        slot_title: Option<u64>,
+        own_word: bool,
+        title_word: u32,
+    }
+
+    /// Records the three calls on both sides, each side on its own host
+    /// objects (another buffer, another slot, another own word), and says
+    /// what the comparison found.
+    fn compared(host_side: Told, stream_side: Told) -> Vec<String> {
+        use crate::list::oracle::{Case, name, name_word};
+        let Some(host) = crate::host::host() else { return vec!["no host".into()] };
+        let root = uav_signature(&host.device);
+        let (_, buffer_a, buffer_b) = indirect_parts(&host.device);
+        let case = Case::new(0, None, None);
+        // Real slots of a shader-visible heap (a table handle the driver
+        // cannot place in a bound heap faults while it records).
+        // SAFETY: plain object creation and queries.
+        let (heap, slots) = unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 4,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .unwrap();
+            let start = heap.GetGPUDescriptorHandleForHeapStart().ptr;
+            let step = u64::from(host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV));
+            (heap, [start + step, start + 3 * step])
+        };
+        let (a, b) = (host.new_list().unwrap(), host.new_list().unwrap());
+        for (side, list, buffer, slot, own, told) in
+            [(Side::Host, &a, &buffer_a, slots[0], 5u32, host_side), (Side::Stream, &b, &buffer_b, slots[1], 9, stream_side)]
+        {
+            assert!(arm(list.list.raw(), &case, side));
+            case.title(side, 0, false);
+            // SAFETY: open lists, live objects (nothing is run).
+            unsafe {
+                let l = list.list.raw();
+                l.SetDescriptorHeaps(&[Some(heap.clone())]);
+                l.SetComputeRootSignature(&root);
+                let gpu = buffer.GetGPUVirtualAddress() + 0x40;
+                if let Some(title) = told.uav_title {
+                    name(list, gpu, title, "a root unordered-access view");
+                }
+                l.SetComputeRootUnorderedAccessView(1, gpu);
+                if let Some(title) = told.slot_title {
+                    name(list, slot, title, "a root unordered-access view's slot");
+                }
+                l.SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: slot });
+                if told.own_word {
+                    name_word(list, 3, "a table's place made for the draw");
+                }
+                let words = [own, told.title_word];
+                l.SetComputeRoot32BitConstants(0, 2, words.as_ptr().cast(), 0);
+            }
+            disarm(list.list.raw().as_raw(), &case);
+            case.side_done(side, Default::default());
+            // SAFETY: an open list of ours.
+            unsafe { list.list.raw().Close().unwrap() };
+        }
+        case.found().expect("compared").0
+    }
+
+    /// Each mapping compares by what it is told the host word stands for, and
+    /// fails on a real difference: another title address behind a root
+    /// unordered-access view or a view slot, another title word. Untold, a
+    /// first meeting of two host addresses passes whatever they stand for
+    /// (the one-to-one matching), and the list's own word differs by value.
+    #[test]
+    fn root_unordered_views_slots_and_fixed_words_compare_by_their_meaning() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let told = Told { uav_title: Some(0x9000_0000), slot_title: Some(0x77), own_word: true, title_word: 3 };
+        assert_eq!(compared(told, told), Vec::<String>::new(), "the same meanings on each side's own objects");
+        let kinds = compared(told, Told { uav_title: Some(0x9000_0100), ..told });
+        assert!(kinds.iter().any(|k| k.contains("SetComputeRootUnorderedAccessView")), "another title address: {kinds:?}");
+        let kinds = compared(told, Told { slot_title: Some(0x78), ..told });
+        assert!(kinds.iter().any(|k| k.contains("SetComputeRootDescriptorTable")), "another view behind the slot: {kinds:?}");
+        let kinds = compared(told, Told { title_word: 4, ..told });
+        assert!(kinds.iter().any(|k| k.contains("SetComputeRoot32BitConstants")), "another title word: {kinds:?}");
+        // Untold: the views pass by the first meeting, the own word does not.
+        let untold = Told { uav_title: None, slot_title: None, own_word: false, title_word: 3 };
+        let kinds = compared(untold, untold);
+        assert_eq!(kinds.len(), 1, "{kinds:?}");
+        assert!(kinds[0].contains("SetComputeRoot32BitConstants"), "{kinds:?}");
     }
 }

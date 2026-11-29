@@ -1081,6 +1081,7 @@ fn new_list(
                 set_form(&mut list, forms::Form::Host);
                 return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
             }
+            forms::stayed_in_stream();
             drop(list);
         }
         let mut list = boxed(kind, pipeline, true);
@@ -1198,6 +1199,7 @@ fn reset_title(this: This, allocator: This, pipeline: This) -> HRESULT {
             None => {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| tracing::warn!("no host list for a list chosen to be one: it stays in the stream"));
+                forms::stayed_in_stream();
                 form = Form::Stream;
             }
         }

@@ -959,6 +959,34 @@ impl<T> HeapRanges<T> {
 }
 
 #[cfg(test)]
+mod oracle_word_tests {
+    use super::{own_word, told_at};
+    use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_SAMPLER, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
+
+    /// Only the slots of the list's own views of title memory are names; title
+    /// addresses (of root views and buffer views), a view's bias and sampler
+    /// slots are values, so that a title view that differs between the host
+    /// form's call and the stream's run is a difference.
+    #[test]
+    fn only_the_lists_own_words_are_names() {
+        assert!(own_word(USER_MEMORY_BASE).is_some());
+        for kind in [USER_ROOT_ADDRESS, USER_ROOT_ADDRESS + 1, USER_VIEW_ADDRESS, USER_VIEW_ADDRESS + 1, USER_VIEW_BIAS, USER_SAMPLER] {
+            assert_eq!(own_word(kind), None, "kind {kind}");
+        }
+    }
+
+    /// A fixed layout's filter sends a span: a word before it or past it is
+    /// not in the call, one in it is at 3 plus its place in the span.
+    #[test]
+    fn a_word_is_told_where_the_call_carries_it() {
+        assert_eq!(told_at(0, 0, 1), Some(3));
+        assert_eq!(told_at(5, 2, 4), Some(6));
+        assert_eq!(told_at(1, 2, 4), None, "before the span");
+        assert_eq!(told_at(6, 2, 4), None, "past the span");
+    }
+}
+
+#[cfg(test)]
 mod heap_range_tests {
     use super::{HEAP_ROUND, HeapRanges, round_unchanged};
 
@@ -1525,7 +1553,21 @@ impl State {
     }
 
     /// Root constants `values` for host parameter `param`: those the host list lacks.
-    fn send_constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32], words: bool) {
+    /// `own`: the indexes into `values` of words that are the list's own, for the oracle
+    /// (`own_word`); the others are compared as values.
+    /// `told`: words that stand for a meaning (a table made for the draw, by the title records
+    /// it was made from).
+    #[allow(clippy::too_many_arguments)]
+    fn send_constants(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        param: u32,
+        values: &[u32],
+        words: bool,
+        own: &[(usize, &'static str)],
+        told: &[(usize, u64)],
+    ) {
         use crate::rootlayout::{Count, count};
         let span = if self.sent_holds(compute) {
             self.sent[usize::from(compute)].constants(param, values)
@@ -1542,6 +1584,17 @@ impl State {
             self.seen_words(compute, param, &values[..n as usize]);
         }
         let from = values[first as usize..].as_ptr().cast();
+        // (The tap writes the call down as parameter, count, offset, values.)
+        for &(index, kind) in own {
+            if let Some(at) = told_at(index, first, n) {
+                crate::list::oracle::name_word(list, at, kind);
+            }
+        }
+        for &(index, meaning) in told {
+            if let Some(at) = told_at(index, first, n) {
+                crate::list::oracle::name_word_as(list, at, meaning, "a table made for the draw, by its title records");
+            }
+        }
         // SAFETY: an open list; the parameter holds `first + n` constants.
         unsafe {
             if compute {
@@ -1562,6 +1615,7 @@ impl State {
         stage: &crate::pipeline::host::Stage,
         layout: &crate::rootlayout::Layout,
         made: &[(u8, u32)],
+        made_meanings: &[(u8, u64)],
         memory: Option<&crate::memory::Ready>,
     ) {
         use crate::rootlayout::TitleParam;
@@ -1576,10 +1630,22 @@ impl State {
         let pixel = stage.shader.stage == "pixel";
         for slot in (0..=255u8).filter(|&s| read[usize::from(s) / 64] >> (s % 64) & 1 != 0) {
             let mut room = [0u32; crate::rootlayout::ROOT_DWORDS as usize];
+            let mut own: &[(usize, &'static str)] = &[];
+            let mut told = [(0usize, 0u64); 1];
+            let mut told_n = 0;
             let values: &[u32] = match layout.title.get(usize::from(slot)) {
                 Some(TitleParam::Table) => {
                     room[0] = match made.iter().find(|m| m.0 == slot) {
-                        Some(&(_, offset)) => offset,
+                        Some(&(_, offset)) => {
+                            match made_meanings.iter().find(|m| m.0 == slot) {
+                                Some(&(_, meaning)) => {
+                                    told[0] = (0, meaning);
+                                    told_n = 1;
+                                }
+                                None => own = &[(0, "a table's place made for the draw")],
+                            }
+                            offset
+                        }
                         None => self.user_value(compute, slot, RootType::Table, 0),
                     };
                     &room[..1]
@@ -1599,12 +1665,18 @@ impl State {
                 // (`Layout::fits` let no other through.)
                 _ => continue,
             };
-            self.send_constants(list, compute, layout.title_param(slot, pixel), values, false);
+            self.send_constants(list, compute, layout.title_param(slot, pixel), values, false, own, &told[..told_n]);
         }
         if let Some((param, words)) = stage.user_data {
             let mut room = [0u32; crate::rootlayout::HOST_WORDS_MOST as usize];
+            let mut own = Vec::new();
             for u in &t.host.user_data {
                 let RootType::Other(kind) = u.root else { continue };
+                if crate::list::oracle::naming()
+                    && let Some(what) = own_word(kind)
+                {
+                    own.push((u.index as usize, what));
+                }
                 let value = if kind == victory_shader::emit::USER_SAMPLER {
                     stage.sampler_slots.get(u.dword as usize).copied().unwrap_or(0)
                 } else {
@@ -1619,9 +1691,46 @@ impl State {
                 self.user.clear();
                 self.user.extend_from_slice(&room[..words as usize]);
             }
-            self.send_constants(list, compute, param, &room[..(words as usize).min(room.len())], true);
+            self.send_constants(list, compute, param, &room[..(words as usize).min(room.len())], true, &own, &[]);
         }
     }
+}
+
+/// Which of our words among root constants (by its kind,
+/// `victory_shader::emit::USER_*`) are a thing of the list's own for the oracle
+/// (`crate::list::oracle`: compared by the one-to-one matching of names), and
+/// what: the slots of the list's own views of title memory. The others are
+/// values the title's state gives, compared as they are: the title addresses
+/// of root views and of buffer views (`host_word`: `descriptor::host::view_address`
+/// is the view's title address), a view's start within its 16 bytes, sampler
+/// slots, and the zeros of dispatch words.
+impl State {
+    /// What a table made for a draw from title table `slot` stands for, for the oracle: the
+    /// title's table and the records the shader reads of it as they are now (`plan`: up to the
+    /// group's last descriptor, at most 1,024). The host form makes the table at the title's
+    /// call, the stream at its run; a title write of those records between the two is then a
+    /// difference, which the one-to-one matching of the table's own place could not show.
+    fn table_meaning(&self, compute: bool, slot: u8, plan: &TablePlan) -> u64 {
+        let handle = match self.roots_ref(compute).get(usize::from(slot)) {
+            Some(&Root::Table(handle)) => handle,
+            _ => 0,
+        };
+        let n = plan.groups.iter().find(|g| g.slot == slot).map_or(0, |g| u64::from(g.max_dword) + 1).min(1024);
+        let views: Vec<Option<crate::descriptor::View>> =
+            (0..n).map(|d| if handle == 0 { None } else { crate::descriptor::view(handle + d * 4) }).collect();
+        crate::list::oracle::meaning_of(&(handle, views))
+    }
+}
+
+/// Where word `index` of a root constants' call that sends `n` of them from
+/// `first` on is in the tap's account of it (parameter, count, offset, values),
+/// if it is sent.
+fn told_at(index: usize, first: u32, n: u32) -> Option<usize> {
+    index.checked_sub(first as usize).filter(|&at| at < n as usize).map(|at| 3 + at)
+}
+
+pub(crate) fn own_word(kind: u32) -> Option<&'static str> {
+    (kind == victory_shader::emit::USER_MEMORY_BASE).then_some("the list's views of title memory")
 }
 
 impl State {
@@ -2473,6 +2582,13 @@ impl State {
                 && !crate::bindholders::used()
                 && !crate::tablefill::used();
             let made = self.stage_tables(list, place, plan, compute, plain);
+            // (For the oracle, on a list it compares: each table made for the
+            // draw by the title records it was made from.)
+            let made_meanings: Vec<(u8, u64)> = if crate::list::oracle::armed(list) {
+                made.iter().map(|&(slot, _)| (slot, self.table_meaning(compute, slot, plan))).collect()
+            } else {
+                Vec::new()
+            };
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2506,7 +2622,7 @@ impl State {
             lap(Part::Memory);
             if let Some(fixed) = &p.fixed {
                 // The title's parameters and our words: only what the host list lacks.
-                self.fixed_words(list, compute, stage, &fixed.layout, &made, memory.as_ref());
+                self.fixed_words(list, compute, stage, &fixed.layout, &made, &made_meanings, memory.as_ref());
             } else if let Some((param, dwords)) = stage.user_data {
                 // (A root signature holds 64 dwords.)
                 let mut room = [0u32; 64];
@@ -2520,12 +2636,15 @@ impl State {
                 };
                 // (For the oracle: the words that are the list's own.)
                 let mut own_words: Vec<(usize, &'static str)> = Vec::new();
+                let mut told_words: Vec<(usize, u64)> = Vec::new();
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
-                        if crate::list::oracle::naming() {
-                            own_words.push((u.index as usize, "our word among root constants"));
+                        if crate::list::oracle::naming()
+                            && let Some(what) = own_word(kind)
+                        {
+                            own_words.push((u.index as usize, what));
                         }
                         continue;
                     }
@@ -2533,7 +2652,10 @@ impl State {
                         .iter()
                         .find(|m| m.0 == u.slot && u.root == RootType::Table);
                     if fresh.is_some() && crate::list::oracle::naming() {
-                        own_words.push((u.index as usize, "a table's place made for the draw"));
+                        match made_meanings.iter().find(|m| m.0 == u.slot) {
+                            Some(&(_, meaning)) => told_words.push((u.index as usize, meaning)),
+                            None => own_words.push((u.index as usize, "a table's place made for the draw")),
+                        }
                     }
                     values[u.index as usize] = match fresh {
                         Some(&(_, offset)) => offset,
@@ -2555,6 +2677,9 @@ impl State {
                     // (The tap writes the call down as parameter, count, offset, values.)
                     for (index, kind) in own_words {
                         crate::list::oracle::name_word(list, 3 + index, kind);
+                    }
+                    for (index, meaning) in told_words {
+                        crate::list::oracle::name_word_as(list, 3 + index, meaning, "a table made for the draw, by its title records");
                     }
                 }
                 // SAFETY: an open list; `values` covers the parameter.
@@ -3092,6 +3217,8 @@ impl State {
             if !self.send_view(compute, param, gpu) {
                 return true;
             }
+            // (The host copy's place stands for the title address, as for root views.)
+            crate::list::oracle::name(list, gpu, a, "a root unordered-access view");
             // SAFETY: an open list; the address is in a live buffer.
             unsafe {
                 if compute {
@@ -3147,6 +3274,8 @@ impl State {
         if !self.send_view(compute, param, handle.ptr) {
             return true;
         }
+        // (The list's own slot stands for the title address its view is made on.)
+        crate::list::oracle::name(list, handle.ptr, crate::list::oracle::meaning_of(&("root unordered-access view", address)), "a root unordered-access view's slot");
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
@@ -3236,6 +3365,9 @@ impl State {
         if !self.send_view(compute, param, handle.ptr) {
             return true;
         }
+        // (The list's own slot stands for the title address its view is made on, and
+        // whether it begins on the 16 bytes below.)
+        crate::list::oracle::name(list, handle.ptr, crate::list::oracle::meaning_of(&("root shader-resource view", address, biased)), "a root shader-resource view's slot");
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
