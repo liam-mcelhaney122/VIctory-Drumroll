@@ -126,6 +126,64 @@ address-to-texture, `Spans::slots_in`; not page-to-subresource), (b) detiling of
 checked against `victory_formats::texture`), and (c) title memory not needed afterwards (1.4: not
 settled). So it is a later stage; this one keeps title memory as the landing place.
 
-## 3. The first stage (built)
 
-See section 3 below the line once written.
+## 3. The first stage, built (`crates/victory-gpu/src/owntex.rs`, commit `698ce993e` and after)
+
+**`VICTORY_OWN_TEXTURES`** (read once; off by default; `1`/`on`, `check`).
+**`VICTORY_OWN_TEXTURES_SAMPLE`** (`check` only; 16 unless given; 0 = no sample).
+Needs `VICTORY_OWN_RESOURCES` set (`census` or `1`): the tiled heap's bounds come from the title's
+own words read by `crate::ownres` once its patches are in; without them no texture is taken (one
+warning says so).
+
+- **The announcements.** A table of the newest epoch per 64 KiB block of `[0x100000000,
+  0xc00000000)` (5.6 MB, made at the first announcement with the switch on). Stamped by
+  `watch::filled` (DirectStorage's page notice at every address showing the page, and the
+  runtime's writes through its own views), `watch::kernel_writing` at the start of a file read and
+  again when it ends (`KernelWrite`'s drop), `watch::title_memory_written` (both kinds),
+  `title_memory_remapped`, `title_memory_unmapping` (which the tile table's changes call too:
+  `xmem.rs` `note_pages`), and `ownres`'s `done` (`+0x50f75c0`, the map's physical chunks) and
+  `pages(id, 0)` (`+0x4f65910`), each at both views of the tiled heap. With the switch on, a write
+  told by `title_memory_written` also makes the texture slots there due (`descriptor::host::remapped`),
+  as `filled` and `kernel_writing` already did; off, nothing of this runs (each call returns on
+  the switch).
+- **Taken textures** (`owntex::takes`): memory wholly in one view of the tiled heap, and in `check`
+  not one of the sample. `Staging::refresh_timed` (`texture.rs`), after `ownres`'s branch (memory
+  wholly in final units keeps that way), sends them to `refresh_announced`: the newest epoch over
+  the memory is read first; equal to the one last detiled at, the texture is held (nothing
+  asked, guarded, hashed); else the memory is read through the copy (`with_title`, unmapped pages
+  as zeros, no hold on the runtime's mappings) and detiled, and the epoch kept. Nothing mapped at
+  all and detiled before: kept as it is (the old path's "all zeros changes nothing"). The texture
+  pass takes no fingerprint and makes no look after the upload of a taken slot
+  (`draw.rs`, both places of `texture_slot_recheck`).
+- **The old path, counted.** Every other refresh counts `tex_old_path`; its askings `tex_watch_asks`
+  or `tex_guard_asks`; every digest of texture memory `tex_hashed_kib` (refreshes, `unchanged`,
+  the fallbacks, `ownres`'s generation read, fingerprints); fingerprints and looks `tex_looks`.
+- **`check`.** On the old path the epoch over the memory is read before the bytes; when a hash (or,
+  for write-watched memory, a digest taken in `check` only) finds the bytes changed since the last
+  read, `owntex::changed` compares: an epoch newer than the one at the last read counts
+  `tex_changes_announced`, none counts `tex_unannounced` and logs (first 100) the address, size, the
+  path that found it, whether it lies in the tiled heap, how many of its blocks other addresses
+  show, whether the relay landed into it in the last 64 frames (`watch::landed_lately`), and the last
+  instruction the guards' handler opened one of its blocks for (`owntex::faulted`, from the
+  handler, in `check` only; `title+0x...` when in the image). The pass's looks do the same for
+  sampled slots (`printed` at the fingerprint, `look_changed` at a changed look). The comparison is
+  an approximation of what the switch would have done: an announcement after the last read counts
+  as covering the change even if the write came after it (the switch reads at the next refresh
+  after the announcement).
+- **Port line figures** (`portline.rs`, condition B; reader rows in `tools/bench/portline/parse.go`;
+  the reader's verdicts are unchanged: whether `tex_unannounced` joins B1 is the line's owner's
+  call): `tex_announced`, `tex_announced_detiled`, `tex_announced_kib`, `tex_held`,
+  `tex_old_path`, `tex_watch_asks`, `tex_guard_asks`, `tex_hashed_kib`, `tex_looks`,
+  `tex_changes_announced`, `tex_unannounced`.
+
+**What this stage takes to zero, and what it does not.** For textures wholly in the tiled heap:
+their askings and guards (part of the line's `watch_asks`, `guard_blocks`), their hashing and their
+looks. It does not take to zero: the line's `watch_asks` and `guard_blocks` (buffers, the coherent
+region, the tile pages' own guards G1 of `mirrorlist.md`, which are guards of copies and windows,
+not of textures), nor any texture outside the tiled heap (R11, the registry twins, video planes,
+R12's lock path: `tex_old_path` stays above zero by design here). `check` is what says, by
+region, whether the pool's textures can be taken next.
+
+**Unit tests** (`owntex::tests`, pure parts): the switch's words; an announcement moves only the
+blocks it covers and never lowers a stamp; memory outside the range is neither kept nor taken; the
+tiled heap is either view wholly; the judgement; the sample's share and stability.

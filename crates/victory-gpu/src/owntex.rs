@@ -318,6 +318,9 @@ pub(crate) fn changed(at: usize, len: usize, then: Option<u64>, how: &'static st
                     path = how,
                     in_tiled_heap = tiled,
                     blocks_shown_elsewhere = elsewhere,
+                    // A writer of ours that announces nothing: the relay's
+                    // landing of what shaders wrote.
+                    landed_in_last_64_frames = crate::watch::landed_lately(at, len, 64),
                     writer = format_args!(
                         "{}",
                         match writer {
