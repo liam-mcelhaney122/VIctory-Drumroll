@@ -820,3 +820,123 @@ per-copy validity of `cafebb880` does (run 7c had the global epoch and 0). The o
 are stage C0's to explain before any picture reading of the host lists: several are addresses each
 side may own by design (argument copies, staged descriptor handles), but call counts, a copy
 against a barrier and differing root constants are not explained by that.
+
+### 14.1 The rest of run 8, read as a run whose checks failed (evidence for the stages, not results)
+
+On the coordinator's word, read after the stop, without a title run. Readings in
+`bench\rootlayout-exe\combined8-readings\` (`linestats.py`, `pairs.py`, `forms8.py`,
+`fullcolour.py`, the port line's reader; `card-ua-makers.txt` is run 8's copy of the census table,
+kept before run 8a adds to it). Film = seconds since the port line's world instant (10:46:32.054)
+up to the close request (10:49:48.52, 196.5 s, 3,588 frames); the dense window's and the full
+captures' seconds are `WORLD_MS` and `WORLD_AT`'s. Means of per-second lines are means of seconds
+(medians given where the two differ much). Next to each figure, which failed check can touch it:
+**P** the places check (a served place naming another resource, 0.1-1.4 a frame), **F** the fill
+check (the world's first second only), **O** the host-list oracle (218 of 8,332 lists differ),
+**L** the proof's 65,554 warning lines during the film (logging on the asking threads).
+
+**(A) Stage A.**
+- Places at creation: asked 7,128 a frame (median), placed 4,031, there already 2,955, not made (no
+  host resource yet) 34; **14.0 ms a frame of the title's threads** (median; mean 32.2, the world's
+  first second 2,631 ms). The line gives no split by class. P: these are the places the check
+  questions.
+- Fill line (median; 7c in brackets where the coordinator gave it): fills 6,699, slots named 48,458,
+  written from a place 7,119, constant records 4,402, no place 0, place of another epoch 0 (with
+  `VICTORY_TABLES_AT_FILL_STOP` a fill stops before writing, so these read 0 by design and the
+  reasons move to the fall-backs); fill **21.8 ms** of the title's threads (28.5); binds 13,308,
+  **bound as filled 2,029** (499). Fall-backs (median): not filled 6,087, moved 674, no place 1,380,
+  place stale 2,022. Port line (means over the film): `tables_at_fill` 2,475.8 against
+  `tables_fell_back` 9,007.3 = **21.6 %** taken (7c 4.5 %); by reason not filled 5,165 (57 %), place
+  stale 1,885 (21 %), no place 1,238 (14 %), moved 719 (8 %), shader, other, index 0. P (a stale
+  place served is counted as taken), F (first second).
+- Places line (median): asked 32,943, served by a copy 18,735 (57 %), made and placed 11,144; missed:
+  no place 10,956, the epoch moved 3,407, its copy went 0, another view 0; not placed: set full 71, a
+  copy went while it was made 8; swept 7,580 stale, 0 unused; copies gone 23.7; the epoch's movers:
+  promotions 0.0, other buffers over memory 1.4, texture levels 2.1 (host copies let go 29.8).
+  Against run 6 (16,489 asked, 58.7 % served, 25.0 % empty, 7.8 % another epoch, 7.5 % another
+  view, 34 moves): "another view" is gone and "set full" is 0.2 %; asked doubled (the makings at
+  creation count in it). P.
+- Census of the fills' misses (mean a frame; 2,777 missed, 1,591 of them a stale place): by kind
+  placed buffer 1,284, texture view 608, unordered buffer 432, buffer view of a resource 339, placed
+  texture 21; by region tiled-card 1,098, no address 797, x948a00000-gfx-wc 287, xac2420000-gfx-wc
+  222, other 213, res-pool 55, the rest under 35; by age not seen written 2,452, 4 frames or more
+  167, same frame 63; by history placed before 1,374, never placed 863, let go stale 426, put out
+  for another view 15, let go unused 8. P.
+- Outside tables: the range is one slot (341783-341784); `outside_at_write`, `sampler_tables_bound`,
+  `picked_bound` and their fall-backs 0. Port line (A): `root_tables_made` 1,673.6 (7c 1,598),
+  `own_tables_read` 7,126, `slots_mirrored` 66,049 (7c 48,201), `tables_made` 0, `list_views_made` 0,
+  `places_served` 13,733, `places_made` 1,610. Condition (A) line (median): 2,035 descriptors made,
+  15,465 copied from places, 0 tables afresh, 8,173 tables hashed (84,392 records).
+
+**(B) Stage B.**
+- `watch_asks` 157.1 a frame, refused 11.1; `watch_kib_walked` 334,131 KiB (answered askings only:
+  not comparable with runs 6-7c without taking out their refused share); `unwatched_asks` 0;
+  `ours_kib_walked` 0 less `arena_kib_walked` 0 = **0**; `announced_partial` 0 since the start and
+  since the world; `announced_answers` 3.15 (258 MiB). B1 not zero.
+- Ask census since the world (to 10:49:43, 3,446 frames; a frame): submission over
+  x948a00000-gfx-wc 117.7 answered (290 MiB), over x900000000-gfx-coherent 20.4 (35 MiB), over
+  tiled-card 1.76 refused; memory.rs over gfx-wc 3.77; heap-view refreshes over tiled-card 3.67
+  refused; textures over tiled-card 5.54 refused and over gfx-wc 1.24; landings 1.57 + 1.80; seals
+  0.15. Answered 146.6 + refused 11.0 agrees with the port line.
+- Guards since the world (a frame, attempts / kept / faults): tiled-cpu 54.8 / 54.8 / 34.8,
+  x9b6000000-gfx-cached 15.6 / 15.6 / 0, tiled-card 15.3 / 0.0003 / 0, view heap (res-low) 5.5 / 5.5
+  / 5.5. Port line: `guard_attempts` 92.0, `guard_blocks` 77.0, `guard_faults` 42.1.
+- Proof (counting): `proof_asks` 157.07 = `watch_asks`; `proof_guards` 89.7. First sightings by
+  caller and region (of the 65,536 the table holds; 165,194 more overflowed): guards in
+  x9b6000000 27,187, guards in tiled-cpu 26,942, heap-view refreshes in tiled-card 4,279, guards in
+  tiled-card 4,043, submission in tiled-card 2,659, submission in coherent 136 and gfx-wc 80,
+  seals 102, guards in res-low 51, the rest under 30. **No run-end table** (the harness ends the
+  process). **The warnings came at about 330 lines a second through the film** (24,851 in its first
+  28 s): a cost on the asking threads (L).
+- Own heap: lag 0 / 1 / 2 / 3+ frames 62,172 / 6,581 / 0 / 0; locks in the window 0.30 a frame;
+  reuses 0. Not taken by the pool (median a frame): card-written 561 refreshes (881 KB copied),
+  small refused for another reason 65.9 (203 KB), the rest 0.
+- Card-UA census (run 8's table: 281 ways, 668 buffers, 291 s): 11 ways locked, 1 read (92 reads),
+  all of the read-back family (`title+0x6ebb35` from `+0x226c559`, `+0x236eeb5`, `+0x35dda04`); the
+  other 270 ways 0 locks and 0 reads. `touches_locks` 0, `check_guarding=false` (the mapping cannot
+  be guarded: plain reads of the pool unseen); reads are seen only inside the census windows.
+- Land check: `loads_inside_unread` **0** (hits 8, all outside an unread buffer: pages shared with
+  read-back buffers, by `title+0x501eb50` stores and `VCRUNTIME140.dll+0x1af42` loads returning to
+  `victory.exe+0x882270`); "title copies whose source met bytes =1 would leave": no line in the whole
+  log, which the code prints only above 0: 0. `landed_unread` 1.26 MB a frame.
+- Textures (`observe`): `tex_unannounced` 1.95 a frame (7,002 since the world, 8,345 since the
+  start) over 55 addresses: 45 in the tiled heap and locked (Bink's planes: writers
+  `bink2scarlett.dll+0x1c365` 14, `+0x1c235` 7, `+0x1c96b` 1, the rest unnamed), **6 in the tiled
+  heap and not locked** (0x6cf64c000 176,128 B, 0x52e94f800, 0x5ce002b00, 0x5877be000 by
+  `title+0x4f14845`, 0x52dcb8200, 0x72a8edb00 by `title+0x55c773c`), 4 outside it (0x95d340000,
+  0x95d380000, 0x95d3c0000 at about 946 changes each, by the write watch path). Of all compared
+  changes 4,792 were in the tiled heap. `tex_announced_elsewhere` 689.6 a frame; sources since the
+  start: filled 894,852, file_read_end 139,660, unmapping 242,621, pages 217,662, remapped 211,470,
+  done 84,902, written 0; locked memory left out 89,244 KiB. For a later `=1` the tiled heap's
+  unlocked six are what must be explained.
+
+**(C) Stage C0** (O applies to everything here but the costs).
+- `lists_submitted` 216.9, `host_lists_submitted` 35.8, `lists_replayed` 182.4, `calls_replayed`
+  24,423. Census (median a frame): host lists on the title's threads 1,163 calls, **20.8 ms** in
+  40.0 lists (close 40 calls 5.3 ms, dispatch 46 / 5.4 ms, execute_indirect 99 / 4.5 ms, reset 1.1
+  ms); by pass on host lists `+0x111c540` 939 calls 16.8 ms (in 181 of 190 seconds),
+  `+0x1353d40` 258 calls 6.5 ms (in the 85 seconds it ran). 7c on the stream: `+0x111c540` 10.4 ms
+  on our list threads. Stream on our list threads 194.9 ms (7c 226.8), `+0x657280` 34.5 ms,
+  `+0x47df60` 39.8 ms. Host lists at submission 39.8, left out 0.
+
+**Picture** (P and O can touch it).
+- Dense window (140 frames, `WORLD_MS` 160.0-171.9 s): card noise at most 2.37 (7c 3.32, 6a 3.36).
+  The film runs about 5 s later than 7c's in this clock: run 8's sunset beach at 165.4-168.6 s is
+  7c's 159.4-163.1 s, its cards at 169-171 s are 7c's 163-166 s; beach, then the two cards, as in 7c
+  (by colour; the pelican card before the beach lies before 7c's window). Frames 4556 (pelican card), 4581 and 4594 (beach) looked at whole.
+- **The sunset beach shot is graded otherwise than 7c's and 6a's over the whole shot**: the
+  right-hand region reads about 150 / 90 / 46 against 7c's 140 / 91 / 66 (6a the same as 7c), and
+  the full captures of that shot 148 / 104 / 69 against 7c's 143.5 / 106 / 86: more orange, less
+  blue; by eye the sky and the sand are more orange-yellow. The black sun disc and the black
+  streaks on the glint under it are in 7c's frame of the same moment too (an older fault, not this
+  run's). Other shots of the full captures agree with 7c's by mean colour within a few levels at
+  matching pictures. Shadows of the people on the sand are there in both; the shadow maps and depth
+  themselves are not captured.
+- Cause of the grade: not shown. The candidates are the two stages whose checks failed: a stale
+  place naming another texture (an exposure or grading input), or the host lists of the two passes
+  (`+0x1353d40`'s oracle cases include a compute root constant of other value). Run 8a separates
+  the first.
+
+**Frame time** (not compared as a result: L and the failed checks): film 21-113 s 56.5 ms (16
+intervals; quiet 58.5 over 11), 113-155 s 49.3 ms (8; quiet 49.2), 178 s to the close 35.0 ms (3;
+quiet 34.5). Driver background mean 2.8 ms a frame (median 0), busy at 0-16 s and 160-176 s
+(dense window).
