@@ -66,6 +66,28 @@ pub(crate) enum Fig {
     PlacesServed,
     /// Made by a draw's tables and put in a view's place (a place missed).
     PlacesMade,
+    /// Tables bound as the title's fill wrote them (`crate::tablesfill`,
+    /// `VICTORY_TABLES_AT_FILL`): no record read, nothing made or hashed.
+    TablesAtFill,
+    /// Tables that went the old way although written at the fill was on:
+    /// all reasons. Not seen: tables bound while the switch is off.
+    TablesFellBack,
+    /// Of them: no fill noted at the table (tables given from outside).
+    FellNotFilled,
+    /// Of them: a slot whose view had no place at the fill.
+    FellNoPlace,
+    /// Of them: a slot whose place was of another epoch at the fill (host
+    /// copies let go: stage B).
+    FellPlaceStale,
+    /// Of them: a buffer gone to the card or another buffer over the memory
+    /// between the fill and the bind (stage B).
+    FellMoved,
+    /// Of them: the shader reads constants through the table or picks slots
+    /// by an index.
+    FellShader,
+    /// Of them: a record not ours, a slot a list has, a slot changed since the
+    /// fill, another heap.
+    FellOther,
     // ---- (B) mirroring of title memory (`crate::watch`, `crate::host`,
     // `crate::seal`, `crate::cardonly`).
     /// Kernel askings of the write watch (`GetWriteWatch`, every caller:
@@ -132,10 +154,49 @@ pub(crate) enum Fig {
     ArenaRefreshes,
     /// Bytes they copied.
     ArenaRefreshBytes,
+    /// Askings of announced memory of ours (`crate::memory`'s directory and
+    /// arenas, `VICTORY_MEMORY_ANNOUNCED=1`) answered from the announcements,
+    /// no kernel asked.
+    AnnouncedAnswers,
+    /// KiB of them.
+    AnnouncedKib,
+    /// Askings that crossed announced memory and other memory: refused.
+    AnnouncedPartial,
+    /// Writes announced (`crate::watch::announce`).
+    AnnouncedWrites,
+    /// `check`: askings compared with the kernel's answer.
+    AnnouncedChecks,
+    /// `check`: 4 KiB parts the kernel found written and nothing announced
+    /// (nor a landing wrote): misses, named in the log.
+    AnnouncedMisses,
+    /// `check`: announced pages the kernel did not find written.
+    AnnouncedExtra,
     /// KiB walked by askings that overlap any memory of ours from
-    /// `crate::upload::reserve`: the upload arenas and the directory of title
+    /// `crate::upload::reserve_with`: the upload arenas and the directory of title
     /// memory by address with its arenas (`crate::memory`, 16 and 64 MiB).
     OursKibWalked,
+    // ---- (B) textures (`crate::owntex`, `VICTORY_OWN_TEXTURES`).
+    /// Announcements kept for textures (`crate::owntex::announce`; switch on).
+    TexAnnounced,
+    /// Taken textures detiled because their memory was announced.
+    TexAnnouncedDetiled,
+    /// KiB they read.
+    TexAnnouncedKib,
+    /// Taken textures answered held (nothing announced since their last detiling).
+    TexHeld,
+    /// Texture refreshes that went the old way (watch, guards, hash).
+    TexOldPath,
+    /// Of them, askings of the write watch, and askings that guard.
+    TexWatchAsks,
+    TexGuardAsks,
+    /// KiB of title memory hashed for textures (refreshes, fingerprints).
+    TexHashedKib,
+    /// Fingerprints taken at uploads and looks after upload made by the texture pass.
+    TexLooks,
+    /// `check`: changes the old path found that something announced.
+    TexChangesAnnounced,
+    /// `check`: changes the old path found that nothing announced (named in the log).
+    TexUnannounced,
     // ---- (C) lists (`crate::list::thin`, `crate::queue`).
     /// Lists the title submitted (`ExecuteCommandLists`, non-null entries).
     ListsSubmitted,
@@ -163,6 +224,14 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("list_views_made", 'A'),
     ("places_served", 'A'),
     ("places_made", 'A'),
+    ("tables_at_fill", 'A'),
+    ("tables_fell_back", 'A'),
+    ("fell_not_filled", 'A'),
+    ("fell_no_place", 'A'),
+    ("fell_place_stale", 'A'),
+    ("fell_moved", 'A'),
+    ("fell_shader", 'A'),
+    ("fell_other", 'A'),
     ("watch_asks", 'B'),
     ("watch_kib_walked", 'B'),
     ("watch_refused", 'B'),
@@ -187,7 +256,25 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("arena_kib_walked", 'B'),
     ("arena_refreshes", 'B'),
     ("arena_refresh_bytes", 'B'),
+    ("announced_answers", 'B'),
+    ("announced_kib", 'B'),
+    ("announced_partial", 'B'),
+    ("announced_writes", 'B'),
+    ("announced_checks", 'B'),
+    ("announced_misses", 'B'),
+    ("announced_extra", 'B'),
     ("ours_kib_walked", 'B'),
+    ("tex_announced", 'B'),
+    ("tex_announced_detiled", 'B'),
+    ("tex_announced_kib", 'B'),
+    ("tex_held", 'B'),
+    ("tex_old_path", 'B'),
+    ("tex_watch_asks", 'B'),
+    ("tex_guard_asks", 'B'),
+    ("tex_hashed_kib", 'B'),
+    ("tex_looks", 'B'),
+    ("tex_changes_announced", 'B'),
+    ("tex_unannounced", 'B'),
     ("lists_submitted", 'C'),
     ("lists_replayed", 'C'),
     ("calls_replayed", 'C'),

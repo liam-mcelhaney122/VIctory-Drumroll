@@ -81,6 +81,9 @@ pub mod port_buffers;
 pub mod port_classes;
 #[cfg(windows)]
 pub mod ownres;
+/// Textures brought up to date by announced writes only (`VICTORY_OWN_TEXTURES`).
+#[cfg(windows)]
+mod owntex;
 #[cfg(windows)]
 pub mod cardua;
 /// The title's memory regions by its own declaration (`XMemVirtualAlloc`), for the account.
@@ -110,6 +113,8 @@ pub mod port_descriptors;
 #[cfg(windows)]
 pub mod tablefill;
 #[cfg(windows)]
+pub mod tablesfill;
+#[cfg(windows)]
 mod bindholders;
 #[cfg(windows)]
 mod tablereads;
@@ -118,6 +123,11 @@ mod tablereads;
 pub mod port_alloc;
 #[cfg(windows)]
 pub mod ownbuf;
+/// The buffers of the title's write-combined general heap in the pool in card
+/// memory, and the layer's own steps for them in the queue's order
+/// (`VICTORY_OWN_HEAP`).
+#[cfg(windows)]
+pub mod ownheap;
 #[cfg(windows)]
 mod pool_cpu;
 mod refreshcut;

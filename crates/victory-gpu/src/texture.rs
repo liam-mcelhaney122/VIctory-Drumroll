@@ -110,6 +110,10 @@ struct Last {
     /// The generation of its memory's owned units it was last detiled at
     /// (`crate::ownres`).
     owned: Option<u64>,
+    /// The newest announcement over its memory when it was last read
+    /// (`crate::owntex`): for a taken texture what it was detiled at; on the
+    /// old path, in `check`, what a change it finds is compared with.
+    announced: Option<u64>,
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -790,6 +794,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     crate::cardonly::touch(at, n, "a texture of the title's is read from its memory");
     // (Counted if it is the owned buffer's memory: `crate::ownbuf`.)
     crate::ownbuf::texture_read(at, n);
+    // (The same out of the pool of buffers in card memory, with the heap's switch:
+    // none is expected, `crate::ownheap`.)
+    crate::ownheap::texture_read(at, n);
     use std::sync::atomic::Ordering::Relaxed;
     let picking = PICKING.get();
     if picking.is_none() {
@@ -1488,7 +1495,7 @@ impl Staging {
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
-        if alone && last.hash.is_some() {
+        if alone && (last.hash.is_some() || last.announced.is_some()) {
             return 0;
         }
         // Memory the title said final (`crate::ownres`,
@@ -1508,6 +1515,7 @@ impl Staging {
             }
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                crate::owntex::hashed(size);
                 last.hash = Some(digest(read));
                 self.detile(read);
             });
@@ -1515,7 +1523,24 @@ impl Staging {
             return size;
         }
         last.owned = None;
+        // Memory whose writes are announced (`crate::owntex`,
+        // VICTORY_OWN_TEXTURES): detiled when something was announced over
+        // it since, and not watched, guarded or hashed.
+        if crate::owntex::takes(start, size) {
+            return self.refresh_announced(last, size);
+        }
+        crate::owntex::old_path();
+        // `check`: what a change found below is compared with, read before
+        // the bytes (`crate::owntex::changed`).
+        let epoch = if crate::owntex::checking() { crate::owntex::generation(start, size) } else { None };
+        let judged = |last: &mut Last, changed: bool, how: &'static str| {
+            if changed {
+                crate::owntex::changed(start, size, last.announced, how);
+            }
+            last.announced = epoch;
+        };
         if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
+            crate::owntex::asked(false);
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
                 return 0;
             }
@@ -1524,6 +1549,14 @@ impl Staging {
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                // `check` only: whether the bytes the watch says written changed.
+                if crate::owntex::checking() {
+                    crate::owntex::hashed(size);
+                    let hash = digest(read);
+                    let changed = last.hash.is_some_and(|h| h != hash);
+                    last.hash = Some(hash);
+                    judged(last, changed, "the write watch");
+                }
                 self.detile(read);
             });
             #[cfg(feature = "diagnostics")]
@@ -1550,6 +1583,7 @@ impl Staging {
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
+            crate::owntex::asked(true);
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
@@ -1612,8 +1646,11 @@ impl Staging {
             }
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                crate::owntex::hashed(size);
                 let hash = digest(read);
-                if last.hash == Some(hash) {
+                let before = last.hash;
+                judged(last, before.is_some_and(|h| h != hash), "a hash, partly mapped");
+                if before == Some(hash) {
                     return false;
                 }
                 last.hash = Some(hash);
@@ -1637,7 +1674,9 @@ impl Staging {
         }
         if through_copy() {
             return with_title(self.memory, size, |tiled| {
+                crate::owntex::hashed(size);
                 let hash = digest(tiled);
+                judged(last, last.hash.is_some_and(|h| h != hash), "a hash");
                 #[cfg(feature = "diagnostics")]
                 {
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -1666,7 +1705,9 @@ impl Staging {
                 crate::tiletable::check(start, size);
             }
             let mut taken = |tiled: &[u8]| {
+                crate::owntex::hashed(size);
                 let hash = digest(tiled);
+                judged(last, last.hash.is_some_and(|h| h != hash), "a hash, tile table");
                 #[cfg(feature = "diagnostics")]
                 {
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -1695,7 +1736,9 @@ impl Staging {
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
+        crate::owntex::hashed(size);
         let hash = digest(tiled);
+        judged(last, last.hash.is_some_and(|h| h != hash), "a hash");
         #[cfg(feature = "diagnostics")]
         {
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -1716,6 +1759,42 @@ impl Staging {
         size
     }
 
+    /// A texture whose memory's writes are announced (`crate::owntex`): read
+    /// and detiled when the newest announcement over its memory is newer than
+    /// the one it was last detiled at, else held. The announcement is read
+    /// before the bytes, so one made while they are read brings them again at
+    /// the next refresh. Read through the copy, which stands unmapped pages
+    /// (zeros) and needs no hold on the runtime's mappings: a page that
+    /// arrives or goes meanwhile is announced too. Returns the bytes read.
+    fn refresh_announced(&self, last: &mut Last, size: usize) -> usize {
+        let start = self.memory as usize;
+        let Some(now) = crate::owntex::generation(start, size) else {
+            return 0;
+        };
+        if last.announced == Some(now) {
+            crate::owntex::held();
+            return 0;
+        }
+        // Nothing of it mapped now (streamed out): what was detiled stays, as
+        // on the old path (a hash of zeros changed nothing there).
+        if last.announced.is_some() && mapped_bytes(self.memory, size) == 0 {
+            last.announced = Some(now);
+            crate::owntex::held();
+            return 0;
+        }
+        with_title(self.memory, size, |tiled| {
+            self.detile(tiled);
+            self.keep_whole(tiled);
+        });
+        last.announced = Some(now);
+        // (What the old path compares with, should the texture leave the
+        // switch: not known now.)
+        last.hash = None;
+        last.asked = 0;
+        crate::owntex::detiled(size);
+        size
+    }
+
     /// A refresh while the runtime is remapping title memory ([`no_wait`]):
     /// the texture is read through the kernel, which fails if a page of it
     /// is not there at this moment. Then a staging buffer that was filled
@@ -1729,6 +1808,7 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
+            crate::owntex::hashed(size);
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
@@ -1772,6 +1852,7 @@ impl Staging {
                 crate::watch::change_over();
             }
             if got != 0 {
+                crate::owntex::hashed(size);
                 last.hash = Some(digest(read));
                 self.detile(read);
             }
@@ -1916,6 +1997,8 @@ pub(crate) fn reads_title(from: usize, to: usize) -> bool {
 /// through the kernel, so pages not there count as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     const WINDOW: usize = 16 << 10;
+    crate::owntex::looked();
+    crate::owntex::hashed((len as usize).min(3 * WINDOW));
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -1993,6 +2076,7 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         if crate::host::read_there(memory, read) == 0 {
             return false;
         }
+        crate::owntex::hashed(size);
         digest(read) == held
     })
 }
