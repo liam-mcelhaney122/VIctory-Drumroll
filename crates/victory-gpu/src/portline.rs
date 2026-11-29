@@ -302,6 +302,25 @@ pub(crate) enum Fig {
     HeapCompared,
     /// Of them, the ones that differed with no card copy into them.
     HeapDiffering,
+    // ---- (B) the coherent region's census and structure memory (`crate::pool0`;
+    // all zero without `VICTORY_POOL0_CENSUS` and `VICTORY_STRUCTURE_MEMORY`).
+    /// Submissions whose one asking had any range (census).
+    AskingSubmissions,
+    /// Of them, those with a range in the coherent graphics region (pool 0).
+    Pool0Submissions,
+    /// Of them, those whose every range lay there.
+    Pool0Only,
+    /// Their ranges there, and KiB.
+    Pool0Ranges,
+    Pool0Kib,
+    /// `=1`: askings of `crate::memory` in the structure block answered with no kernel.
+    StructAnswers,
+    /// Pages of them.
+    StructPages,
+    /// `=check`: askings whose kernel answer was compared with `=1`'s.
+    StructChecks,
+    /// `=check`: pages `=1` would have left that the kernel found written (named in the log).
+    StructMisses,
     // ---- (C) lists (`crate::list::thin`, `crate::queue`).
     /// Lists the title submitted (`ExecuteCommandLists`, non-null entries).
     ListsSubmitted,
@@ -432,6 +451,15 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("heap_window_reuses", 'B'),
     ("heap_compared", 'B'),
     ("heap_differing", 'B'),
+    ("asking_submissions", 'B'),
+    ("pool0_submissions", 'B'),
+    ("pool0_only", 'B'),
+    ("pool0_ranges", 'B'),
+    ("pool0_kib", 'B'),
+    ("struct_answers", 'B'),
+    ("struct_pages", 'B'),
+    ("struct_checks", 'B'),
+    ("struct_misses", 'B'),
     ("lists_submitted", 'C'),
     ("lists_replayed", 'C'),
     ("calls_replayed", 'C'),
@@ -719,12 +747,17 @@ pub(crate) fn line(when: &str) {
     crate::owntex::line(when);
     // The census of askings and guards (`crate::askcensus`).
     crate::askcensus::line(when);
+    // The coherent region's and structure memory's census (`crate::pool0`): its rows only at
+    // the close request and at a normal end, never while the film runs.
+    if when != "every five seconds" {
+        crate::pool0::lines(when);
+    }
 }
 
 /// The figures whose rule is "zero over the run", not over the film: a
 /// tripwire or a check's miss before the world began counts as much. The line
 /// gives them since the start as well (` | S name_since_start=N`).
-pub(crate) const RUN_RULE: [Fig; 4] = [Fig::UnwatchedAsks, Fig::AnnouncedPartial, Fig::AnnouncedMisses, Fig::TexUnannounced];
+pub(crate) const RUN_RULE: [Fig; 5] = [Fig::UnwatchedAsks, Fig::AnnouncedPartial, Fig::AnnouncedMisses, Fig::TexUnannounced, Fig::StructMisses];
 
 /// What one line says.
 pub(crate) struct Snapshot {
@@ -850,7 +883,7 @@ mod tests {
         assert!(line.contains(" | C lists_submitted=0/0 "));
         assert!(line.contains(" host_lists_submitted=0/0 | S unwatched_asks_since_start=0 "));
         s.start_totals[Fig::AnnouncedMisses as usize] = 20382;
-        assert!(format_line(&s).ends_with(" announced_misses_since_start=20382 tex_unannounced_since_start=0"));
+        assert!(format_line(&s).ends_with(" announced_misses_since_start=20382 tex_unannounced_since_start=0 struct_misses_since_start=0"));
         // No interval yet: means are 0, not a division by zero.
         s.interval_frames = 0;
         assert!(format_line(&s).contains(" tables_made=12345/0 "));

@@ -288,8 +288,32 @@ impl Memory {
         }
         let at = (page * PAGE) as usize;
         let _caller = crate::askcensus::by(crate::askcensus::Caller::Memory);
-        let ours = crate::texture::committed(at as *const u8, PAGE as usize)
-            && crate::watch::writes(at, at + PAGE as usize, true).is_some();
+        // The ray-tracing structure block (`VICTORY_STRUCTURE_MEMORY`, `crate::pool0`): the
+        // title's memory, taken from its write-combined heap; with `1` not asked about.
+        let mode = crate::pool0::structure_mode();
+        let block = if mode != 0 || crate::pool0::census() { crate::pool0::structure_block() } else { None };
+        let in_block = crate::pool0::inside(block, page * PAGE, (page + 1) * PAGE);
+        let committed = crate::texture::committed(at as *const u8, PAGE as usize);
+        let ours = if !committed {
+            false
+        } else if mode == 1 && in_block {
+            crate::pool0::answered(1);
+            crate::pool0::memory_asked("possible", page * PAGE, (page + 1) * PAGE, 0, 0, false);
+            true
+        } else {
+            let watched = crate::watch::writes(at, at + PAGE as usize, true).is_some();
+            crate::pool0::memory_asked("possible", page * PAGE, (page + 1) * PAGE, 0, 0, true);
+            if mode == 2
+                && in_block
+                && let Some(block) = block
+            {
+                // (`1` takes a committed page of the block as the title's: one the watch
+                // does not know is a miss.)
+                let missed: &[u64] = if watched { &[] } else { std::slice::from_ref(&page) };
+                crate::pool0::checked(block, missed, PAGE);
+            }
+            watched
+        };
         if !ours {
             self.refused.insert(page);
             self.stats.unknown += 1;
@@ -511,7 +535,23 @@ impl Memory {
         }
         let started = std::time::Instant::now();
         let _caller = crate::askcensus::by(crate::askcensus::Caller::Memory);
-        let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+        // The ray-tracing structure block (`VICTORY_STRUCTURE_MEMORY`, `crate::pool0`): no
+        // code of the title's read writes it with the processor; with `1` an asking wholly
+        // inside it is answered "nothing written since taken" with no kernel, with `check`
+        // the kernel's answer is used and `1`'s compared with it page by page.
+        let mode = crate::pool0::structure_mode();
+        let census = crate::pool0::census();
+        let block = if mode != 0 || census { crate::pool0::structure_block() } else { None };
+        let in_block = crate::pool0::inside(block, first * PAGE, end * PAGE);
+        let unasked = mode == 1 && in_block;
+        let answer = if unasked {
+            crate::pool0::answered(end - first);
+            Some((crate::watch::number_now(), Vec::new()))
+        } else {
+            crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true)
+        };
+        // (page, taken before, what the answer says of it): for the check and the census.
+        let mut seen: Vec<(u64, u64, Option<u64>)> = Vec::new();
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
@@ -525,6 +565,10 @@ impl Memory {
                 .as_ref()
                 .map(|(_, w)| w.binary_search_by_key(&(page as usize), |w| w.0).map_or(0, |i| w[i].1));
             let now = answer.as_ref().map_or(1, |a| a.0);
+            if mode == 2 || census {
+                // (No answer: every page counts as written, as below.)
+                seen.push((page, held.taken, Some(wrote.unwrap_or(u64::MAX)).filter(|&w| w != 0)));
+            }
             let stale = held.taken == 0 || wrote.is_none_or(|w| w > held.taken);
             if !stale {
                 continue;
@@ -548,6 +592,16 @@ impl Memory {
             if never {
                 shadow.resend(base, base + PAGE as usize);
             }
+        }
+        if mode == 2
+            && in_block
+            && let Some(block) = block
+        {
+            crate::pool0::checked(block, &crate::pool0::misses(&seen), PAGE);
+        }
+        if census {
+            let written = seen.iter().filter(|&&(_, taken, wrote)| taken != 0 && wrote.is_some_and(|w| w > taken)).count();
+            crate::pool0::memory_asked("bring", first * PAGE, end * PAGE, seen.len() as u64, written as u64, !unasked);
         }
         self.stats.micros += started.elapsed().as_micros() as u64;
     }

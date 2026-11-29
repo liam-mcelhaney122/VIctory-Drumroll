@@ -9,7 +9,7 @@ import (
 
 // RunRule are the figures whose rule is zero over the run, not over the film
 // (the line's ` | S name_since_start=N` section; crate::portline::RUN_RULE).
-var RunRule = []string{"unwatched_asks", "announced_partial", "announced_misses", "tex_unannounced"}
+var RunRule = []string{"unwatched_asks", "announced_partial", "announced_misses", "tex_unannounced", "struct_misses"}
 
 // IsRunRule says whether `name` is one of RunRule.
 func IsRunRule(name string) bool {
@@ -165,6 +165,15 @@ var Figs = []Fig{
 	{"heap_window_reuses", "B", "=check: pool room handed out again while a submission that read its earlier buffer had not run", ""},
 	{"heap_compared", "B", "=check, level 2 and up: fills and ranges read in place whose bytes at the submission's preparation were compared with the card's", "what is not sampled"},
 	{"heap_differing", "B", "=check: of them, the ones that differed with no card copy into them (named in the log)", ""},
+	{"asking_submissions", "B", "VICTORY_POOL0_CENSUS: submissions whose one asking had any range", ""},
+	{"pool0_submissions", "B", "of them, with a range in the coherent graphics region (pool 0, 0x900000000)", ""},
+	{"pool0_only", "B", "of them, with every range there (they stop asking with pool 0 taken)", ""},
+	{"pool0_ranges", "B", "their ranges in the coherent region", ""},
+	{"pool0_kib", "B", "KiB of those ranges", "a range is classed by its first page's region"},
+	{"struct_answers", "B", "VICTORY_STRUCTURE_MEMORY=1: askings of memory.rs inside the ray-tracing structure block answered with no kernel", "a processor write into the block: only =check sees it"},
+	{"struct_pages", "B", "pages of them", ""},
+	{"struct_checks", "B", "=check: askings whose kernel answer was compared with =1's", ""},
+	{"struct_misses", "B", "=check: pages =1 would have left that the kernel found written since taken (named in the log)", "the writer: the kernel names none"},
 	{"lists_submitted", "C", "lists the title submitted", ""},
 	{"lists_replayed", "C", "recordings our list threads replayed to the end", "lists replayed only in part"},
 	{"calls_replayed", "C", "calls they replayed", ""},
@@ -290,7 +299,7 @@ func Judge(v func(string) float64, has func(string) bool) []Verdict {
 		a.State = "not zero"
 		a.Why = append(a.Why, "tables_fell_back")
 	}
-	bw := check("B1 write watch asked", []string{"watch_asks", "unwatched_asks", "announced_partial", "announced_misses", "tex_unannounced"}, nil)
+	bw := check("B1 write watch asked", []string{"watch_asks", "unwatched_asks", "announced_partial", "announced_misses", "tex_unannounced", "struct_misses"}, nil)
 	bg := check("B2 title pages guarded", []string{"guard_blocks", "guard_blocks_tabled", "guard_faults", "seals_made", "card_only_closed"}, nil)
 	// (A proof run's trip keeps the old means from acting, not from being
 	// asked for: what it refused keeps its condition from zero.)
