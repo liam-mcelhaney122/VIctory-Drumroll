@@ -154,6 +154,33 @@ What it is not: tables shared between draws that differ in a root constant (the 
 the title sets a draw's constants between executions). Whether the title's executions come back
 to back is not known from the code: the line's "right after another" count is the answer.
 
-## 4. Tests (as run)
+## 4. Tests (as run, 2026-11-28)
 
-(filled in below when the suites have run)
+On the merge tip `99d3d7d00` (`fast/combined` `d0484f74c` merged in), through `cargo_slot.py`:
+`test --profile quick -p victory-gpu --features diagnostics`: 827 passed, 0 failed, 49 ignored
+(four new: `indirectcall::tests::*`). `test --profile quick --workspace` (no diagnostics): every
+crate's tests pass except two of `xtask`: `switches::documented_switches_are_read` (`VICTORY_BIND`
+named in `re_notes/rootlayout.md`, read by no source) and `policy::tests::repository_passes_policy`
+(110 violations, among them `re_notes/drivercomp-scripts/*.py`); neither file is touched by this
+branch (`git diff --name-only d0484f74c HEAD`: draw.rs, indirectcall.rs, lib.rs, list/thin.rs,
+this note). `check -p victory --features diagnostics --bins` and, before the merge, `check
+--workspace --all-targets`: pass, no warning in the files touched. No title run.
+
+## 5. Other waits the long calls hold (read; not changed here)
+
+**`HostHeap::dynamic`** (`descriptor/host.rs` about line 2013): one mutex per view heap around
+`DynamicSlots` (`descriptor/host/dynamic.rs`: free ranges in a `BTreeMap`, a cursor, first fit
+from the cursor and then from the start). Taken on the list threads for every table made afresh
+(`draw.rs` `tables` at about 4663 and 5390, a table made in one go at about 578) and given back
+when the list has run, so the ranges fragment and a take may walk many of them under the lock.
+Timeline `bh-l1` 216 s: 1.41 + 0.72 ms a frame of waits at it inside long calls (from `tables`
+and `root_srv_table`); `bh-v1` 208 s: 0.35 + 0.18. The repeat takes none (no bind). The port's
+form, not built (it is the heap's file): each host list takes a block of dynamic slots once
+(say 4,096) and hands them out by a bump inside the list with no lock, and gives the block back
+whole when it has run; the shared lock then is taken once per block, not per table.
+
+**The texture pass inside a draw** (section 1): in the long calls, ms a frame of `the heap pass:
+textures` against all long calls: `bh-v1` 208 s 4.62 of 74.05 (6 %), 200 s 7.32 of 100.44 (7 %),
+`bh-l1` 216 s 2.00 of 144.78 (1 %); with the other list threads' waits behind its lock
+(`texture_slot_since` and the like, 1 to 3 ms a frame) and the call it lies in, it is most of the
+few calls over 5 ms. Left to the texture uploads agent.
