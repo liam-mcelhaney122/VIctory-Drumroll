@@ -938,9 +938,21 @@ pub fn save_at_close() {
     }
     let spawned = std::thread::Builder::new().name("victory-save-at-close".into()).spawn(|| {
         let began = std::time::Instant::now();
+        let (added, early_changed) = library::pending();
         let saved = library::save(true);
         known::flush();
-        tracing::info!(saved, ms = began.elapsed().as_millis() as u64, "the title's window was asked to close: the pipeline library, the early list and the book saved (VICTORY_SAVE_AT_CLOSE)");
+        let wrote = if !saved {
+            "the save FAILED (see the warning before)".to_owned()
+        } else if added == 0 && !early_changed {
+            "nothing new to write: library and early list as on disk".to_owned()
+        } else {
+            format!(
+                "{added} host pipelines added to the library ({} bytes written){}",
+                if added > 0 { library::SAVED.load(std::sync::atomic::Ordering::Relaxed) } else { 0 },
+                if early_changed { format!(", the early list written with {} keys", library::early_count()) } else { String::new() }
+            )
+        };
+        tracing::info!(saved, added, early_changed, ms = began.elapsed().as_millis() as u64, "the title's window was asked to close (VICTORY_SAVE_AT_CLOSE): {wrote}");
         library_counts("at the window's close");
     });
     if let Err(e) = spawned {
