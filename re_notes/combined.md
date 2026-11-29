@@ -376,3 +376,14 @@ census, world), `VICTORY_TIMELINE=198,8,...tl-combined6` (one window, run 5's ar
 198 began about film 127 s), capture into `frames-combined6` (run 5's seconds).
 `VICTORY_MEMORY_ANNOUNCED=1` is the form `re_notes/portline.md` 6 implies for the next run ("with
 the switch, ours_kib_walked - arena_kib_walked 0"); no run of it, in either form, exists.
+
+**Addendum (named by the coordinator before the machine turn):** `8cd017232` merges `fast/owntex`
+`21310c7f8` (code `3d061b8ac`; it already held `fast/combined` `098dba0ca` and `fast/portline`
+`881415349`; what it adds on top, read: `owntex.rs`, the 64 KiB announcement table over
+0x100000000-0xc00000000, eleven `tex_*` port-line figures, announcements at `watch::filled`,
+`kernel_writing` and its end, `title_memory_written`, `_remapped`, `_unmapping`, `ownres` done and
+pages-written words; `texture.rs` refresh by announcement for taken textures). No conflicts. Set
+(`ede4f7f06`, 103 switches): `+` `VICTORY_OWN_TEXTURES=check`, `VICTORY_OWN_TEXTURES_SAMPLE=16`;
+`VICTORY_OWN_RESOURCES=1` was in the set and is asserted by `make_env6.py`. The first suite chain
+(on `d5169ddda`) was stopped before it ran a test (it waited for a slot), its log kept as
+`combined6-chain/chain-stopped-d5169ddda.txt`.
