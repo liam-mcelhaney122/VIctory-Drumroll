@@ -5937,7 +5937,7 @@ impl Host {
             FINISHED.store(last, Ordering::Release);
             bury(last);
             // Slots whose texture's upload ran in what landed show it now
-            // (`VICTORY_FLIP_AT_LANDING=1`), not at the next texture pass:
+            // (`VICTORY_FLIP_AT_LANDING`, on by default), not at the next texture pass:
             // made on a thread of their own, not this one.
             if crate::texwait::flip_at_landing() {
                 crate::texwait::kick_flips();
