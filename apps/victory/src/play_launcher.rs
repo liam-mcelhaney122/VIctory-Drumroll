@@ -1307,6 +1307,15 @@ mod tests {
             None
         );
         assert_eq!(progress("nothing"), None);
+        // Nor do the pipeline step's lines behind its switches (`warm/timing.rs`, `warm.rs`).
+        for line in [
+            "warm-timing phase=make wall_s=770.1 pipelines=3255 create_ms=412000 creates=3255 processes=83",
+            "warm-timing phase=plan fingerprint=29052ceff9eaa572 translation=3d4699ac00269ec2 driver=0x20000f000a listed_done=3255 listed_library=3255 early=3254 commit_free_mb=9000 physical_free_mb=12000 jobs=4",
+            "warm-verify asked=3268 in_library=3261 missing=0 mixed=0 unkept=0 no_host_pipeline=7 unanswered=0 seconds=41.5",
+            "pipeline 12: the check ended on it (exit code: 9); taken for missing",
+        ] {
+            assert_eq!(progress(line), None, "{line}");
+        }
     }
 
     #[test]

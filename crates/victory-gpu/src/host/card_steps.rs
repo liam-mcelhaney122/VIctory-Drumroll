@@ -524,7 +524,13 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
         None => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
     };
     let (start, len) = shadow.span();
-    if shadow.in_place() || (from as u64) < start || to as u64 > start + len {
+    // (Two reasons apart, for the blame line: combined2's waits for flights
+    // were nearly all fills of the general heaps refused here, 0xb0-0x230
+    // bytes each, the declared write over exactly the fill's bytes.)
+    if shadow.in_place() {
+        return Err("its host copy is title memory in place");
+    }
+    if (from as u64) < start || to as u64 > start + len {
         return Err("no host copy holds all of it");
     }
     Ok(shadow)

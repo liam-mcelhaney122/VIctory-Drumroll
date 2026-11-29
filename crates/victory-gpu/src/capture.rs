@@ -156,10 +156,92 @@ pub(crate) fn wanted(n: u64) -> bool {
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 
-/// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
-pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+/// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`, with the
+/// film's second of the present (`None` before the world) for the full-size
+/// picture's name and choice.
+fn save_at(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8], second: Option<f64>) {
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
-    full(n, width, height, pitch, bgra, rows);
+    full(n, width, height, pitch, bgra, rows, second);
+}
+
+/// Whether a saved frame (not one of `VICTORY_CAPTURE_FRAMES`) is read back
+/// in the present's list sent ahead and written by a thread of its own once
+/// that list has run (`VICTORY_CAPTURE_ASIDE=1`; may be alternated with
+/// `VICTORY_AB`), instead of the submitting thread waiting for every flight
+/// to land and writing the picture itself.
+///
+/// Why: in run `combined2` the submitting thread's "the line: a present"
+/// was 3.21 ms a frame on the chain behind the present; in the timeline
+/// window at film second 124 one present of it took 35.15 ms, of which the
+/// host's Present was 0.44 ms: the rest is the saved frame (every 8th frame
+/// of the world, `VICTORY_CAPTURE_WORLD`, and one a second of
+/// `VICTORY_CAPTURE_FULL`): a settle of every flight, the half-size PNG made
+/// and written, and the full-size rows copied, all on the submitting thread.
+/// What changes: the picture is the same texture copied in the same list;
+/// the files come a few frames later; the black-frame probe
+/// (`blinks`) is not made for these frames, as for every frame sent ahead.
+pub(crate) fn aside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("VICTORY_CAPTURE_ASIDE").is_ok_and(|v| v.trim() == "1"));
+    crate::ab::pick("VICTORY_CAPTURE_ASIDE").unwrap_or(on)
+}
+
+/// Since the start: saved frames written by the thread aside, and saved on
+/// the submitting thread (all saved frames while [`aside`] is off).
+static ASIDE_COUNT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A saved frame's read-back, sent to the card as submission `flown`.
+struct AsideJob {
+    buffer: ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    flown: u64,
+    frame: u64,
+    second: Option<f64>,
+}
+
+/// [`aside`]: the read-back of frame `frame` went to the card as submission
+/// `flown`; it is written once that has finished. False if no thread could
+/// be made: the caller saves it at once (after a settle).
+pub(crate) fn saved_aside(frame: u64, buffer: ID3D12Resource, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT, flown: u64) -> Result<(), (ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    static THREAD: std::sync::OnceLock<Option<std::sync::Mutex<std::sync::mpsc::Sender<AsideJob>>>> = std::sync::OnceLock::new();
+    let to = THREAD.get_or_init(|| {
+        let (to, from) = std::sync::mpsc::channel::<AsideJob>();
+        std::thread::Builder::new().name("victory saved frames".into()).spawn(move || aside_thread(&from)).ok().map(|_| std::sync::Mutex::new(to))
+    });
+    let Some(to) = to else {
+        return Err((buffer, footprint));
+    };
+    let second = WORLD_AT.get().map(|at| at.elapsed().as_secs_f64());
+    let job = AsideJob { buffer, footprint, flown, frame, second };
+    match to.lock().unwrap_or_else(|e| e.into_inner()).send(job) {
+        Ok(()) => Ok(()),
+        Err(std::sync::mpsc::SendError(job)) => Err((job.buffer, job.footprint)),
+    }
+}
+
+/// Counts a saved frame written on the submitting thread.
+pub(crate) fn saved_inline() {
+    ASIDE_COUNT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn aside_thread(from: &std::sync::mpsc::Receiver<AsideJob>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut told = crate::host::now_ms();
+    while let Ok(job) = from.recv() {
+        while crate::host::submissions().1 < job.flown {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        save_read_back_at(job.frame, &job.buffer, &job.footprint, job.second);
+        let written = ASIDE_COUNT[0].fetch_add(1, Relaxed) + 1;
+        if crate::host::now_ms().saturating_sub(told) > 10_000 {
+            told = crate::host::now_ms();
+            tracing::info!(
+                "VICTORY_CAPTURE_ASIDE: since the start {written} saved frames written by the thread aside, {} on the submitting thread; the last was frame {}",
+                ASIDE_COUNT[1].load(Relaxed),
+                job.frame
+            );
+        }
+    }
 }
 
 /// When the world's first frame was presented ([`frame_drew`]).
@@ -187,13 +269,12 @@ fn seconds(text: &str) -> Vec<f64> {
 /// pixel of every other row: half size, not averaged, too small to judge fine
 /// detail by.) The rows are copied here and made a file by a thread of its
 /// own, so the thread that saves is held for one copy of the picture.
-fn full(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+fn full(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8], second: Option<f64>) {
     use std::sync::atomic::Ordering::Relaxed;
     static TIMES: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let times = TIMES.get_or_init(|| seconds(&std::env::var("VICTORY_CAPTURE_FULL").unwrap_or_default()));
-    let (Some(at), Some(folder)) = (WORLD_AT.get(), folder()) else { return };
-    let now = at.elapsed().as_secs_f64();
+    let (Some(now), Some(folder)) = (second, folder()) else { return };
     let i = NEXT.load(Relaxed);
     if i >= times.len() || now < times[i] || rows.len() < pitch * height as usize || pitch < width as usize * 4 {
         return;
@@ -388,6 +469,11 @@ pub(crate) fn save_read_back(
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
+    save_read_back_at(frame, buffer, footprint, WORLD_AT.get().map(|at| at.elapsed().as_secs_f64()));
+}
+
+/// [`save_read_back`] with the film's second of the present ([`save_at`]).
+fn save_read_back_at(frame: u64, buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, second: Option<f64>) {
     let f = footprint.Footprint;
     let bgra = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
@@ -406,7 +492,7 @@ pub(crate) fn save_read_back(
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        save_at(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows, second);
         buffer.Unmap(0, None);
     }
 }

@@ -79,6 +79,8 @@ use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
 };
 
+mod census;
+
 const KERNEL_PAGE: usize = 4096;
 /// `STATUS_GUARD_PAGE_VIOLATION`.
 const GUARD_FAULT: i32 = 0x8000_0001_u32 as i32;
@@ -97,6 +99,12 @@ pub(crate) struct Range {
     /// Per page, a bit: its guard was taken by the layer's copies, to be set
     /// again.
     again: Box<[AtomicU64]>,
+    /// Per page, for the census (`census`): 0 the title's own bytes, else the
+    /// slot of `census::WHOSE` of the landing that wrote it last. Kept over
+    /// the window's frames.
+    landed: Box<[std::sync::atomic::AtomicU8]>,
+    /// Per page, a bit: read first by the title in a frame of the window.
+    read_ever: Box<[AtomicU64]>,
 }
 
 impl Range {
@@ -104,7 +112,8 @@ impl Range {
         let (start, end) = (start / KERNEL_PAGE * KERNEL_PAGE, end.div_ceil(KERNEL_PAGE) * KERNEL_PAGE);
         let words = ((end - start) / KERNEL_PAGE).div_ceil(64);
         let bits = || (0..words).map(|_| AtomicU64::new(0)).collect::<Box<[_]>>();
-        Range { start, end, title: bits(), again: bits() }
+        let landed = (0..(end - start) / KERNEL_PAGE).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
+        Range { start, end, title: bits(), again: bits(), landed, read_ever: bits() }
     }
 }
 
@@ -274,6 +283,12 @@ fn settings() -> Option<&'static (Vec<u64>, u64, Named)> {
                 frames,
                 "read sites (VICTORY_READ_SITES): these ranges of title memory get guard pages for the frames asked for"
             );
+            if census::on() {
+                tracing::warn!(
+                    world = std::env::var("VICTORY_READ_SITES_WORLD").is_ok_and(|v| v.trim() == "1"),
+                    "read census (VICTORY_READ_SITES_CENSUS): the title's first reads of a page a frame in those ranges are counted by instruction and caller, and by whose bytes the page held"
+                );
+            }
             Some((times, frames, named))
         })
         .as_ref()
@@ -493,6 +508,18 @@ pub(crate) fn fault(code: i32, parameters: u32, information: &[usize], instructi
     };
     // (`VICTORY_BUFFER_MAP`: the page's first touch of the frame, for its block.)
     crate::bufmap::touched(instruction, at, kind as u8);
+    // The census: whose bytes the title reads, and who reads them.
+    if census::on() {
+        let began = std::time::Instant::now();
+        match kind {
+            0 => {
+                range.read_ever[word].fetch_or(bit, Relaxed);
+                census::read(instruction, usize::from(range.landed[page].load(Relaxed)), began);
+            }
+            1 => range.landed[page].store(0, Relaxed),
+            _ => {}
+        }
+    }
     // SAFETY: a plain call.
     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     tell(instruction, at, kind, thread, context);
@@ -746,6 +773,17 @@ static PUT_BACK: AtomicU64 = AtomicU64::new(0);
 /// guards' lock. Pages set, and pages that could not be.
 fn arm(from: usize, to: usize) -> (u64, u64) {
     let (mut set, mut not) = (0u64, 0u64);
+    for (a, b) in outside_kernel(from, to) {
+        let (s, n) = arm_plain(a, b);
+        set += s;
+        not += n;
+    }
+    (set, not)
+}
+
+/// [`arm`] of a range the kernel does not write now.
+fn arm_plain(from: usize, to: usize) -> (u64, u64) {
+    let (mut set, mut not) = (0u64, 0u64);
     let mut at = from;
     while at < to {
         // SAFETY: plain data the query fills in.
@@ -808,6 +846,59 @@ fn arm_all(sites: &Sites) {
     crate::watch::with_guards_held(|| {
         for r in &sites.ranges {
             let (set, not) = arm(r.start, r.end);
+            ARMED[0].fetch_add(set, Relaxed);
+            ARMED[1].fetch_add(not, Relaxed);
+        }
+    });
+}
+
+/// Whether a new frame guards again only the pages the title touched in the
+/// frame before (`VICTORY_READ_SITES_REARM=touched`), with every page every
+/// [`FULL_EVERY`] frames; unset: every page every frame, as before.
+///
+/// Why: in run `combined3` setting the guards again over the 1,277 MB heap
+/// took 8.46 ms a frame. A page keeps its guard flag until it is touched (the
+/// system takes it off at the fault), so the pages to guard again are the
+/// touched ones; the full pass every few frames catches pages whose flag went
+/// another way (a protection of the watch's that [`plain`] did not see, a
+/// kernel write's opening).
+fn rearm_touched() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_READ_SITES_REARM").is_ok_and(|v| v.trim() == "touched"))
+}
+
+/// Frames between two full passes with [`rearm_touched`].
+const FULL_EVERY: u64 = 8;
+
+/// The pages of `bits` set, as runs of page numbers `[first, last)`. Pure.
+fn runs_of(bits: &[u64]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (w, &word) in bits.iter().enumerate() {
+        let mut left = word;
+        while left != 0 {
+            let page = w * 64 + left.trailing_zeros() as usize;
+            left &= left - 1;
+            match runs.last_mut() {
+                Some(last) if last.1 == page => last.1 = page + 1,
+                _ => runs.push((page, page + 1)),
+            }
+        }
+    }
+    runs
+}
+
+/// [`arm_all`] for the pages the title touched since the last arming only
+/// (their bits are cleared, as `arm_all` clears every bit).
+fn arm_touched(sites: &Sites) {
+    let mut all: Vec<(usize, usize)> = Vec::new();
+    for r in &sites.ranges {
+        let bits: Vec<u64> = r.title.iter().map(|w| w.swap(0, AcqRel)).collect();
+        r.again.iter().for_each(|w| w.store(0, Relaxed));
+        all.extend(runs_of(&bits).into_iter().map(|(a, b)| (r.start + a * KERNEL_PAGE, r.start + b * KERNEL_PAGE)));
+    }
+    crate::watch::with_guards_held(|| {
+        for &(a, b) in &all {
+            let (set, not) = arm(a, b);
             ARMED[0].fetch_add(set, Relaxed);
             ARMED[1].fetch_add(not, Relaxed);
         }
@@ -1075,6 +1166,11 @@ pub(crate) fn frame() {
     static LEFT: AtomicU64 = AtomicU64::new(0);
     static MADE: AtomicUsize = AtomicUsize::new(0);
     let began = *BEGAN.get_or_init(std::time::Instant::now);
+    // (`VICTORY_READ_SITES_WORLD=1`: the times are seconds of the film, from
+    // the world's first frame, as the fault book's; none before it.)
+    static WORLD: OnceLock<bool> = OnceLock::new();
+    let world = *WORLD.get_or_init(|| std::env::var("VICTORY_READ_SITES_WORLD").is_ok_and(|v| v.trim() == "1"));
+    let clock = if world { crate::capture::world_began().map(|at| at.elapsed().as_secs()) } else { Some(began.elapsed().as_secs()) };
     let Some((times, frames, named)) = settings() else {
         return;
     };
@@ -1095,13 +1191,22 @@ pub(crate) fn frame() {
         add_where(&mut WHERE.lock().unwrap_or_else(|e| e.into_inner()), &seen);
         WINDOW_FRAME.fetch_add(1, Relaxed);
         if LEFT.fetch_sub(1, Relaxed) > 1 {
-            arm_all(sites);
+            let arming = std::time::Instant::now();
+            if rearm_touched() && !WINDOW_FRAME.load(Relaxed).is_multiple_of(FULL_EVERY) {
+                arm_touched(sites);
+            } else {
+                arm_all(sites);
+            }
+            census::ARMING[0].fetch_add(arming.elapsed().as_nanos() as u64, Relaxed);
+            census::ARMING[1].fetch_add(1, Relaxed);
             return;
         }
         end(sites);
         return;
     }
-    if times.get(MADE.load(Relaxed)).is_some_and(|&t| began.elapsed().as_secs() >= t) {
+    if let Some(now) = clock
+        && times.get(MADE.load(Relaxed)).is_some_and(|&t| now >= t)
+    {
         MADE.fetch_add(1, Relaxed);
         if !crate::safecopy::on() {
             tracing::warn!("read sites (VICTORY_READ_SITES): not armed, VICTORY_SAFE_COPY=0 (the layer's reads would fail on guarded pages)");
@@ -1136,6 +1241,93 @@ pub(crate) fn landed() {
     if let Some(sites) = sites() {
         AGAIN.fetch_add(arm_again(sites), Relaxed);
     }
+}
+
+/// What shaders wrote is about to go into title memory at `[at, at + len)`
+/// (`crate::watch::landing`): for the census, the pages it lies in hold the
+/// card's bytes from now on, by the class of the title buffer there.
+pub(crate) fn landing(at: usize, len: usize) {
+    if !ACTIVE.load(Acquire) || !census::on() || len == 0 {
+        return;
+    }
+    let Some(sites) = sites() else {
+        return;
+    };
+    let whose = census::whose(Some(crate::port_classes::class_at(at as u64))) as u8;
+    let end = at.saturating_add(len);
+    for r in sites.ranges.iter().filter(|r| r.start < end && at < r.end) {
+        let (first, last) = ((at.max(r.start) - r.start) / KERNEL_PAGE, (end.min(r.end) - r.start).div_ceil(KERNEL_PAGE));
+        r.landed[first..last.min(r.landed.len())].iter().for_each(|p| p.store(whose, Relaxed));
+    }
+}
+
+/// File reads the kernel makes into title memory now (start, end): no guard
+/// is set over them ([`arm`]), since the kernel's write would fail on it.
+static KERNEL: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// The kernel is about to write `[at, at + len)` for the title
+/// (`crate::watch::kernel_writing`, which holds the guards' lock): the guard
+/// flags of the named ranges there come off, and none is set until
+/// [`kernel_wrote`]. Before, such a read into a guarded page failed (the
+/// kernel does not fault into the handler), and the title took the short
+/// read for what the file holds.
+pub(crate) fn kernel_writing(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    KERNEL.lock().unwrap_or_else(|e| e.into_inner()).push((at, end));
+    if !ACTIVE.load(Acquire) {
+        return;
+    }
+    if let Some(sites) = sites() {
+        for r in sites.ranges.iter().filter(|r| r.start < end && at < r.end) {
+            disarm(at.max(r.start) / KERNEL_PAGE * KERNEL_PAGE, end.min(r.end).div_ceil(KERNEL_PAGE) * KERNEL_PAGE);
+        }
+    }
+}
+
+/// The kernel's write of [`kernel_writing`] is over.
+pub(crate) fn kernel_wrote(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let mut kernel = KERNEL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = kernel.iter().position(|&r| r == (at, at.saturating_add(len))) {
+        kernel.swap_remove(i);
+    }
+}
+
+/// `[from, to)` less the kernel's writes under way, in pieces.
+fn outside_kernel(from: usize, to: usize) -> Vec<(usize, usize)> {
+    let mut busy: Vec<(usize, usize)> = KERNEL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|r| r.0 < to && from < r.1)
+        .map(|&(a, b)| (a / KERNEL_PAGE * KERNEL_PAGE, b.div_ceil(KERNEL_PAGE) * KERNEL_PAGE))
+        .collect();
+    pieces_outside(from, to, &mut busy)
+}
+
+/// `[from, to)` less `busy`. Pure.
+fn pieces_outside(from: usize, to: usize, busy: &mut [(usize, usize)]) -> Vec<(usize, usize)> {
+    busy.sort_unstable();
+    let mut out = Vec::new();
+    let mut at = from;
+    for &(a, b) in busy.iter() {
+        if b <= at || a >= to {
+            continue;
+        }
+        if a > at {
+            out.push((at, a));
+        }
+        at = at.max(b);
+    }
+    if at < to {
+        out.push((at, to));
+    }
+    out
 }
 
 /// The window is over: every guard flag off, and the window's sum logged.
@@ -1180,6 +1372,12 @@ fn end(sites: &Sites) {
     for detail in details_said(sites) {
         tracing::info!("read sites (VICTORY_READ_SITES), a fault in full: {detail}");
     }
+    if census::on() {
+        let distinct: u64 = sites.ranges.iter().flat_map(|r| r.read_ever.iter()).map(|w| u64::from(w.swap(0, Relaxed).count_ones())).sum();
+        for line in census::said(frames, distinct, name_of) {
+            tracing::info!("{line}");
+        }
+    }
     for asker in askers_said(sites) {
         tracing::info!("read sites (VICTORY_READ_SITES), the layer's own copies that touched a page first, by who asked (one in {ASKED_EVERY} looked at): {asker}");
     }
@@ -1209,6 +1407,26 @@ fn rearming() {
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, VirtualAlloc};
+
+    /// The touched pages come out as runs, across words, none twice.
+    #[test]
+    fn touched_pages_come_out_as_runs() {
+        assert!(runs_of(&[0, 0]).is_empty());
+        assert_eq!(runs_of(&[0b1110_0001]), [(0, 1), (5, 8)]);
+        assert_eq!(runs_of(&[1 << 63, 1]), [(63, 65)]);
+        assert_eq!(runs_of(&[0, 1 << 2]), [(66, 67)]);
+    }
+
+    /// No guard is set over the kernel's writes: a range less those, in
+    /// pieces, whatever their order and overlap.
+    #[test]
+    fn guards_leave_out_the_kernels_writes() {
+        assert_eq!(pieces_outside(0, 100, &mut []), [(0, 100)]);
+        assert_eq!(pieces_outside(0, 100, &mut [(60, 70), (10, 20)]), [(0, 10), (20, 60), (70, 100)]);
+        assert_eq!(pieces_outside(0, 100, &mut [(10, 50), (40, 120)]), [(0, 10)]);
+        assert_eq!(pieces_outside(10, 20, &mut [(0, 10), (20, 30)]), [(10, 20)]);
+        assert!(pieces_outside(10, 20, &mut [(0, 30)]).is_empty());
+    }
 
     fn guarded(at: usize) -> bool {
         // SAFETY: plain data the query fills in.

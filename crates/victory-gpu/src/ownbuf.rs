@@ -4134,6 +4134,46 @@ mod tests {
     }
 
     /// A measurement, not a test (ignored; run with `--ignored --nocapture`):
+    /// whether a buffer of the title's write-combined heap's size (0x4fd00000
+    /// bytes at 0x948a00000, the run's own `xmem` line) can be made in card
+    /// memory the processor maps, where its mapping lies against the 40 bits
+    /// the title asks the heap's addresses in (flags 0x283), and what it takes
+    /// of the card's memory (`re_notes/submitpath.md` 9).
+    #[test]
+    #[ignore]
+    fn the_heaps_size_in_card_memory_the_processor_maps() {
+        let Some(host) = crate::host::host() else {
+            println!("no host device");
+            return;
+        };
+        if !host.mapped_card_memory() {
+            println!("no card memory the processor maps on this system");
+            return;
+        }
+        const BYTES: u64 = 0x4fd0_0000;
+        let used = || host.video_memory().map(|m| m[1] >> 20);
+        let before = used();
+        for unordered in [true, false] {
+            let began = std::time::Instant::now();
+            match host.mapped_card_buffer(BYTES, unordered) {
+                Some((buffer, data)) => {
+                    // SAFETY: a live buffer.
+                    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                    println!(
+                        "{BYTES:#x} bytes (unordered access {unordered}): made in {:.1} ms; mapped at {:#x} (below 1 TiB: {}); GPU address {gpu:#x}; card memory in use {:?} MB before, {:?} MB with it",
+                        began.elapsed().as_secs_f64() * 1000.0,
+                        data as usize,
+                        (data as usize) < 1 << 40,
+                        before,
+                        used()
+                    );
+                }
+                None => println!("{BYTES:#x} bytes (unordered access {unordered}): refused, in {:.1} ms", began.elapsed().as_secs_f64() * 1000.0),
+            }
+        }
+    }
+
+    /// A measurement, not a test (ignored; run with `--ignored --nocapture`):
     /// whether this PC's card offers memory the processor maps
     /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`), whether a buffer of the title's
     /// buffer's size can be made there with unordered access, what the

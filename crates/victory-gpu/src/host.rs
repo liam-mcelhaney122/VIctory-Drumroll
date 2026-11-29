@@ -1351,6 +1351,15 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// The fence lag's count and time keep apart fences behind a landing
+    /// that put something into title memory and those behind none.
+    #[test]
+    fn signal_lag_slots_are_apart() {
+        assert_eq!(super::signal_lag_slot(true), 0);
+        assert_eq!(super::signal_lag_slot(false), 2);
+        assert!(super::signal_lag_slot(false) + 1 < super::SIGNAL_LAG.len());
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -3087,6 +3096,22 @@ static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 /// copies' pieces, microseconds of landing in all.
 static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Since the last frame-rate line, the title's fences set by the relay
+/// behind flights: [with something landed ahead of them: count,
+/// microseconds from the landing's start to the set; with nothing landed
+/// (no declared write to compare, no card copy's plan): count,
+/// microseconds]. The landing starts when the relay has seen the card's
+/// fence reach the flights; the wake from the card's completion to that is
+/// not in it. What completing the fence before the landing could give at
+/// most, and how often there is anything to land at all.
+static SIGNAL_LAG: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`SIGNAL_LAG`]'s place for a fence behind a landing that `landed`
+/// something or not.
+const fn signal_lag_slot(landed: bool) -> usize {
+    if landed { 0 } else { 2 }
+}
+
 /// Of the line's things in order (a flight: the value signalled on the
 /// host's fence behind it; a write or a signal behind a flight: `None`):
 /// how many, from the front, can be landed when the card has reached
@@ -3621,6 +3646,8 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     if read_blocked(written, src, len) {
                         if count {
                             LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
+                            #[cfg(feature = "diagnostics")]
+                            place::fill_blocked(src, len);
                             #[cfg(feature = "diagnostics")]
                             blame("a fill of upload memory", written, src, len);
                         }
@@ -4377,6 +4404,17 @@ fn late_line(frames: f64) {
             r[3] / 1000.0,
             r[4] / 1000.0,
         );
+        let s: Vec<f64> = SIGNAL_LAG.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64).collect();
+        tracing::info!(
+            "the title's fences set by the relay per frame: {:.1} behind flights with something to land, {:.2} ms from the landing's \
+             start to the set ({:.2} ms each); {:.1} behind flights with nothing to land, {:.2} ms ({:.2} ms each)",
+            s[0] / frames,
+            s[1] / 1000.0 / frames,
+            s[1] / 1000.0 / s[0].max(1.0),
+            s[2] / frames,
+            s[3] / 1000.0 / frames,
+            s[3] / 1000.0 / s[2].max(1.0),
+        );
         if send::own() {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
@@ -4408,6 +4446,18 @@ fn late_line(frames: f64) {
             t[2],
             t[3],
         );
+        #[cfg(feature = "diagnostics")]
+        {
+            let k: Vec<f64> = place::TAKEN.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+            tracing::info!(
+                "copies at their place declared written by the card although title memory took their bytes at submission, per frame: {:.1} of {:.1} KB ({:.1} other copies at their place prepared); fills that waited for flights {:.2}, of them inside such a copy's destination {:.2}",
+                k[0],
+                k[1] / 1024.0,
+                k[2],
+                k[4],
+                k[3],
+            );
+        }
     }
     card_steps::log(frames);
     crate::port::log(frames);
@@ -5784,6 +5834,13 @@ impl Host {
         // SAFETY: a plain query on this queue's fence.
         release_completed_tables(&mut items, unsafe { self.fence.GetCompletedValue() });
         let mut stage = crate::timeline::span("landing: what is to be looked through");
+        // ([`SIGNAL_LAG`]: whether anything of these flights is landed.)
+        let landed_any = items.iter().any(|l| match l {
+            Late::Run(flight) => {
+                flight.card.is_some() || !flight.texture_back_ranges.is_empty() || flight.back.iter().any(|(shadow, r)| !r.is_empty() && !shadow.carded())
+            }
+            _ => false,
+        });
         {
             let flights: Vec<&Flight> = items
                 .iter()
@@ -5869,6 +5926,9 @@ impl Host {
                 }
                 Late::Signal(fence, value) => {
                     crate::fence::set(fence as crate::object::This, value);
+                    let slot = signal_lag_slot(landed_any);
+                    SIGNAL_LAG[slot].fetch_add(1, Ordering::Relaxed);
+                    SIGNAL_LAG[slot + 1].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
@@ -5876,6 +5936,12 @@ impl Host {
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
             bury(last);
+            // Slots whose texture's upload ran in what landed show it now
+            // (`VICTORY_FLIP_AT_LANDING`, on by default), not at the next texture pass:
+            // made on a thread of their own, not this one.
+            if crate::texwait::flip_at_landing() {
+                crate::texwait::kick_flips();
+            }
         }
         stage.next("landing: the rest");
         self.log_messages();
@@ -8906,9 +8972,18 @@ impl HostList {
                     if free {
                         batch.title_written();
                     }
-                    if let Some(bytes) = p.prepare(free) {
-                        batch.placed.push((p.shadow.clone(), p.dst, bytes));
-                    }
+                    let held = match p.prepare(free) {
+                        Some(bytes) => {
+                            batch.placed.push((p.shadow.clone(), p.dst, bytes));
+                            true
+                        }
+                        None => false,
+                    };
+                    // (Title memory holds what the card's copy puts: the source
+                    // was read on the processor, nothing in the air writes either side.)
+                    #[cfg(feature = "diagnostics")]
+                    place::taken(p.dst, p.len, held && free && p.source_on_cpu());
+                    let _ = held;
                     crate::ownbuf::account::step(if lands { crate::ownbuf::account::Step::PlacedLands } else { crate::ownbuf::account::Step::Placed }, p.len, Some(started));
                     (started, p.len)
                 }
@@ -11390,13 +11465,14 @@ impl Meter {
                 crate::pipeline::creation_report();
                 crate::query::report();
                 {
-                    let [queued, due, away, partly, oldest] =
-                        [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
+                    let [queued, due, away, partly, oldest, rechecks] =
+                        [0, 1, 2, 3, 4, 5].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
                     let [same, parts, tails] =
                         [0, 1, 2].map(|i| crate::draw::HEAP_TEXTURES_PARTLY[i].load(Ordering::Relaxed));
                     tracing::info!(
                         "textures picked by index, the queue: {queued} slots, {due} of them due (the oldest written {oldest} frames ago), \
-                         {away} waiting for their memory, {partly} uploaded in part; since the start: {} slots found uploaded already by \
+                         {away} waiting for their memory, {partly} uploaded in part, {rechecks} uploaded whole and shown, waiting only for \
+                         a look that they are as they were; since the start: {} slots found uploaded already by \
                          the draws that read them through tables, {} writes of tables' slots (due some frames later), {} slots taken out \
                          as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
                          {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
@@ -11486,11 +11562,16 @@ impl Meter {
                      dropped {dropped:.0} without a host pipeline ({making} being made) and \
                      {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                      textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                     {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+                     {picked_waiting} waiting, {picked_away} passed over unmapped ({queue_split}); depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
                     picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                     picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                     picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
                     picked_away = crate::draw::HEAP_TEXTURES_AWAY.load(Ordering::Relaxed),
+                    queue_split = {
+                        let [queued, due, away, partly, _, rechecks] =
+                            crate::draw::HEAP_TEXTURES_QUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
+                        crate::texwait::queue_words(queued, due, away, partly, rechecks)
+                    },
                     du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
                     du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
                     du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
@@ -11700,7 +11781,7 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             #[cfg(feature = "diagnostics")]
-            let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+            let read_now = crate::capture::listed(frame) || crate::capture::wanted(frame) && !crate::capture::aside();
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
             let slot = if late_free_present() && !read_now {
@@ -11884,7 +11965,16 @@ impl Host {
             let _ = flown;
             #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {
-                crate::capture::save_read_back(frame, &buffer, &footprint);
+                // (`VICTORY_CAPTURE_ASIDE`: sent ahead, written once it ran.)
+                let left = if slot.is_some() { crate::capture::saved_aside(frame, buffer, footprint, flown).err() } else { Some((buffer, footprint)) };
+                if let Some((buffer, footprint)) = left {
+                    if slot.is_some() {
+                        // No thread aside: what the save needs is waited for here.
+                        settle_now(WHY_SYNC);
+                    }
+                    crate::capture::saved_inline();
+                    crate::capture::save_read_back(frame, &buffer, &footprint);
+                }
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);

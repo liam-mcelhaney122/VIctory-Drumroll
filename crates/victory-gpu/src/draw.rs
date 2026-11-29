@@ -475,6 +475,9 @@ pub(crate) struct State {
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
+    /// The indirect execution recorded last, if it ran and nothing was
+    /// recorded after it (`crate::indirectcall`'s repeat).
+    indirect_last: Option<crate::indirectcall::Key>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -529,6 +532,15 @@ pub(crate) struct State {
     rest_tables: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// What the host list was last given (`crate::samestate`).
     given: crate::samestate::Given,
+    /// What the host list was given, for the split's counts of values given
+    /// again (`crate::bindsplit`).
+    seen: crate::bindsplit::Seen,
+    /// Each stage's last walk of its tables in this recording, by the
+    /// stage's place in its pipeline (`crate::bindsplit`: taken again while
+    /// nothing it depends on changed), and the stages that could be taken
+    /// again so far (for the check's sample).
+    walked: [Option<crate::bindsplit::Walked>; 6],
+    could_take: u64,
     /// Under `VICTORY_TITLE_ROOTS=1`: what the host list has of the parameters of the fixed
     /// root signature it has (`crate::rootlayout::Sent`), graphics and compute.
     sent: [crate::rootlayout::Sent; 2],
@@ -582,6 +594,8 @@ impl State {
         if self.recording != 0 && crate::tablecensus::on() {
             crate::tablecensus::list_done(self.recording);
         }
+        // (The offsets of tables walked before name slots given back now.)
+        self.walked = Default::default();
         for (heap, first, count) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, count);
         }
@@ -1119,8 +1133,9 @@ pub(crate) static HEAP_TEXTURES_AWAY: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURES_TABLED: AtomicU64 = AtomicU64::new(0);
 /// The queue of textures picked by index at the last pass
 /// (`TextureQueue::census`): slots in it, due, waiting for their memory,
-/// uploaded in part, and the frames the oldest due one has waited.
-pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// uploaded in part, the frames the oldest due one has waited, and uploaded
+/// whole waiting only for a look again.
+pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Since the start: looks at a slot uploaded in part that found no more of
 /// its memory mapped; uploads of textures not all mapped; and of those,
 /// the ones whose first page was not there (asked by the first page alone,
@@ -1459,7 +1474,45 @@ impl State {
         use crate::rootlayout::{Count, count};
         let send = !self.sent_holds(compute) || self.sent[usize::from(compute)].view(param, value);
         count(if send { Count::HostViews } else { Count::Unchanged }, 1);
+        if send {
+            self.seen_view(compute, param, value);
+        }
         send
+    }
+
+    /// A root view or table `value` given at `param`: counted for the split,
+    /// with whether the host list had it (`crate::bindsplit`).
+    #[inline]
+    fn seen_view(&mut self, compute: bool, param: u32, value: u64) {
+        use crate::bindsplit::{Count, count, on};
+        if !on() {
+            return;
+        }
+        if compute {
+            count(Count::ComputeSets, 1);
+            return;
+        }
+        count(Count::Views, 1);
+        if self.seen.view(param, value) {
+            count(Count::ViewsSame, 1);
+        }
+    }
+
+    /// Root constants `values` given at `param`, likewise.
+    #[inline]
+    fn seen_words(&mut self, compute: bool, param: u32, values: &[u32]) {
+        use crate::bindsplit::{Count, count, hash_words, on};
+        if !on() {
+            return;
+        }
+        if compute {
+            count(Count::ComputeSets, 1);
+            return;
+        }
+        count(Count::Words, 1);
+        if self.seen.words(param, hash_words(values)) {
+            count(Count::WordsSame, 1);
+        }
     }
 
     /// Root constants `values` for host parameter `param`: those the host list lacks.
@@ -1475,6 +1528,10 @@ impl State {
             return;
         };
         count(if words { Count::HostWords } else { Count::HostConstants }, 1);
+        // (Counted by what was sent: `first` is 0 unless a fixed layout's filter cut it.)
+        if first == 0 {
+            self.seen_words(compute, param, &values[..n as usize]);
+        }
         let from = values[first as usize..].as_ptr().cast();
         // SAFETY: an open list; the parameter holds `first + n` constants.
         unsafe {
@@ -2057,6 +2114,16 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        let _open = crate::bindsplit::open(false);
+        let ran = self.prepare_parts(list, indexed, mesh);
+        if !ran {
+            crate::bindsplit::count(crate::bindsplit::Count::Failed, 1);
+        }
+        ran
+    }
+
+    fn prepare_parts(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        use crate::bindsplit::{Count, Part, lap};
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -2119,12 +2186,24 @@ impl State {
                 StrideInBytes: v.stride,
             };
         }
+        if count > 0 && crate::bindsplit::on() {
+            self.seen.list(list.life());
+            let mut words = [0u32; 32 * 4];
+            for (w, v) in words.chunks_exact_mut(4).zip(&views[..count]) {
+                w.copy_from_slice(&[v.BufferLocation as u32, (v.BufferLocation >> 32) as u32, v.SizeInBytes, v.StrideInBytes]);
+            }
+            crate::bindsplit::count(Count::Vertex, 1);
+            if self.seen.vertex(crate::bindsplit::hash_words(&words[..count * 4])) {
+                crate::bindsplit::count(Count::VertexSame, 1);
+            }
+        }
         // SAFETY: an open list; the views name live host buffers.
         unsafe {
             if count > 0 {
                 l.IASetVertexBuffers(0, Some(&views[..count]));
             }
         }
+        lap(Part::Vertex);
         if let Some((slots, views)) = vertex_key
             && !vertex_same
         {
@@ -2147,12 +2226,22 @@ impl State {
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                 Format: DXGI_FORMAT(v.format as i32),
             };
+            if crate::bindsplit::on() {
+                self.seen.list(list.life());
+                crate::bindsplit::count(Count::Index, 1);
+                let words = [view.BufferLocation as u32, (view.BufferLocation >> 32) as u32, view.SizeInBytes, view.Format.0 as u32];
+                if self.seen.index(crate::bindsplit::hash_words(&words)) {
+                    crate::bindsplit::count(Count::IndexSame, 1);
+                }
+            }
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
             if filter {
                 self.given.index_given(index_key(v));
             }
         }
+        lap(Part::Index);
+        let epoch = crate::bindsplit::on().then(|| list.epoch());
         const RENDER_TARGET: u32 = 0x4;
         for &t in &self.targets {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
@@ -2177,6 +2266,10 @@ impl State {
             };
             crate::list::ensure_state(list, self.depth as This, state);
         }
+        if epoch.is_some_and(|e| e != list.epoch()) {
+            crate::bindsplit::count(Count::TargetsMoved, 1);
+        }
+        lap(Part::Targets);
         true
     }
 
@@ -2188,6 +2281,19 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let _open = crate::bindsplit::open(compute);
+        if crate::bindsplit::on() {
+            self.seen.list(list.life());
+        }
+        let ran = self.bind_parts(list, p, compute);
+        if !ran {
+            crate::bindsplit::count(crate::bindsplit::Count::Failed, 1);
+        }
+        ran
+    }
+
+    fn bind_parts(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        use crate::bindsplit::{Part, lap};
         // (`VICTORY_BUFFER_MAP`: whose shaders declare the writes below.)
         #[cfg(feature = "diagnostics")]
         let _by = crate::bufmap::by(&p.name);
@@ -2197,6 +2303,7 @@ impl State {
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
+        lap(Part::Early);
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
         if self.heaps[0] == 0
@@ -2259,11 +2366,14 @@ impl State {
             if !heaps.is_empty() {
                 // SAFETY: an open list and shader-visible heaps.
                 unsafe { l.SetDescriptorHeaps(&heaps) };
+                crate::bindsplit::count(crate::bindsplit::Count::Heaps, 1);
             }
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
+            self.seen.root(0);
         }
+        lap(Part::Heaps);
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
         let tested = if !compute && self.depth_state == DEPTH_READ {
@@ -2299,6 +2409,12 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            crate::bindsplit::count(crate::bindsplit::Count::Signatures, 1);
+            if !compute {
+                self.seen.root(root);
+            }
+        } else {
+            crate::bindsplit::count(crate::bindsplit::Count::SignaturesKept, 1);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2308,8 +2424,12 @@ impl State {
             self.host_pipeline = p.pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
+            crate::bindsplit::count(crate::bindsplit::Count::Pipelines, 1);
+        } else {
+            crate::bindsplit::count(crate::bindsplit::Count::PipelinesKept, 1);
         }
-        for stage in &p.stages {
+        lap(Part::Signature);
+        for (place, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
@@ -2322,7 +2442,16 @@ impl State {
                 Some(rooted) if stage.titled && crate::toggled!("VICTORY_ROOT_TABLES") => rooted,
                 _ => &t.tables,
             };
-            let made = self.tables(list, plan, compute);
+            // Whether nothing of these tables is per bind, so that a walk
+            // before with the same inputs may be taken (`crate::bindsplit`).
+            let plain = !compute
+                && !t.stores
+                && stage.shader.ambient.is_none()
+                && stage.shader.probe.is_none()
+                && !plan.groups.iter().any(|g| g.has_cbv || g.has_uav)
+                && !crate::bindholders::used()
+                && !crate::tablefill::used();
+            let made = self.stage_tables(list, place, plan, compute, plain);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2353,6 +2482,7 @@ impl State {
             } else {
                 None
             };
+            lap(Part::Memory);
             if let Some(fixed) = &p.fixed {
                 // The title's parameters and our words: only what the host list lacks.
                 self.fixed_words(list, compute, stage, &fixed.layout, &made, memory.as_ref());
@@ -2390,6 +2520,7 @@ impl State {
                 crate::samestate::count(crate::samestate::What::Constants, skip);
                 if compute || !skip {
                     crate::rootlayout::count(crate::rootlayout::Count::HostConstants, 1);
+                    self.seen_words(compute, param, values);
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
@@ -2400,6 +2531,7 @@ impl State {
                     }
                 }
             }
+            lap(Part::Words);
             // Tables' constant buffers as root views (`crate::rootcb`).
             if !stage.table_cbvs.is_empty() {
                 // (A fixed layout's are raw root views: `VICTORY_TITLE_ROOTS_CBV`.)
@@ -2429,6 +2561,9 @@ impl State {
                         crate::ownbuf::read_by(list, in_owned.0, in_owned.1);
                         crate::rootlayout::count(crate::rootlayout::Count::TableViewsOwned, 1);
                     }
+                    if !stage.titled {
+                        self.seen_view(compute, *param, gpu);
+                    }
                     // SAFETY: an open list; the address is in memory the list holds.
                     unsafe {
                         match (compute, raw) {
@@ -2446,6 +2581,7 @@ impl State {
                 once!("a draw whose constant buffers' table found no slots is dropped");
                 return false;
             }
+            lap(Part::TableViews);
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
@@ -2551,6 +2687,7 @@ impl State {
                     }
                 }
             }
+            lap(Part::RootViews);
             for &(slot, param) in &stage.root_uavs {
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
@@ -2583,10 +2720,12 @@ impl State {
                     return false;
                 }
             }
+            lap(Part::RootUavs);
         }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
+        lap(Part::Targets);
         true
     }
 
@@ -2839,6 +2978,7 @@ impl State {
             }
         };
         let handle = host.gpu_handle(first);
+        self.seen_view(compute, param, handle.ptr);
         // SAFETY: an open list; the slots are in the bound view heap.
         unsafe {
             if compute {
@@ -3112,6 +3252,7 @@ impl State {
         if last.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }
+        crate::bindsplit::lap(crate::bindsplit::Part::RootViews);
         let started = std::time::Instant::now();
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
         if crate::host::aside::on() {
@@ -3143,6 +3284,7 @@ impl State {
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        crate::bindsplit::lap(crate::bindsplit::Part::HeapPass);
         Some(gpu)
     }
 
@@ -3393,6 +3535,14 @@ impl State {
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
             count.store(now, Ordering::Relaxed);
         }
+        // Why they wait, a line a second (`VICTORY_TEXWAIT=1`).
+        let texwait = crate::texwait::on();
+        if texwait {
+            crate::texwait::count(crate::texwait::PASSES, 1);
+            if crate::texwait::due(crate::host::now_ms()) {
+                crate::texwait::line(&host.texture_reasons(frame), &crate::descriptor::host::flips_waiting());
+            }
+        }
         // Where the card's memory is, and what the due slots would need
         // (`VICTORY_CARD_ACCOUNTING=1`; a line when the card first has no
         // room, and every five seconds after it).
@@ -3469,6 +3619,14 @@ impl State {
         let mut served = true;
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+                if texwait {
+                    let at = if SPENT.load(Ordering::Relaxed) >= bytes_at_most {
+                        crate::texwait::STOP_BYTES
+                    } else {
+                        crate::texwait::STOP_TIME
+                    };
+                    crate::texwait::count(at, 1);
+                }
                 served = false;
                 break;
             }
@@ -3508,15 +3666,47 @@ impl State {
                     tex_census(4, looked.elapsed().as_nanos() as u64);
                     tex_census(if as_it_was { 2 } else { 3 }, 1);
                 }
+                crate::texwait::lean_count(crate::texwait::LEAN_LOOKED);
+                // (This look is the slot's `looks + 1`-th.) Whether its memory
+                // is the title's at no other address: asked only where the
+                // lean form decides or counts (`crate::texwait::recheck_lean`).
+                let done = looks.saturating_add(1);
+                let own = || crate::inplace::other_views(at as usize & !0xffff, (at + len) as usize, 1).is_empty();
                 if as_it_was {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    match RECHECK_FRAMES.get(usize::from(looks) + 1) {
+                    let lean = crate::texwait::recheck_lean();
+                    let ends = lean
+                        && done >= crate::texwait::LEAN_LOOKS
+                        && crate::texwait::lean_ends(lean, index, done, own(), crate::texwait::lean_sample());
+                    match RECHECK_FRAMES.get(usize::from(looks) + 1).filter(|_| !ends) {
                         Some(wait) => {
                             host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
                         }
-                        None => host.texture_slot_done(index, write, None),
+                        None => {
+                            if ends {
+                                crate::texwait::lean_count(crate::texwait::LEAN_ENDED);
+                            }
+                            host.texture_slot_done(index, write, None)
+                        }
                     }
                     continue;
+                }
+                crate::texwait::lean_count(crate::texwait::LEAN_CHANGED);
+                if crate::texwait::lean_would_miss(done, true) && own() {
+                    let on = crate::texwait::recheck_lean();
+                    crate::texwait::lean_count(if on { crate::texwait::LEAN_MISSED_ON } else { crate::texwait::LEAN_MISSED_OFF });
+                    static MISSES: AtomicU64 = AtomicU64::new(0);
+                    if MISSES.fetch_add(1, Ordering::Relaxed) < 100 {
+                        tracing::warn!(
+                            slot = index,
+                            address = format_args!("{at:#x}"),
+                            bytes = len,
+                            look = done,
+                            frames_after_upload = frame.saturating_sub(uploaded),
+                            lean = on,
+                            "a texture on memory of its own changed after the lean form's last look (VICTORY_RECHECK_LEAN would miss it)"
+                        );
+                    }
                 }
                 if recheck_soon() {
                     again_in = 1;
@@ -3600,6 +3790,9 @@ impl State {
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
                     refused += 1;
+                    if texwait {
+                        crate::texwait::count(crate::texwait::REFUSED_ROOM, 1);
+                    }
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass
@@ -3625,6 +3818,9 @@ impl State {
             // (`VICTORY_RESIDENCY=1`: no new host texture or staging while
             // commit is short; after the unmapped slots above were let go.)
             if !crate::residency::admit_texture_pass(required) {
+                if texwait {
+                    crate::texwait::count(crate::texwait::STOP_GUARD, 1);
+                }
                 served = false;
                 break;
             }
@@ -3753,6 +3949,9 @@ impl State {
             if ahead.is_none()
                 && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
             {
+                if texwait {
+                    crate::texwait::count(crate::texwait::STOP_GUARD, 1);
+                }
                 served = false;
                 break;
             }
@@ -3760,6 +3959,12 @@ impl State {
                 use crate::texlate::{Kind, note};
                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
                 note(Kind::Noticed, away);
+                // Of a slot that waited for its memory: whether the runtime's
+                // word of the mapping made it due, or a timed look found it.
+                if texwait && waited && partly.is_none() {
+                    let looked = host.texture_slot_looks(index) > 0;
+                    crate::texwait::count(if looked { crate::texwait::UP_LOOKED } else { crate::texwait::UP_TOLD }, 1);
+                }
             }
             if shows_other && let Some(handle) = heap.handle(index) {
                 host.texture_slot_flip(list, index, handle);
@@ -3835,6 +4040,10 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+            if texwait {
+                crate::texwait::count(if again.is_some() { crate::texwait::UP_PARTLY } else { crate::texwait::UP_WHOLE }, 1);
+                crate::texwait::count(crate::texwait::UP_BYTES, bytes);
+            }
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
@@ -4564,6 +4773,7 @@ impl State {
                 clock.lap(Part::OwnSkipped);
                 return (texture, deps);
             }
+            crate::bindsplit::worked();
             let Some(view) = host.mirror(index, handle, true) else {
                 return (false, Deps::BOUND);
             };
@@ -4577,6 +4787,7 @@ impl State {
             clock.lap(Part::OwnReadable);
             return (texture_class(&view), deps);
         }
+        crate::bindsplit::worked();
         let Some(view) = host.mirror(index, handle, true) else {
             return (false, Deps::BOUND);
         };
@@ -4957,6 +5168,112 @@ impl State {
     /// once: its constant data is copied at submission either way, and the
     /// big tables the world binds would otherwise take hundreds of slots per
     /// draw, wrapping the dynamic slots onto lists not yet submitted.
+    /// What the tables of `plan` depend on now (`crate::bindsplit::Inputs`).
+    fn table_inputs(&self, list: &HostList, plan: &TablePlan, compute: bool) -> crate::bindsplit::Inputs {
+        let mut tables = Vec::with_capacity(plan.groups.len() + 2);
+        for group in &plan.groups {
+            tables.push(match self.roots_ref(compute).get(usize::from(group.slot)) {
+                Some(&Root::Table(table)) => table,
+                _ => 0,
+            });
+            for index in &group.indexed {
+                let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+                tables.push(u64::from(constant) | 1 << 32);
+            }
+        }
+        crate::bindsplit::Inputs {
+            plan: std::ptr::from_ref(plan) as usize,
+            life: list.life(),
+            epoch: list.epoch(),
+            writes: list.writes(),
+            cards: crate::cardonly::promotions(),
+            heaps: self.heaps,
+            tested: TESTED_DEPTH.get().0,
+            tables,
+        }
+    }
+
+    /// The tables of the stage at `place` of its pipeline ([`State::tables`]),
+    /// or those of its walk before if nothing they depend on changed and the
+    /// stage is `plain` (`crate::bindsplit`; `VICTORY_BIND_SAME`). Counted
+    /// for the split; checked against a walk every so many
+    /// (`VICTORY_BIND_SAME_CHECK`).
+    fn stage_tables(&mut self, list: &HostList, place: usize, plan: &TablePlan, compute: bool, plain: bool) -> Few<(u8, u32), 16> {
+        use crate::bindsplit::{Compared, Count, Part, count, lap};
+        let split = crate::bindsplit::on();
+        if plan.groups.is_empty() {
+            let made = self.tables(list, plan, compute);
+            lap(Part::Tables);
+            return made;
+        }
+        count(Count::Stages, 1);
+        let same = plain && place < self.walked.len() && crate::bindsplit::same();
+        if !(plain && place < self.walked.len() && (split || same)) {
+            let made = self.tables(list, plan, compute);
+            lap(Part::Tables);
+            return made;
+        }
+        count(Count::Eligible, 1);
+        let inputs = self.table_inputs(list, plan, compute);
+        let compared = crate::bindsplit::compare(self.walked[place].as_ref(), &inputs);
+        count(
+            match compared {
+                Compared::Same => Count::Same,
+                Compared::Moved => Count::SameMoved,
+                Compared::Differs => Count::Differs,
+            },
+            1,
+        );
+        let mut check = None;
+        if same && compared == Compared::Same {
+            let every = crate::bindsplit::check_every();
+            self.could_take += 1;
+            if every > 0 && self.could_take % every == 0 {
+                check = self.walked[place].clone();
+            } else if let Some(before) = &self.walked[place] {
+                count(Count::Taken, 1);
+                let (tested, read) = TESTED_DEPTH.get();
+                TESTED_DEPTH.set((tested, read || before.depth));
+                let mut made = Few::default();
+                for &m in &before.made {
+                    made.push(m);
+                }
+                lap(Part::Tables);
+                return made;
+            }
+        }
+        let (tested, read) = TESTED_DEPTH.get();
+        TESTED_DEPTH.set((tested, false));
+        let work = crate::bindsplit::work();
+        let made = self.tables(list, plan, compute);
+        let depth = TESTED_DEPTH.get().1;
+        TESTED_DEPTH.set((tested, read || depth));
+        let after = (list.epoch(), list.writes(), crate::cardonly::promotions());
+        if let Some(taken) = &check {
+            count(Count::Checked, 1);
+            let differences = crate::bindsplit::differences(taken, &made, depth, after);
+            if !differences.is_empty() {
+                count(Count::CheckDiffers, 1);
+                once!(?differences, taken = ?taken.made, walked = ?&made[..], "VICTORY_BIND_SAME_CHECK: a stage's tables taken again would have differed from its walk");
+            }
+            if crate::bindsplit::work() != work {
+                count(Count::CheckWork, 1);
+            }
+        }
+        // (As the walk left the list: the next stage's walk asks of it then.)
+        self.walked[place] = if made.iter().any(|m| m.1 == u32::MAX) {
+            None
+        } else {
+            Some(crate::bindsplit::Walked {
+                inputs: crate::bindsplit::Inputs { epoch: after.0, writes: after.1, cards: after.2, ..inputs },
+                made: made.to_vec(),
+                depth,
+            })
+        };
+        lap(Part::Tables);
+        made
+    }
+
     pub(crate) fn tables(
         &mut self,
         list: &HostList,
@@ -5317,6 +5634,7 @@ impl State {
                     clock.lap(Part::Again);
                     continue;
                 }
+                crate::bindsplit::worked();
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
@@ -5614,6 +5932,7 @@ impl State {
                 crate::tablecosts::table_at(index, heap.slots(), host.count());
             }
             table_count(TableCount::Made, 1);
+            crate::bindsplit::worked();
             table_count(TableCount::Constants, u64::from(constants));
             table_count(TableCount::Slots, u64::from(n));
             table_count(TableCount::Listed, listed_slots);
@@ -5920,7 +6239,7 @@ impl State {
         args: &std::sync::Arc<crate::shadow::Shadow>,
         arguments: u64,
         kind: u32,
-    ) -> Option<(ID3D12Resource, u64)> {
+    ) -> Option<(ID3D12Resource, u64, bool)> {
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
         // Another host list, or this one after its reset ([`windows`]).
@@ -5935,7 +6254,7 @@ impl State {
         if let Some(b) = &mut self.batch
             && let Some(at) = b.table.place(id, offset, kind)
         {
-            return Some((b.scratch.clone(), at));
+            return Some((b.scratch.clone(), at, false));
         }
         self.batch = None;
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
@@ -5943,7 +6262,7 @@ impl State {
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
-        Some((scratch, at))
+        Some((scratch, at, true))
     }
 
     /// Indirect execution of a one-argument signature of `kind` (PC
@@ -5959,6 +6278,10 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        use crate::indirectcall::{Count, Repeat, Stage};
+        // (Taken at once: a call that does not run leaves no execution to repeat.)
+        let last = self.indirect_last.take();
+        let mut clock = crate::indirectcall::Clock::start();
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -6037,6 +6360,9 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        clock.lap(Stage::Checks);
+        clock.reached();
+        let clamp_span = crate::timeline::span("indirect: the clamp");
         // Splitting a single record with no count buffer preserves its
         // place in the list and does not read a GPU-written count twice.
         let group_base = if kind == DISPATCH && max == 1 && count.is_none() {
@@ -6050,7 +6376,10 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::bufmap::reading(crate::bufmap::Read::Indirect);
             args.refresh(list, arguments, len);
-            self.batched(list, &args, arguments, kind)
+            self.batched(list, &args, arguments, kind).map(|(scratch, at, opened)| {
+                clock.count(if opened { Count::BatchOpened } else { Count::BatchPlaced });
+                (scratch, at)
+            })
         } else {
             None
         };
@@ -6080,6 +6409,9 @@ impl State {
             .filter(|w| same(w) && offset >= w.base)
             .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
             .map(|w| (w.scratch.clone(), offset - w.base));
+        if batch.is_none() && hit.is_some() {
+            clock.count(Count::WindowHit);
+        }
         let (bounded, at) = match batch.or(hit) {
             Some(hit) => hit,
             None => {
@@ -6133,6 +6465,7 @@ impl State {
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
+                clock.count(Count::Bounded);
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
                 self.window = windowed.then(|| Window {
@@ -6147,12 +6480,39 @@ impl State {
                 (bounded, 0)
             }
         };
-        let ran = match kind {
-            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
-            DISPATCH => self.bind(list, p, true),
-            _ => false,
+        drop(clamp_span);
+        clock.lap(Stage::Clamp);
+        // The repeat (`crate::indirectcall`): right after an execution of the
+        // same pipeline, nothing recorded between, the host list as that one
+        // left it.
+        let adjacent = crate::list::thin::follows_indirect();
+        let key = crate::indirectcall::Key {
+            list: std::ptr::from_ref(list) as usize,
+            pipeline: self.pipeline,
+            pso: p.pso.as_raw() as usize,
+            kind,
         };
+        let repeat = crate::indirectcall::decide(
+            adjacent && crate::indirectcall::repeat(),
+            adjacent,
+            last,
+            key,
+            kind != DISPATCH && repeats_plainly(p, self.pipeline),
+            self.host_pipeline == key.pso && self.host_roots[0] == p.root.as_raw() as usize,
+        );
+        clock.decided(repeat, adjacent);
+        let bind_span = crate::timeline::span("indirect: the bind");
+        let indirect = crate::bindsplit::indirect();
+        let ran = repeat == Repeat::Yes
+            || match kind {
+                DRAW | INDEXED => self.prepare(list, kind == INDEXED),
+                MESH => self.prepare_for(list, false, true),
+                DISPATCH => self.bind(list, p, true),
+                _ => false,
+            };
+        drop(indirect);
+        drop(bind_span);
+        clock.lap(Stage::Bind);
         if !ran {
             why("prepare failed");
             return false;
@@ -6166,6 +6526,8 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, true);
         }
+        clock.lap(Stage::After);
+        let execute_span = crate::timeline::span("indirect: the host's ExecuteIndirect");
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -6197,6 +6559,8 @@ impl State {
                 list.list.SetComputeRoot32BitConstant(param, 0, dword);
             }
         }
+        drop(execute_span);
+        clock.lap(Stage::Execute);
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
@@ -6213,8 +6577,30 @@ impl State {
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        self.indirect_last = Some(key);
+        clock.lap(Stage::After);
+        clock.ran();
         true
     }
+}
+
+/// Whether nothing of `p`'s bind is per execution, so that an indirect
+/// execution right after another of it needs no bind of its own
+/// (`crate::indirectcall`): no stage stores to buffers (what is stored is
+/// noted per bind for its write-back) or writes through a root view, none
+/// reads title memory by address (its directory and faults are made ready
+/// per bind), not the structure builder's, no light probe or stand-in for
+/// the indirect light (their tables are kept per bind).
+fn repeats_plainly(p: &HostPipeline, pipeline: usize) -> bool {
+    !crate::pipeline::is_builder(pipeline as This)
+        && p.stages.iter().all(|stage| {
+            let t = stage.translated();
+            !t.stores
+                && stage.root_uavs.is_empty()
+                && !t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY)
+                && stage.shader.probe.is_none()
+                && stage.shader.ambient.is_none()
+        })
 }
 
 /// `DispatchX`: the counts are threads (the console's dispatch initiator bit
@@ -6489,6 +6875,8 @@ pub(crate) fn table_line(frames: f64) {
         }
     }
     crate::tablecosts::line(frames);
+    crate::indirectcall::line(frames);
+    crate::bindsplit::line(frames);
     crate::viewstore::line(frames);
     crate::tablefill::line(frames);
     crate::bindholders::line(frames);

@@ -2843,6 +2843,8 @@ impl std::hash::Hasher for PageHash {
 pub(crate) fn landing(at: usize, len: usize) {
     crate::ownbuf::beside(crate::ownbuf::Beside::Landing, at as u64, 0, len as u64);
     crate::ownbuf::account::landed(at, len);
+    #[cfg(feature = "diagnostics")]
+    crate::readsites::landing(at, len);
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
@@ -3639,6 +3641,9 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     {
         let mut g = guards_timed();
         open(&g, at, at.saturating_add(len));
+        // (A guard of the read census's there would make the kernel's write fail.)
+        #[cfg(feature = "diagnostics")]
+        crate::readsites::kernel_writing(first * BLOCK, (last - first) * BLOCK);
         if len != 0 {
             // Nothing known of them stands while they are left alone.
             let absent: Vec<usize> = g.absent.range(first..last).collect();
@@ -3667,6 +3672,8 @@ impl Drop for KernelWrite {
         if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
             g.kernel.swap_remove(i);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::readsites::kernel_wrote(self.0 * BLOCK, (self.1 - self.0) * BLOCK);
     }
 }
 

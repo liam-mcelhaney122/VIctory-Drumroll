@@ -87,6 +87,11 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 /// kept and the bytes of their host code. None of them is ever let go.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Microseconds spent getting shaders' translations ([`Shader::translated_in`]: from the cache or
+/// translated now, with what is worked out of them), for `victory warm`'s timing lines.
+#[cfg(windows)]
+pub(crate) static TRANSLATE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// What the shader table and the pipeline library keep in memory:
 /// containers and their bytes, translations and their bytes, the bytes of
 /// the library's file (kept whole while the library lives) and what its
@@ -171,7 +176,10 @@ impl Shader {
             .get_or_init(|| {
                 let done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
-                    victory_shader::emit::with_title_roots(titled, || translate(&self.container))
+                    let began = std::time::Instant::now();
+                    let done = victory_shader::emit::with_title_roots(titled, || translate(&self.container));
+                    TRANSLATE_US.fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                    done
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -595,6 +603,7 @@ pub(crate) fn note_drop(this: This) {
 #[cfg(windows)]
 pub(crate) fn creation_report() {
     tracing::info!("{}", make::creation_line());
+    library_counts("since the start");
 }
 
 /// Counts a draw or dispatch dropped for `why` (diagnostics).
@@ -909,6 +918,26 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 pub fn save_pipeline_cache() {
     library::save(true);
     known::flush();
+    library_counts("at the end of the run");
+}
+
+/// The pipeline library's counts since the start, printed whether or not
+/// anything was saved (the save's own line is printed only when a pipeline
+/// was added or the early list changed): with the five-second lines, and at
+/// the end of a run that ends through the title's suspension. A run stopped
+/// from outside (the bench harness's close ends the process without that
+/// path) has its last five-second line as its end figure.
+#[cfg(windows)]
+pub(crate) fn library_counts(when: &str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    tracing::info!(
+        made = library::MADE.load(Relaxed),
+        loaded = library::LOADED.load(Relaxed),
+        dropped_being_made = make::CREATION[make::DROPPED_BEING_MADE].load(Relaxed),
+        started_early = library::EARLY.load(Relaxed),
+        last_save_bytes = library::SAVED.load(Relaxed),
+        "host pipeline library counts {when}"
+    );
 }
 
 #[cfg(test)]
