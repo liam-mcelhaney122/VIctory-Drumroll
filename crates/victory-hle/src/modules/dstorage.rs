@@ -2105,7 +2105,10 @@ fn use_bcpack_tables(dir: std::path::PathBuf) {
 
 #[cfg(test)]
 fn load_bcpack_tables() -> Result<Tables, String> {
-    let dir = BCPACK_DIR.get().ok_or("no folder set for the test tables")?;
+    let Some(dir) = BCPACK_DIR.get() else {
+        // The replay of a real log decodes the title's data.
+        return Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"));
+    };
     let bytes = std::fs::read(dir.join("tables.bin")).map_err(|e| e.to_string())?;
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
@@ -3150,6 +3153,176 @@ mod tests {
         wrong[7] ^= 1;
         assert_eq!(merge::check::compare(&files, 100, &wrong), Some(false));
         assert_eq!(merge::check::compare(&files, 9_990, &[0u8; 20]), None, "past the end");
+    }
+
+    /// The title's requests of a streaming log, replayed through our queues
+    /// and workers with their real files, offsets, sizes and codecs, decoded
+    /// into memory of our own (page destinations become plain buffers),
+    /// without the title. One thread per queue of the log submits its
+    /// batches at their logged times (relative to the window's start) and
+    /// waits for each, as the title does. The packages are opened read-only
+    /// through the factory; nothing of them is kept or written.
+    ///
+    /// `VICTORY_REPLAY_LOG=<log> VICTORY_REPLAY_GAME=<folder>
+    /// VICTORY_REPLAY_WINDOWS=<from ms>-<to ms>:<mode>,...` (mode `off`,
+    /// `serial` or `spread`), with `VICTORY_STREAM_LAG=1` and
+    /// `VICTORY_DSTORAGE_WORKERS=6`, in a release build: `cargo test --release
+    /// ... replay_a_streaming_log -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "reads the game's packages; VICTORY_REPLAY_* name the log, folder and windows"]
+    fn replay_a_streaming_log() {
+        use std::collections::{BTreeMap, HashMap};
+        use std::io::BufRead;
+        assert!(lag::on(), "set VICTORY_STREAM_LAG=1");
+        let log = std::env::var("VICTORY_REPLAY_LOG").expect("VICTORY_REPLAY_LOG");
+        let game = std::path::PathBuf::from(std::env::var("VICTORY_REPLAY_GAME").expect("VICTORY_REPLAY_GAME"));
+        let windows: Vec<(u64, u64, String)> = std::env::var("VICTORY_REPLAY_WINDOWS")
+            .expect("VICTORY_REPLAY_WINDOWS")
+            .split(',')
+            .map(|w| {
+                let (range, mode) = w.split_once(':').expect("<from>-<to>:<mode>");
+                let (a, b) = range.split_once('-').expect("<from>-<to>");
+                (a.trim().parse().unwrap(), b.trim().parse().unwrap(), mode.trim().to_string())
+            })
+            .collect();
+        // One pass over the log: files, intermediate sizes, requests.
+        let mut names: HashMap<String, String> = HashMap::new();
+        let mut intermediate: HashMap<(u64, u64), u32> = HashMap::new();
+        // (lane, seq, file, offset, source, destination, options, submitted, done)
+        let mut rows: Vec<(u64, u64, String, u64, u32, u32, u64, u64, u64)> = Vec::new();
+        let (lo, hi) = (windows.iter().map(|w| w.0).min().unwrap(), windows.iter().map(|w| w.1).max().unwrap());
+        for line in std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(&log).unwrap()).lines() {
+            let line = line.unwrap();
+            let p: Vec<&str> = line.split('\t').collect();
+            match p.as_slice() {
+                ["F", addr, name] => {
+                    names.insert(addr.to_string(), name.to_string());
+                }
+                ["T", lane, seq, _, mid, ..] => {
+                    intermediate.insert((lane.parse().unwrap(), seq.parse().unwrap()), mid.parse().unwrap());
+                }
+                ["R", lane, seq, file, offset, source, destination, options, _, submitted, _, done, _] => {
+                    let done: u64 = done.parse().unwrap();
+                    if done < lo || done > hi {
+                        continue;
+                    }
+                    rows.push((
+                        lane.parse().unwrap(),
+                        seq.parse().unwrap(),
+                        file.to_string(),
+                        offset.parse().unwrap(),
+                        source.parse().unwrap(),
+                        destination.parse().unwrap(),
+                        u64::from_str_radix(options, 16).unwrap(),
+                        submitted.parse().unwrap(),
+                        done,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        // Our file objects, opened read-only through the factory.
+        let mut files: HashMap<String, usize> = HashMap::new();
+        for row in &rows {
+            if row.6 & MEMORY_SOURCE != 0 || files.contains_key(&row.2) {
+                continue;
+            }
+            let name = &names[&row.2];
+            let rest = name.split_once(":\\").map_or(name.as_str(), |(_, r)| r);
+            files.insert(row.2.clone(), open(&game.join(rest)) as usize);
+        }
+        println!("# {} requests in the windows, {} files", rows.len(), files.len());
+        println!("window\tmode\trequests\tbatches\twall s\tlate batches\tfile reads\tunder 50 us %\tMB read\tjoined n\tjoined ms p50/p95/max\talone n\talone ms p50/p95/max\tfailed");
+        for (from, to, mode) in &windows {
+            merge::SERIAL_FOR_TEST.store(if mode == "serial" { 1 } else { 2 }, Ordering::Relaxed);
+            let merging = mode != "off";
+            // By lane, batches: runs of consecutive numbers submitted within 1 ms.
+            /// A request as numbers only (its pointers are file objects and null), for the lanes' threads.
+            struct Plain(Request);
+            // SAFETY: a file object pointer the factory made and a null destination.
+            unsafe impl Sync for Plain {}
+            unsafe impl Send for Plain {}
+            let mut lanes: BTreeMap<u64, Vec<Vec<(u64, Plain)>>> = BTreeMap::new();
+            let mut mine: Vec<_> = rows.iter().filter(|r| r.8 >= *from && r.8 <= *to && r.6 & MEMORY_SOURCE == 0).collect();
+            mine.sort_by_key(|r| (r.0, r.1));
+            let mut last: Option<(u64, u64, u64)> = None;
+            for r in &mine {
+                let request = Request {
+                    options: r.6 & !PAGE_DESTINATION,
+                    destination: std::ptr::null_mut(),
+                    page_offset: 0,
+                    destination_size: r.5,
+                    source: files[&r.2] as *const c_void,
+                    offset: r.3,
+                    source_size: r.4,
+                    intermediate_size: intermediate.get(&(r.0, r.1)).copied().unwrap_or(0),
+                    tag: 0,
+                    name: std::ptr::null(),
+                };
+                let batches = lanes.entry(r.0).or_default();
+                let new = last.is_none_or(|(lane, seq, at)| lane != r.0 || seq + 1 != r.1 || at.abs_diff(r.7) > 1);
+                if new {
+                    batches.push(Vec::new());
+                }
+                batches.last_mut().unwrap().push((r.7, Plain(request)));
+                last = Some((r.0, r.1, r.7));
+            }
+            let batches: usize = lanes.values().map(Vec::len).sum();
+            let _ = lag::take_totals();
+            let started = Instant::now();
+            let late = std::sync::atomic::AtomicU64::new(0);
+            std::thread::scope(|scope| {
+                for batches in lanes.values() {
+                    let late = &late;
+                    scope.spawn(move || {
+                        let _forced = merging.then(merge::Forced::on);
+                        let (queue, array) = (new_queue(0), status_array(1));
+                        let done: extern "system" fn(*mut c_void, u32) -> bool = call(array, 0x18);
+                        for batch in batches {
+                            let at = Duration::from_millis(batch[0].0.saturating_sub(*from));
+                            match at.checked_sub(started.elapsed()) {
+                                Some(wait) => std::thread::sleep(wait),
+                                None if started.elapsed() - at > Duration::from_millis(100) => {
+                                    late.fetch_add(1, Ordering::Relaxed);
+                                }
+                                None => {}
+                            }
+                            let mut outs: Vec<Vec<u8>> = batch.iter().map(|(_, r)| vec![0u8; r.0.destination_size as usize]).collect();
+                            for ((_, r), out) in batch.iter().zip(outs.iter_mut()) {
+                                let mut r = r.0;
+                                r.destination = out.as_mut_ptr().cast();
+                                enqueue(queue, &r);
+                            }
+                            enqueue_status(queue, array, 0);
+                            void(queue, 0x30);
+                            let waited = Instant::now();
+                            while !done(array, 0) {
+                                assert!(waited.elapsed() < Duration::from_secs(120), "a batch never completed");
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            drop(outs);
+                        }
+                        void(queue, 0x40);
+                    });
+                }
+            });
+            let wall = started.elapsed().as_secs_f64();
+            let t = lag::take_totals();
+            let ms = |h: &lag::Hist| format!("{:.1}/{:.1}/{:.1}", h.quantile(0.5) as f64 / 1e3, h.quantile(0.95) as f64 / 1e3, h.max() as f64 / 1e3);
+            println!(
+                "{from}-{to}\t{mode}\t{}\t{batches}\t{wall:.1}\t{}\t{}\t{:.1}\t{:.1}\t{}\t{}\t{}\t{}\t{}",
+                mine.len(),
+                late.load(Ordering::Relaxed),
+                t.reads,
+                100.0 * t.fast_reads as f64 / t.reads.max(1) as f64,
+                t.read_bytes as f64 / 1e6,
+                t.joined.len(),
+                ms(&t.joined),
+                t.alone.len(),
+                ms(&t.alone),
+                t.failed,
+            );
+        }
     }
 
     #[test]

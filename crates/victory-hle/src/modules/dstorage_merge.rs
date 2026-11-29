@@ -100,6 +100,9 @@ impl Drop for Forced {
         FORCE.with(|f| f.set(false));
     }
 }
+/// Tests: 1 serial decode, 2 spread over the workers, 0 as the variable says.
+#[cfg(test)]
+pub(super) static SERIAL_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// Tests: joined reads of this file object fail.
 #[cfg(test)]
 pub(super) static FAIL_FILE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -301,6 +304,12 @@ pub(super) fn serving<R>(joined: Option<std::sync::Arc<Joined>>, f: impl FnOnce(
 /// `VICTORY_DSTORAGE_MERGE_SERIAL=1`: a join's requests are decoded on the
 /// worker that read it, one after another (the first form, kept to compare).
 pub(super) fn serial() -> bool {
+    #[cfg(test)]
+    match SERIAL_FOR_TEST.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
     static ONCE: OnceLock<bool> = OnceLock::new();
     super::opted("VICTORY_DSTORAGE_MERGE_SERIAL", &ONCE)
 }
