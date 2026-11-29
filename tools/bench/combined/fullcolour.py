@@ -17,4 +17,6 @@ for p in folder.glob("full-*.png"):
 for frame, second, p in sorted(rows):
     img = read_png(p)
     body = img[70:1010].reshape(-1, 3).mean(axis=0)
-    print(f"{second:4d}s frame {frame:6d}  rgb {body[0]:6.1f} {body[1]:6.1f} {body[2]:6.1f}")
+    # (Mean absolute difference of horizontal neighbours inside the letterbox.)
+    noise = float(abs(img[70:1010].astype("int16")[:, 1:] - img[70:1010].astype("int16")[:, :-1]).mean())
+    print(f"{second:4d}s frame {frame:6d}  rgb {body[0]:6.1f} {body[1]:6.1f} {body[2]:6.1f}  noise {noise:6.2f}")
