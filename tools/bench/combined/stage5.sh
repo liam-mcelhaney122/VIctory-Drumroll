@@ -10,7 +10,8 @@ R="$LOCALAPPDATA/DexNom Runtime/bench/rootlayout-exe"
 LOGS="$R/combined5-chain"
 step() { echo "[stage5] $(date -u +%FT%TZ) $*" | tee -a "$LOGS/chain.txt"; }
 digest() { sha256sum < "$1" | cut -d' ' -f1; }
-EXPECT=e2ff691090b428071868ca63be5a105fdb05ead6629e88580ec77a4693194f45
+# (the staged binary the brief names; a later try names the one this chain staged before)
+EXPECT="${STAGED_EXPECT:-e2ff691090b428071868ca63be5a105fdb05ead6629e88580ec77a4693194f45}"
 COMMIT="$1"
 cd "$WT" || exit 1
 [ "$(git rev-parse --short=9 HEAD)" = "$COMMIT" ] || { step "HEAD is not $COMMIT: stop"; exit 1; }
