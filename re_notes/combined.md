@@ -1469,7 +1469,11 @@ no test named): `error[E0433]: cannot find capture in crate` at `crates\victory-
 (`let world = crate::capture::world_began().is_some();` in `note_case`), the module being
 `#[cfg(all(windows, feature = "diagnostics"))] mod capture;` (`lib.rs` 32-33). The line is
 `fast/nativedesc`'s own (`dd367b8d6`, present at its tip `3d129a6a1`), not a merge hunk: every build
-without diagnostics fails. loader 108 + 2 + 1 passed; hle 1 + 196 + 1 passed (9 ignored); xtask the
+without diagnostics fails. **Fix `78f8ca89b`, mine on the coordinator's word (the one exception to
+not touching a stage's code):** the line under `#[cfg(all(windows, feature = "diagnostics"))]`, and
+`let world = false;` under its negation (a build without diagnostics has no world clock there: the
+cases' "since the world" reads 0); run 9's binary is a diagnostics build, so its figure is unaffected.
+`fast/nativedesc` itself still carries the fault. loader 108 + 2 + 1 passed; hle 1 + 196 + 1 passed (9 ignored); xtask the
 two known failures only; the queue's tests 8 of 8; `go test` of the reader ok. The chain's rule (an
 unexpected failure: no build) stopped it: no build, no staging, no `run9.sh`. Not fixed here (a
 stage's code, not a merge hunk).
