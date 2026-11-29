@@ -281,8 +281,10 @@ const REFUSAL_NAMES: [&str; REFUSALS] = [
 /// The creation's allocator argument (`dl` at title+0x6dce2, bits 0-1 of the
 /// object's byte `+0x10`) below which the title's allocation routine
 /// title+0x2474690 takes the memory from its write-combined general heap
-/// (`re_notes/ownheap.md` 1); 2 and 3 go to another allocator of the title's
-/// (title+0x24746d0, not read).
+/// (`re_notes/ownheap.md` 1); 2 and 3 go to title+0x24746d0, which takes from
+/// the title's general heap (its pool 0, the coherent graphics region of the
+/// logs: `re_notes/ownheap.md` 10). The free compares the same way
+/// (title+0x1086b0).
 const HEAP_KINDS: u8 = 2;
 
 /// Whether a buffer of `bytes` bytes with the usage word `usage`, made the
@@ -338,9 +340,9 @@ pub(crate) fn decide(usage: u16, bytes: u64, way: Option<&WaySoFar>, listed: boo
 /// `kind` is the creation's allocator argument. Only memory the title would
 /// take from its write-combined heap is taken ([`HEAP_KINDS`]): there its own
 /// reads are slow on the console too, so it does not read in volume. What it
-/// asks of its other allocator may be memory it reads cached (the coherent
-/// graphics region); nothing here knows that it does not, so it stays the
-/// title's, counted ([`OTHER`]).
+/// asks of its other allocator lies in its general heap, memory it reads
+/// cached; nothing here knows of such a buffer that the title does not read
+/// it, so it stays the title's, counted ([`OTHER`]).
 pub(crate) fn decide_written(usage: u16, bytes: u64, kind: u8, way: Option<&WaySoFar>, most: u64) -> Result<Rule, Refusal> {
     if usage & UNORDERED != 0 {
         return Err(Refusal::NotUnordered);
