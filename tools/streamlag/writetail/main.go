@@ -160,7 +160,7 @@ func main() {
 	fmt.Printf("# %d read sizes (p50 %d B) and %d piece sizes (mean %.0f B) from the stretch, %d files, %d bands of %.1f %% of each file from %.0f %%\n",
 		len(reads), median(reads), len(pieces), float64(total)/float64(len(pieces)), len(sizeOf), bands, 100*(1-regionLo)/float64(bands), 100*regionLo)
 	fmt.Printf("# plan: reference %d s; write %.1f GiB into %s (at most %d s); reference %d s at %s min after the write\n", *refSecs, *gib, dirAbs, *writeCap, *refSecs, *afterList)
-	free0 := freeBytes(filepath.Dir(dirAbs))
+	free0 := freeBytes(filepath.VolumeName(dirAbs) + string(filepath.Separator))
 	fmt.Printf("# free before: %.1f GB\n", float64(free0)/1e9)
 	if running := processes(*procs, "start"); running["victory.exe"] {
 		fail("a victory.exe runs: no test")
@@ -183,7 +183,7 @@ func main() {
 		} else {
 			fmt.Printf("# scratch deleted: %s\n", dirAbs)
 		}
-		fmt.Printf("# free after: %.1f GB (before %.1f GB)\n", float64(freeBytes(filepath.Dir(dirAbs)))/1e9, float64(free0)/1e9)
+		fmt.Printf("# free after: %.1f GB (before %.1f GB)\n", float64(freeBytes(filepath.VolumeName(dirAbs)+string(filepath.Separator)))/1e9, float64(free0)/1e9)
 	}
 	defer cleanup()
 	processes(*procs, "write")
@@ -219,6 +219,7 @@ func readPhase(name string, k int, reads []rng, secs int, disk *diskCounters, pr
 		}(w)
 	}
 	all := &stat{}
+	cold := 0
 	var dr, dw, dq []float64
 	for t := 1; t <= secs; t++ {
 		time.Sleep(time.Second)
@@ -230,6 +231,13 @@ func readPhase(name string, k int, reads []rng, secs int, disk *diskCounters, pr
 		a, b, c := quant(s.us)
 		fmt.Printf("%s\t%d\t%d\t%.1f\t%.1f/%.1f/%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\n", name, t, s.n, float64(s.bytes)/1e6,
 			a/1e3, b/1e3, c/1e3, pct(s.over50, s.n), pct(s.over100, s.n), pct(s.fast, s.n), d[0]/1e6, d[2]*1e3, d[1]/1e6, d[3]*1e3, d[4])
+		// The summary takes cold seconds only: once the file cache holds
+		// the band (at the drive's good speed within seconds), a second
+		// measures memory, not the drive.
+		if pct(s.fast, s.n) >= 10 {
+			continue
+		}
+		cold++
 		all.n += s.n
 		all.fast += s.fast
 		all.over50 += s.over50
@@ -243,9 +251,10 @@ func readPhase(name string, k int, reads []rng, secs int, disk *diskCounters, pr
 	close(stop)
 	wg.Wait()
 	a, b, c := quant(all.us)
-	el := time.Since(started).Seconds()
-	fmt.Printf("# %s (band %d): %.0f reads/s, read p50 %.2f ms p95 %.1f ms worst %.1f ms, over 100 ms %.2f %%, under 50 us %.1f %%, disk ms a read (mean of seconds) %.1f, disk write MB/s (mean) %.1f, queue (mean) %.1f\n",
-		name, k, float64(all.n)/el, a/1e3, b/1e3, c/1e3, pct(all.over100, all.n), pct(all.fast, all.n), mean(dr), mean(dw), mean(dq))
+	el := float64(cold)
+	_ = started
+	fmt.Printf("# %s (band %d), %d cold seconds (under 10 %% from the cache): %.0f reads/s, read p50 %.2f ms p95 %.1f ms worst %.1f ms, over 100 ms %.2f %%, under 50 us %.1f %%, disk ms a read (mean of seconds) %.1f, disk write MB/s (mean) %.1f, queue (mean) %.1f\n",
+		name, k, cold, float64(all.n)/el, a/1e3, b/1e3, c/1e3, pct(all.over100, all.n), pct(all.fast, all.n), mean(dr), mean(dw), mean(dq))
 }
 
 func reader(reads []rng, k int, seed int64, stop chan struct{}) {
