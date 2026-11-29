@@ -126,12 +126,17 @@ pub(crate) fn lay_out(count: u32, reach: u32) -> bool {
 /// Told by the host heap's making: whether the title's view heap of `count`
 /// slots is laid out one for one, with `dynamic` slots beside; what the
 /// title's pool asked for and became.
-pub(crate) fn heap_laid(count: u32, dynamic: u32, done: bool) {
+pub(crate) fn heap_laid(count: u32, dynamic: u32, null: u32, done: bool) {
     let asked = [SEEN[0].load(Relaxed), SEEN[1].load(Relaxed)];
     let base = IMAGE.load(Relaxed) as usize;
     // SAFETY: a dword of the mapped image's data (the pool's count, as the
     // stub left it).
     let now = if base == 0 { 0 } else { unsafe { ((base + 0xa94_3914) as *const u32).read_volatile() } };
+    // (What the heap's count says of the views and samplers below the pool,
+    // and how many blocks of 128 KiB would fit: for the log.)
+    let views = count.saturating_sub(now.saturating_mul(BLOCK_SLOTS));
+    let agrees = now != 0 && title_slots(views, now) == count;
+    let most = blocks_that_fit(views, null, FLOOR);
     HEAP.store(done, Relaxed);
     if done {
         tracing::info!(
@@ -140,6 +145,9 @@ pub(crate) fn heap_laid(count: u32, dynamic: u32, done: bool) {
             asked_blocks = asked[0],
             block_bytes = asked[1],
             blocks = now,
+            views_below_pool = views,
+            count_is_views_plus_pool = agrees,
+            most_blocks_that_fit = most,
             "tables at fill: the title's view heap is the host's slot for slot ({count} slots, {dynamic} dynamic beside); its pool asked {} blocks of {} bytes and has {now} (VICTORY_TABLES_AT_FILL)",
             asked[0],
             asked[1],
@@ -150,6 +158,7 @@ pub(crate) fn heap_laid(count: u32, dynamic: u32, done: bool) {
             asked_blocks = asked[0],
             block_bytes = asked[1],
             blocks = now,
+            most_blocks_that_fit = most,
             "tables at fill: the title's view heap does not fit the host's slot for slot; every table goes the old way"
         );
     }

@@ -2018,7 +2018,7 @@ impl HostHeap {
         };
         tracing::debug!(count, sampler, "host descriptor heap");
         if let Some((fits, _)) = laid {
-            crate::tablesfill::heap_laid(count, extra, fits && size > count);
+            crate::tablesfill::heap_laid(count, extra, null, fits && size > count);
         }
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
