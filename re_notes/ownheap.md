@@ -195,9 +195,9 @@ refuse both. Buffers with unordered access keep the first rule and its own switc
 **Only memory the title asks of this heap is taken**: the creation's allocator argument (`dl` at
 `title+0x6dce2`, bits 0-1 of the object's byte `+0x10`) must be below 2, the values for which
 `title+0x2474690` goes to the pool's allocation `title+0x221ad20` (section 1). Values 2 and 3
-go to `title+0x24746d0`, which I have not read; what it serves may be memory the title reads
-cached, so those buffers stay the title's and are counted, with their bytes, since the start
-(the line's `asked_without_unordered_access_since_start`). Section 10 says what that is for.
+go to `title+0x24746d0`, which takes from pool 0, the title's general heap (section 10): memory
+the title reads cached, so those buffers stay the title's and are counted, with their bytes,
+since the start (the line's `asked_without_unordered_access_since_start`).
 - Removes, for every buffer taken: host copy, refresh, send, write watch, guard, landing, and
   the wait for flights before a fill of it (nothing of it is ever in the air). The blamed waits
   were fills of constant buffer objects that a title copy on the card writes (card_steps.rs,
@@ -207,13 +207,19 @@ cached, so those buffers stay the title's and are counted, with their bytes, sin
   `title+0x248e070`, `title+0x75440` and `title+0x5b67c80` allocate (not read by me). The write
   watch still walks the heap for those; how much less is the run's to say.
 - Can go wrong:
-  - the title frees a buffer's memory by another way than `title+0x1086b0`. The earlier reading
-    names that routine's five callers; I have not read `title+0x248e070` and `title+0x75440`
-    (other takers of the pool's memory), nor whether a lock that discards gives a buffer new
-    memory. A pool pointer in the title's own free would be an address outside its pool: the
-    title's pointer checks (`title+0x291a00`, `title+0xbfaea0`, `title+0x54933c0`) decide what
-    happens then. The film through films of `VICTORY_CARD_UA` shows it for shader-written
-    buffers only;
+  - the title frees a buffer's memory by another way than `title+0x1086b0`. **Read now, by
+    direct calls**: `title+0x1086b0(kind, memory)` first asks a small-block allocator whether
+    the memory is its own (`title+0x2472e80`, a range at `title+0x75df1b8`), then gives it to
+    the pool's free `title+0x2472ef0` for `kind < 2` and to pool 0's free `title+0xbfae70`
+    otherwise. The pool's free has two other direct callers and neither is handed a buffer
+    object's memory: `title+0x248bf00`, a teardown that gives back the one block its object
+    keeps at `+0x50` (taken by `title+0x248e070` with `title+0x221ad20(bytes at +0x5b4, 0x100)`),
+    and `title+0xbfafb0`, the free of a pair of routines reached only through pointers whose
+    allocation is `title+0x75440(bytes, which)`. The allocation routine `title+0x2474690` has
+    only the two creations as callers, so no other routine gives a buffer new memory by a
+    direct call (a lock that discards included). **Not excluded**: a call through a pointer,
+    which the export's caller lists do not show. The line's `stray_frees` and a free of pool
+    memory that never comes (the pool filling up over a film) are how a run would show one;
   - the title writes a buffer the card has yet to read. On the console the card reads the
     title's memory itself, so the title already waits for its fences; that holds here while
     the layer tells the title of a submission only after the host ran it. The owned buffer of
@@ -298,7 +304,9 @@ with them the submission's asking for those ranges.
    unordered access that the processor also writes is still refreshed by the watch.
 3. **Buffers refused**: bigger than `VICTORY_OWN_HEAP_MOST`, a full pool, a creation not told.
 4. **Memory taken from the pool by other routines than the buffer and texture creations**:
-   `title+0x248e070`, `title+0x75440`, `title+0x5b67c80` (not read).
+   one block of `title+0x248e070`'s object (bytes at its `+0x5b4`, aligned to 256), whatever
+   the pointer-reached `title+0x75440` hands out (aligned to 256; its users not read), one
+   block of `title+0x5b67c80` (not read). What the card does with them is not known.
 
 When 1 to 4 are answered nothing in the heap is asked of the watch, and the heap can be
 allocated without `MEM_WRITE_WATCH` (the switch `fast/portline` builds). The whole range in card
@@ -312,11 +320,19 @@ The pool is not shaped after a region: it answers the buffer creation's allocati
 whichever of the title's allocators the call would have reached, and `ownheap`'s steps act on
 "is this address in the pool". So nothing has to be written again for a second region **for
 buffers that `title+0x6dc20` makes**. What is needed:
-1. **Who allocates there.** Not read. The first candidate is `title+0x24746d0` (allocator
-   argument 2 and 3 of the same call); the count since the start in this stage's line says
-   how many such buffers there are and their bytes. If the region is filled by other routines
-   (streamed resources placed over memory they are handed), the buffer creation's patch does
-   not see them and they need their own notice.
+1. **What the region is: the title's general heap, not a graphics heap.** `title+0x24746d0`
+   (allocator argument 2 and 3 of the buffer and texture creations) takes from
+   `title+0x4fc99c0(0, 0)`, pool 0 of the nine, "Game Virtual" by the name table (**read**).
+   Pool 0's size in the row the runs use is `0x48a00000` (section 1), and the log's region is
+   `0x900000000+0x48a00000`, allocated in the line before the heap's (**measured**:
+   `20261128-194920-combined3\run.log` lines 108-109). **Derived**: the coherent region is
+   that pool, the heap every ordinary allocation of the title's comes from; it was asked for
+   as graphics memory so that buffers and textures can lie in it. That is why the title reads
+   it cached, and why its rows are small (22.6 askings, 28.6 MB walked, 0.38 MB refreshed a
+   frame). **It cannot be moved whole into card memory by any route**: the title's own data
+   live there. Only what the card reads of it matters: the buffers and textures of argument 2
+   and 3, which come through the same two creations. The count since the start in this
+   stage's line says how many such buffers there are and their bytes.
 2. **A read census of the region before any rule takes its buffers**: the title asks for that
    memory cached, so it may read it, and a read of card memory costs 0.8 to 3.4 us a load. The
    census cannot be made after the move (card memory cannot be guarded).
