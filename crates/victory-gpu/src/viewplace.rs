@@ -260,6 +260,13 @@ pub(crate) fn made(
     cpu_only: bool,
     make: impl FnOnce() -> Option<Kept>,
 ) -> Option<Kept> {
+    let make = || {
+        let made = make();
+        if made.is_some() {
+            made_for_table();
+        }
+        made
+    };
     if !on() {
         return make();
     }
@@ -302,6 +309,9 @@ pub(crate) fn made(
                 let kept = e.kept.clone();
                 drop(held);
                 count(Count::Served, 1);
+                if IN_TABLES.get() {
+                    count(Count::TableCopies, 1);
+                }
                 return Some(kept);
             }
             None => Count::MissEmpty,
@@ -380,15 +390,57 @@ enum Count {
     CheckTwin,
     CheckKept,
     CheckNotMade,
+    // Condition (A) of `plan.md` P.goal: descriptor work for draws' tables.
+    TableMakings,
+    TableCopies,
+    TablesMade,
+    TablesHashed,
+    RecordsHashed,
 }
 
-const COUNTS: usize = 13;
+const COUNTS: usize = 18;
 
 static COUNTED: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 thread_local! {
     static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static COUNTING: std::cell::Cell<[u64; COUNTS]> = const { std::cell::Cell::new([0; COUNTS]) };
+    static COUNTED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static IN_TABLES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the thread is in a draw's or dispatch's descriptor tables
+/// (`crate::draw::State::tables`): makings there are counted as condition
+/// (A)'s.
+pub(crate) struct InTables(bool);
+
+impl Drop for InTables {
+    fn drop(&mut self) {
+        IN_TABLES.set(self.0);
+    }
+}
+
+pub(crate) fn in_tables() -> InTables {
+    InTables(IN_TABLES.replace(true))
+}
+
+/// A host descriptor was made (not copied from a place) for whatever asked;
+/// counted if a draw's tables asked.
+pub(crate) fn made_for_table() {
+    if IN_TABLES.get() {
+        count(Count::TableMakings, 1);
+    }
+}
+
+/// A table made afresh in dynamic slots for a draw.
+pub(crate) fn table_made() {
+    count(Count::TablesMade, 1);
+}
+
+/// A table's `records` read and hashed to find it again.
+pub(crate) fn table_hashed(records: u64) {
+    count(Count::TablesHashed, 1);
+    count(Count::RecordsHashed, records);
 }
 
 /// Added to the thread's counts, and to the shared ones every 1,024 asks
@@ -400,11 +452,15 @@ fn count(what: Count, n: u64) {
     COUNTING.with(|c| {
         let mut counts = c.get();
         counts[what as usize] += n;
-        if counts[Count::Asked as usize] >= 1024 || matches!(what, Count::CheckBytes | Count::CheckTwin | Count::CheckKept | Count::CheckNotMade) {
+        let here = COUNTED_HERE.get() + 1;
+        if here >= 1024 || matches!(what, Count::CheckBytes | Count::CheckTwin | Count::CheckKept | Count::CheckNotMade) {
             for (total, n) in COUNTED.iter().zip(counts) {
                 total.fetch_add(n, Relaxed);
             }
             counts = [0; COUNTS];
+            COUNTED_HERE.set(0);
+        } else {
+            COUNTED_HERE.set(here);
         }
         c.set(counts);
     });
@@ -419,6 +475,18 @@ pub(crate) fn line(frames: f64) {
     let epoch = epoch();
     let moved = epoch.wrapping_sub(LAST_EPOCH.swap(epoch, Relaxed)) as f64 / frames;
     let at = |what: Count| c[what as usize];
+    if at(Count::TableMakings) + at(Count::TableCopies) + at(Count::TablesMade) + at(Count::TablesHashed) > 0.0 {
+        tracing::info!(
+            "condition (A) per frame, descriptor work for draws' tables: {:.0} host descriptors made, {:.0} copied from a view's place \
+             (found by the record's words), {:.0} tables made afresh in dynamic slots, {:.0} tables hashed by their records ({:.0} records read); \
+             the condition is 0 in all (tables bound by holders' runs are counted in their own line)",
+            at(Count::TableMakings),
+            at(Count::TableCopies),
+            at(Count::TablesMade),
+            at(Count::TablesHashed),
+            at(Count::RecordsHashed),
+        );
+    }
     if at(Count::Asked) + at(Count::NotCpuOnly) == 0.0 {
         return;
     }

@@ -3207,6 +3207,9 @@ impl HostHeap {
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
+        if kept.is_some() {
+            crate::viewplace::made_for_table();
+        }
         if kept.is_none() {
             null_for(view, self.at(index));
         }
