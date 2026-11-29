@@ -1328,3 +1328,13 @@ as `makers-before-run9.txt` before run 9; before a repeat, keeps run 9's as `mak
 and puts the starting table back; before 9t, keeps the judged run's as `makers-after-judged.txt`
 and puts the starting table back (`CARD_UA_TABLE=new` gives 9t the judged run's table instead);
 after 9t, the judged run's table goes back into `makers.txt`, so later runs decide with the booking.
+
+### 15.6 The sixth merge: `fast/heapbufs` `81bc1d7e5`
+
+Merge `fast/heapbufs` `81bc1d7e5`, `--no-ff`, **no conflict** (git merged `parse.go` by itself).
+It brings the silent counting form of `VICTORY_PROOF` (`proof.rs`: rows by caller or guard and
+region, written at the close request and at a normal exit) and the port line's
+`submissions_asking` (`watch.rs`). **Checked after the merge (read):** the `Fig` enum and `NAMES`
+127 and 127 in the same order; the Go reader's `Figs` and `NAMES` name the same 127 figures.
+`make_env9.py` needs no change: the `proof` stage puts `VICTORY_PROOF=1` in run 9, and
+`VICTORY_ASK_CENSUS=1` comes from 8b's set; the time form takes both out.
