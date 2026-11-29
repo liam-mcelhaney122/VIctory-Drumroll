@@ -940,3 +940,56 @@ check (the world's first second only), **O** the host-list oracle (218 of 8,332 
 intervals; quiet 58.5 over 11), 113-155 s 49.3 ms (8; quiet 49.2), 178 s to the close 35.0 ms (3;
 quiet 34.5). Driver background mean 2.8 ms a frame (median 0), busy at 0-16 s and 160-176 s
 (dense window).
+
+### 14.2 The split run 8a (`combined8a`; run `20261129-063326-combined8a`)
+
+On the coordinator's word: run 8's staged binary (sha256 `22f8b601...2a49`, checked before the plan
+and again before the run), `cache-place`, `combined8a-env.txt` = run 8's set less
+`VICTORY_VIEW_PLACES_AT_CREATE` (122 switches; `make_env8a.py`, `run8a.sh`, commit `2f632a1e0`).
+Chain log `combined8a-chain\chain.txt`, readings `combined8a-readings\`.
+
+**Machine turn (measured):** plan 0 to make, 0 to put in; rest 10:55:47-11:10:49; probes bands 9-13:
+cold seconds 1, 0, 0, 0, 0 (probes 2-5 print NaN reads: no cold second at all, which no earlier
+chain shows; not looked into); run from 11:33:26, world 11:34:37.03, close request 11:37:55.23
+(198.2 s, 3,687 frames); frames 1,612 MB; the save at the close: nothing new.
+
+**Read in the coordinator's order (measured):**
+1. Device kept: no ERROR, removal or panic line; "no free dynamic descriptor slots" 0; pool patch as
+   run 8's (216 asked, 144, count_is_views_plus_pool=true).
+2. Library `made=0 loaded=3269 dropped_being_made=0`; the one frame with pipelines being made (343)
+   is at the start screen, 61 s before the world.
+3. **The places check is 0 in every one of its 230 lines** (no warning line); **the fill check is 0
+   in every line**, the world's first second included (8,171 fills compared over the lines). The
+   host-list oracle: 152 of 5,839 lists with differences (1,815 title calls), not compared none,
+   the same kinds as run 8's; 2.6 %, as run 8's 218 of 8,332.
+   **So the places made at creation served the places that outlived their copies (and the first
+   second's fill differences); the per-copy validity alone does not.**
+4. Fill line (median; run 8 / 7c): fills 6,622 (6,699), slots named 47,511 (48,458), written from
+   a place 695 (7,119), constant 2,531 (4,402); the fill 10.5 ms of the title's threads (21.8 / 28.5);
+   binds 13,121, bound as filled 263 (2,029 / 499); fills stopped at their first slot without a place
+   3,995 (2,629); binds 3.8 ms. Fall-backs (median): not filled 5,970, no place 4,886, place stale 742,
+   moved 608. Port line: `tables_at_fill` 369.8 against `tables_fell_back` 10,735.9 = **3.3 %** (run 8
+   21.6 %, 7c 4.5 %); by reason not filled 4,986 (46 %), no place 4,375 (41 %), moved 716 (7 %),
+   place stale 658 (6 %). Without places at creation "no place" is the larger reason again, as the
+   stage A agent derived (10.1); per-copy validity took "place stale" from 9 % (7c) to 6 %.
+5. Picture: dense window 197 frames, card noise at most 2.34; order pelican card (163 s), sunset
+   beach (164-167 s), deer card (168-169 s), shark card (170-171 s), as run 8's and 7c's (shifted by
+   about 4 s against 7c in this clock). **The sunset beach is graded as in run 8** (region 146-149 /
+   86-89 / 44-47 against 7c's 140 / 91 / 66): the grade difference is **not** from the places at
+   creation. What remains of run 8's differences from 7c: the host lists of the two passes (the
+   oracle's differences), the merged revisions of the port line, textures (`observe`), the land
+   check, the census and the proof, and stage A's other parts. Not separated.
+6. Frame time (port line intervals; the proof's 65,554 warning lines are in this run too, so not a
+   clean time): film 21-113 s 56.4 ms (17 intervals; quiet 58.2 over 12), 113-155 s 51.6 ms (7; quiet
+   51.2), 178 s to the close 35.4 ms (4; quiet 34.0). 7c: 51.3 / 49.4 / 34.7.
+
+**What 8a is a result for** (figures the oracle's differences do not touch): the device and the
+library; the places check and the fill check; every stage A figure (the fill, the binds, the
+fall-backs by reason, the places line and its census, root tables, slots mirrored), since they are
+counted where the title fills and binds, whichever form then records the list; every stage B figure
+(askings and their census, guards, the proof's counts, the own heap's check and census, the card-UA
+census, the land check, the texture observer), counted at the watch, the guards and the landings.
+**Not** a result for: the picture of what the two host-listed passes (`+0x111c540`, `+0x1353d40`)
+draw and anything that reads it (the grade of the sunset shot is open); the (C) figures' meaning as
+an equal recording; the frame time (the proof's logging, besides the host lists' own cost on the
+title's threads).
