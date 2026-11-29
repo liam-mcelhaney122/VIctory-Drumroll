@@ -518,3 +518,21 @@ The places' counts are per thread, each written by its thread alone, and summed 
 port line's way): exact for the line's interval up to a count being added while the line reads it.
 The line now also prints copies gone, the epoch's movers (promotions, other buffers over memory,
 texture levels) and the old `copies_gone` sum for comparison, and sweeps split stale and unused.
+
+### 9.7 One branch for stage A, and the next combined run
+
+`fast/nativedesc` now holds A2 (`fast/tablesfill` `324a8468c`), A3 (`fast/tablesrest` `5c0203e92`,
+merged `e744fe8de`), `fast/combined` up to `959b163a8` (merged `bf07f1e08`; its only change
+to the places, the sweep's size rule of `a334b29e4`, is kept in the sets, with its size bound per
+place) and this revision. A3's outside tables reach the places only through `HostHeap::fill_slot`,
+so they follow the per-copy validity and the moved-slot rule of 9.2 and 9.5 without a change of
+their own.
+
+Settings for the next combined run (on top of its own set): `VICTORY_VIEW_PLACES=1`,
+`VICTORY_VIEW_PLACES_CHECK=64`, `VICTORY_VIEW_PLACES_CELLS` unset (2^17), `VICTORY_TABLES_AT_FILL`
+and `VICTORY_TABLES_REST` as their notes ask, with their checks. Read: in `view places per frame`,
+served against made, misses by reason (no place, the epoch moved, its copy went, another view),
+"set full", copies gone and the epoch's movers by name; the check (must be 0, "another resource"
+above all: a place that outlived its copy); A2's fall-backs "no place" and "place stale" against
+run 6; the port line's (A) figures; private bytes against run 6 with the same own heap (the
+store logs its bytes at start).

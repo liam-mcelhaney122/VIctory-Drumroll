@@ -1019,23 +1019,29 @@ mod tests {
                 Some(Some(resource.clone()))
             })
         };
-        let epoch_then = epoch();
+        // (Another test may move the epoch or let a copy go meanwhile: what
+        // follows is asserted only while neither moved.)
+        let (epoch_then, gone_then) = (epoch(), GONE.load(Relaxed));
+        let quiet = |gone: u64| epoch() == epoch_then && GONE.load(Relaxed) == gone;
         ask(words_a, &view_a, &first, slot(0));
         ask(words_b, &view_b, &second, slot(1));
         let made_then = makings.get();
         // Served: no making, the place's resource handed out.
         let kept = ask(words_a, &view_a, &first, slot(2));
-        if epoch() == epoch_then {
+        if quiet(gone_then) {
             assert_eq!(makings.get(), made_then);
             assert_eq!(kept.flatten().map(|k| k.as_raw()), Some(first.as_raw()));
             // The first copy goes: its place is stale, the other's stands.
             copy_gone(&first);
+            let gone_now = GONE.load(Relaxed);
             ask(words_a, &view_a, &first, slot(2));
             assert_eq!(makings.get(), made_then + 1, "a place that outlived its copy was served");
             ask(words_b, &view_b, &second, slot(3));
-            assert_eq!(makings.get(), made_then + 1, "another copy's going staled a place");
-            // At the fill: the place made again after the copy went is copied.
-            assert!(matches!(fill_into(words_a, slot(3)), AtFill::Copied(..)));
+            if quiet(gone_now) {
+                assert_eq!(makings.get(), made_then + 1, "another copy's going staled a place");
+                // At the fill: the place made again after the copy went is copied.
+                assert!(matches!(fill_into(words_a, slot(3)), AtFill::Copied(..)));
+            }
         }
         TEST_ON.set(false);
     }
@@ -1056,11 +1062,12 @@ mod tests {
         // (Keys no other test's views take.)
         let words = [VIEW_TAG, 0x7ffe_0001, 0x0765_4321];
         let view = View::Shader(0x5252_0000, None);
+        // (Read before the making: another test may move either meanwhile.)
+        let (epoch_then, gone_then) = (epoch(), GONE.load(Relaxed));
         made(&view, words, slot(0), None, false, true, || {
             null_view(host, slot(0), 12);
             Some(None)
         });
-        let epoch_then = epoch();
         match fill_into(words, slot(1)) {
             AtFill::Copied(v, kept) => {
                 assert_eq!(v, view);
@@ -1070,7 +1077,9 @@ mod tests {
             }
             // (Another test moved the epoch between the making and the fill.)
             AtFill::Epoch => assert_ne!(epoch(), epoch_then),
-            _ => panic!("a place made just now"),
+            // (A copy went while it was made: not placed.)
+            AtFill::Empty => assert_ne!(GONE.load(Relaxed), gone_then),
+            AtFill::Unplaced => panic!("a place made just now"),
         }
         // Another record's key: no place.
         assert!(matches!(fill_into([VIEW_TAG, 0x7ffe_0002, 0x0765_4321], slot(2)), AtFill::Empty));
