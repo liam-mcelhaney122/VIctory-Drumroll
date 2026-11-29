@@ -17,7 +17,7 @@ if MSYS_NO_PATHCONV=1 /c/Windows/System32/tasklist.exe /fo csv /nh | grep -qi '^
 w() { echo $((1795815384202 + $1 * 1000)); }
 export VICTORY_REPLAY_LOG='C:\Users\Liam\AppData\Local\Temp\claude\0a4fa67e713e57f0\4f45035f-f462-4ce2-9862-71a4d3d195f1\scratchpad\run7\dstorage.log'
 export VICTORY_REPLAY_GAME='C:\Users\Liam\Downloads\GTA6.Xbox.v1.0.2.1'
-export VICTORY_REPLAY_WINDOWS="$(w 150)-$(w 170):off,$(w 150)-$(w 170):off,$(w 150)-$(w 170):serial,$(w 150)-$(w 170):spread,$(w 150)-$(w 170):spread,$(w 150)-$(w 170):serial,$(w 150)-$(w 170):off"
+export VICTORY_REPLAY_WINDOWS="$(w 150)-$(w 170):off,$(w 150)-$(w 170):mark,$(w 150)-$(w 170):spread,$(w 150)-$(w 170):mark,$(w 150)-$(w 170):spread,$(w 150)-$(w 170):off"
 export VICTORY_STREAM_LAG=1 VICTORY_DSTORAGE_WORKERS=6 VICTORY_INFLATE=libdeflate
 cd "$ROOT"
 cargo test --release -p victory-hle --features diagnostics -- replay_a_streaming_log --ignored --nocapture --test-threads=1 > "$OUT/replay.txt" 2>&1
