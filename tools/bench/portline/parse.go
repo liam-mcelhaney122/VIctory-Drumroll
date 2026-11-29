@@ -4,7 +4,43 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
+
+// RunRule are the figures whose rule is zero over the run, not over the film
+// (the line's ` | S name_since_start=N` section; crate::portline::RUN_RULE).
+var RunRule = []string{"unwatched_asks", "announced_partial", "announced_misses", "tex_unannounced"}
+
+// IsRunRule says whether `name` is one of RunRule.
+func IsRunRule(name string) bool {
+	for _, n := range RunRule {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+// Stamp is the time at the head of a log line, if it has one.
+func Stamp(s string) (time.Time, bool) {
+	head, _, _ := strings.Cut(s, " ")
+	t, err := time.Parse(time.RFC3339Nano, head)
+	return t, err == nil
+}
+
+// driverLine is the driver's background line: its milliseconds of processor
+// time a frame.
+var driverLine = regexp.MustCompile(`driver background threads: \d+ threads, ([\d.]+) ms CPU per frame`)
+
+// DriverMs reads a driver background line.
+func DriverMs(s string) (float64, bool) {
+	m := driverLine.FindStringSubmatch(s)
+	if m == nil {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(m[1], 64)
+	return f, err == nil
+}
 
 // Fig is one figure of the port line: its name, the condition it belongs to,
 // what it counts and what it cannot see (the same words as
@@ -112,7 +148,13 @@ var Figs = []Fig{
 	{"tex_hashed_kib", "B", "KiB hashed for textures (refreshes, fingerprints)", ""},
 	{"tex_looks", "B", "fingerprints at uploads and looks after upload (texture pass)", ""},
 	{"tex_changes_announced", "B", "=check: changes the old path found that an announcement covered", ""},
-	{"tex_unannounced", "B", "=check: changes the old path found that nothing announced (named in the log)", "a change in a texture neither sampled nor on the old path"},
+	{"tex_unannounced", "B", "=check or =observe: changes the old path found that nothing announced (once per address in the log, per address in the own textures line)", "a change in a texture neither sampled nor on the old path"},
+	{"tex_excluded_kib", "B", "KiB of tiled-heap memory the title locked, left on the old path", ""},
+	{"tex_announced_elsewhere", "B", "announcements repeated at another address showing the same bytes (the tiled heap's twin view, the runtime's views)", ""},
+	{"heap_window_locks", "B", "=check (VICTORY_OWN_HEAP_CHECK): locks of pool buffers by the title while a submission that read the buffer had not run on the card", "a write outside any lock"},
+	{"heap_window_reuses", "B", "=check: pool room handed out again while a submission that read its earlier buffer had not run", ""},
+	{"heap_compared", "B", "=check, level 2 and up: fills and ranges read in place whose bytes at the submission's preparation were compared with the card's", "what is not sampled"},
+	{"heap_differing", "B", "=check: of them, the ones that differed with no card copy into them (named in the log)", ""},
 	{"lists_submitted", "C", "lists the title submitted", ""},
 	{"lists_replayed", "C", "recordings our list threads replayed to the end", "lists replayed only in part"},
 	{"calls_replayed", "C", "calls they replayed", ""},
@@ -128,6 +170,11 @@ type Line struct {
 	When          string
 	Total         map[string]uint64
 	Mean          map[string]float64
+	// Totals since the start of the run, for RunRule's figures.
+	Start map[string]uint64
+	// The line's time stamp, if it had one.
+	At    time.Time
+	HasAt bool
 }
 
 // ansi matches the log's colour escapes.
@@ -147,7 +194,8 @@ func ParseLine(s string) (Line, bool) {
 	if i < 0 {
 		return Line{}, false
 	}
-	l := Line{Total: map[string]uint64{}, Mean: map[string]float64{}}
+	l := Line{Total: map[string]uint64{}, Mean: map[string]float64{}, Start: map[string]uint64{}}
+	l.At, l.HasAt = Stamp(s)
 	for _, tok := range strings.Fields(s[i+len("port conditions: "):]) {
 		k, v, ok := strings.Cut(tok, "=")
 		if !ok {
@@ -166,6 +214,12 @@ func ParseLine(s string) (Line, bool) {
 			l.When = v
 		case "thin":
 		default:
+			if base, ok := strings.CutSuffix(k, "_since_start"); ok {
+				if n, err := strconv.ParseUint(v, 10, 64); err == nil {
+					l.Start[base] = n
+				}
+				continue
+			}
 			t, m, ok := strings.Cut(v, "/")
 			if !ok {
 				continue
@@ -226,7 +280,7 @@ func Judge(v func(string) float64, has func(string) bool) []Verdict {
 		a.State = "not zero"
 		a.Why = append(a.Why, "tables_fell_back")
 	}
-	bw := check("B1 write watch asked", []string{"watch_asks", "unwatched_asks", "announced_partial", "announced_misses"}, nil)
+	bw := check("B1 write watch asked", []string{"watch_asks", "unwatched_asks", "announced_partial", "announced_misses", "tex_unannounced"}, nil)
 	bg := check("B2 title pages guarded", []string{"guard_blocks", "guard_blocks_tabled", "guard_faults", "seals_made", "card_only_closed"}, nil)
 	// (With crate::landread's figure in the log, the bytes it finds unread count too.)
 	b3 := []string{"landed_card_only", "landed_written_once"}

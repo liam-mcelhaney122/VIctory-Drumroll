@@ -922,6 +922,32 @@ pub fn save_pipeline_cache() {
     crate::portline::line("at the run's end");
 }
 
+/// `VICTORY_SAVE_AT_CLOSE=1`: a `WM_CLOSE` to the title's window (the bench
+/// harness's close, which the title's own window procedure takes, so that
+/// [`save_pipeline_cache`] is never reached) saves the library, the early
+/// list and the book once, on a thread of ours, before the title gets the
+/// message. A bench run then serves as its own warm. Off by default: with
+/// pipelines added since the start it serialises the whole library (some
+/// 300 MB) while the title is still drawing.
+#[cfg(windows)]
+pub fn save_at_close() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !*ON.get_or_init(|| crate::switch::on("VICTORY_SAVE_AT_CLOSE")) || DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("victory-save-at-close".into()).spawn(|| {
+        let began = std::time::Instant::now();
+        let saved = library::save(true);
+        known::flush();
+        tracing::info!(saved, ms = began.elapsed().as_millis() as u64, "the title's window was asked to close: the pipeline library, the early list and the book saved (VICTORY_SAVE_AT_CLOSE)");
+        library_counts("at the window's close");
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "VICTORY_SAVE_AT_CLOSE: no thread to save on");
+    }
+}
+
 /// The pipeline library's counts since the start, printed whether or not
 /// anything was saved (the save's own line is printed only when a pipeline
 /// was added or the early list changed): with the five-second lines, and at

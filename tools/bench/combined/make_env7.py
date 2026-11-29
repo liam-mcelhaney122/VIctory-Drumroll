@@ -63,6 +63,10 @@ keep("VICTORY_MEMORY_ANNOUNCED", "check")
 keep("VICTORY_DSTORAGE_MERGE", "1")
 keep("VICTORY_DSTORAGE_MERGE_CHECK", "100")
 keep("VICTORY_OWN_RESOURCES", "1")
+# The own heap's revision (fast/ownheap fba035ab8, on the coordinator's word): its check at level
+# 1 (no read of card memory; a mutex and a map lookup at each event).
+keep("VICTORY_OWN_HEAP", "1")
+put("VICTORY_OWN_HEAP_CHECK", "1")
 if textures == "check":
     keep("VICTORY_OWN_TEXTURES", "check")
     keep("VICTORY_OWN_TEXTURES_SAMPLE", "16")

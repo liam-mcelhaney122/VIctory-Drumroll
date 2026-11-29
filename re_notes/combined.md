@@ -506,3 +506,113 @@ frames 470 MB, timeline 20 MB, log 28 MB.
   (title+0x2215ea1) 14.52, a landing's job 10.58, a streaming request 4.62, landing spread 4.23, the
   card running 3.77, the bind 3.54, woken not running 2.79, a joined read 2.15. Not the quiet
   stretch: not comparable with run 5's window at film 127 s.
+
+## 12. The split run 6a (`combined6a`, 2026-11-29; run `20261129-014106-combined6a`)
+
+Marks as in sections 1-11. Readings beside the staged binary: `combined6a-chain\`,
+`combined6a-cardnoise.txt` (`tools/bench/combined/cardnoise.py`), `combined6a-portline.txt`,
+`combined6-portline-to-close.txt`, `combined6a-frame.txt`, `sheets-combined6a\`,
+`frames-combined6a\dense.vfr` and `frames-combined6a\png\`.
+
+**What differs from run 6 (read):** the same staged binary (sha256 `c75b8ed7...cd419`, checked
+before the plan and again before the run) and cache folder `cache-place`; the set
+`combined6a-env.txt` (`34590fb26`, 105 switches) is run 6's without `VICTORY_OWN_TEXTURES` and
+`VICTORY_OWN_TEXTURES_SAMPLE`; outputs only beside that: `VICTORY_CAPTURE_DENSE=160-172` with
+`VICTORY_CAPTURE_DENSE_DIV=1` (every presented frame of film 160-172 s at full size, read back in
+the present's own list), its own capture and timeline folders.
+
+**Chain (measured):** one `--all` entry from 06:03:22 UTC; plan 0 to make, 0 to put in (fingerprint
+`94e57b128fdccbc5`); rest 06:03:25-06:18:27; probes bands 5-9: cold seconds 0, 0, 1, 2, 1, none
+passed (no band gave three cold seconds); run from 06:41:05, world at 06:42:19.86, harness close at
+film 195.1 s. Written: frames 1,458 MB (of it `dense.vfr` 1,045 MB: 168 frames 4986-5153, none left
+out, film 160.00-171.85 s; the capture's own cost: those 12 s ran at 71 ms a frame, derived from
+168 frames over 11.85 s), timeline 18 MB.
+
+**Result (measured):**
+- Device kept (no removal text, no panic, no ERROR line). Library `made=0 loaded=3267
+  dropped_being_made=1`: the one dropped draw was at 06:41:17, at the start screen (1 draw a frame),
+  62 s before the world; no world frame line has draws being made.
+- **The deer card is whole.** By numbers (`cardnoise.py`: pixel-to-pixel noise and colour of the
+  right-hand background at x 1150-1900, y 560-900): run 6's faulty full-size frames 5585, 5593, 5625
+  measure noise 19.4-20.6 with blue 98-111; its plain card frames 5577 and 5601 measure 0.00 and RGB
+  32/32/44. All 168 dense frames of 6a measure noise 3.36 at most. By eye (five full-size frames
+  exported with `flashes.py --frames`): 5038 (film 164.5 s) the deer card with "Animation Technology
+  Direction", whole; 5050 (165.6 s) the shark card; 5086 (167.4 s) the shark card with "Graphics and
+  VFX Technology Direction", whole. Run 5's order is the same (deer, then shark with these credits).
+- **What run 6 showed is a stale picture:** in run 6 the shark's art never appears in any saved
+  frame of 163.8-167.9 s: the deer's art stays in its place, with the shark card's credits (frames
+  5585-5633), in four of them tinted purple with blue noise and a striped band; then the next scene.
+  So the fault is a texture of the card not brought up to date (and part-garbage in some frames),
+  which `VICTORY_OWN_TEXTURES=check` allows for the 15 of 16 taken textures that follow
+  announcements only. Read with the stage's own report that video planes are never announced, and
+  the one named unannounced texture of run 6 (0x54cc00000, 2,211,840 bytes = 1,920 x 1,152 at one
+  byte, a padded 1080-line luma plane: the coordinator's derivation): the credits' art is most
+  likely video. **The cause is the texture stage** (one switch differs; derived from this run and
+  run 6, not shown at the code).
+- Elsewhere: sheets against run 5 (early 20-90, cut 100, 155-190, end 195-240) show the same film,
+  1-2 s later by world second; no world capture of 6a is over 900 KB (the faulty frames of run 6
+  were the only ones).
+- **What the texture switch had taken off the old path** (port line, per frame, both up to the
+  close; run 6 / 6a): guard_blocks 43.6 / 69.4, guard_faults 11.4 / 36.9, tex_old_path 3.1 / 39.3,
+  tex_guard_asks 0.01 / 5.44, tex_watch_asks 1.23 / 1.23, tex_hashed_kib 1,406 / 9,815, tex_looks
+  9.7 / 171.4; watch_asks 156.9 / 161.5 (refused 8.4 / 14.1), watch_kib_walked 852 / 857 MiB. The
+  rest within a few per cent.
+- Frame (port line intervals, quiet driver, up to the close; a picture run, not compared): 21-113 s
+  48.8 ms, 113-155 s 43.9 ms, 178-195 s 34.2 ms (2 intervals); the dense window's interval 161-166 s
+  88.5 ms.
+
+## 13. Combined run 7 (`combined7`, 2026-11-29; run `20261129-030510-combined7`)
+
+Marks as in sections 1-12. Chain log `bench\rootlayout-exe\combined7-chain\chain.txt`.
+
+**Merges (no conflicts; the hunks git merged by itself read):** `d4502213a` `fast/tablesfill`
+`324a8468c`, `7e6e018b4` `fast/hostlists0` `4132a09c1`, `9854ad002` `fast/landread` `a449b4505`,
+`2e694fd39` `fast/ownheap` `fba035ab8` (taken before the build on the coordinator's word; the merge
+differs from its tested tree `5004daeea` in `re_notes/ownheap.md` alone). Own commits: `a334b29e4`
+(`VICTORY_TIMELINE_WORLD=1`: the timeline's seconds from the world's first frame; the view places'
+sweep covers a 256th of a store above 2^16 cells), `c8014e705` (port line reader `-close`), tools
+`bd92e180c`, `a8b2b6b1d`, `959b163a8`, `7babb6c70` (`make_env7.py`, `chain7a.sh`, `stage7.sh`,
+`run7.sh`, `combined7-env.txt`, 112 switches: run 6's + `VICTORY_TABLES_AT_FILL=1` (check 64),
+`VICTORY_VIEW_PLACES_CELLS=524288`, `VICTORY_LIST_CENSUS=1`, `VICTORY_LAND_READ_ONLY=check`,
+`VICTORY_READ_SITES=0x948a00000+0x4fd00000`, `VICTORY_OWN_HEAP_CHECK=1`, timeline at film 135 s x 8
+(`VICTORY_TIMELINE_WORLD=1`), `VICTORY_CAPTURE_DENSE=160-172` at full size; without
+`VICTORY_OWN_TEXTURES` and its sample, on the coordinator's word after 6a).
+
+**Suites (measured, diag profile):** on `bd92e180c`: victory-gpu with diagnostics 913 passed, 1
+failed (`timeline::report::tests::real_waits_are_recorded_with_who_ended_them`, which failed alone
+too: its assertion at `report.rs:1235` wants a stack site named after the test and the recorded
+frames show only the test runner's, the test function inlined, derived from the frames);
+without diagnostics 790 passed; victory-loader 108 + 2 + 1; victory-hle 196 + 1 + 1, 9 ignored;
+xtask the two known failures; `go test` of the reader ok; build exit 0 (07:13-07:15 UTC, the
+ownheap merge already in the tree). On `2e694fd39`'s tree: victory-gpu without diagnostics 794
+passed, 1 failed (`viewplace::tests::a_fill_copies_a_place_of_the_epoch_now_and_nothing_else`,
+passed alone); the other suites are the ownheap agent's on `5004daeea`. `tested-commit.txt` was set
+to `7babb6c70` by hand on that ground (noted in `chain.txt`).
+
+**Machine turn (measured):** one `--all` entry from 07:27:04 UTC; build check 0 crates; run 6's
+binaries kept as `victory-674661b2a.exe/.pdb`, `victory-warm-674661b2a.exe`,
+`victory-play-674661b2a.exe` (`staged-commit.txt` said `674661b2a`, a notes commit over `281b04967`'s
+crates), each checked by sha256 (exe `c75b8ed7...cd419`); staged `7babb6c70` = sha256
+`cf37b7cb316a95d59751a4310d62664aca055602ec2b750de07e773d4e76464b`, diagnostics text present; plan
+0 to make, 0 to put in; rest 07:27:11-07:42:12; probes bands 10-14: cold seconds 8 (p95 15.0 ms,
+worst 561.6: fail), 1, 3 (p95 17.2, worst 172.0: fail), 1, 1: none passed; run from 08:05:09,
+world 08:06:21.0, 319.1 s in all. Written: frames 1,356 MB, timeline 20 MB, log 21.9 MB.
+
+**Read in the brief's order, stopped at item 3 (measured, `run.log`):**
+1. Pool patch: "at most 144 blocks of 128 KiB" at +0x5c5ff62; "the title's view heap is the host's
+   slot for slot" with `count=950272 dynamic=49727 asked_blocks=216 block_bytes=131072 blocks=144
+   views_below_pool=360448 count_is_views_plus_pool=true`. As asked.
+2. Device kept (no removal, panic or ERROR line); "no free dynamic descriptor slots" 0 times;
+   copystat's dynamic slots "0 refused" at 08:08:21.
+3. **Library: `made=0 loaded=3268 dropped_being_made=1`, the drop inside the film**: "dropped
+   while being made: 1" first in the pipeline line of 08:08:26.8 (0 at 08:08:21.8), film about
+   120.8-125.8 s. In that interval a mesh pipeline new to the title's run was translated and made
+   (`host mesh pipeline shaders=[mesh dd7a65a2d5c70fe4, pixel 737a5586bc79fabb]`, 08:08:23.13,
+   first bind frame 3973). Neither hash is in run 6's or 6a's log. The plan after the run still
+   reads 83,619 known and 0 to make (the book does not hold it; a bench run never saves the
+   library: `last_save_bytes=0`), so a repeat as it is would make it again in the film. Under the
+   rule the run is neither a time nor a picture result; items 4 on were not read.
+- Beside it (read, not a fault of this run): every world frame line drops 80-2,262 draws "without
+  a host pipeline", 132.7 a frame of them the ray-tracing structure builder (off) and three refused
+  compute pipelines at 1.1 a frame each; runs 6 and 6a alike (9,915 and 10,595 over their world
+  lines).

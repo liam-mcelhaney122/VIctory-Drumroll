@@ -256,6 +256,24 @@ pub(crate) enum Fig {
     TexChangesAnnounced,
     /// `check`: changes the old path found that nothing announced (named in the log).
     TexUnannounced,
+    /// KiB of tiled-heap memory the title locked, left on the old path.
+    TexExcludedKib,
+    /// Announcements repeated at another address showing the same bytes.
+    TexAnnouncedElsewhere,
+    // ---- (B) the pool of buffers read live by the card (`crate::ownheap`,
+    // `VICTORY_OWN_HEAP_CHECK`; all zero without the check). Not seen: a write
+    // outside any lock to bytes no compared range holds.
+    /// Locks of pool buffers by the title while a submission that read the
+    /// buffer had not run on the card.
+    HeapWindowLocks,
+    /// Pool room handed out again while a submission that read its earlier
+    /// buffer had not run.
+    HeapWindowReuses,
+    /// Fills and ranges read in place whose bytes at the submission's
+    /// preparation were compared with those the card had when it ran it.
+    HeapCompared,
+    /// Of them, the ones that differed with no card copy into them.
+    HeapDiffering,
     // ---- (C) lists (`crate::list::thin`, `crate::queue`).
     /// Lists the title submitted (`ExecuteCommandLists`, non-null entries).
     ListsSubmitted,
@@ -370,6 +388,12 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("tex_looks", 'B'),
     ("tex_changes_announced", 'B'),
     ("tex_unannounced", 'B'),
+    ("tex_excluded_kib", 'B'),
+    ("tex_announced_elsewhere", 'B'),
+    ("heap_window_locks", 'B'),
+    ("heap_window_reuses", 'B'),
+    ("heap_compared", 'B'),
+    ("heap_differing", 'B'),
     ("lists_submitted", 'C'),
     ("lists_replayed", 'C'),
     ("calls_replayed", 'C'),
@@ -522,6 +546,23 @@ impl Ranges {
         None
     }
 
+    /// Whether `[start, end)` lies wholly in the ranges together (ranges
+    /// side by side join).
+    pub(crate) fn covers(&self, start: u64, end: u64) -> bool {
+        let mut at = start;
+        // (Each step passes a range's end: at most one step a range.)
+        for _ in 0..=RANGES {
+            if at >= end {
+                return true;
+            }
+            match self.overlap(at, at + 1) {
+                Some((range, _)) => at = range.1,
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// Whether `at` lies in one of the ranges.
     #[inline]
     pub(crate) fn holds(&self, at: u64) -> bool {
@@ -565,6 +606,47 @@ pub(crate) fn presented(drawn: u64) {
         KEPT.lock().unwrap_or_else(|e| e.into_inner()).world = Some((now, std::time::Instant::now()));
         crate::askcensus::world_began();
         tracing::info!(frame, "port conditions: the world began (the first frame of {WORLD_DRAWS} draws or more); totals count from here");
+        #[cfg(windows)]
+        modules_line("at the world's begin");
+    }
+}
+
+/// The process's modules with their bases and ends, one line each (ours,
+/// the system's, the drivers'), so that an address a fault or a guard names
+/// outside the title can be read as `module+offset` after the run: the bases
+/// move from run to run. Printed at the world's begin and at the close
+/// request (a module loaded in between shows in the second).
+#[cfg(windows)]
+pub(crate) fn modules_line(when: &str) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+    use windows_sys::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleInformation, MODULEINFO};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut handles = vec![std::ptr::null_mut(); 4096];
+    let mut needed = 0u32;
+    let mut out = Vec::new();
+    // SAFETY: a buffer of the size given; plain queries of our own process.
+    unsafe {
+        let process = GetCurrentProcess();
+        if K32EnumProcessModules(process, handles.as_mut_ptr(), (handles.len() * 8) as u32, &mut needed) == 0 {
+            tracing::warn!("process modules ({when}): the list could not be read");
+            return;
+        }
+        for &module in &handles[..(needed as usize / 8).min(handles.len())] {
+            let mut info: MODULEINFO = std::mem::zeroed();
+            if K32GetModuleInformation(process, module, &mut info, size_of::<MODULEINFO>() as u32) == 0 {
+                continue;
+            }
+            let mut path = [0u16; 512];
+            let n = GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) as usize;
+            let path = String::from_utf16_lossy(&path[..n.min(path.len())]);
+            let base = module as u64;
+            out.push((base, base + u64::from(info.SizeOfImage), path));
+        }
+    }
+    out.sort();
+    tracing::info!(count = out.len(), "process modules ({when}): base, end, path follow, one a line");
+    for (base, end, path) in out {
+        tracing::info!("process module: base={base:#x} end={end:#x} path={path}");
     }
 }
 
@@ -587,14 +669,24 @@ pub(crate) fn line(when: &str) {
         interval_frames: interval,
         totals: std::array::from_fn(|i| now[i].wrapping_sub(base[i])),
         interval_counts: std::array::from_fn(|i| now[i].wrapping_sub(kept.last[i])),
+        start_totals: now,
         thin: crate::list::thin::on(),
     });
     kept.last = now;
     kept.last_frames = frames;
     drop(kept);
     tracing::info!("{text} | when={}", when.replace(' ', "_"));
+    // The texture announcements' own line beside it (`crate::owntex`).
+    #[cfg(windows)]
+    crate::owntex::line(when);
+    // The census of askings and guards (`crate::askcensus`).
     crate::askcensus::line(when);
 }
+
+/// The figures whose rule is "zero over the run", not over the film: a
+/// tripwire or a check's miss before the world began counts as much. The line
+/// gives them since the start as well (` | S name_since_start=N`).
+pub(crate) const RUN_RULE: [Fig; 4] = [Fig::UnwatchedAsks, Fig::AnnouncedPartial, Fig::AnnouncedMisses, Fig::TexUnannounced];
 
 /// What one line says.
 pub(crate) struct Snapshot {
@@ -604,6 +696,8 @@ pub(crate) struct Snapshot {
     pub(crate) interval_frames: u64,
     pub(crate) totals: [u64; FIGS],
     pub(crate) interval_counts: [u64; FIGS],
+    /// Every figure since the process began (the line prints [`RUN_RULE`]'s).
+    pub(crate) start_totals: [u64; FIGS],
     pub(crate) thin: bool,
 }
 
@@ -626,7 +720,24 @@ pub(crate) fn format_line(s: &Snapshot) -> String {
         let mean = if s.interval_frames == 0 { 0.0 } else { s.interval_counts[i] as f64 / s.interval_frames as f64 };
         let _ = write!(out, " {name}={}/{}", s.totals[i], mean_text(mean));
     }
+    out.push_str(" | S");
+    for fig in RUN_RULE {
+        let _ = write!(out, " {}_since_start={}", NAMES[fig as usize].0, s.start_totals[fig as usize]);
+    }
     out
+}
+
+/// The title's window was asked to close (the bench harness's `WM_CLOSE`,
+/// which the title answers by drawing on until it is ended from outside):
+/// the line now, once, so that a reader cuts the film here.
+pub(crate) fn close_requested() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!("port conditions: the window was asked to close (WM_CLOSE); the film ends here");
+        line("at the close request");
+        #[cfg(windows)]
+        modules_line("at the close request");
+    });
 }
 
 /// A mean as the line writes it: enough digits to tell a small figure from
@@ -687,6 +798,7 @@ mod tests {
             interval_frames: 100,
             totals: [0; FIGS],
             interval_counts: [0; FIGS],
+            start_totals: [0; FIGS],
             thin: true,
         };
         s.totals[Fig::TablesMade as usize] = 12345;
@@ -698,7 +810,9 @@ mod tests {
         assert!(line.contains(" tables_made=12345/4.50 "));
         assert!(line.contains(" | B watch_asks=7/0.0300 "));
         assert!(line.contains(" | C lists_submitted=0/0 "));
-        assert!(line.ends_with(" host_lists_submitted=0/0"));
+        assert!(line.contains(" host_lists_submitted=0/0 | S unwatched_asks_since_start=0 "));
+        s.start_totals[Fig::AnnouncedMisses as usize] = 20382;
+        assert!(format_line(&s).ends_with(" announced_misses_since_start=20382 tex_unannounced_since_start=0"));
         // No interval yet: means are 0, not a division by zero.
         s.interval_frames = 0;
         assert!(format_line(&s).contains(" tables_made=12345/0 "));
@@ -725,12 +839,17 @@ mod tests {
         assert_eq!(r.overlap(0x2000, 0x4000), Some(((0x1000, 0x3000), false)));
         assert_eq!(r.overlap(0x3000, 0x8000), None, "ends are open");
         assert!(r.holds(0x8fff) && !r.holds(0x9000));
+        // Side by side, as the directory and the arena after it.
+        assert!(r.insert(0x3000, 0x5000));
+        assert!(r.covers(0x2000, 0x4800) && r.covers(0x1000, 0x5000));
+        assert!(!r.covers(0x2000, 0x5001) && !r.covers(0x4000, 0x8800), "a hole is not covered");
+        assert!(r.remove_at(0x3000).is_some());
         assert_eq!(r.remove_at(0x1000), Some((0x1000, 0x3000)));
         assert_eq!(r.remove_at(0x1000), None);
         assert!(!r.holds(0x2000));
         // The free slot is used again.
         assert!(r.insert(0x20000, 0x30000));
-        assert_eq!(r.used.load(Relaxed), 2);
+        assert_eq!(r.used.load(Relaxed), 3, "two, and the side-by-side one taken out");
         assert!(r.holds(0x2ffff));
         for i in 0..(RANGES as u64 - 2) {
             assert!(r.insert(0x100000 + i * 16, 0x100000 + i * 16 + 8));

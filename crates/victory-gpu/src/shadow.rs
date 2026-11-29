@@ -4741,6 +4741,9 @@ impl Shadow {
         }
         // The pool of unordered-access buffers (`crate::cardua`): card memory itself.
         if crate::cardua::is_pool(self.id) {
+            // (The check of the live read notes what the list reads there,
+            // `crate::ownheap`.)
+            crate::ownheap::read_by(list, address, len);
             return;
         }
         // Another copy of the owned buffer's memory (a view's own bytes,
