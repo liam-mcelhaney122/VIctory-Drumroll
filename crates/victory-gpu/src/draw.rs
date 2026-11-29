@@ -3393,6 +3393,14 @@ impl State {
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
             count.store(now, Ordering::Relaxed);
         }
+        // Why they wait, a line a second (`VICTORY_TEXWAIT=1`).
+        let texwait = crate::texwait::on();
+        if texwait {
+            crate::texwait::count(crate::texwait::PASSES, 1);
+            if crate::texwait::due(crate::host::now_ms()) {
+                crate::texwait::line(&host.texture_reasons(frame), &crate::descriptor::host::flips_waiting());
+            }
+        }
         // Where the card's memory is, and what the due slots would need
         // (`VICTORY_CARD_ACCOUNTING=1`; a line when the card first has no
         // room, and every five seconds after it).
@@ -3469,6 +3477,14 @@ impl State {
         let mut served = true;
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+                if texwait {
+                    let at = if SPENT.load(Ordering::Relaxed) >= bytes_at_most {
+                        crate::texwait::STOP_BYTES
+                    } else {
+                        crate::texwait::STOP_TIME
+                    };
+                    crate::texwait::count(at, 1);
+                }
                 served = false;
                 break;
             }
@@ -3600,6 +3616,9 @@ impl State {
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
                     refused += 1;
+                    if texwait {
+                        crate::texwait::count(crate::texwait::REFUSED_ROOM, 1);
+                    }
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass
@@ -3625,6 +3644,9 @@ impl State {
             // (`VICTORY_RESIDENCY=1`: no new host texture or staging while
             // commit is short; after the unmapped slots above were let go.)
             if !crate::residency::admit_texture_pass(required) {
+                if texwait {
+                    crate::texwait::count(crate::texwait::STOP_GUARD, 1);
+                }
                 served = false;
                 break;
             }
@@ -3753,6 +3775,9 @@ impl State {
             if ahead.is_none()
                 && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
             {
+                if texwait {
+                    crate::texwait::count(crate::texwait::STOP_GUARD, 1);
+                }
                 served = false;
                 break;
             }
@@ -3760,6 +3785,12 @@ impl State {
                 use crate::texlate::{Kind, note};
                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
                 note(Kind::Noticed, away);
+                // Of a slot that waited for its memory: whether the runtime's
+                // word of the mapping made it due, or a timed look found it.
+                if texwait && waited && partly.is_none() {
+                    let looked = host.texture_slot_looks(index) > 0;
+                    crate::texwait::count(if looked { crate::texwait::UP_LOOKED } else { crate::texwait::UP_TOLD }, 1);
+                }
             }
             if shows_other && let Some(handle) = heap.handle(index) {
                 host.texture_slot_flip(list, index, handle);
@@ -3835,6 +3866,10 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+            if texwait {
+                crate::texwait::count(if again.is_some() { crate::texwait::UP_PARTLY } else { crate::texwait::UP_WHOLE }, 1);
+                crate::texwait::count(crate::texwait::UP_BYTES, bytes);
+            }
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {

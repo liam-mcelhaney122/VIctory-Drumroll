@@ -584,7 +584,35 @@ static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 /// ([`HostHeap::texture_slots_flip`]); on any thread. Not if the heap is at
 /// something else: the next texture pass does.
 pub(crate) fn flip_now() {
-    let _ = super::with_view_heap(HostHeap::texture_slots_flip);
+    let _ = super::with_view_heap(|host| host.flips_at(crate::texwait::FlipSite::Ahead));
+}
+
+/// [`flip_now`] from the landing thread, when it has seen submissions finish
+/// (`crate::texwait::flip_at_landing`): the slots whose upload has run show
+/// it from then on, not from the next texture pass (up to a frame later).
+/// Nothing is done while no slot waits.
+pub(crate) fn flip_at_landing() {
+    if FLIPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return;
+    }
+    let _ = super::with_view_heap(|host| host.flips_at(crate::texwait::FlipSite::Landing));
+}
+
+/// The slots waiting to be made after their upload now, for the line of
+/// `crate::texwait`.
+pub(crate) fn flips_waiting() -> crate::texwait::Flips {
+    let finished = crate::host::submissions().1;
+    let flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut n = crate::texwait::Flips::default();
+    for f in flips.iter() {
+        if f.late.is_some() {
+            n.neutral += 1;
+        } else {
+            n.older += 1;
+        }
+        n.ready += u64::from(f.after <= finished);
+    }
+    n
 }
 
 /// Since the start: slots made from their new view after its upload had run,
@@ -1408,6 +1436,18 @@ impl TextureQueue {
     /// For the frame line: slots in the queue; of them due at `frame`;
     /// waiting for their memory (looked at, never uploaded); uploaded in
     /// part; and the frames the oldest due one has waited since its write.
+    /// Why each slot waits at `frame`, `now` (ms) ([`crate::texwait::Reasons`]):
+    /// unlike [`TextureQueue::census`], a slot uploaded whole and waiting
+    /// for a look again is not counted with those whose memory was away.
+    fn reasons(&self, frame: u64, now: u64) -> crate::texwait::Reasons {
+        let mut r = crate::texwait::Reasons::default();
+        for (index, w) in &self.slots {
+            let kind = crate::texwait::kind(w.looks, w.mapped, w.checked.2 != 0);
+            r.add(kind, w.due <= frame, self.held.contains_key(index), w.since, now);
+        }
+        r
+    }
+
     fn census(&self, frame: u64) -> [u64; 5] {
         let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
         for w in self.slots.values() {
@@ -2270,6 +2310,19 @@ impl HostHeap {
         (TextureQueue::in_order(due, max), census)
     }
 
+    /// The queue's reasons now ([`TextureQueue::reasons`]), for the line of
+    /// `crate::texwait`: a walk of the whole map under its lock, once a second.
+    pub(crate) fn texture_reasons(&self, frame: u64) -> crate::texwait::Reasons {
+        self.queue_all().reasons(frame, crate::host::now_ms())
+    }
+
+    /// How slot `index` came to be looked at: the looks in a row that found
+    /// its memory away before (0: it was made due by a write or by the
+    /// runtime's word of a mapping).
+    pub(crate) fn texture_slot_looks(&self, index: u32) -> u8 {
+        lock_at!(self.textures, LockSite::QueuePass).slots.get(&index).map_or(0, |w| w.looks)
+    }
+
     /// A number that changes when a slot is written or made due anew, and
     /// whether memory was noted since a pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
@@ -2749,8 +2802,13 @@ impl HostHeap {
     }
 
     /// Makes the slots whose new view's upload has run
-    /// ([`HostHeap::texture_slot_flip`]); returns how many.
+    /// ([`HostHeap::texture_slot_flip`]); returns how many. At a texture pass.
     pub(crate) fn texture_slots_flip(&self) -> usize {
+        self.flips_at(crate::texwait::FlipSite::Pass)
+    }
+
+    /// [`HostHeap::texture_slots_flip`], from `site` (for `crate::texwait`).
+    fn flips_at(&self, site: crate::texwait::FlipSite) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let finished = crate::host::submissions().1;
         let ready: Vec<Flip> = {
@@ -2818,6 +2876,7 @@ impl HostHeap {
                     if f.late.is_some() { crate::texlate::Kind::New } else { crate::texlate::Kind::Sharper },
                     f.asked,
                 );
+                crate::texwait::flipped(site, crate::host::now_ms().saturating_sub(f.asked));
                 if let Some(since) = f.late {
                     let frames = crate::frame::current().saturating_sub(since);
                     let n = LATE[0].fetch_add(1, Relaxed) + 1;
