@@ -24,6 +24,8 @@ var Figs = []Fig{
 	{"runs_bound", "A", "tables bound from the run the title's fill left (descriptors copied into dynamic slots)", ""},
 	{"slots_mirrored", "A", "HostHeap::mirror calls for a draw plus slots mirror_buffers made", "the heap-sync mirroring of records the title copied as bytes (not for a draw)"},
 	{"list_views_made", "A", "host views made per list from a record (ListViews)", ""},
+	{"places_served", "A", "of the descriptors draws' tables asked for, copied from a view's place (VICTORY_VIEW_PLACES)", ""},
+	{"places_made", "A", "of them made by a draw's tables and put in a place (a place missed)", ""},
 	{"watch_asks", "B", "kernel askings of the write watch (every caller)", ""},
 	{"watch_kib_walked", "B", "KiB those askings walked (the kernel's range)", "what part of it was asked for"},
 	{"watch_refused", "B", "of the askings, refused by the kernel", ""},
@@ -173,7 +175,7 @@ func Judge(v func(string) float64, has func(string) bool) []Verdict {
 		}
 		return out
 	}
-	a := check("A tables for draws", []string{"fresh_asked", "tables_made", "root_tables_made", "own_tables_read", "runs_bound", "slots_mirrored", "list_views_made"}, nil)
+	a := check("A tables for draws", []string{"fresh_asked", "tables_made", "root_tables_made", "own_tables_read", "runs_bound", "slots_mirrored", "list_views_made", "places_served", "places_made"}, nil)
 	bw := check("B1 write watch asked", []string{"watch_asks", "unwatched_asks", "announced_partial", "announced_misses"}, nil)
 	bg := check("B2 title pages guarded", []string{"guard_blocks", "guard_blocks_tabled", "guard_faults", "seals_made", "card_only_closed"}, nil)
 	bl := check("B3 copied back unread", []string{"landed_card_only", "landed_written_once"}, []string{"landed_unknown", "landed_dynamic"})

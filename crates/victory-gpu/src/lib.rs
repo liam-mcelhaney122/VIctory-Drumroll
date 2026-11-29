@@ -190,6 +190,8 @@ mod bindsplit;
 #[cfg(windows)]
 mod viewstore;
 #[cfg(windows)]
+mod viewplace;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 mod switch;

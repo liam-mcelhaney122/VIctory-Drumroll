@@ -1018,6 +1018,8 @@ fn prefill_levels(list: &HostList, copy: &crate::resource::HostTexture, levels: 
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
     copy.prefilled.store(levels, Relaxed);
+    // (Views of it made before show fewer levels: `crate::viewplace`.)
+    crate::viewplace::changed();
     crate::texstore::PREFILLED.fetch_add(1, Relaxed);
     true
 }

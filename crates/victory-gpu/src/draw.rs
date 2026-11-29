@@ -4990,6 +4990,7 @@ impl State {
         let host = heap.host()?;
         let mut hash = RecordHash::default();
         let mut shown = true;
+        let mut hashed = 0u64;
         for u in &group.entries {
             let handle = table + u64::from(u.table_offset_dwords) * 4;
             let index = heap.index(handle)?;
@@ -4997,12 +4998,14 @@ impl State {
             // SAFETY: a descriptor slot of a bound heap, in title memory.
             let words = crate::ownbuf::record_words(handle);
             hash.add(words);
+            hashed += 1;
             shown &= if words[0] == crate::descriptor::VIEW_TAG {
                 host.shows_record(index, u64::from(words[2]) << 32 | u64::from(words[1]))
             } else {
                 host.shows_none(index)
             };
         }
+        crate::viewplace::table_hashed(hashed);
         Some((hash.0, shown))
     }
 
@@ -5289,6 +5292,7 @@ impl State {
         compute: bool,
     ) -> Few<(u8, u32), 16> {
         use crate::tablecosts::Part;
+        let _proof = crate::viewplace::in_tables();
         let mut clock = crate::tablecosts::Clock::start();
         let census = crate::tablecensus::on().then(std::time::Instant::now);
         let (mut census_making, mut census_plain) = (0u64, 0u64);
@@ -5593,6 +5597,7 @@ impl State {
                         h.add(words);
                     }
                 }
+                crate::viewplace::table_hashed(u64::from(n));
                 (if anywhere { 0 } else { table }, n, h.0)
             };
             table_count(TableCount::Asked, 1);
@@ -5942,6 +5947,7 @@ impl State {
                 crate::tablecosts::table_at(index, heap.slots(), host.count());
             }
             table_count(TableCount::Made, 1);
+            crate::viewplace::table_made();
             crate::bindsplit::worked();
             table_count(TableCount::Constants, u64::from(constants));
             table_count(TableCount::Slots, u64::from(n));
@@ -6901,6 +6907,7 @@ pub(crate) fn table_line(frames: f64) {
     crate::indirectcall::line(frames);
     crate::bindsplit::line(frames);
     crate::viewstore::line(frames);
+    crate::viewplace::line(frames);
     crate::tablefill::line(frames);
     crate::bindholders::line(frames);
     #[cfg(feature = "diagnostics")]
