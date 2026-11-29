@@ -111,6 +111,22 @@ impl Table {
 /// Since the window began: reads counted per [`WHOSE`], nanoseconds of this
 /// module's work in the handler, reads counted.
 pub(super) static READS: [AtomicU64; WHOSE.len()] = [const { AtomicU64::new(0) }; WHOSE.len()];
+/// The same for reads by code outside the title's image whose caller is
+/// outside it too: the layer's own (run combined3: `VCRUNTIME140` copies
+/// called from `victory.exe`, 2.45 of 3.5 a frame, were counted as the
+/// title's). Not part of the rule's P: they are ours to change.
+pub(super) static OURS: [AtomicU64; WHOSE.len()] = [const { AtomicU64::new(0) }; WHOSE.len()];
+
+/// Whether a read by `instruction` under `caller` is the layer's own: neither
+/// lies in the title's image (`title`: its start and bytes). A copy routine of
+/// the system the title calls has the title as its caller. Pure.
+pub(super) fn ours(instruction: usize, caller: usize, title: Option<(usize, usize)>) -> bool {
+    let Some((base, size)) = title else {
+        return false;
+    };
+    let inside = |at: usize| base <= at && at - base < size;
+    !inside(instruction) && !inside(caller)
+}
 pub(super) static HANDLER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Since the window began: nanoseconds of setting the guards again at each
 /// frame, frames.
@@ -144,7 +160,8 @@ pub(super) fn caller_of(instruction: usize) -> usize {
 pub(super) fn read(instruction: usize, whose: usize, began: std::time::Instant) {
     let caller = caller_of(instruction);
     table().count(instruction, caller, whose);
-    READS[whose.min(WHOSE.len() - 1)].fetch_add(1, Relaxed);
+    let counts = if ours(instruction, caller, crate::callers::title()) { &OURS } else { &READS };
+    counts[whose.min(WHOSE.len() - 1)].fetch_add(1, Relaxed);
     HANDLER[0].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
     HANDLER[1].fetch_add(1, Relaxed);
 }
@@ -161,15 +178,17 @@ pub(crate) fn loads_at_break_even(gain_us: f64, us_per_load: f64) -> f64 {
 pub(super) fn said(frames: u64, distinct: u64, name: impl Fn(usize) -> String) -> Vec<String> {
     let f = frames.max(1) as f64;
     let reads: Vec<u64> = READS.iter().map(|r| r.swap(0, Relaxed)).collect();
+    let ours: Vec<u64> = OURS.iter().map(|r| r.swap(0, Relaxed)).collect();
     let all: u64 = reads.iter().sum();
     let (handler_ns, counted) = (HANDLER[0].swap(0, Relaxed), HANDLER[1].swap(0, Relaxed));
     let (arming_ns, armed) = (ARMING[0].swap(0, Relaxed), ARMING[1].swap(0, Relaxed));
     let (pairs, lost) = table().take();
     let split: Vec<String> = WHOSE.iter().zip(&reads).map(|(w, n)| format!("{w} {:.1}", *n as f64 / f)).collect();
+    let ours_split: Vec<String> = WHOSE.iter().zip(&ours).map(|(w, n)| format!("{w} {:.1}", *n as f64 / f)).collect();
     let mut out = vec![format!(
         "read census (VICTORY_READ_SITES_CENSUS) over {frames} frames: {:.1} first reads of a page a frame by the title ({:.0} KB a frame at most), {distinct} \
          different pages over the window ({:.1} MB at most); whose bytes, a frame: {}; this module's work {:.2} us a read ({:.2} ms a frame), the guards set \
-         again {:.2} ms a frame ({armed} times); {lost} reads lost for a full table",
+         again {:.2} ms a frame ({armed} times); {lost} reads lost for a full table; by the layer's own code (not the title's, not in the rule), a frame: {}",
         all as f64 / f,
         all as f64 * 4.0 / f,
         distinct as f64 * 4096.0 / 1e6,
@@ -177,6 +196,7 @@ pub(super) fn said(frames: u64, distinct: u64, name: impl Fn(usize) -> String) -
         handler_ns as f64 / 1e3 / counted.max(1) as f64,
         handler_ns as f64 / 1e6 / f,
         arming_ns as f64 / 1e6 / armed.max(1) as f64,
+        ours_split.join(", "),
     )];
     // The decision rule's figures for these reads (`re_notes/submitpath.md` 7).
     let p = all as f64 / f;
@@ -247,6 +267,18 @@ mod tests {
         assert_eq!(whose(Some(Some(Class::ReadBack))), 1);
         assert_eq!(whose(Some(Some(Class::Unknown))), 2);
         assert_eq!(whose(Some(None)), 3);
+    }
+
+    /// A read is the layer's when neither the instruction nor its caller lies
+    /// in the title's image; unknown image: the title's.
+    #[test]
+    fn the_layers_reads_are_told_apart() {
+        let title = Some((0x1000, 0x1000));
+        assert!(ours(0x5000, 0x6000, title));
+        assert!(!ours(0x1800, 0x6000, title));
+        assert!(!ours(0x5000, 0x1fff, title));
+        assert!(ours(0x5000, 0x2000, title));
+        assert!(!ours(0x5000, 0x6000, None));
     }
 
     /// The break-even loads of the decision rule (6 ms of the chain).

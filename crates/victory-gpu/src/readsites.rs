@@ -852,6 +852,59 @@ fn arm_all(sites: &Sites) {
     });
 }
 
+/// Whether a new frame guards again only the pages the title touched in the
+/// frame before (`VICTORY_READ_SITES_REARM=touched`), with every page every
+/// [`FULL_EVERY`] frames; unset: every page every frame, as before.
+///
+/// Why: in run `combined3` setting the guards again over the 1,277 MB heap
+/// took 8.46 ms a frame. A page keeps its guard flag until it is touched (the
+/// system takes it off at the fault), so the pages to guard again are the
+/// touched ones; the full pass every few frames catches pages whose flag went
+/// another way (a protection of the watch's that [`plain`] did not see, a
+/// kernel write's opening).
+fn rearm_touched() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_READ_SITES_REARM").is_ok_and(|v| v.trim() == "touched"))
+}
+
+/// Frames between two full passes with [`rearm_touched`].
+const FULL_EVERY: u64 = 8;
+
+/// The pages of `bits` set, as runs of page numbers `[first, last)`. Pure.
+fn runs_of(bits: &[u64]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (w, &word) in bits.iter().enumerate() {
+        let mut left = word;
+        while left != 0 {
+            let page = w * 64 + left.trailing_zeros() as usize;
+            left &= left - 1;
+            match runs.last_mut() {
+                Some(last) if last.1 == page => last.1 = page + 1,
+                _ => runs.push((page, page + 1)),
+            }
+        }
+    }
+    runs
+}
+
+/// [`arm_all`] for the pages the title touched since the last arming only
+/// (their bits are cleared, as `arm_all` clears every bit).
+fn arm_touched(sites: &Sites) {
+    let mut all: Vec<(usize, usize)> = Vec::new();
+    for r in &sites.ranges {
+        let bits: Vec<u64> = r.title.iter().map(|w| w.swap(0, AcqRel)).collect();
+        r.again.iter().for_each(|w| w.store(0, Relaxed));
+        all.extend(runs_of(&bits).into_iter().map(|(a, b)| (r.start + a * KERNEL_PAGE, r.start + b * KERNEL_PAGE)));
+    }
+    crate::watch::with_guards_held(|| {
+        for &(a, b) in &all {
+            let (set, not) = arm(a, b);
+            ARMED[0].fetch_add(set, Relaxed);
+            ARMED[1].fetch_add(not, Relaxed);
+        }
+    });
+}
+
 /// Guards again the pages the layer's copies took the guard of, unless the
 /// title touched them since. How many.
 fn arm_again(sites: &Sites) -> u64 {
@@ -1139,7 +1192,11 @@ pub(crate) fn frame() {
         WINDOW_FRAME.fetch_add(1, Relaxed);
         if LEFT.fetch_sub(1, Relaxed) > 1 {
             let arming = std::time::Instant::now();
-            arm_all(sites);
+            if rearm_touched() && !WINDOW_FRAME.load(Relaxed).is_multiple_of(FULL_EVERY) {
+                arm_touched(sites);
+            } else {
+                arm_all(sites);
+            }
             census::ARMING[0].fetch_add(arming.elapsed().as_nanos() as u64, Relaxed);
             census::ARMING[1].fetch_add(1, Relaxed);
             return;
@@ -1350,6 +1407,15 @@ fn rearming() {
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, VirtualAlloc};
+
+    /// The touched pages come out as runs, across words, none twice.
+    #[test]
+    fn touched_pages_come_out_as_runs() {
+        assert!(runs_of(&[0, 0]).is_empty());
+        assert_eq!(runs_of(&[0b1110_0001]), [(0, 1), (5, 8)]);
+        assert_eq!(runs_of(&[1 << 63, 1]), [(63, 65)]);
+        assert_eq!(runs_of(&[0, 1 << 2]), [(66, 67)]);
+    }
 
     /// No guard is set over the kernel's writes: a range less those, in
     /// pieces, whatever their order and overlap.
