@@ -556,15 +556,18 @@ pub(crate) fn ran(number: u64) {
             COMPARED[k + 3].fetch_add(1, Relaxed);
             continue;
         }
-        let mut now = vec![0u8; c.snap.len()];
-        if !crate::host::read_into(c.again as *const u8, &mut now) {
-            COMPARED[k + 3].fetch_add(1, Relaxed);
-            continue;
-        }
-        if !c.fill {
-            BUS[0].fetch_add(1, Relaxed);
-            BUS[1].fetch_add(now.len() as u64, Relaxed);
-        }
+        let now = if c.fill {
+            // (The room is a buffer of a list's; read guarded, should it be gone.)
+            let mut now = vec![0u8; c.snap.len()];
+            if !crate::host::read_into(c.again as *const u8, &mut now) {
+                COMPARED[k + 3].fetch_add(1, Relaxed);
+                continue;
+            }
+            now
+        } else {
+            // SAFETY: the same range of the pool the snapshot was taken from.
+            unsafe { take(c.src, c.snap.len()) }
+        };
         COMPARED[k].fetch_add(1, Relaxed);
         portline::add(Fig::HeapCompared, 1);
         let differing = c.snap.iter().zip(&now).filter(|(a, b)| a != b).count();
