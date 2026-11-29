@@ -54,8 +54,6 @@
 //! `moves_copy_kept`, `moves_copy_only`, `moves_missed`, `outside_in_flight`
 //! and `outside_reuse_checked`.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// What `VICTORY_TABLE_MOVES` asks.
@@ -270,12 +268,14 @@ thread_local! {
     static TEST_REUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// What the check keeps per title slot of the outside range: how often our
+/// What the check keeps per title slot of the notes' heap: how often our
 /// device wrote it, and the newest submission that carries a list that read
-/// it (0 none). Made at the first use, for the notes' heap.
+/// it (0 none). Made at the first use (12 bytes a slot: 11.4 MB for
+/// 950,272); atomics only, so the title's threads that write slots never
+/// wait for the submitting thread that notes reads.
 struct Reuse {
     writes: Box<[AtomicU32]>,
-    read_by: Mutex<HashMap<u32, u64>>,
+    read_by: Box<[AtomicU64]>,
 }
 
 static REUSE: std::sync::OnceLock<Option<Reuse>> = std::sync::OnceLock::new();
@@ -284,7 +284,7 @@ fn reuse() -> Option<&'static Reuse> {
     REUSE
         .get_or_init(|| {
             let count = crate::tablesfill::notes()?.count();
-            Some(Reuse { writes: (0..count).map(|_| AtomicU32::new(0)).collect(), read_by: Mutex::new(HashMap::new()) })
+            Some(Reuse { writes: (0..count).map(|_| AtomicU32::new(0)).collect(), read_by: (0..count).map(|_| AtomicU64::new(0)).collect() })
         })
         .as_ref()
 }
@@ -313,14 +313,12 @@ pub(crate) fn outside_bound(first: u32, n: u32) -> Option<u32> {
 /// submission.
 pub(crate) fn submitted(tables: impl IntoIterator<Item = (u32, u32, u32)>, number: u64) {
     let Some(reuse) = reuse() else { return };
-    let mut read_by = reuse.read_by.lock().unwrap_or_else(|e| e.into_inner());
     for (first, n, sum) in tables {
         if writes_over(&reuse.writes, first, n) != sum {
             in_flight(first, n, "between the list's bind and its submission", number, 0);
         }
-        for i in first..first.saturating_add(n) {
-            let at = read_by.entry(i).or_insert(0);
-            *at = (*at).max(number);
+        for at in (first..first.saturating_add(n)).filter_map(|i| reuse.read_by.get(i as usize)) {
+            at.fetch_max(number, Relaxed);
         }
     }
 }
@@ -344,7 +342,7 @@ pub(crate) fn outside_written(index: u32) {
     if let Some(w) = reuse.writes.get(index as usize) {
         w.fetch_add(1, Relaxed);
     }
-    let read_by = reuse.read_by.lock().unwrap_or_else(|e| e.into_inner()).get(&index).copied().unwrap_or(0);
+    let read_by = reuse.read_by.get(index as usize).map_or(0, |at| at.load(Relaxed));
     let (_, finished) = crate::host::submissions();
     if unfinished(read_by, finished) {
         in_flight(index, 1, "while the submission that reads it has not finished", read_by, finished);
