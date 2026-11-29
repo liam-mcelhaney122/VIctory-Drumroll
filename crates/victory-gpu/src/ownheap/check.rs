@@ -360,7 +360,8 @@ pub(crate) fn locked(at: u64, len: u64, kind: u8) {
         return;
     }
     let ran = RAN.load(Relaxed);
-    let rotating = usize::from(kind != 2);
+    // (The cells come in pairs: the rotating lock's first, the plain one's second.)
+    let which = usize::from(kind != 2);
     let found = with(|s| {
         let (start, stamp) = s.book.holding(at)?;
         let w = window(stamp.read, ran);
@@ -376,7 +377,7 @@ pub(crate) fn locked(at: u64, len: u64, kind: u8) {
     };
     match w {
         Window::Inside(behind) => {
-            LOCKS[rotating].fetch_add(1, Relaxed);
+            LOCKS[which].fetch_add(1, Relaxed);
             portline::add(Fig::HeapWindowLocks, 1);
             if SAID[0].fetch_add(1, Relaxed) < 32 {
                 tracing::warn!(
@@ -393,10 +394,10 @@ pub(crate) fn locked(at: u64, len: u64, kind: u8) {
             }
         }
         Window::Behind => {
-            LOCKS[2 + rotating].fetch_add(1, Relaxed);
+            LOCKS[2 + which].fetch_add(1, Relaxed);
         }
         Window::NeverRead => {
-            LOCKS[4 + rotating].fetch_add(1, Relaxed);
+            LOCKS[4 + which].fetch_add(1, Relaxed);
         }
     }
 }
@@ -499,7 +500,8 @@ pub(crate) fn submitting(keys: impl Iterator<Item = usize>) {
             {
                 // (An ask without a length runs to the buffer's end.)
                 let left = (start + stamp.len).saturating_sub(address).min(hi.saturating_sub(address));
-                let n = if len > 1 { len.min(left) } else { left }.min(MOST_COMPARED);
+                let asked = if len > 1 { len.min(left) } else { left };
+                let n = asked.min(MOST_COMPARED);
                 if n != 0 {
                     wanted.push((address, n as usize));
                 }
@@ -563,6 +565,8 @@ pub(crate) fn ran(number: u64) {
                 COMPARED[k + 3].fetch_add(1, Relaxed);
                 continue;
             }
+            BUS[0].fetch_add(1, Relaxed);
+            BUS[1].fetch_add(now.len() as u64, Relaxed);
             now
         } else {
             // SAFETY: the same range of the pool the snapshot was taken from.
@@ -605,8 +609,8 @@ pub(crate) fn log(frames: f64) {
         return;
     }
     let f = frames.max(1e-9);
-    let take = |cells: &[AtomicU64]| -> Vec<u64> { cells.iter().map(|c| c.swap(0, Relaxed)).collect() };
-    let (locks, rooms, lag, compared, bus, noted) = (take(&LOCKS), take(&ROOMS), take(&LAG), take(&COMPARED), take(&BUS), take(&NOTED));
+    let drain = |cells: &[AtomicU64]| -> Vec<u64> { cells.iter().map(|c| c.swap(0, Relaxed)).collect() };
+    let (locks, rooms, lag, compared, bus, noted) = (drain(&LOCKS), drain(&ROOMS), drain(&LAG), drain(&COMPARED), drain(&BUS), drain(&NOTED));
     let per = |n: u64| n as f64 / f;
     let ran: u64 = lag[..4].iter().sum();
     let mut worst: Vec<(u64, (u64, u64, u8, u64))> = with(|s| s.locked.drain().collect());

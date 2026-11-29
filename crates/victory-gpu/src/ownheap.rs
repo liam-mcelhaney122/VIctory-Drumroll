@@ -402,14 +402,13 @@ pub(crate) fn fill(data: usize, src: usize, len: usize, to: Option<(&ID3D12Resou
         }
         crate::cardua::place(src as u64, len as u64)
     };
+    let mut live = false;
     let from = match planned {
         Plan::Card(from) if from == src => {
             FILLS[0].fetch_add(1, Relaxed);
             FILLS[1].fetch_add(len as u64, Relaxed);
-            // (The check: the card reads these bytes when it runs the batch; one in so
-            // many is taken now, as the submitting thread read them before the pool.)
             check::read_now(src as u64, len as u64);
-            check::fill_noted(src as u64, len, data, buffer);
+            live = true;
             ahead(None)
         }
         // The copy's source on the card, where a copy in place holds it.
@@ -435,6 +434,11 @@ pub(crate) fn fill(data: usize, src: usize, len: usize, to: Option<(&ID3D12Resou
     let Some((from, off)) = from else {
         return false;
     };
+    if live {
+        // (The check: the card reads these bytes when it runs the batch; one in so many
+        // is taken now, as the submitting thread read them before the pool.)
+        check::fill_noted(src as u64, len, data, buffer);
+    }
     push(Entry { to: buffer.clone(), at, from, off, n: len as u64 });
     true
 }
