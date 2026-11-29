@@ -460,6 +460,23 @@ impl Ranges {
         None
     }
 
+    /// Whether `[start, end)` lies wholly in the ranges together (ranges
+    /// side by side join).
+    pub(crate) fn covers(&self, start: u64, end: u64) -> bool {
+        let mut at = start;
+        // (Each step passes a range's end: at most one step a range.)
+        for _ in 0..=RANGES {
+            if at >= end {
+                return true;
+            }
+            match self.overlap(at, at + 1) {
+                Some((range, _)) => at = range.1,
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// Whether `at` lies in one of the ranges.
     #[inline]
     pub(crate) fn holds(&self, at: u64) -> bool {
@@ -524,6 +541,7 @@ pub(crate) fn line(when: &str) {
         interval_frames: interval,
         totals: std::array::from_fn(|i| now[i].wrapping_sub(base[i])),
         interval_counts: std::array::from_fn(|i| now[i].wrapping_sub(kept.last[i])),
+        start_totals: now,
         thin: crate::list::thin::on(),
     });
     kept.last = now;
@@ -531,6 +549,11 @@ pub(crate) fn line(when: &str) {
     drop(kept);
     tracing::info!("{text} | when={}", when.replace(' ', "_"));
 }
+
+/// The figures whose rule is "zero over the run", not over the film: a
+/// tripwire or a check's miss before the world began counts as much. The line
+/// gives them since the start as well (` | S name_since_start=N`).
+pub(crate) const RUN_RULE: [Fig; 4] = [Fig::UnwatchedAsks, Fig::AnnouncedPartial, Fig::AnnouncedMisses, Fig::TexUnannounced];
 
 /// What one line says.
 pub(crate) struct Snapshot {
@@ -540,6 +563,8 @@ pub(crate) struct Snapshot {
     pub(crate) interval_frames: u64,
     pub(crate) totals: [u64; FIGS],
     pub(crate) interval_counts: [u64; FIGS],
+    /// Every figure since the process began (the line prints [`RUN_RULE`]'s).
+    pub(crate) start_totals: [u64; FIGS],
     pub(crate) thin: bool,
 }
 
@@ -562,7 +587,22 @@ pub(crate) fn format_line(s: &Snapshot) -> String {
         let mean = if s.interval_frames == 0 { 0.0 } else { s.interval_counts[i] as f64 / s.interval_frames as f64 };
         let _ = write!(out, " {name}={}/{}", s.totals[i], mean_text(mean));
     }
+    out.push_str(" | S");
+    for fig in RUN_RULE {
+        let _ = write!(out, " {}_since_start={}", NAMES[fig as usize].0, s.start_totals[fig as usize]);
+    }
     out
+}
+
+/// The title's window was asked to close (the bench harness's `WM_CLOSE`,
+/// which the title answers by drawing on until it is ended from outside):
+/// the line now, once, so that a reader cuts the film here.
+pub(crate) fn close_requested() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!("port conditions: the window was asked to close (WM_CLOSE); the film ends here");
+        line("at the close request");
+    });
 }
 
 /// A mean as the line writes it: enough digits to tell a small figure from
@@ -618,6 +658,7 @@ mod tests {
             interval_frames: 100,
             totals: [0; FIGS],
             interval_counts: [0; FIGS],
+            start_totals: [0; FIGS],
             thin: true,
         };
         s.totals[Fig::TablesMade as usize] = 12345;
@@ -629,7 +670,9 @@ mod tests {
         assert!(line.contains(" tables_made=12345/4.50 "));
         assert!(line.contains(" | B watch_asks=7/0.0300 "));
         assert!(line.contains(" | C lists_submitted=0/0 "));
-        assert!(line.ends_with(" host_lists_submitted=0/0"));
+        assert!(line.contains(" host_lists_submitted=0/0 | S unwatched_asks_since_start=0 "));
+        s.start_totals[Fig::AnnouncedMisses as usize] = 20382;
+        assert!(format_line(&s).ends_with(" announced_misses_since_start=20382 tex_unannounced_since_start=0"));
         // No interval yet: means are 0, not a division by zero.
         s.interval_frames = 0;
         assert!(format_line(&s).contains(" tables_made=12345/0 "));
@@ -656,12 +699,17 @@ mod tests {
         assert_eq!(r.overlap(0x2000, 0x4000), Some(((0x1000, 0x3000), false)));
         assert_eq!(r.overlap(0x3000, 0x8000), None, "ends are open");
         assert!(r.holds(0x8fff) && !r.holds(0x9000));
+        // Side by side, as the directory and the arena after it.
+        assert!(r.insert(0x3000, 0x5000));
+        assert!(r.covers(0x2000, 0x4800) && r.covers(0x1000, 0x5000));
+        assert!(!r.covers(0x2000, 0x5001) && !r.covers(0x4000, 0x8800), "a hole is not covered");
+        assert!(r.remove_at(0x3000).is_some());
         assert_eq!(r.remove_at(0x1000), Some((0x1000, 0x3000)));
         assert_eq!(r.remove_at(0x1000), None);
         assert!(!r.holds(0x2000));
         // The free slot is used again.
         assert!(r.insert(0x20000, 0x30000));
-        assert_eq!(r.used.load(Relaxed), 2);
+        assert_eq!(r.used.load(Relaxed), 3, "two, and the side-by-side one taken out");
         assert!(r.holds(0x2ffff));
         for i in 0..(RANGES as u64 - 2) {
             assert!(r.insert(0x100000 + i * 16, 0x100000 + i * 16 + 8));

@@ -225,6 +225,13 @@ mod texback;
 #[cfg(windows)]
 pub use host::on_failure;
 
+/// The title's window was asked to close (`WM_CLOSE`): the port-conditions
+/// line is printed now, once, as the film's end figure.
+#[cfg(windows)]
+pub fn window_close_requested() {
+    portline::close_requested();
+}
+
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
 #[cfg(all(windows, feature = "diagnostics"))]

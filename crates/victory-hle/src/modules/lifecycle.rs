@@ -261,10 +261,12 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
-    // A WM_CLOSE from outside (the bench harness): the title's own procedure
-    // takes it and the process ends without `end`; with
+    // A WM_CLOSE from outside (the bench harness): said, with the
+    // port-conditions line, and handed on as before (the title draws on
+    // until the process is ended from outside, without `end`); with
     // `VICTORY_SAVE_AT_CLOSE=1` what `end` would save is saved first.
     if message == wm::WM_CLOSE {
+        victory_gpu::window_close_requested();
         victory_gpu::pipeline::save_at_close();
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.

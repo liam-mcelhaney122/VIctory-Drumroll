@@ -817,6 +817,9 @@ def run(args) -> int:
         stop_sampling.set()
         if process.poll() is None:
             closed = close_windows_of(process.pid)
+            # When the close was posted (UTC), for readers that cut the film there.
+            meta["close_posted_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
+            print(f"[bench] close posted to {closed} window(s) at {meta['close_posted_utc']}")
             try:
                 process.wait(timeout=45 if closed else 1)
             except subprocess.TimeoutExpired:
