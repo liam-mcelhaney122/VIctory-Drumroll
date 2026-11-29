@@ -403,3 +403,17 @@ compile with tests through one slot before the suites. The second suite chain (o
 stopped too; **`TaskStop` of a background Bash leaves its bash tree running on this host**: both
 stopped chains went on to later steps until their processes were ended by PID (logs
 `chain-stopped-*.txt`).
+
+**Chain before the word (measured, `bench\rootlayout-exe\combined6-chain\chain.txt`):** suites on
+`281b04967` (diag profile, diagnostics feature, one slot each): victory-gpu 887 passed, 0 failed,
+50 ignored (+ 1 and 0/1-ignored targets); victory-loader 105 + 2 + 1; victory-hle 196 passed, 9
+ignored, + 1 + 1; no failure, none of the known flaky ones failed; xtask the two known failures
+(`documented_switches_are_read`: VICTORY_BIND, VICTORY_HELPER_NORMAL, VICTORY_WARM named by notes
+only; `repository_passes_policy`: `re_notes/drivercomp-scripts/*.py`). Build diag + diagnostics
+exit 0 (04:57-04:59 UTC). Staging (05:00, `--all` entry): run 5's binaries kept as
+`victory-a75f40287.exe/.pdb`, `victory-warm-a75f40287.exe`, `victory-play-a75f40287.exe`, each
+checked by sha256 (exe `beeb71a0...27d8`); staged `victory.exe` sha256
+`c75b8ed7d1a77e2a800b65f93ed236d4a58dce111f0086d3ce2cee52441cd419` (crates as `281b04967`),
+diagnostics text present. Plan with `combined6-env.txt`: 83,619 known, 3,273 made before,
+fingerprint `94e57b128fdccbc5` (the plain run's), 0 bad, 0 to make, 0 to put in the library: no
+merged branch changed the translation key; no warm.
