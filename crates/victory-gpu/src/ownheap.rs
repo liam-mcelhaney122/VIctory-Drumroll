@@ -78,6 +78,8 @@ use crate::shadow::Shadow;
 
 #[path = "ownheap/check.rs"]
 mod check;
+#[path = "ownheap/named.rs"]
+mod named;
 
 const MIB: u64 = 1 << 20;
 
@@ -685,7 +687,14 @@ static LEFT: [[AtomicU64; 3]; 5] = [const { [const { AtomicU64::new(0) }; 3] }; 
 
 /// The processor refreshed `[from, to)` of `shadow` and copied `copied` bytes (where the
 /// account books its refresh rows): counted by what the copy is, if the title memory is
-/// write-combined (the heap's).
+/// write-combined.
+///
+/// That is **every** write-combined region of the title's, not the general heap alone: the
+/// sum of the classes is the account's refresh rows of all of them together (measured, runs
+/// `20261129-041633-combined7c` and `20261129-054523-combined8`: 599.7 and 616.1 a frame,
+/// of which the heap's rows are 381.9 and 393.5 and a second region's the rest;
+/// `re_notes/ownheap.md` 13.1). The line by region and the table by maker ([`named`]) say
+/// which region and whose buffer.
 pub(crate) fn left(shadow: &Shadow, from: usize, to: usize, copied: usize) {
     if !wanted() || to <= from || !crate::shadow::is_write_combined(from as u64, (to - from) as u64) {
         return;
@@ -695,6 +704,34 @@ pub(crate) fn left(shadow: &Shadow, from: usize, to: usize, copied: usize) {
     cells[0].fetch_add(1, Relaxed);
     cells[1].fetch_add((to - from) as u64, Relaxed);
     cells[2].fetch_add(copied as u64, Relaxed);
+    named::refreshed(class, from, to, copied, shadow.span().1);
+}
+
+/// The world began (`crate::portline::presented`): the table by maker counts from here.
+pub(crate) fn world_began() {
+    named::world_began();
+}
+
+/// For `crate::cardua::allocating`: the creation of `object` asks the pool for its memory
+/// on this thread ([`refused`] books a refusal to its maker).
+#[inline]
+pub(crate) fn asking(object: usize) {
+    named::asking(object);
+}
+
+/// For `crate::cardua`: the pool refuses the creation that asks on this thread `bytes` bytes
+/// for `why`.
+#[inline]
+pub(crate) fn refused(why: &'static str, bytes: u64) {
+    named::refused(why, bytes);
+}
+
+/// With the port line (`when` as it says it): at the close request and at the run's end,
+/// the table of what the pool did not take by maker, and its refusals by maker.
+pub(crate) fn named_line(when: &str) {
+    if !when.starts_with("every") {
+        named::write(when, crate::portline::world_frames());
+    }
 }
 
 /// Per frame-rate line: lists of copies sent ahead of submissions, and their copies.
@@ -866,6 +903,7 @@ pub(crate) fn log(frames: f64) {
         kb(left[4][1]),
         kb(left[4][2]),
     );
+    named::log(frames);
     check::log(frames);
 }
 

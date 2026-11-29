@@ -14,6 +14,7 @@ The stages named after the form are those merged (the coordinator's list), each 
   textures=<value>    fast/owntex: VICTORY_OWN_TEXTURES=observe (judged only: it is a check) or =1
                       (both: it is the stage)
   proof               fast/heapbufs: VICTORY_PROOF=1 (judged: the silent proof, its table at the close)
+  notfilled           fast/notfilled: VICTORY_NOT_FILLED_CENSUS=1 (judged)
   pool0               fast/pool0: VICTORY_POOL0_CENSUS=1, VICTORY_STRUCTURE_MEMORY=check (judged)
   cardua              fast/cardua2: VICTORY_CARD_UA=1 (both); the census stays in the judged form
   announced=<j>[/<t>] fast/portline: VICTORY_MEMORY_ANNOUNCED=<j> in the judged form, <t> in the time
@@ -30,9 +31,11 @@ import sys
 from pathlib import Path
 
 source, out, folder, form = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
-assert form in ("judged", "time"), form
+assert form in ("judged", "time", "time-nocreate"), form
 judged = form == "judged"
-label = "combined9" if judged else "combined9t"
+# time-nocreate: the time form without the places made at creation (the coordinator's rule: 9t
+# runs so if run 9's places or fill check, or its cases line, is not 0).
+label = {"judged": "combined9", "time": "combined9t", "time-nocreate": "combined9tn"}[form]
 stages, extra = {}, []
 for arg in sys.argv[5:]:
     if arg.startswith(("judged:", "both:")):
@@ -43,7 +46,7 @@ for arg in sys.argv[5:]:
         continue
     name, _, value = arg.partition("=")
     stages[name] = value
-assert set(stages) <= {"places", "rest", "hostlists", "textures", "proof", "cardua", "pool0", "announced", "land"}, stages
+assert set(stages) <= {"places", "rest", "hostlists", "textures", "proof", "cardua", "pool0", "notfilled", "announced", "land"}, stages
 assert "announced" in stages, "the announced form is the coordinator's word: name it"
 env = {}
 for line in source.read_text(encoding="utf-8").splitlines():
@@ -85,7 +88,8 @@ keep("VICTORY_TABLES_REST", "1")
 keep("VICTORY_TABLES_REST_CHECK", "64")
 keep("VICTORY_PORT_DESCRIPTORS", "1")
 if "places" in stages:
-    put("VICTORY_VIEW_PLACES_AT_CREATE", "1")
+    if form != "time-nocreate":
+        put("VICTORY_VIEW_PLACES_AT_CREATE", "1")
     put("VICTORY_PORT_DESCRIPTORS_COPIERS", "1")
 if "rest" not in stages:
     # A3 not merged in its fixed form: its range read one slot in run 8 (nothing to check).
@@ -111,6 +115,10 @@ assert textures in ("observe", "1"), textures
 put("VICTORY_OWN_TEXTURES", textures)
 if "proof" in stages:
     put("VICTORY_PROOF", "1")
+if "notfilled" in stages:
+    # fast/notfilled 1b390f24f: the census of the binds that fall back as not filled (judged only;
+    # its three port-line figures are in every build).
+    put("VICTORY_NOT_FILLED_CENSUS", "1")
 if "pool0" in stages:
     # fast/pool0 64e838804: pool 0's census and the structure block's check (judged only); the
     # census names makers from the class table.
@@ -164,7 +172,13 @@ if not judged:
     drop("VICTORY_PROOF", "the proof: counts the askings and guards it would refuse")
     drop("VICTORY_CARD_UA_HEAP", "=check keeps the old path and counts: a check")
     drop("VICTORY_POOL0_CENSUS", census)
+    drop("VICTORY_NOT_FILLED_CENSUS", census)
     drop("VICTORY_STRUCTURE_MEMORY", "=check asks the kernel and compares: a check")
+    # fast/ownheap 1bf4844f5: its naming of what the pool did not take is on with
+    # VICTORY_OWN_HEAP=1 in diagnostics builds; =0 leaves it out (a census).
+    assert "VICTORY_OWN_HEAP_NAMED" not in env
+    put("VICTORY_OWN_HEAP_NAMED", "0")
+    gone.append("VICTORY_OWN_HEAP_NAMED set to 0 (fast/ownheap's naming: a census, on by default)")
     if env.get("VICTORY_OWN_TEXTURES") == "observe":
         drop("VICTORY_OWN_TEXTURES", "observe stamps and digests: a check")
     # VICTORY_LIST_CENSUS: off in either case (host lists read the pass themselves when a

@@ -4890,11 +4890,17 @@ impl State {
         // the notes say every slot read is the fill's, by the global sum or
         // per copy of the slots read; without it, as before, first.)
         let per_copy = crate::tablemoves::wanted();
-        crate::tablesfill::rule(
+        if let Err(why) = crate::tablesfill::rule(
             note,
             moved && !per_copy,
             group.entries.iter().map(|u| (notes.slot(first + u.table_offset_dwords / 8), u.kind == ResourceType::Cbv)),
-        )?;
+        ) {
+            // (What a table no fill noted is: `crate::notfilled`.)
+            if why == Why::NotFilled {
+                crate::notfilled::not_filled(table, first, compute, host.shown_key(first));
+            }
+            return Err(why);
+        }
         Self::picks_filled(notes, host, first, note, &picked)?;
         if per_copy {
             let reads = || group.entries.iter().filter(|u| u.kind != ResourceType::Cbv).map(|u| first + u.table_offset_dwords / 8).chain(picked.iter().map(|&k| first + k));
@@ -7084,6 +7090,7 @@ pub(crate) fn table_line(frames: f64) {
     crate::viewplace::line(frames);
     crate::tablefill::line(frames);
     crate::tablesfill::line(frames);
+    crate::notfilled::line(frames);
     crate::tablesrest::line(frames);
     crate::tablemoves::line(frames);
     crate::bindholders::line(frames);

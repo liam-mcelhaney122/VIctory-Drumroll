@@ -20,7 +20,7 @@ if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
 fi
 step "commit $COMMIT"
 SLOT="python -I $WT/tools/bench/cargo_slot.py"
-KNOWN="writers::tests::the_first_write_to_each_page_is_noted_with_its_callers list::tests::pooled_lists_are_reopened_handed_out_and_freed_when_idle timeline::report::tests::real_waits_are_recorded_with_who_ended_them watch::tests::kernel_reads_into_guarded_blocks_after_opening watch::tests::what_is_put_in_beside_the_guards_is_told_at_every_view watch::tests::a_block_just_written_rests watch::tests::a_write_opens_the_view_it_goes_through watch::tests::what_the_kernel_writes_through_is_not_guarded_for_another_view list::tests::a_list_parked_past_the_bound_gives_its_host_list_to_the_pool"
+KNOWN="writers::tests::the_first_write_to_each_page_is_noted_with_its_callers list::tests::pooled_lists_are_reopened_handed_out_and_freed_when_idle timeline::report::tests::real_waits_are_recorded_with_who_ended_them watch::tests::kernel_reads_into_guarded_blocks_after_opening watch::tests::what_is_put_in_beside_the_guards_is_told_at_every_view watch::tests::a_block_just_written_rests watch::tests::a_refresh_leaves_open_what_the_kernel_is_writing watch::tests::a_write_opens_the_view_it_goes_through watch::tests::what_the_kernel_writes_through_is_not_guarded_for_another_view list::tests::a_list_parked_past_the_bound_gives_its_host_list_to_the_pool"
 fatal=0
 for which in victory-gpu:diagnostics victory-gpu:plain victory-loader:diagnostics victory-hle:diagnostics; do
   crate="${which%%:*}"; form="${which##*:}"

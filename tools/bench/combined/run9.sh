@@ -47,7 +47,7 @@ cd "$WT" || exit 1
 COMMIT="$(git rev-parse --short=9 HEAD)"
 step "the word's chain at $COMMIT"
 [ -n "$(git status --porcelain --untracked-files=no)" ] && { step "tracked files changed: stop"; exit 1; }
-for set in combined9 combined9t; do
+for set in combined9 combined9t combined9tn; do
   git ls-files --error-unmatch "tools/bench/combined/$set-env.txt" > /dev/null 2>&1 || { step "$set-env.txt is not committed: stop"; exit 1; }
 done
 export CARGO_BUILD_JOBS=6
@@ -65,7 +65,7 @@ bash "$WT/tools/bench/combined/stage9.sh" "$COMMIT"
 code=$?
 EXE="$(cygpath -w "$R")\\victory.exe"
 ENV9="$(cygpath -w "$WT/tools/bench/combined/combined9-env.txt")"
-ENV9T="$(cygpath -w "$WT/tools/bench/combined/combined9t-env.txt")"
+# (The time form's set is chosen after the judged run.)
 STAGED="$(digest "$R/victory.exe")"
 warm_and_plan() {
   # (The warm with the judged set: its switches are a superset of the time form's but for the
@@ -75,7 +75,7 @@ warm_and_plan() {
   python -I "$WT/tools/bench/combined/run3.py" plan "$EXE" "$ENV9" warm > "$LOGS/warm-$2.txt" 2>&1
   step "warm exit $?; library after $(stat -c %s "$lib" 2>/dev/null) bytes"
   local ok=0 set
-  for set in combined9 combined9t; do
+  for set in combined9 combined9t combined9tn; do
     python -I "$WT/tools/bench/combined/run3.py" plan "$EXE" "$(cygpath -w "$WT/tools/bench/combined/$set-env.txt")" > "$LOGS/plan-$set-$2.txt" 2>&1
     step "plan $set again: $(grep -E 'to make|to put in' "$LOGS/plan-$set-$2.txt" | tr '\n' ' ')"
     plan_ok "$LOGS/plan-$set-$2.txt" || ok=1
@@ -157,7 +157,7 @@ if [ "$made" != 0 ]; then
   judged=combined9r
   step "the repeat: pipelines made or dropped being made: $(made_in combined9r)"
 fi
-if [ ! -f "$LOGS/run-started-combined9t.txt" ]; then
+if [ ! -f "$LOGS/run-started-combined9t.txt" ] && [ ! -f "$LOGS/run-started-combined9tn.txt" ]; then
   ua_copy makers.txt makers-after-judged.txt
   if [ "${CARD_UA_TABLE:-run9}" = run9 ]; then
     ua_copy makers-before-run9.txt makers.txt
@@ -165,17 +165,31 @@ if [ ! -f "$LOGS/run-started-combined9t.txt" ]; then
     step "card-ua table: 9t reads run 9's table (CARD_UA_TABLE=${CARD_UA_TABLE})"
   fi
 fi
-step "rest of 10 minutes before 9t"; rest 600
-python -I "$WT/tools/bench/combined/run3.py" plan "$EXE" "$ENV9T" > "$LOGS/plan-combined9t-before.txt" 2>&1
-step "plan 9t: $(grep -E 'to make|to put in' "$LOGS/plan-combined9t-before.txt" | tr '\n' ' ')"
-plan_ok "$LOGS/plan-combined9t-before.txt" || { step "9t's plan has work: no 9t"; exit 4; }
-title_run combined9t "$ENV9T" "combined run 9t (time form of run 9): fast/combined9 $COMMIT, set combined9t-env.txt (every census and check off); cache-place; 10 min after $judged" || { step "9t not run"; exit 5; }
-step "9t: pipelines made or dropped being made over the run: $(made_in combined9t)"
-# (9t's census is off, so it wrote no table; the cache keeps what run 9 booked.)
+# The time form's set by the coordinator's rule: if the judged run's places or fill check, or its
+# cases line, is not 0, 9t runs without the places made at creation (combined9tn), so that the
+# time form has a picture that can be trusted. Either label counts as 9t started.
+python -I "$WT/tools/bench/combined/checks9.py" "$(log_of "$judged")" > "$READ/checks-$judged.txt" 2>&1
+ccode=$?
+step "$judged checks: exit $ccode: $(tr '\n' ' ' < "$READ/checks-$judged.txt" | cut -c1-900)"
+if [ -f "$LOGS/run-started-combined9tn.txt" ] || { [ ! -f "$LOGS/run-started-combined9t.txt" ] && [ $ccode -ne 0 ]; }; then
+  time=combined9tn
+  step "the time form runs without VICTORY_VIEW_PLACES_AT_CREATE (combined9tn-env.txt): $judged's checks are not 0 or not read (exit $ccode)"
+else
+  time=combined9t
+  step "the time form keeps VICTORY_VIEW_PLACES_AT_CREATE=1 (combined9t-env.txt): $judged's checks are 0"
+fi
+ENVT="$(cygpath -w "$WT/tools/bench/combined/$time-env.txt")"
+step "rest of 10 minutes before $time"; rest 600
+python -I "$WT/tools/bench/combined/run3.py" plan "$EXE" "$ENVT" > "$LOGS/plan-$time-before.txt" 2>&1
+step "plan $time: $(grep -E 'to make|to put in' "$LOGS/plan-$time-before.txt" | tr '\n' ' ')"
+plan_ok "$LOGS/plan-$time-before.txt" || { step "$time's plan has work: no time form"; exit 4; }
+title_run "$time" "$ENVT" "combined run 9t (time form of run 9; $time): fast/combined9 $COMMIT, set $time-env.txt (every census and check off); cache-place; 10 min after $judged" || { step "$time not run"; exit 5; }
+step "$time: pipelines made or dropped being made over the run: $(made_in "$time")"
+# (The time form's census is off, so it wrote no table; the cache keeps what the judged run booked.)
 ua_copy makers-after-judged.txt makers.txt
 
 # The readings, after the last run.
-for label in "$judged" combined9t; do
+for label in "$judged" "$time"; do
   log="$(log_of "$label")"
   (cd "$WT/tools/bench/portline" && go run . -log "$(cygpath -w "$log")") > "$READ/portline-$label.txt" 2>&1
   step "$label port line reader exit $?"
@@ -184,4 +198,4 @@ for label in "$judged" combined9t; do
   python -I "$WT/tools/bench/combined/fullcolour.py" "$(cygpath -w "$R/frames-$label")" > "$READ/fullcolour-$label.txt" 2>&1
   step "$label full colour exit $?"
 done
-step "done: $judged and combined9t"
+step "done: $judged and $time"

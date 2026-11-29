@@ -120,6 +120,8 @@ pub mod tablesfill;
 #[cfg(windows)]
 mod tablesrest;
 #[cfg(windows)]
+mod notfilled;
+#[cfg(windows)]
 mod tablemoves;
 #[cfg(windows)]
 mod bindholders;

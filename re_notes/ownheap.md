@@ -553,6 +553,9 @@ each event; levels 2 and up read card memory through the bus and are no timing r
 
 ### 12.6 What the pool did not take, counted (the line added for the next run)
 
+**Two statements of this section are corrected in 13.1**: a title buffer's copy has a card side
+whatever its size in this set, and the run has two write-combined regions, not one.
+
 Run 6's account, run 5 beside it (**measured**, `combined6-account-heap.txt`, means of 188 and
 190 world lines, per frame):
 
@@ -718,3 +721,363 @@ submission to the card running it. That is right of our code and leaves out the 
 - So the window is bounded by the title's wait, by an amount not read. The check's first figure
   (submissions the card ran with the title 0, 1, 2, 3 or more frames further on than at their
   preparation) is that amount, measured: a set of two needs the last two columns at 0.
+
+## 13. What the pool did not take, named (revision after runs 7c to 8c, 2026-11-29)
+
+Asked by the coordinator after runs `20261129-054523-combined8`, `-063326-combined8a`,
+`-072221-combined8b`, `-081152-combined8c` (all with `VICTORY_OWN_HEAP=1` and
+`VICTORY_OWN_HEAP_CHECK=1`): name the class "never card-written, small enough" (65.9 refreshes
+a frame in run 8), take it, say what is left in the heap that is no buffer object's; and two
+additions from `fast/cardua2`'s report (`re_notes/cardua2.md` there, tip `2fabf55a6`): a
+disagreement between the census of 12.6 and the account, and whether the pool and its check
+hold with that branch's buffers in it. Marks as before. **Nothing here ran in the title.**
+
+Figures of this section marked "measured, my reading" come from two readers of a run's log kept
+in the session's scratch folder, not in the repository: the account's `[refresh]` rows and the
+census line, both as means over the one-second lines from the first `port conditions: world=1`
+to the close request (run 7c: 194 lines, 09:17:52 to 09:21:14; run 8: 189 lines, 10:46:32 to
+10:49:48).
+
+### 13.1 The census counts two regions, the account's heap rows one (the disagreement of run 7c)
+
+`fast/cardua2` measured in run 7c: the census of 12.6 reads 591 refreshes and 1.2 GiB asked a
+frame, the account's rows of the heap 373 and 532 MB, the bytes copied agree; not explained
+there.
+
+**Measured, my reading, a frame:**
+
+| | run 7c | run 8 |
+|---|---|---|
+| account, `x948a00000-gfx-wc` (the heap): refreshes / MB asked / KB copied / ms | 381.90 / 560.17 / 1,022.29 / 1.16 | 393.54 / 567.86 / 1,199.29 / 1.11 |
+| account, `xac2420000-gfx-wc`: the same | 217.83 / 700.63 / 0.00 / 0.04 | 222.57 / 701.33 / 0.00 / 0.04 |
+| account, both together | 599.73 / 1,260.80 / 1,022.29 | 616.11 / 1,269.19 / 1,199.29 |
+| census, sum of its classes: refreshes / KB asked / KB copied | 599.74 / 1,291,080 / 1,022.3 | 616.13 / 1,299,649 / 1,199.3 |
+| census, card-written: mean (median) | 541.10 (550.2) | 553.91 (561.5) |
+| census, never card-written, small enough: mean (median) | 58.62 (63.2) | 62.18 (65.9) |
+| census, never card-written, bigger than 16 MiB | 0.02 | 0.04 |
+| census, windows, either kind | 0.00 | 0.00 |
+
+- **Neither counts wrongly; they count different memory.** The census counts every refresh of a
+  copy in write-combined title memory (**read**, `ownheap.rs` `left`: `shadow::is_write_combined`
+  of the range, no region asked). The account books by region. The run has **two**
+  write-combined regions: the heap `0x948a00000+0x4fd00000` and `0xac2420000+0x703b0000` (1,795
+  MB, protection 0x2404, declared about a minute before the world; **measured**, run 8's log).
+  The census's sum is the account's two rows together, to the second decimal, in refreshes, in
+  bytes asked (1,260.80 MB is 1,291,059 KB) and in bytes copied.
+- **12.6 assumed one region** ("another region of the run is write-combined too (assumed not)")
+  and said the census's sum is to agree with the account's refresh rows of the heap. The
+  assumption fails; the sentence is right only of the two regions together.
+- **Which figure to trust against what.** For the heap, the account's rows: 380.1 a frame in
+  run 6 (12.6, an account figure), 381.9 in run 7c, 393.5 in run 8. The census's "card-written
+  561, small 65.9" of run 8 are medians over **both** regions: 222.6 of the 616.1 refreshes a
+  frame are the second region's. How each class divides between the regions **is not in any line
+  of runs 7c to 8c**. One bound (**derived**): the second region's refreshes ask 718,162 KB a
+  frame and the small class asks 40,370 KB in all, so at least 94 % of the second region's asked
+  bytes are in the card-written class.
+- **The second region's refreshes are not what keeps the heap asked** (**measured**): they copy
+  no byte, take 0.04 ms a frame against the heap's 1.11, and the account has no `[watch]` row
+  for that region at all.
+- **What the second region is** (**derived, not shown**): 127 copies with a card side were made
+  in it in run 8, 304.2 MiB together (50 MiB, 25 MiB, 4 MiB among them); the card-UA census
+  table of run 8 has 10 ways with 128 buffers whose creation was handed its memory
+  (`title+0x131a2ab` from `title+0x24740d5`, initialiser with memory, flags without the "owns its
+  memory" bit); `title+0x2473e20` (**read**) sums its descriptors' sizes, takes one block, maps
+  64 KiB pages into it and creates each resource over memory it hands in, through
+  `title+0x131a270`. The counts fit; the address of that block was not read. If so these are
+  the tile stage's pages, and none of their creations reaches `title+0x6dce2`.
+- **12.6's other statement is wrong too**: "a title buffer's copy has a card side when the copy
+  is 64 KiB or more". With the set's `VICTORY_CARD_BUFFERS_MIN_KB=64` every title buffer's copy
+  has one (**read**, `shadow.rs` where a buffer's copy is made: the size asked of `card_for` is
+  the copy's own rounding, and the comment says 64 is every title buffer; **measured**, run 8:
+  421 copies with a card side made in the heap, 322 of them below 64 KiB). So "no title buffer
+  below 64 KiB in the heap is refreshed any more" does not follow, and the account's kind
+  `card-copy` says nothing of a copy's size.
+
+### 13.2 The pool's refusals since the start, and why they cannot name the 65.9 (item 1)
+
+**Measured** (run 8, the pool's line at 10:49:49, a second after the close request; the line at
+the process's end, 10:50:32, in brackets):
+
+| | buffers | KB |
+|---|---|---|
+| made in the pool | 8,930 [9,049] | 104,855 [112,945] |
+| asked of the heap's allocator without unordered access | 8,930 | 104,855 |
+| refused: unordered access with `VICTORY_CARD_UA` off | 495 [497] | 203,007 [203,007] |
+| refused: the title's other allocator (pool 0) | 7,961 [8,432] | 18,124 [18,127] |
+| refused: size, pool full, creation not told, a row, a locked way, too few ended | 0 | 0 |
+
+Run 8c's last line: made 8,978 (112,334 KB), other allocator 9,083 (18,132 KB), unordered access
+off 497 (203,007 KB). The pool was 1,024 MiB (`pool_kb=1048576`), 63 MiB of it in use at the
+close.
+
+- **The pool's own rule refused nothing.** Every buffer without unordered access that asked the
+  heap's allocator was made in the pool (8,930 of 8,930). So no buffer of the class "never
+  card-written, small enough" is a buffer the own heap's rule turned away.
+- **What the class can then be** (**derived**): (a) a buffer **with** unordered access, refused
+  for `VICTORY_CARD_UA` being off, on whose copy no shader's write was declared: the census's
+  class is the copy's fact (`Shadow::written`), not the usage word, so such a buffer is "never
+  card-written" as long as only the title's processor writes it; (b) a buffer whose creation
+  never asked at `title+0x6dce2` because it was handed its memory; in the second region if 13.1's
+  derivation holds, in the heap if the title hands heap memory to a creation anywhere.
+- **For (a)** (**derived**): the heap's copies with a card side made in run 8 hold 197.2 MiB
+  (421 copies); the refusals for unordered access hold 203,007 KB, which is 198.2 MiB. Within
+  1 MiB the heap's buffer copies **are** the unordered-access buffers. By size, the 421: 322
+  below 64 KiB, 46 of 64 to 256 KiB, 19 of 256 KiB to 1 MiB, 22 of 1 to 4 MiB, 10 of 4 to 16 MiB,
+  2 above (24,495 and 46,080 KiB). The census's small class copies 258.7 KB a frame in run 8, so
+  some of it is rewritten by the title's processor every frame: the ways the title locks
+  (card-UA census table of run 8: for the heap's allocator 3 ways with 31 buffers locked and
+  never read, 1 way with 3 buffers locked and read).
+- **Run 8's lines cannot name the makers.** No line carries a buffer or a way at a refresh; a
+  refusal carried no maker and no address; the census does not say the region. So the 65.9
+  cannot be divided by maker, by size or by reason from the logs on disk, and not even between
+  the two regions. **Built for that: 13.3.**
+
+### 13.3 Built: the census by region and the table by maker (`ownheap/named.rs`)
+
+Diagnostics builds, with `VICTORY_OWN_HEAP=1`; `VICTORY_OWN_HEAP_NAMED=0` leaves it out. The
+census line of 12.6 is unchanged (the coordinator's reader of it keeps working).
+
+- **By region, every second**, beside the census line: `own heap, what the pool did NOT take BY
+  REGION: ...`, the census's five classes (refreshes, KB asked, KB copied, a frame) for each
+  region apart, named as the account names it (`x948a00000-gfx-wc`). Up to four regions; more
+  share the last cell, then named "other regions".
+- **By maker, since the world began**: every such refresh is booked to region, class, the size
+  class of the buffer object over the refresh's first byte, and that object's way of making
+  (`port_classes`: where its creation returns to and that code's caller, usage word, memory
+  flags, initialiser, the object's table). A row keeps refreshes, bytes asked, bytes copied,
+  the first six objects seen (start as the card reads it, length) and of the way so far the
+  buffers made, the buffers the title locked and the processor reads seen.
+- **How the object came by its memory**, from the way's own words (**read**,
+  `port_classes.rs` `way_so_far`: the creation sets bit 2 of the memory flags right after its
+  allocation at `title+0x6dce2`): bit 2 set, it asked there and the pool was asked; bit 2 clear
+  with memory in the initialiser, it was handed memory and the pool was never asked; bit 2 clear
+  without, not its own memory and none seen handed in. This is the coordinator's "no matching
+  refusal": a row whose memory was handed in.
+- **The pool's refusals since the start by maker, reason and size class** (buffers, KB): the
+  allocation tells whose creation asks (`cardua::allocating`), the refusal tells the reason
+  (`cardua::refuse`); booked to the maker as the creation's end will key it.
+- **Written** with the port line at the close request and at the run's end: a sum a line by
+  region and class (`own heap, by maker, sum:`), then a row a line (`own heap, by maker, row:
+  region= class= size= maker= memory= refreshes= a_frame= kb_asked_a_frame= kb_copied_a_frame=
+  buffers=[..] way_made= way_locked= way_reads_seen= refused_since_start=`), the class "never
+  card-written, small enough" first, at most 256; then the refusals (`own heap, by maker,
+  refused: reason= size= maker= buffers= kb=`), the most bytes first, at most 256. Both tables
+  hold at most 1,024 rows; what comes for a new key after that is summed and said.
+- **Its limits**: a refresh is booked whole to the object over its first byte; a copy over
+  several objects counts for the first. Size classes: below 4 KiB, 4 to 64 KiB, 64 KiB to 1 MiB,
+  1 to 16 MiB, above 16 MiB. Cost per refresh after the world: one read lock of the buffer table
+  and one mutex (about 620 a frame in run 8); a timing run sets `VICTORY_OWN_HEAP_NAMED=0`.
+
+### 13.4 Reason by reason: what takes it, or why the pool cannot hold it (item 2)
+
+No rule of the pool's is changed in this revision: the own heap's rule refused nothing (13.2),
+and the lift of the unordered-access buffers is built on `fast/cardua2`
+(`VICTORY_CARD_UA_HEAP`), on this pool. Building it a second time here would be two rules for one
+decision.
+
+| reason (run 8, since the start) | what takes it | what stays |
+|---|---|---|
+| unordered access with `VICTORY_CARD_UA` off: 495 buffers, 203,007 KB | `VICTORY_CARD_UA=1`: the ways its maker table lists (270 of run 8's census), each buffer up to 1,024 KiB (`VICTORY_CARD_UA_MOST`); `VICTORY_CARD_UA_HEAP=1` (`fast/cardua2`): every other one the title asks its write-combined heap for, a locked way, a read-back or dynamic row, up to `VICTORY_OWN_HEAP_MOST` | with `VICTORY_CARD_UA=1` alone: every buffer above 1,024 KiB (34 of the 421 copies are of 1 MiB or more; by their classes' lower bounds they hold at least 131 of the 197.2 MiB), and the later buffers of the ways the title locks |
+| size above the pool's biggest, 16 MiB (**derived**: the two copies of 24,495 and 46,080 KiB; they sit in the refusals for unordered access today) | a setting, no code: `VICTORY_OWN_HEAP_MOST=65536`. The pool is one buffer with unordered access and nothing in it depends on a buffer's size but that limit (**read**); 1,024 MiB with 63 in use. They are refreshed 0.04 times a frame (the class above 16 MiB), so they keep no submission asking | nothing, if the setting is given |
+| the title's other allocator: 7,961 buffers, 18,124 KB | not this pool: that memory is pool 0's, which the title reads cached (10); another agent's | all of it |
+| memory handed to the creation (never asks) | the pool cannot: the object is put over memory the title already holds, here pages it mapped into one block (`title+0x2473e20`). What would: that block ours at **its** allocation (the tile stage), not the buffer's | all of it; in the second region if 13.1 holds |
+| pool full, creation not told | 0 in runs 8 and 8c | counted by maker from now on |
+
+**The aim** ("with `VICTORY_CARD_UA=1` on, no refresh by the processor of a copy in the heap is
+left that belongs to a buffer object") **is not reached by `VICTORY_CARD_UA=1` alone**
+(**derived**): its rule refuses a buffer above 1,024 KiB whatever its way, and the later
+buffers of a locked way. It needs `VICTORY_CARD_UA_HEAP=1` (or `VICTORY_CARD_UA_MOST` raised for
+the first part) and `VICTORY_OWN_HEAP_MOST=65536` for the two big ones. Whether a heap buffer
+with handed-in memory exists at all, the table by maker says in its first run.
+
+### 13.5 What is left in the heap that is no buffer object's (item 3)
+
+From the same lines, a frame:
+
+- **Windows over write-combined memory: 0.00 refreshes**, card-written or not, in runs 7c and 8
+  (**measured**, the census, both regions); the account's heap rows have no `window` and no
+  `title-buffer` kind, only `card-copy`. No window of 64 KiB or more over the heap is refreshed.
+- **The heap's askings of the write watch: 124.84 kernel askings, 292.93 MB walked** (**measured**,
+  my reading of run 8's `[watch]` row `x948a00000-gfx-wc.none.other`; the account books every
+  asking over the heap there, a submission's one asking serves all its refreshes). The census
+  agent's table divides them by caller (`heapbufs.md` 12.1 on `fast/heapbufs`, their measurement
+  over 3,573 frames): submissions 117.7, the by-address reader of the structure memory
+  (`memory.rs`) 3.77, textures 1.24, landings 1.78; together 124.5.
+- **The structure memory** (12.8): my lines show nothing of it. It is no copy `Host::update`
+  refreshes (no window is), so the census cannot count it; its askings are `memory.rs`'s 3.77.
+- **The texture taker's memory** (`title+0x5b67c80`, 12.8): the same, 1.24 askings a frame by
+  the texture path; the own heap's lines count texture reads of the **pool** only (0).
+- **Pool 0**: the census covers write-combined memory only. What my lines show of it: 7,961
+  buffers (18,124 KB) without unordered access asked of the title's other allocator and left to
+  it (the pool's line); the account's `x900000000-gfx-coherent` refresh rows are 54.81 a frame,
+  4.24 MB asked, 328.45 KB copied in run 8 (**measured**, my reading).
+- **So of the heap's 124.8 askings a frame, 5.0 are no buffer object's** (structure memory and
+  textures); the other 119.5 are submissions' and landings', which go with the buffers.
+
+### 13.6 The pool, the check and the lag histogram with `fast/cardua2`'s buffers in it
+
+That branch (`uaheap.rs`, **read** at `2fabf55a6`) puts every unordered-access buffer the title
+asks its write-combined heap for, up to `VICTORY_OWN_HEAP_MOST`, into this pool
+(`Rule::Heap`), also of ways the title locks and reads. Read against the pool and the check:
+
+- **The pool holds them** (**read**): one buffer with unordered access over all of it, in the
+  common state, as the owned buffer `B` is; a buffer's size matters nowhere but in the limit; a
+  free goes back after the submissions sent before it have run, whatever the rule. Room
+  (**measured**, run 8): 1,024 MiB, 63 in use; the unordered buffers add at most 198 MiB.
+  Not measured: `Pool::take` walks the free ranges first-fit under one lock, which was never
+  timed with more than the written buffers in it.
+- **The lag histogram is the figure their order rests on** (**derived** from that branch's
+  reading of the title's frame end and read-back ring): the title reads a ring slot two frames
+  or more after it gave it to the card, and its rotating sets are of two or three. Both hold
+  while no submission runs with the title two or more frames further on: the histogram's third
+  and fourth columns at 0. Runs 8 to 8c: 0 (the coordinator's reading; the line I read in run 8,
+  10:49:49: 414 / 61 / 0 / 0).
+- **What the check did wrong for them, fixed here**: at levels 2 and up it compared the first
+  bytes of a range a list reads in place at the submission and after its run, and called a
+  difference a write of the title's that no fence ordered. A buffer shaders write changes in
+  between by the card's own doing: every such compare could differ with nothing wrong. Now a
+  pool buffer that is not of the "only the processor writes" rule is marked at its making
+  (`cardua::only_processor_writes`), never compared, and counted as left out. (Runs so far used
+  level 1, which compares nothing.)
+- **Locks**: the check treats every lock as a write to come. For these buffers the title also
+  locks to **read** (the read-back lock, record kind 1 by that branch's reading). Their locks
+  are now counted apart on a line of their own, by kind (read-back, rotating, other) and by
+  where they stand (in the window, behind it, of a buffer no list used yet); they stay in
+  `heap_window_locks` too.
+- **What the check would show if they do not hold**: (1) a submission run with the title two or
+  more frames further on: the histogram's third or fourth column above 0; then a ring slot can
+  be read before the card wrote it and a rotating buffer rewritten before the card read it;
+  (2) `heap_window_reuses` above 0: a room handed out again while a submission that uses the old
+  buffer has not run; (3) on the new line, read-back locks **in the window** with the histogram
+  not clean; (4) the pool's line: `pool full` or `creation not told` refusals, `stray_frees`.
+- **What it cannot show**: bytes. One memory holds what the title reads and what the card
+  wrote; no line compares them (that branch's `=check` form does, on the old path, before the
+  buffers are placed). And a lock in the window is not by itself a fault: see 13.8.
+
+### 13.7 What the next run's lines must show
+
+With `VICTORY_OWN_HEAP=1`, `VICTORY_OWN_HEAP_CHECK=1`, `VICTORY_CARD_UA=1` and
+`VICTORY_CARD_UA_HEAP=check` (the coordinator's set), a build with this branch in it:
+
+- **The line by region**: the heap's cells apart from the second region's. This alone says how
+  much of "card-written 561, small 65.9" was ever the heap's.
+- **If `VICTORY_CARD_UA=1` took its class**: in `x948a00000-gfx-wc`, "card-written" falls to
+  what its rule refuses (above 1,024 KiB, later buffers of locked ways); the pool's
+  `refused_since_start` has no "unordered access with VICTORY_CARD_UA off" and shows "size",
+  "the title locked one made this way", and the heap form's check in its place for what that
+  form would take.
+- **The table at the close request names the rest**: every row of `x948a00000-gfx-wc` with its
+  maker, size class, how it came by its memory and its maker's refusals. The class "never
+  card-written, small enough" is gone when the heap has **no row of that class**; with
+  `VICTORY_CARD_UA_HEAP` only in its check form I expect rows left, each with a refusal beside
+  it ("the title locked one made this way", "size", or the heap form's check). A row with
+  `memory="memory handed to the creation..."` in the heap is a buffer no allocation hook can
+  take.
+- **The class is gone for good** in the run after, with `VICTORY_CARD_UA_HEAP=1` and
+  `VICTORY_OWN_HEAP_MOST=65536`: the heap's cells on the line by region all 0.0 through the
+  film; the table's sums for the heap absent or 0; the account's `x948a00000-gfx-wc` refresh rows
+  0; `refused_since_start` showing only the title's other allocator.
+- **The check**: histogram third and fourth columns 0; `heap_window_reuses` 0; the new line
+  `own heap check, pool buffers shaders may write` present once `VICTORY_CARD_UA=1` places any,
+  its read-back locks in the window 0 or explained by 13.8; the pool's `touches_locks` is no
+  longer "must be 0" for buffers `VICTORY_CARD_UA`'s write-combined rule placed at load and the
+  title then locks (that branch's notes say the same).
+
+### 13.8 `heap_window_locks` is not 0 in runs 8 and 8c, and what it means
+
+**Measured** (the port line at the close request): `heap_window_locks` 1,070 since the world in
+run 8 (3,588 frames: 0.30 a frame) and 1,131 in run 8c (3,662 frames); `heap_window_reuses`,
+`heap_compared`, `heap_differing` 0 in both. The check's line of run 8 at 10:49:49: locks in the
+window 0.23 rotating and 0.00 plain a frame, behind it 46.8 and 0.0, of buffers never read 5.0
+and 0.0. The check's first 32 warning lines of run 8 (10:46:33 to 10:46:45): every one a
+rotating lock of a **whole** buffer (`len=2621440`, the buffer's own 0x280000 bytes) of one set
+of three (`0x1e9b8602600`, `0x1e9b8882600`, `0x1e9b8b02600`, made at `title+0xad0b5c` from
+`title+0x226c5e9`, usage 0x8, class dynamic), the newest reader 1 or 2 submissions ahead of the
+card in 28 of the 32, 3 in two, 4 and 6 in one each.
+
+- **Derived, not shown**: these are locks of the frame's buffer of the set again after the
+  frame already drew from it. The submissions number 2,892 over those 12.7 s and the film runs
+  at 18.3 frames a second (3,588 frames in 196.5 s), so a frame has about 12 submissions: a
+  reader 1 to 6 submissions ahead of the card is of the frame the lock is in. The title then
+  writes bytes the earlier draws do not read, as it must on the console, whose card reads the
+  same live memory at a time the title does not know either.
+- **The lock record does not say which bytes**: it names the whole buffer. So the check cannot
+  tell this from a write over bytes a submission in the air reads, by stamps of any kind, and
+  `heap_window_locks` cannot be held to 0. The same will hold for a read-back ring kept in one
+  buffer.
+- **What decides it is the byte compare**, which no run has made: `VICTORY_OWN_HEAP_CHECK` at 2
+  or more (12.9 proposed 8 to 16; no timing run). These buffers are the processor's only, so
+  they are compared: `heap_compared` above 0 with `heap_differing` 0 over the film says the
+  locks in the window write other bytes than the draws in the air read.
+- The coordinator's "the check 0" for runs 8 to 8c is right of the reuses; the compares were
+  off (level 1), and this figure is not 0.
+
+### 13.9 The revision as built and tested
+
+- **Branch**: `fast/ownheap`, `fast/combined8` merged at `5c59adcaf` (`abe98c5e4`), the code in
+  `009c59e84`. Files: `ownheap/named.rs` (new), `ownheap.rs`, `ownheap/check.rs`, `cardua.rs`
+  (two calls and one accessor; no rule changed), `port_classes.rs` (`made_at_processor`),
+  `portline.rs` (`world_frames`, the two calls).
+- **Run through the queue on `009c59e84`** (outputs in the session's scratch folder, not kept):
+  - `test --locked -p victory-gpu`: 831 passed, 1 failed, 50 ignored. The failure is
+    `list::tests::pooled_lists_are_reopened_handed_out_and_freed_when_idle` (`list.rs:3252`: the
+    list handed out is not the one the test put into the pool), a test of the host-list pool,
+    which shares one pool with the tests beside it; in no file this stage changed. **Alone once:
+    passed** (1 passed, 881 filtered out, the same tree).
+  - `build --locked --profile diag -p victory --features diagnostics --bins`: finished.
+  - Not run, by the coordinator's word for this morning's queue: the loader's, the kernel
+    layer's and `xtask`'s tests, the diagnostics check of the tests, the reader's `go test`.
+    This revision touches no file of theirs.
+- **New tests, all run and passed**: five of the tables (`ownheap/named.rs`: size classes, how
+  a buffer came by its memory, the booking by key and the full table, the refusals, the maker's
+  text) and two of the check (a buffer shaders may write keeps its mark until its room is taken
+  again; the lock kinds' cells).
+- **With `fast/cardua2`** (`2fabf55a6`): the two branches merge without a textual conflict
+  (`git merge-tree`, nothing written). **The merged tree was not compiled or tested by me.** One
+  thing changes in the merge: with `VICTORY_CARD_UA_HEAP=check` that branch replaces `cardua`'s
+  own reason by "the heap form's check" for every buffer its form would take, so the table's
+  refusals show that name for them; the maker, the size class and the way's locks beside it
+  still say which reason it was.
+- **Not run: the title.** No line of 13.3 has been written by a title process; the seams (the
+  allocation's thread-local, the port line's close request, the region of a refresh) are read,
+  not exercised. `VICTORY_OWN_HEAP_NAMED` is a new switch name; `xtask`'s switch test was not
+  run on it.
+
+### 13.10 Concerns about the code read on the way
+
+1. **Mine: the census's wording and 12.6** said "the heap" where the code counts every
+   write-combined region (13.1). Sure. The line's text is unchanged for its reader; the line by
+   region is the cure.
+2. **Mine: the census's class names the copy's fact, not the buffer's kind**
+   (`ownheap.rs` `left_class`: `Shadow::written`). A buffer with unordered access that only the
+   title's processor writes is "never card-written". Sure; the table by maker carries the usage
+   word.
+3. **Mine: the check's stamp is a buffer's and every lock counts as a write** (`check.rs`
+   `locked`): `heap_window_locks` cannot be 0 for a set locked again in its own frame (13.8).
+   Sure of the figure; the reading of it is derived.
+4. **Mine: the byte compare took a card's write for the title's** for a pool buffer shaders
+   write (levels 2 and up). Fixed here; no run had used those levels.
+5. **`cardua.rs:593`**: the pool's start line names `VICTORY_CARD_UA` and its two limits also
+   when the own heap's switch made the pool. Sure; misleading in a log, harmless.
+6. **`cardua.rs` `locked`**: "no more buffers of its way go to the pool" is said for any locked
+   pool buffer outside the written set; with the write-combined rule a way's load-time buffers
+   are all made before its first lock (`fast/cardua2`'s notes say the same). Sure.
+7. **`cardua.rs` `decide`**: `way.write_combined` is false for a way's first buffer although the
+   creation's allocator argument already says the write-combined heap, so the first buffer of
+   every unlisted way is refused as "too few of its way ended yet". Sure by reading; the size
+   of it is what the table by maker will show.
+8. **`cardua.rs` `Pool::take`**: first-fit over all free ranges under one lock, at every
+   creation that is taken. Not timed with thousands of buffers and many frees. Low.
+9. **The pool is one buffer in the common state** (`cardua.rs:625-638`, as `inplace.rs:265-271`
+   for the owned buffer): a list that writes one pool buffer through unordered access and reads
+   another uses one host resource both ways. That is how the owned buffer already runs; I have
+   not read what the debug layer says of it. Not verified.
+10. **`shadow.rs` `account_kind`**: every copy with a card side is booked `card-copy`; with this
+    set that is every title buffer's copy, so the account's kind says nothing of size or of what
+    the copy is (13.1). Sure.
+11. **`list.rs:3252`**: the list-pool test fails when another test takes the list it put in
+    (once in this suite, passes alone). Another stage's; medium (seen once).
+12. **`frame.rs`**: the frame the lag histogram counts is the layer's clock tick handed to the
+    title as its token, not the title's own frame counter the rotating lock reads
+    (`title+0xabce29c` by `fast/cardua2`'s reading). The histogram's "frames further on" is in
+    our ticks. Medium: whether the two advance together was not read by either of us.

@@ -964,7 +964,11 @@ fn mover_bits(then: [u16; 4]) -> u8 {
 
 fn note_case(check: u8, view: &View, path: Path, then: [u16; 4]) {
     let case = (check, kind_of(Some(view)), region_of(view), path as u8, mover_bits(then));
+    #[cfg(all(windows, feature = "diagnostics"))]
     let world = crate::capture::world_began().is_some();
+    // A build without diagnostics has no world clock here: the cases' "since the world" reads 0.
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let world = false;
     let mut c = CASES.lock().unwrap_or_else(|e| e.into_inner());
     let e = c.by.entry(case).or_default();
     e.0 += 1;

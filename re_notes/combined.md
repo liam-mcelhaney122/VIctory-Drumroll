@@ -1362,3 +1362,118 @@ only asker. Both kept for run 9; their difference in run 9 is the share of the o
 **Switches:** `make_env9.py`'s new `pool0` stage asserts `VICTORY_PORT_CLASSES=1` and adds
 `VICTORY_POOL0_CENSUS=1` and `VICTORY_STRUCTURE_MEMORY=check` to run 9; the time form takes both
 out. A trial set of the stages merged so far: run 9 128 switches, 9t 107.
+
+### 15.8 The eighth merge: `fast/notfilled` `1b390f24f`
+
+Merge `3ca134cb7`. **Conflicts:** `portline.rs` (enum and `NAMES`: tablesrest's four `Rest*` beside
+notfilled's three `NotFilled*`) and `parse.go` (the same), pure additions, both kept; `parse_test.go`:
+two new test functions met in the middle of their bodies and shared their closing lines, so keeping
+both sides as they stood would not compile: both functions kept whole, one after the other, each as
+its branch has it (a scratchpad script took them from each side's blob). After it: enum and `NAMES`
+139 and 139 at the same positions (notfilled spells `notfilled_*` for `NotFilled*`, which my
+checker's snake-case rule flags; the positions agree), the reader names the same 139, `go vet`
+clean (not `go test`: that is the chain's). `make_env9.py`: stage `notfilled` puts
+`VICTORY_NOT_FILLED_CENSUS=1` in run 9; the time form takes it out (trial: 129 / 107).
+
+**The two readings of the outside objects (read in `notfilled.rs` 150-250 and `tablesrest.rs`
+180-375):** both read the same 124 pointers (`image+0x7650d90 + 16 id + 8 buffer` is `+ 8 i`), skip
+null ones, take the layout at `[object+8] & ~3`, its slot count as the u16 at layout `+8` and the
+table at `[object+0x10]`, and wait for the byte at `image+0x765118c` to be 1. So their start lines
+must print the **same count of tables and the same first slot**. They differ by design in the end
+slot: notfilled prints the last table's end (`title slots lo to hi`), tablesrest prints the
+allocator's end `[image+0x75e7c28]` and, beside it, `next_free_slot` from `[image+0x75e7c20]`;
+expected notfilled's `hi` at or below tablesrest's `next_free_slot`, at or below its `end_slot`.
+Their checks differ: code windows (notfilled: the getter `+0x4fd29c0`, the set-up store
+`+0x1a0deec`, the setter `+0x4fa8620`; tablesrest: `+0x5cabe50`'s span code, the set-up loop
+`+0x1a0ddfa`, `+0x1a0dee4` (which holds the same seven bytes of the store at `+0x1a0deec`),
+`+0x156c1c0`) and rules (notfilled: tables on 32 bytes, inside the heap, no two overlapping;
+tablesrest: tables on 0x80 bytes, the next free handle between the last table and the end, the range
+below the pool). So one can be ON while the other refuses; each start line says why. **A concern:**
+notfilled reads the objects, layouts and tables with plain `read_volatile` after a plausibility test
+of the address, where tablesrest reads through `host::read_into`, which survives a fault; a
+plausible but unmapped pointer would fault in notfilled's reading.
+
+### 15.9 The ninth merge: `fast/ownheap` `1bf4844f5`
+
+Merge `d3aefdbd1`. **One conflict**, `portline.rs`'s `line()`: pool0's call of its close-request
+rows (`if when != "every five seconds"`) and ownheap's `named_line(when)` (which leaves out every
+`when` beginning "every" itself) at the same place, and ownheap's new `world_frames()` after the
+function; both kept, ours first; the shared closing brace closes `world_frames()` (read). No figures
+added (139 and 139). **Merged by git, read:** `cardua.rs` (ownheap's `refuse` hook naming the
+refusal by `REFUSAL_NAMES`, its `asking(object)` in `allocating` after `object` is bound, and
+`only_processor_writes`), `port_classes.rs` (`MadeAt`, `made_at_processor`), each in a place of its
+own. **The heap form's name:** cardua2's `Refusal::HeapCheck` is named "the heap form's check
+(VICTORY_CARD_UA_HEAP=check)" in `REFUSAL_NAMES` (`cardua.rs` 285, chosen at 813), so ownheap's
+refusals-by-maker table shows that name for those buffers. **A concern:** `made_at_processor`
+reports a way's `reads` without landread's `copied`, while the census table's "reads" column now
+holds both (15.5): the by-maker rows can show reads 0 for a way the title copies out of.
+**Switches:** nothing new for run 9 (the naming is on with `VICTORY_OWN_HEAP=1` in diagnostics
+builds, `named.rs` 49-52); 9t gets `VICTORY_OWN_HEAP_NAMED=0` (trial: 129 / 108).
+**Carried into the reading:** the census of what the pool left counts every write-combined region,
+`0x948a00000` (the heap) and `0xac2420000` (1,795 MB); run 8's "card-written 561, small 65.9" are
+sums over both; for the heap alone the account's rows (393.5 refreshes a frame in run 8).
+
+### 15.10 The tenth and eleventh merges: `fast/nativedesc` `3d129a6a1`, `fast/portline` `89e1289ab`
+
+**nativedesc**, merge `6b1af820e`, **no conflict**.
+`shadow.rs`: only cardua2 changed it before (one hunk near 4920), nativedesc's four hunks lie at
+7208-7256: apart. `unregister` now marks the copy gone for the places and then calls
+`landread::released`, both kept, in that order (read). `port_descriptors.rs`: the merged `memcpy`
+wrapper reads in order landread's bring-back, cardua2's `uaheap::copy_out`, then nativedesc's
+marking of the view heap's slots (every slot outside the pool) and the copiers' count (read).
+
+**portline**, merge `9fce31711`. **Conflicts, not pure additions:** both pool0 and portline
+lengthened the whole-run rule: `RUN_RULE` in `portline.rs`, its test's line tail, `RunRule` and the
+B1 verdict's figures in `parse.go`. Resolved as the union in one order: `unwatched_asks`,
+`announced_partial`, `announced_misses`, `tex_unannounced`, `struct_misses` (pool0), `announced_late`,
+`announced_early` (portline); the test asserts the line now ends with the last three in that order.
+No Go test depends on the order (`cut_test.go` checks one name's membership). After it: enum and
+`NAMES` 143 and 143 at the same positions (portline adds `announced_joined_checks`, `announced_late`,
+`announced_early`, `announced_writers_caught`), the reader names the same 143, `go vet` clean.
+
+### 15.11 The sets as written and the turn's rules
+
+`make_env9.py ... places rest hostlists=pass=0x111c540,pass=0x1353d40 textures=observe cardua proof
+pool0 notfilled land=trip announced=check/1 both:VICTORY_CAPTURE_WORLD_ALSO=2690,2700,2785,2800`:
+`combined9-env.txt` 132 switches, `combined9t-env.txt` 110, `combined9tn-env.txt` 109 (9t without
+`VICTORY_VIEW_PLACES_AT_CREATE`). Cross-checked against the coordinator's list item by item: all as
+decided. `VICTORY_PORT_CLASSES=1` stays in 9t: without the class table `port_classes::unread_runs`
+answers nothing (`ANY` false), so `=1` of the land rule would leave nothing on the card (read).
+**`VICTORY_CAPTURE_WORLD_ALSO` (read in `capture.rs` 19-50, 58-110):** frames counted from the
+capture's world (the first frame of 500 draws or more), each saved and its operations written to
+`frame-<n>-ops.txt` (every draw, dispatch, copy and upload with its pipeline, root views, table
+entries by kind and address, the first words of constant buffers): what a diff of inputs needs. Its
+cost is those frames only: the list check per operation runs in every run with
+`VICTORY_CAPTURE_WORLD` already. The capture's world is the port line's world frame (8b 1760 against
+1759, 8c 1735 against 1734, measured from the ops files and the logs), so 2690-2800 covers the shot
+in both runs' clocks; in both runs.
+**9t's form chosen after the judged run:** `checks9.py` reads the places check ("bytes differed,
+twins differed, another resource, not made the old way"), the fill check ("bytes, resource, not
+made, records"; "binds" is the number compared) and the cases line (printed only when a case
+exists, `viewplace.rs` 1086-1117); any difference or a cases line, or no check line, gives 9tn.
+Tried on old logs (measured): run 8 exit 1 (150 of 228 places lines with "another resource", the
+fill's first-second line), 8c exit 0 (239 lines, 8,538 fills compared). Either label counts as the
+time form started; the card-UA table is restored for either.
+**Known list:** `watch::tests::a_refresh_leaves_open_what_the_kernel_is_writing` added (portline's
+second timing-dependent test; `a_block_just_written_rests` was on it); each is run alone once.
+**How the turn is started:** `turn9.sh`'s two steps as two background tasks, `chain9.sh`, then
+`cargo_slot.py --all -- bash run9.sh` (what `turn9.sh` runs), because one task could pass the tool's
+two-hour limit (run 8: chain 9-67 min, machine turn 43 min; run 9 adds a run and maybe a repeat).
+
+### 15.12 The chain on `d1bb5fdca`: stopped before the build (measured, `combined9-chain\chain.txt`)
+
+14:10:51-14:17:47 UTC. victory-gpu with diagnostics **987 passed, 1 failed** (50 ignored): the known
+`timeline::report::tests::real_waits_are_recorded_with_who_ended_them`, which **failed alone too**
+(`KNOWN-FAILS-ALONE`; run 8's chain had the same). victory-gpu plain: **did not compile** (exit 101,
+no test named): `error[E0433]: cannot find capture in crate` at `crates\victory-gpu\src\viewplace.rs:920`
+(`let world = crate::capture::world_began().is_some();` in `note_case`), the module being
+`#[cfg(all(windows, feature = "diagnostics"))] mod capture;` (`lib.rs` 32-33). The line is
+`fast/nativedesc`'s own (`dd367b8d6`, present at its tip `3d129a6a1`), not a merge hunk: every build
+without diagnostics fails. **Fix `78f8ca89b`, mine on the coordinator's word (the one exception to
+not touching a stage's code):** the line under `#[cfg(all(windows, feature = "diagnostics"))]`, and
+`let world = false;` under its negation (a build without diagnostics has no world clock there: the
+cases' "since the world" reads 0); run 9's binary is a diagnostics build, so its figure is unaffected.
+`fast/nativedesc` itself still carries the fault. loader 108 + 2 + 1 passed; hle 1 + 196 + 1 passed (9 ignored); xtask the
+two known failures only; the queue's tests 8 of 8; `go test` of the reader ok. The chain's rule (an
+unexpected failure: no build) stopped it: no build, no staging, no `run9.sh`. Not fixed here (a
+stage's code, not a merge hunk).

@@ -117,6 +117,15 @@ pub(crate) enum Fig {
     /// Part `pool`: the view heap's fallback asked the watch with the pool
     /// left out.
     RestPoolAsks,
+    /// Of `fell_not_filled`: tables given from outside (an outside object's
+    /// table, `+0x4fa8620`/`+0x4fa9380`, `crate::notfilled`) that no other
+    /// path took (with `VICTORY_TABLES_REST`'s outside part they are its).
+    NotFilledOutside,
+    /// Of `fell_not_filled`: in no outside object's table (the pool, or
+    /// elsewhere below it): no writer of these is known in the image.
+    NotFilledOther,
+    /// Of `fell_not_filled`: not classed (the outside objects not read yet).
+    NotFilledUnclassed,
     /// Tables taken as they stand that only the global sum calls moved since
     /// their fill or write, not the per-copy rule (`crate::tablemoves`,
     /// `VICTORY_TABLE_MOVES`): what that rule keeps (with `=1`, bound; with
@@ -232,6 +241,17 @@ pub(crate) enum Fig {
     AnnouncedMisses,
     /// `check`: announced pages the kernel did not find written.
     AnnouncedExtra,
+    /// `check`: of the askings compared, those over regions side by side
+    /// (the joined asking `=1` answers whole).
+    AnnouncedJoinedChecks,
+    /// `check`: missed parts announced later (`=1` sends them late).
+    AnnouncedLate,
+    /// `check`: parts `=1` answered that the kernel found written only at a
+    /// later asking, with no announcement between (sent early, or a second
+    /// write not announced).
+    AnnouncedEarly,
+    /// `check`: writers caught at guarded missed parts (named at the close).
+    AnnouncedWritersCaught,
     /// KiB walked by askings that overlap any memory of ours from
     /// `crate::upload::reserve_with`: the upload arenas and the directory of title
     /// memory by address with its arenas (`crate::memory`, 16 and 64 MiB).
@@ -413,6 +433,9 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("rest_samplers_seen", 'A'),
     ("rest_picked_seen", 'A'),
     ("rest_pool_asks", 'A'),
+    ("notfilled_outside", 'A'),
+    ("notfilled_other", 'A'),
+    ("notfilled_unclassed", 'A'),
     ("moves_copy_kept", 'A'),
     ("moves_copy_only", 'A'),
     ("moves_missed", 'A'),
@@ -452,6 +475,10 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("announced_checks", 'B'),
     ("announced_misses", 'B'),
     ("announced_extra", 'B'),
+    ("announced_joined_checks", 'B'),
+    ("announced_late", 'B'),
+    ("announced_early", 'B'),
+    ("announced_writers_caught", 'B'),
     ("ours_kib_walked", 'B'),
     ("watch_refused_kib", 'B'),
     ("submissions_asking", 'B'),
@@ -732,6 +759,8 @@ pub(crate) fn presented(drawn: u64) {
         let now = totals();
         KEPT.lock().unwrap_or_else(|e| e.into_inner()).world = Some((now, std::time::Instant::now()));
         crate::askcensus::world_began();
+        // (The own heap's table of what its pool did not take counts from here too.)
+        crate::ownheap::world_began();
         tracing::info!(frame, "port conditions: the world began (the first frame of {WORLD_DRAWS} draws or more); totals count from here");
         #[cfg(windows)]
         modules_line("at the world's begin");
@@ -813,12 +842,30 @@ pub(crate) fn line(when: &str) {
     if when != "every five seconds" {
         crate::pool0::lines(when);
     }
+    // What the own heap's pool did not take, by maker (`crate::ownheap`): at the close
+    // request and at the run's end only.
+    crate::ownheap::named_line(when);
+}
+
+/// The frames presented since the world began, its first one counted (as the line's
+/// `frames=`); `None` before the world.
+pub(crate) fn world_frames() -> Option<u64> {
+    let world_frame = WORLD_FRAME.load(Relaxed);
+    (world_frame != u64::MAX).then(|| FRAMES.load(Relaxed).saturating_sub(world_frame) + 1)
 }
 
 /// The figures whose rule is "zero over the run", not over the film: a
 /// tripwire or a check's miss before the world began counts as much. The line
 /// gives them since the start as well (` | S name_since_start=N`).
-pub(crate) const RUN_RULE: [Fig; 5] = [Fig::UnwatchedAsks, Fig::AnnouncedPartial, Fig::AnnouncedMisses, Fig::TexUnannounced, Fig::StructMisses];
+pub(crate) const RUN_RULE: [Fig; 7] = [
+    Fig::UnwatchedAsks,
+    Fig::AnnouncedPartial,
+    Fig::AnnouncedMisses,
+    Fig::TexUnannounced,
+    Fig::StructMisses,
+    Fig::AnnouncedLate,
+    Fig::AnnouncedEarly,
+];
 
 /// What one line says.
 pub(crate) struct Snapshot {
@@ -869,6 +916,8 @@ pub(crate) fn close_requested() {
         line("at the close request");
         #[cfg(windows)]
         modules_line("at the close request");
+        #[cfg(windows)]
+        crate::watch::announced_report("at the close request");
     });
 }
 
@@ -946,7 +995,8 @@ mod tests {
         assert!(line.contains(" | C lists_submitted=0/0 "));
         assert!(line.contains(" host_lists_submitted=0/0 | S unwatched_asks_since_start=0 "));
         s.start_totals[Fig::AnnouncedMisses as usize] = 20382;
-        assert!(format_line(&s).ends_with(" announced_misses_since_start=20382 tex_unannounced_since_start=0 struct_misses_since_start=0"));
+        assert!(format_line(&s).contains(" announced_misses_since_start=20382 tex_unannounced_since_start=0 struct_misses_since_start=0 "));
+        assert!(format_line(&s).ends_with(" struct_misses_since_start=0 announced_late_since_start=0 announced_early_since_start=0"));
         // No interval yet: means are 0, not a division by zero.
         s.interval_frames = 0;
         assert!(format_line(&s).contains(" tables_made=12345/0 "));
