@@ -3105,6 +3105,8 @@ pub(crate) fn landing(at: usize, len: usize) {
     crate::ownbuf::beside(crate::ownbuf::Beside::Landing, at as u64, 0, len as u64);
     // (Into the pool of buffers in card memory, with the heap's switch: counted, `crate::ownheap`.)
     crate::ownheap::landing(at, len);
+    // (The heap form's check: landings the form would remove, `crate::uaheap`.)
+    crate::uaheap::landed(at, len);
     crate::ownbuf::account::landed(at, len);
     crate::portline::add(crate::portline::landed_fig(crate::port_classes::class_at(at as u64).map(|c| c as u8)), len as u64);
     if announced_mode() == 2 && ANNOUNCED.holds(at as u64) {

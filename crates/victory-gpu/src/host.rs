@@ -10169,6 +10169,8 @@ impl Batch {
         crate::ownbuf::account::refreshed(from, to, copied, started);
         // (With the heap's switch: what the pool did not take, by what the copy is.)
         crate::ownheap::left(shadow, from, to, copied);
+        // (The heap form's check: refreshes the form would remove, `crate::uaheap`.)
+        crate::uaheap::refreshed(from, to, copied);
         {
             use crate::portline::{Fig, add};
             add(Fig::Refreshes, 1);

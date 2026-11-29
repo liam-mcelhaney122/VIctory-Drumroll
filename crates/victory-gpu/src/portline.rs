@@ -302,6 +302,17 @@ pub(crate) enum Fig {
     HeapCompared,
     /// Of them, the ones that differed with no card copy into them.
     HeapDiffering,
+    // ---- (B) the write-combined heap's buffers with unordered access in the
+    // own heap's pool (`crate::uaheap`, `VICTORY_CARD_UA_HEAP`).
+    /// KiB of such buffers made in the pool (`=1`).
+    UaHeapMadeKib,
+    /// Bytes the title's `memcpy` read out of such buffers (out of the pool
+    /// with `=1`, out of title memory with `=check`).
+    UaHeapCopyBytes,
+    /// `=check`: title locks and `memcpy` reads of such buffers while shaders'
+    /// writes declared on their copy were not landed (the old path and the
+    /// form show the title different bytes).
+    UaHeapDifferences,
     // ---- (C) lists (`crate::list::thin`, `crate::queue`).
     /// Lists the title submitted (`ExecuteCommandLists`, non-null entries).
     ListsSubmitted,
@@ -432,6 +443,9 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("heap_window_reuses", 'B'),
     ("heap_compared", 'B'),
     ("heap_differing", 'B'),
+    ("ua_heap_made_kib", 'B'),
+    ("ua_heap_copy_bytes", 'B'),
+    ("ua_heap_differences", 'B'),
     ("lists_submitted", 'C'),
     ("lists_replayed", 'C'),
     ("calls_replayed", 'C'),
@@ -808,6 +822,8 @@ mod tests {
         assert_eq!(NAMES[Fig::WalkOther as usize], ("walk_other", 'B'));
         assert_eq!(NAMES[Fig::GuardTriedOther as usize], ("guard_tried_other", 'B'));
         assert_eq!(NAMES[Fig::TexAnnounced as usize], ("tex_announced", 'B'));
+        assert_eq!(NAMES[Fig::UaHeapMadeKib as usize], ("ua_heap_made_kib", 'B'));
+        assert_eq!(NAMES[Fig::UaHeapDifferences as usize], ("ua_heap_differences", 'B'));
         assert_eq!(NAMES[Fig::ListsSubmitted as usize], ("lists_submitted", 'C'));
         assert_eq!(NAMES[Fig::HostListsSubmitted as usize], ("host_lists_submitted", 'C'));
         let parts: Vec<char> = NAMES.iter().map(|n| n.1).collect();

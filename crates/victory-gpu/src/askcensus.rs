@@ -353,6 +353,8 @@ static AT_WORLD: Mutex<Option<Vec<u64>>> = Mutex::new(None);
 pub(crate) fn world_began() {
     *AT_WORLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot());
     crate::proof::world_began();
+    #[cfg(windows)]
+    crate::uaheap::world_began();
 }
 
 /// The census lines (with the port line, `when` as it says), if on.

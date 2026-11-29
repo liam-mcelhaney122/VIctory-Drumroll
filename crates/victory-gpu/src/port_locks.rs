@@ -105,6 +105,8 @@ pub extern "system" fn locked(record: *const Record, ok: u8) {
         crate::cardua::locked(r.at, r.size as usize);
         // (The check of the pool's live read, `crate::ownheap`: a lock is a write to come.)
         crate::ownheap::locked(r.at as u64, u64::from(r.size), r.kind);
+        // (The heap form's buffers, by the lock's kind: `crate::uaheap`.)
+        crate::uaheap::locked(r.at, r.size as usize, r.kind);
     }
     // A buffer the title locks is one it writes (`crate::port_classes`).
     if ok != 0 && !record.is_null() && crate::port_classes::any() {

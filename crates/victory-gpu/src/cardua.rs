@@ -141,12 +141,12 @@ pub(crate) fn most() -> u64 {
 /// hooks (`crate::port_classes`, `crate::port_locks`): with the switch, or
 /// for a census.
 pub fn wanted() -> bool {
-    mode() != 0 || census() || crate::ownheap::wanted()
+    mode() != 0 || census() || crate::ownheap::wanted() || crate::uaheap::wanted()
 }
 
 /// Whether the launcher is to patch the allocation and the free.
 pub fn patch_wanted() -> bool {
-    mode() != 0 || crate::ownheap::wanted()
+    mode() != 0 || crate::ownheap::wanted() || crate::uaheap::wanted()
 }
 
 /// `VICTORY_CARD_UA_CENSUS=1` (diagnostics builds): the census. Nothing is
@@ -266,9 +266,12 @@ pub(crate) enum Refusal {
     OtherAllocator = 7,
     /// With unordered access, and this module's own switch is off.
     UnorderedOff = 8,
+    /// With unordered access, the heap form's check (`crate::uaheap`,
+    /// `VICTORY_CARD_UA_HEAP=check`): left to the title and counted there.
+    HeapCheck = 9,
 }
 
-const REFUSALS: usize = 9;
+const REFUSALS: usize = 10;
 const REFUSAL_NAMES: [&str; REFUSALS] = [
     "no unordered access",
     "a row names it read back or dynamic",
@@ -279,6 +282,7 @@ const REFUSAL_NAMES: [&str; REFUSALS] = [
     "creation not told or no pool",
     "the title's other allocator",
     "unordered access with VICTORY_CARD_UA off",
+    "the heap form's check (VICTORY_CARD_UA_HEAP=check)",
 ];
 
 /// The creation's allocator argument (`dl` at title+0x6dce2, bits 0-1 of the
@@ -289,6 +293,8 @@ const REFUSAL_NAMES: [&str; REFUSALS] = [
 /// logs: `re_notes/ownheap.md` 10). The free compares the same way
 /// (title+0x1086b0).
 const HEAP_KINDS: u8 = 2;
+/// [`HEAP_KINDS`] for `crate::uaheap`.
+pub(crate) const HEAP_KINDS_PUB: u8 = HEAP_KINDS;
 
 /// Whether a buffer of `bytes` bytes with the usage word `usage`, made the
 /// way `way` says, is ours. Pure.
@@ -375,6 +381,10 @@ pub(crate) enum Rule {
     /// No unordered access: only the title's processor writes it
     /// ([`decide_written`], with the heap's switch).
     Written = 3,
+    /// Unordered access, asked of the write-combined heap: the heap form
+    /// (`crate::uaheap::decide`, `VICTORY_CARD_UA_HEAP=1`), whatever the title
+    /// does with the buffer.
+    Heap = 4,
 }
 
 /// What a census learned of the title's ways of making buffers with
@@ -476,11 +486,37 @@ pub(crate) struct Pool {
     /// ([`Rule::Written`]), by offset, with their lengths; and their bytes.
     written: BTreeMap<u64, u64>,
     pub(crate) written_used: u64,
+    /// Of the buffers given, those of the heap form ([`Rule::Heap`]), by
+    /// offset, with their lengths; and their bytes.
+    heap: BTreeMap<u64, u64>,
+    pub(crate) heap_used: u64,
 }
 
 impl Pool {
     pub(crate) fn new(len: u64) -> Pool {
-        Pool { free: BTreeMap::from([(0, len)]), given: HashMap::new(), used: 0, written: BTreeMap::new(), written_used: 0 }
+        Pool {
+            free: BTreeMap::from([(0, len)]),
+            given: HashMap::new(),
+            used: 0,
+            written: BTreeMap::new(),
+            written_used: 0,
+            heap: BTreeMap::new(),
+            heap_used: 0,
+        }
+    }
+
+    /// The buffer given at `at` is one of the heap form's.
+    pub(crate) fn note_heap(&mut self, at: u64) {
+        if let Some(&len) = self.given.get(&at)
+            && self.heap.insert(at, len).is_none()
+        {
+            self.heap_used += len;
+        }
+    }
+
+    /// Whether `at` lies in a buffer of the heap form's.
+    pub(crate) fn in_heap(&self, at: u64) -> bool {
+        self.heap.range(..=at).next_back().is_some_and(|(&start, &len)| at < start + len)
     }
 
     /// The buffer given at `at` is one only the title's processor writes.
@@ -518,6 +554,9 @@ impl Pool {
         self.used -= len;
         if self.written.remove(&at).is_some() {
             self.written_used -= len;
+        }
+        if self.heap.remove(&at).is_some() {
+            self.heap_used -= len;
         }
         let (mut start, mut end) = (at, at + len);
         if let Some((&before, &n)) = self.free.range(..start).next_back()
@@ -665,11 +704,14 @@ static LOCKS: AtomicU64 = AtomicU64::new(0);
 /// Since the last line: the title's locks of pool buffers only its processor
 /// writes ([`Rule::Written`]).
 static LOCKS_WRITTEN: AtomicU64 = AtomicU64::new(0);
+/// Since the last line: the title's locks of pool buffers of the heap form
+/// ([`Rule::Heap`]): its way of writing and reading them, through the bus.
+static LOCKS_HEAP: AtomicU64 = AtomicU64::new(0);
 static WRITES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static REFUSED: [AtomicU64; REFUSALS] = [const { AtomicU64::new(0) }; REFUSALS];
 static ASKED: AtomicU64 = AtomicU64::new(0);
 /// Since the last line: of those made, by rule ([`Rule`]).
-static MADE_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static MADE_BY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// Since the start: frees of pool memory that was not a buffer's start.
 static STRAY_FREES: AtomicU64 = AtomicU64::new(0);
 /// Since the start, with the heap's switch: the buffers without unordered
@@ -741,8 +783,15 @@ pub extern "system" fn allocating(kept: *const [usize; 15], _stack: usize) {
         OTHER[pair].fetch_add(1, Relaxed);
         OTHER[pair + 1].fetch_add(bytes, Relaxed);
     }
-    let way = (if written { heap && kind < HEAP_KINDS } else { mode() != 0 }).then(|| crate::port_classes::way_so_far(object)).flatten();
-    let decided = if written {
+    let way = (if written { heap && kind < HEAP_KINDS } else { mode() != 0 || crate::uaheap::wanted() })
+        .then(|| crate::port_classes::way_so_far(object))
+        .flatten();
+    // The heap form first (`crate::uaheap`): the write-combined heap's
+    // unordered-access buffers whatever the title does with them.
+    let form = if written { None } else { crate::uaheap::asking(object, usage, bytes, kind, way.as_ref()) };
+    let decided = if let Some(placed) = form {
+        if placed { Ok(Rule::Heap) } else { Err(Refusal::HeapCheck) }
+    } else if written {
         if heap { decide_written(usage, bytes, kind, way.as_ref(), heap_most()) } else { Err(Refusal::NotUnordered) }
     } else if mode() != 0 {
         let listed = way.as_ref().is_some_and(|w| makers().is_some_and(|m| m.listed(&w.made, census_seconds())));
@@ -759,6 +808,9 @@ pub extern "system" fn allocating(kept: *const [usize; 15], _stack: usize) {
         }
     };
     let Some(m) = made() else {
+        if rule == Rule::Heap {
+            crate::uaheap::not_placed();
+        }
         refuse(Refusal::NotTold, bytes);
         return;
     };
@@ -767,9 +819,15 @@ pub extern "system" fn allocating(kept: *const [usize; 15], _stack: usize) {
         if rule == Rule::Written {
             p.note_written(at);
         }
+        if rule == Rule::Heap {
+            p.note_heap(at);
+        }
         Some(at)
     });
     let Some(offset) = offset else {
+        if rule == Rule::Heap {
+            crate::uaheap::not_placed();
+        }
         refuse(Refusal::Full, bytes);
         return;
     };
@@ -778,6 +836,9 @@ pub extern "system" fn allocating(kept: *const [usize; 15], _stack: usize) {
     MADE_SINCE[0].fetch_add(1, Relaxed);
     MADE_SINCE[1].fetch_add(bytes, Relaxed);
     MADE_BY[rule as usize].fetch_add(1, Relaxed);
+    if rule == Rule::Heap {
+        crate::portline::add(crate::portline::Fig::UaHeapMadeKib, bytes >> 10);
+    }
     kept[RAX] = m.mapped + offset as usize;
     // (The check of the live read, `crate::ownheap`: whose room this was.)
     crate::ownheap::made((m.mapped + offset as usize) as u64, bytes);
@@ -881,8 +942,16 @@ pub(crate) fn locked(at: usize, len: usize) {
     // is its way of writing it, and what it reads there are its own bytes.
     // Counted apart, and not a touch.
     let offset = at as u64 - RANGE.0[0].load(Relaxed);
-    if POOL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|p| p.in_written(offset)) {
+    let (in_written, in_heap) =
+        POOL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or((false, false), |p| (p.in_written(offset), p.in_heap(offset)));
+    if in_written {
         LOCKS_WRITTEN.fetch_add(1, Relaxed);
+        return;
+    }
+    // A buffer of the heap form ([`Rule::Heap`]): taken knowing the title
+    // locks such buffers; counted apart (`crate::uaheap` counts it by kind).
+    if in_heap {
+        LOCKS_HEAP.fetch_add(1, Relaxed);
         return;
     }
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -983,12 +1052,14 @@ pub(crate) fn frame() {
     }
     FRAMES.store(0, Relaxed);
     say(frames.max(1) as f64);
+    crate::uaheap::log(frames.max(1) as f64);
 }
 
 fn say(n: f64) {
     let per = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / n;
     let refused: Vec<String> = REFUSED.iter().zip(REFUSAL_NAMES).map(|(r, name)| format!("{name} {:.1}", per(r))).collect();
-    let (used, written_used) = POOL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or((0, 0), |p| (p.used, p.written_used));
+    let (used, written_used, heap_used) =
+        POOL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or((0, 0, 0), |p| (p.used, p.written_used, p.heap_used));
     let sites = if checking() {
         let by = BY_SITE.lock().unwrap_or_else(|e| e.into_inner());
         let mut all: Vec<(usize, u64)> = by.as_ref().map(|m| m.iter().map(|(&k, &v)| (k, v)).collect()).unwrap_or_default();
@@ -1001,17 +1072,20 @@ fn say(n: f64) {
         made = format_args!("{:.1}", per(&MADE_N[0])),
         made_kb = format_args!("{:.1}", per(&MADE_N[1]) / 1024.0),
         made_by_rule = format_args!(
-            "listed {:.1}, write-combined {:.1}, ended {:.1}, written by the processor only (VICTORY_OWN_HEAP) {:.1}",
+            "listed {:.1}, write-combined {:.1}, ended {:.1}, written by the processor only (VICTORY_OWN_HEAP) {:.1}, the heap form (VICTORY_CARD_UA_HEAP) {:.1}",
             per(&MADE_BY[0]),
             per(&MADE_BY[1]),
             per(&MADE_BY[2]),
-            per(&MADE_BY[3])
+            per(&MADE_BY[3]),
+            per(&MADE_BY[4])
         ),
         given_back = format_args!("{:.1}", per(&GIVEN_BACK[0])),
         given_back_kb = format_args!("{:.1}", per(&GIVEN_BACK[1]) / 1024.0),
         pool_used_kb = used >> 10,
         pool_used_written_kb = written_used >> 10,
+        pool_used_heap_form_kb = heap_used >> 10,
         locks_of_written = format_args!("{:.1}", per(&LOCKS_WRITTEN)),
+        locks_of_heap_form = format_args!("{:.1}", per(&LOCKS_HEAP)),
         asked_without_unordered_access_since_start = format_args!(
             "the heap's allocator {} ({} KB), the title's other allocator {} ({} KB, left to it)",
             OTHER[0].load(Relaxed),

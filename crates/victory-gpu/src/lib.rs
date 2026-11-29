@@ -86,6 +86,9 @@ pub mod ownres;
 mod owntex;
 #[cfg(windows)]
 pub mod cardua;
+/// The write-combined heap's buffers with unordered access in the own heap's pool (`VICTORY_CARD_UA_HEAP`).
+#[cfg(windows)]
+pub(crate) mod uaheap;
 /// The title's memory regions by its own declaration (`XMemVirtualAlloc`), for the account.
 pub mod declared;
 #[cfg(windows)]

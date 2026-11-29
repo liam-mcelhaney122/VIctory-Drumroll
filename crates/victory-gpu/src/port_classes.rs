@@ -165,7 +165,7 @@ pub const INIT_UNKNOWN: u8 = 0x80;
 const FLAGS_KEPT: u16 = 0x1f9f;
 
 /// What the title's code knew of a buffer when it made it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Made {
     /// Where the creation returns to (an image offset; 0: not the title's).
     pub path: u32,
@@ -572,6 +572,9 @@ pub extern "system" fn made(kept: *const [usize; 15], _stack: usize) {
     let (init, stack) = began.map_or((INIT_UNKNOWN, [0; DEPTH]), |b| (b.init, b.stack));
     let made = Made { path: stack[0], place: stack[1], usage: o.usage, flags: o.flags & FLAGS_KEPT, init, table: o.table };
     let start = card_address(o.memory, translation());
+    // The heap's unordered-access buffers the form took or would take (`crate::uaheap`).
+    #[cfg(windows)]
+    crate::uaheap::made(object, o.memory, o.bytes());
     // The owned resources count it and own those made with bytes (`crate::ownres`).
     crate::ownres::buffer_made(object as u64, start, o.bytes(), &made);
     let frame = crate::frame::current();
@@ -638,6 +641,8 @@ pub extern "system" fn gone(kept: *const [usize; 15], _stack: usize) {
         return;
     }
     let start = card_address(o.memory, translation());
+    #[cfg(windows)]
+    crate::uaheap::gone(o.memory);
     crate::ownres::buffer_gone(object as u64, start);
     table_mut().end(start, object as u64);
 }
@@ -961,6 +966,11 @@ impl Table {
         }
         n <= 2
     }
+}
+
+/// [`said`] for other modules (`crate::uaheap`'s lines).
+pub(crate) fn said_made(made: &Made) -> String {
+    said(made)
 }
 
 /// How a creation reads in the log.
@@ -1401,6 +1411,8 @@ pub(crate) fn processor_read(at: usize) {
     if !ANY.load(Relaxed) {
         return;
     }
+    #[cfg(windows)]
+    crate::uaheap::plain_read(at);
     let card = card_address(at as u64, translation());
     with(|table| {
         if let Some((_, entry)) = table.at(card) {
