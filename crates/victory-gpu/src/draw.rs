@@ -3251,6 +3251,7 @@ impl State {
         if last.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }
+        crate::bindsplit::lap(crate::bindsplit::Part::RootViews);
         let started = std::time::Instant::now();
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
         if crate::host::aside::on() {
@@ -3282,6 +3283,7 @@ impl State {
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        crate::bindsplit::lap(crate::bindsplit::Part::HeapPass);
         Some(gpu)
     }
 

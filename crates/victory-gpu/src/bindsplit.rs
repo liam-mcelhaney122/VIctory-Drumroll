@@ -95,9 +95,13 @@ pub(crate) enum Part {
     /// The render targets' and the depth target's states (draws), and the
     /// twins of depth targets written.
     Targets,
+    /// The heap pass over buffers and textures, once a frame a heap, run by
+    /// the first bind that asks for the heap's table of strides
+    /// (`State::heap_buffers`; inside the root views otherwise).
+    HeapPass,
 }
 
-pub(crate) const PARTS: usize = 12;
+pub(crate) const PARTS: usize = 13;
 const PART_NAMES: [&str; PARTS] = [
     "early textures",
     "heaps",
@@ -111,6 +115,7 @@ const PART_NAMES: [&str; PARTS] = [
     "vertex buffers",
     "index buffer",
     "targets",
+    "the heap pass",
 ];
 
 /// The kinds of call a bind is made for.
