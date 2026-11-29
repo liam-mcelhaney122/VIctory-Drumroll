@@ -469,7 +469,24 @@ pub(crate) fn sync_heaps() {
                         }
                         blocks
                     }
-                    None => written.take(start as usize, end as usize),
+                    // With tables at the fill the pool's part is not guarded
+                    // (`crate::tablesrest`, part `pool`): asked about the rest.
+                    None => match crate::tablesrest::pool_unguarded(start, end) {
+                        Some((pool, pool_end)) => {
+                            let mut blocks = written.take(start as usize, pool);
+                            if pool_end < end as usize {
+                                blocks.extend(written.take(pool_end, end as usize));
+                            }
+                            crate::tablesrest::fallback_asked((end - start) - (pool_end - pool) as u64, (pool_end - pool) as u64);
+                            blocks
+                        }
+                        None => {
+                            if crate::tablesrest::asked() != 0 {
+                                crate::tablesrest::fallback_asked(end - start, 0);
+                            }
+                            written.take(start as usize, end as usize)
+                        }
+                    },
                 };
                 phase.end();
                 spent[0] += since(began);
@@ -1741,6 +1758,10 @@ fn record(handle: u64, view: View) {
     // (After the write: answers kept by this record's address end here.)
     #[cfg(windows)]
     crate::bindholders::record_made(handle, words);
+    // (A slot of a table given from outside: its host slot written now,
+    // `crate::tablesrest`.)
+    #[cfg(windows)]
+    crate::tablesrest::device_wrote(handle);
     #[cfg(windows)]
     mirror(handle);
 }
@@ -2047,6 +2068,9 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             #[cfg(feature = "diagnostics")]
             crate::bindholders::device_wrote(to, crate::bindholders::Writer::Copied);
             crate::bindholders::record_changed(to);
+            if step == 32 {
+                crate::tablesrest::device_wrote(to);
+            }
             mirror(to);
         }
     }

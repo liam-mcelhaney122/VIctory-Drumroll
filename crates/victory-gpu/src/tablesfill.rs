@@ -97,6 +97,20 @@ static HEAP: AtomicBool = AtomicBool::new(false);
 static FILLS: AtomicBool = AtomicBool::new(false);
 static IMAGE: AtomicU64 = AtomicU64::new(0);
 
+/// The title slots below the pool (views and samplers), once the heap's count
+/// is known to be those and the pool ([`heap_laid`]); 0 until then.
+static BELOW_POOL: AtomicU32 = AtomicU32::new(0);
+
+/// The first title slot of the pool, if known ([`BELOW_POOL`]).
+pub(crate) fn pool_first_slot() -> Option<u32> {
+    Some(BELOW_POOL.load(Relaxed)).filter(|&n| n != 0)
+}
+
+/// The title's image base as the launcher told it (0: not told).
+pub(crate) fn image_base() -> usize {
+    IMAGE.load(Relaxed) as usize
+}
+
 /// Told by the launcher: whether the pool's count is patched, in the image at
 /// `base`.
 pub fn pool_patched(base: usize, done: bool) {
@@ -137,6 +151,9 @@ pub(crate) fn heap_laid(count: u32, dynamic: u32, null: u32, done: bool) {
     let views = count.saturating_sub(now.saturating_mul(BLOCK_SLOTS));
     let agrees = now != 0 && title_slots(views, now) == count;
     let most = blocks_that_fit(views, null, FLOOR);
+    if agrees {
+        BELOW_POOL.store(views, Relaxed);
+    }
     HEAP.store(done, Relaxed);
     if done {
         tracing::info!(
@@ -250,6 +267,9 @@ impl Slot {
 /// Bits of a note that number the fill (the rest say [`Slot`]).
 const SERIAL_BITS: u32 = 28;
 const SERIAL_MASK: u32 = (1 << SERIAL_BITS) - 1;
+/// The number of no fill: a slot of a table given from outside, written by our
+/// device where the title copies into it (`crate::tablesrest`).
+pub(crate) const OUTSIDE: u32 = SERIAL_MASK;
 
 /// A slot's note: the fill's number and what became of the slot.
 pub(crate) fn note_of(serial: u32, slot: Slot) -> u32 {
@@ -363,14 +383,38 @@ pub(crate) fn notes() -> Option<&'static Notes> {
 }
 
 impl Notes {
-    /// A new fill's number (never 0).
+    /// A new fill's number (never 0, never [`OUTSIDE`]).
     pub(crate) fn serial() -> u32 {
         loop {
             let n = SERIAL.fetch_add(1, Relaxed).wrapping_add(1) & SERIAL_MASK;
-            if n != 0 {
+            if n != 0 && n != OUTSIDE {
                 return n;
             }
         }
+    }
+
+    /// A slot of a table given from outside (`crate::tablesrest`) was written
+    /// by our device and became `slot`: its note, and what may move its view
+    /// ([`moves`]) as it is now.
+    pub(crate) fn put_outside(&self, index: u32, slot: Slot) {
+        if let (Some(cell), Some(m)) = (self.slot.get(index as usize), self.moved.get(index as usize)) {
+            m.store(moves(), Relaxed);
+            cell.store(note_of(OUTSIDE, slot), Release);
+        }
+    }
+
+    /// The note of slot `index` written as [`Notes::put_outside`] wrote it,
+    /// and whether something moved since.
+    pub(crate) fn outside(&self, index: u32) -> (u32, bool) {
+        let note = self.slot(index);
+        let then = self.moved.get(index as usize).map_or(0, |c| c.load(Relaxed));
+        (note, then != moves())
+    }
+
+    /// Slot `index` holds a record no fill or device write told of (found by
+    /// renderer port 2's fallback): no table that reads it is bound as filled.
+    pub(crate) fn forget(&self, index: u32) {
+        self.put(index, 0);
     }
 
     pub(crate) fn count(&self) -> u32 {
@@ -552,7 +596,10 @@ pub(crate) fn fell_back(why: Why) {
             Why::NoPlace => crate::portline::Fig::FellNoPlace,
             Why::PlaceStale => crate::portline::Fig::FellPlaceStale,
             Why::Moved => crate::portline::Fig::FellMoved,
-            Why::Constants | Why::Indexed => crate::portline::Fig::FellShader,
+            Why::Constants => crate::portline::Fig::FellShader,
+            // (A slot picked by an index that the fill did not write, or the
+            // bind that computes the index off: `crate::tablesrest`.)
+            Why::Indexed => crate::portline::Fig::FellIndex,
             Why::NotOurs | Why::Changed | Why::Heap => crate::portline::Fig::FellOther,
         },
         1,
@@ -761,11 +808,13 @@ mod tests {
             assert_eq!(note_parts(note_of(SERIAL_MASK, slot)), (SERIAL_MASK, slot));
         }
         assert_eq!(note_parts(0).0, 0, "no fill");
-        // A fill's number past its bits wraps, never to 0.
-        SERIAL.store(SERIAL_MASK - 1, Relaxed);
+        // A fill's number past its bits wraps, never to 0, and never takes
+        // the number of the outside tables' slots.
+        SERIAL.store(SERIAL_MASK - 2, Relaxed);
         let a = Notes::serial();
         let b = Notes::serial();
-        assert_eq!(a, SERIAL_MASK);
+        assert_eq!(a, SERIAL_MASK - 1);
+        assert_ne!(b, OUTSIDE);
         assert_ne!(b, 0);
     }
 

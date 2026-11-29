@@ -115,6 +115,8 @@ pub mod tablefill;
 #[cfg(windows)]
 pub mod tablesfill;
 #[cfg(windows)]
+mod tablesrest;
+#[cfg(windows)]
 mod bindholders;
 #[cfg(windows)]
 mod tablereads;
