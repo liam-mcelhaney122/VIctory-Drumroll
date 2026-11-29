@@ -585,6 +585,10 @@ unsafe extern "system-unwind" fn shift(to: *mut u8, from: *const u8, n: usize) -
 unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8 {
     // SAFETY: the host's function, noted by `import` before the title ran.
     let real: Copy = unsafe { std::mem::transmute(real) };
+    // What shaders wrote and the layer left on the card comes back first
+    // (`crate::landread`; two loads when nothing is left).
+    #[cfg(windows)]
+    crate::landread::title_copies(from as usize, n);
     // SAFETY: by the caller.
     let out = unsafe { real(to, from, n) };
     let len = MARKS.len.load(Acquire);
