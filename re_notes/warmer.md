@@ -1,8 +1,8 @@
 # The warm step (`victory warm`): review, refactoring, switches
 
-Branch `fast/warmer` from `fast/combined` `d0484f74c`, 2026-11-28. **Nothing here has been
-compiled or run**: the machine was paused for every compiler and every `victory.exe` while this
-was written. Figures are marked: *read* (in code, file and line of `d0484f74c`), *measured*
+Branch `fast/warmer` from `fast/combined` `d0484f74c`, 2026-11-28. It compiles and its unit
+tests pass (section 5); **no warm step has been run with it**: no `victory.exe` was started
+for this work. An agent that only wants to benchmark a warm reads section 7. Figures are marked: *read* (in code, file and line of `d0484f74c`), *measured*
 (in a named file, by someone else), *derived* (from what), *assumed*.
 
 ## 1. What a warm step does today (defaults, `--used --jobs 4`, N pipelines to make)
@@ -75,6 +75,28 @@ a bumped translator version; a changed driver. The plan's own first line tells w
 The installed `warm-done.txt` holds three fingerprints from three days (*measured*: 2,642 /
 3,195 / 3,255 lines), so it does change, but with translation switches and the driver.
 
+The case of 2026-11-28 about 17:34 (`fast/streamlag` `fd1c4c6ef` planned 3,268 and 3,268 on the
+cache `fast/bindholders` `c230f8010` had run with a complete library): *read*, `git diff
+c230f8010 fd1c4c6ef` over everything the fingerprint is made from. The translator's version is
+1 in both; `driver()` and `host_settings()` are the same code; the one difference is that
+`fd1c4c6ef` has the root layouts' merge and adds `VICTORY_TITLE_ROOTS=1` (and its two variants)
+to the key **when that variable is set**, and `c230f8010` does not know the variable. So with
+the same environment and driver the two builds have the same fingerprint, unless
+`VICTORY_TITLE_ROOTS=1` was set, in which case the newer build rightly counts everything as not
+made (other translations, other pipelines). Otherwise it was `--again` or lists that were not
+that folder's. The plan's first line of that step tells: "N made before" with `--again`,
+"0 made before (id)" otherwise, and the id against the folder's `warm-done.txt`.
+
+Two of the five host settings are not read from the card but found by trying: a descriptor
+heap of 2^22 views, then one of 2^21 (`descriptor/host.rs` `probe_view_limit`), in every
+process anew. A heap refused for want of memory gives the same answer as a card that caps
+heaps, and with it another translation key and fingerprint in that process alone. On this card
+both heaps were refused on 2026-11-27 (*measured*: `logs\warm-1795790051823-24268.log`,
+"host view heaps hold 1000000 views", `raw_twins=false`), so the refusal is the normal answer
+here and memory cannot flip it; whether that is still so since the restart with Resizable BAR
+is not in a log I read. With `VICTORY_WARM_TIMING=1` the plan line now shows
+`host_settings=` and every process tells its own fingerprint (`fingerprints_differing`).
+
 It is **too narrow**, not too wide. A pipeline's name in the library is a hash of its root
 signature blob, its translated code and its state description (`library.rs:593`); the
 fingerprint is a stand-in for "did any name change". It misses:
@@ -117,7 +139,7 @@ argument is `Fn` instead of `FnOnce`; the store is a function of its own.
 
 | switch | what | can it alter what a loaded pipeline is |
 |---|---|---|
-| `VICTORY_WARM_TIMING=1` | a `warm-timing` line per phase (`timing.rs` names the words); each process makes its device before its first pipeline so that it has a time of its own | no |
+| `VICTORY_WARM_TIMING=1` | a `warm-timing` line per phase (`timing.rs` names the words; section 7 says how to read them); each process makes its device and works out its fingerprint before its first pipeline instead of during it; once a second the step reads 64 KiB of `known-shaders.bin` and writes 4 KiB to `warm-disk-probe.tmp`, both timed (`disk.rs`) | no: nothing made, stored or listed differs |
 | `VICTORY_WARM_VERIFY=1` | the plan comes from loading every pipeline of the step from the library's file in load-only processes; the lists are not read | no (loads only; nothing stored) |
 | `VICTORY_WARM_ONCE=1` | making processes serialise what they compiled as parts (`warm-parts\`); the library process loads from the parts and stores, instead of compiling again | **yes**: the stored bytes come from the making process, not the library process (see below) |
 | `VICTORY_WARM_LIBRARY_AT_ONCE=0` | one library process, one open, one save | the order and process the pipelines are compiled in changes (one process instead of seven) |
@@ -147,20 +169,30 @@ tried again by every verified step. It does not cover: the run's environment dif
 the step's, pipelines the early list has not seen, pipelines never kept
 (`VICTORY_LIBRARY_STATIC_SAMPLERS=0`).
 
-## 5. Not compiled, not run
+## 5. Compiled and tested (2026-11-28, through `tools/bench/cargo_slot.py`); not run
 
-Nothing. First, through `tools/bench/cargo_slot.py` once the pause is lifted:
+| command | result |
+|---|---|
+| `check -p victory-gpu -p victory --tests --bins` | no error (the first compile) |
+| the same with `--features victory/diagnostics` | no error |
+| `test -p victory` | 57 + 11 + 11 + 2 + 2 passed, 0 failed (39 of them the warm step's) |
+| `test -p victory-gpu --lib -- pipeline::library pipeline::known` | 19 passed, 0 failed |
+| `test -p victory-gpu`, first time | 710 passed, 1 failed, 49 ignored: `list::tests::pooled_lists_are_reopened_handed_out_and_freed_when_idle` (`list.rs:3010`, the command lists' pool; no file of this branch) |
+| that test alone, then `test -p victory-gpu --no-fail-fast`, the same test binary | 1 passed; 711 passed, 0 failed, 49 ignored; the other targets hold no test |
 
-1. `check -p victory-gpu` then `check -p victory` (both with and without
-   `--features diagnostics`).
-2. `test -p victory warm::` (the pure parts and the process tests; they start `cmd.exe` and
-   `ping.exe` only) and `test -p victory the_steps_lines_are_read`.
-3. `test -p victory-gpu library::` (three new tests; `a_pipeline_goes_from_a_part_into_the_library`
-   needs the card and `dxc.exe`, and is the first evidence for `ONCE`).
+The one failure did not come back with the same binary: the test works on the process's pools
+of command lists while the other tests run beside it. Taken for a race between tests of
+`list.rs` (not looked into: not this branch's file); whoever merges should know it can fail.
 
-Places where the first compile is most likely to object: `warm.rs` `step` (closure captures
-and the `&dyn Gate` choice), `batches.rs` `run_batches` (what the scoped threads borrow),
-`library.rs` `pipeline` (`load` used twice).
+`a_pipeline_goes_from_a_part_into_the_library` ran on the card with the SDK's `dxc.exe`
+(10.0.28000.0; shown with `--nocapture`, no skip): a pipeline loaded from a part is stored in
+another library and loads from that library's saved file. That is two libraries of one
+process; a part made in one process and loaded in another is what only a warm step with
+`VICTORY_WARM_ONCE=1` shows.
+
+Not run: any warm step, any switch of section 4 in a real step, the launcher with this build.
+What only a real step can show: that the lines of a plain step are the old ones word for word
+(the tests hold the two the launcher reads), and what the timing costs.
 
 ## 6. Concerns about the existing code
 
@@ -222,3 +254,123 @@ answers one, it says so.
 17. **Static samplers are loaded from the library by default here** (`library.rs:316-324`),
     against the note above it that says such pipelines may sample through another process's
     samplers. Not mine to change; named because the banding question and `ONCE` both turn on it.
+
+## 7. How to benchmark a warm
+
+For an agent that needs a warm anyway and has not read the rest. The owner's rule (2026-11-28):
+no warm is made only to be measured; the next warm someone needs runs with the timing on.
+
+### What to set
+
+Only this, besides what the warm would have had anyway:
+
+```
+VICTORY_WARM_TIMING=1
+```
+
+in the environment the step is started from (`victory-warm.exe` and `victory.exe warm` both
+pass it on to their processes). Leave every other `VICTORY_WARM_*` variable unset.
+
+What the timing changes, all of it: the step prints three or four more lines; each of its
+processes makes its device and works out its fingerprint before its first pipeline instead of
+during it, and prints two more lines to the step; and the step runs one thread that, once a
+second while a phase runs, reads 64 KiB from `pipelines\known-shaders.bin` (at another place
+each time, past the system's cache) and writes 4 KiB to `pipelines\warm-disk-probe.tmp` (made
+by the step, removed at the end of each phase). Over a warm of 40 minutes that is about 150 MB
+read and 10 MB written. Nothing that is made, stored or listed is different: the same
+pipelines by the same calls in the same processes and order, the same library file, the same
+lists.
+
+### What a clean result needs
+
+- The machine queue held for the whole step: `python tools/bench/cargo_slot.py --all --
+  <the warm's command>`, so that no compiler and no title run shares the processors, the
+  memory or the drive.
+- Nothing else working on the drive (no directory walks, no copies, no Windows installs). The
+  drive stalls by itself at times; the `disk_*` words say whether it did.
+- The run's own environment: the same `launch-settings.txt` and switches the judged run will
+  have. A translation switch that differs gives another fingerprint and other pipelines.
+- A cache folder of the build's own, and say in the result what the library held before (from
+  empty, or holding an earlier set): a step on a library that already holds the pipelines only
+  loads them (69 s against 1,471 s on 2026-11-28, the streaming agent's logs).
+- The binary staged where its earlier runs were (a new folder starts with a cold driver cache;
+  that changes the first phase, say which it was).
+- `--jobs` as used, and the number of pipelines.
+
+### What to keep
+
+The step's whole standard output (the launcher's `logs\warm-*.log` has it; by hand, redirect
+it to a file). The lines that matter:
+
+```
+N pipelines known, D made before (FINGERPRINT), B bad; M to make, J processes
+S to put in the pipeline library
+warm-timing phase=plan fingerprint=... translation=... driver=... host_settings=a/b/c/d/e ...
+M made in T s (...); ms each: median ..., p90 ..., p99 ..., most ..., sum ... s
+warm-timing phase=make wall_s=... pipelines=... <words>
+K in the library in T s (U not saved)
+warm-timing phase=library wall_s=... pipelines=... <words>
+```
+
+and the size of `host-pipelines.bin` before and after.
+
+### How to read the words
+
+`warm/timing.rs` names every word. They are sums over processes: in the make phase, with J
+processes at once, divide by J before comparing with `wall_s`; the library phase runs one
+process at a time, so its sums compare with its `wall_s` directly.
+
+| word | what it is |
+|---|---|
+| `made_ms` | every pipeline from start to end, as the processes timed it |
+| `translate_ms`, `translations_cached`, `translations_made` | getting the shaders' translations; `translations_made` above 0 means the shader step had not run for this key |
+| `create_ms`, `creates` | the driver compiling (`CreatePipelineState`) |
+| `load_ms`, `loads` | asking the library for a pipeline, found or not |
+| `store_ms`, `stores` | putting a pipeline in the library |
+| `made_ms` minus those four | root signatures, descriptions, the lines |
+| `first_line_ms`, `spawn_ms`, `processes` | starting processes: program, settings, device (`host_ms`), book (`book_ms`) |
+| `commit_ms` | making processes waiting for the driver's commit at their end (up to 60 s each) |
+| `tail_ms` | from a process's last line to its end, whatever it did then |
+| `open_ms`, `save_ms`, `serialise_ms`, `serialised_mb` | the library's file opened and written |
+| `disk_reads`, `disk_read_ms`, `disk_read_worst_ms`, `disk_reads_slow` (and `disk_write*`) | the drive, once a second; slow is 50 ms or more |
+| `fingerprints_told`, `fingerprints_differing` | processes whose own fingerprint is another than the step's: must be 0 |
+| `commit_peak_mb` (divide by `processes`), `commit_peak_most_mb`, `memory_peak_most_mb` | the most a process had committed, on average and the largest; the largest one's physical memory: what `VICTORY_WARM_WORKER_MB` should be set from |
+
+A phase is clean when `disk_reads_slow` and `disk_writes_slow` are 0 or a handful and the
+worst read is under about 100 ms. With many slow ones the phase's times are the drive's, not
+the warm's: say so and do not compare them.
+
+### What each outcome means
+
+| outcome | meaning |
+|---|---|
+| library phase: `create_ms` near `wall_s` | the second compile is the cost; `VICTORY_WARM_ONCE=1` is the thing to try next |
+| library phase: `create_ms` small, `wall_s` large | the time is in translations fetched a second time (`translate_ms`), the book and starts (`first_line_ms`, `book_ms`) or the saves (`save_ms`): then one library process or more threads, not parts |
+| library phase: `loads` equals pipelines and `creates` is 0 | the library held them already; this was not a warm of new pipelines |
+| make phase: `commit_ms` a large share of `made_ms + commit_ms` | the 60 s waits count; try `VICTORY_WARM_COMMIT_S` lower, and watch the driver's threads in the next runs |
+| make phase: `first_line_ms + book_ms` a large share | process starts count; a larger `VICTORY_WARM_AT_ONCE` |
+| make phase: `create_ms / J` near `wall_s` | only more processes help; then jobs by memory |
+| `fingerprints_differing` above 0 | some processes translated and named their pipelines apart; the warm is not whole, find out why before anything else |
+| `translations_made` above 0 | the warm also translated; its times are not a warm's |
+
+### What to try second
+
+`VICTORY_WARM_ONCE=1`, in the next warm after the baseline that starts from an empty library,
+because the second phase is where most of the time went in both warms on record (1,289 s of
+2,059 s; 1,471 s of 2,475 s). Before it: `test -p victory-gpu --lib -- pipeline::library` must
+pass on the card (`a_pipeline_goes_from_a_part_into_the_library`). In its timing line the
+library phase must show `part_loads` equal to `stores` and `creates` at or near 0. Its picture
+check: the run on that library judged against a run of the same binary on a library warmed
+the old way in another cache folder (never a copied library), by `VICTORY_CAPTURE` frames over
+the close-up where the banding shows, counted over the scene; and the run's library line must
+say made 0. It changes which process the stored bytes come from (section 4), so a clean
+picture with the old way says nothing about it.
+
+`VICTORY_WARM_VERIFY=1` with `--plan` can be asked at any time after a warm: it only loads,
+writes nothing, and says in one line how many pipelines the library really holds. It is the
+check to run before trusting "0 to make" on a cache whose history is not known.
+
+`VICTORY_WARM_LIBRARY_AT_ONCE=0` and jobs by memory wait for the baseline: the first is worth
+at most six starts, opens and saves, and the second wants the figures of a making process's
+memory, which the baseline does not give (and the machine's commit limit changes with the
+64 GB page file at the next restart).
