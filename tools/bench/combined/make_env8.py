@@ -9,7 +9,8 @@ The stages named after the folder are those merged so far, each adding its switc
                     (the coordinator's word), VICTORY_HOST_LISTS_ORACLE=16
   create            stage A's second revision (fast/nativedesc 3d56507d2): VICTORY_VIEW_PLACES_AT_CREATE=1,
                     VICTORY_TABLES_AT_FILL_STOP=1, VICTORY_VIEW_PLACES_CENSUS=1 (fixed, not alternated)
-  census            the watch-and-guard census (fast/heapbufs): not written (not named)
+  census            the watch-and-guard census (fast/heapbufs 44e1eb0e3): VICTORY_ASK_CENSUS=1,
+                    VICTORY_CARD_UA_CENSUS=1, VICTORY_PROOF=1 (counting form; never trip here)
 VICTORY_SAVE_AT_CLOSE=1 always (fast/combined f3d5a261f: every judged run books what it made)."""
 import sys
 from pathlib import Path
@@ -19,7 +20,7 @@ stages = {}
 for arg in sys.argv[4:]:
     name, _, value = arg.partition("=")
     stages[name] = value
-assert set(stages) <= {"rest", "hostlists", "create"}, stages
+assert set(stages) <= {"rest", "hostlists", "create", "census"}, stages
 assert "create" not in stages or "rest" in stages, stages
 assert "hostlists" not in stages or stages["hostlists"].startswith("pass="), stages
 env = {}
@@ -72,6 +73,12 @@ keep("VICTORY_LAND_READ_ONLY", "check")
 keep("VICTORY_READ_SITES", "0x948a00000+0x4fd00000")
 keep("VICTORY_READ_SITES_CENSUS", "1")
 keep("VICTORY_PORT_DESCRIPTORS", "1")
+if "census" in stages:
+    # (The card-UA census reads the land check's read census over the pool, kept above.)
+    put("VICTORY_ASK_CENSUS", "1")
+    put("VICTORY_CARD_UA_CENSUS", "1")
+    put("VICTORY_PROOF", "1")
+assert "VICTORY_CARD_UA" not in env and env.get("VICTORY_PROOF", "1") == "1"
 # Stage C0 (revised fast/hostlists0): the passes of the coordinator's word as host lists, every
 # 16th list compared by the oracle; the census stays.
 keep("VICTORY_THIN", "1")
