@@ -252,6 +252,11 @@ extern "system" fn window_proc(
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
+    // A close posted to the window (the bench harness's): said, with the
+    // port-conditions line, and handed on as before (the title draws on).
+    if message == wm::WM_CLOSE {
+        victory_gpu::window_close_requested();
+    }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
     // loop on the thread that owns the window, which is the title's. The
     // title then stops (no frames, no input) until a key ends the loop, and

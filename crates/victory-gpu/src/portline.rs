@@ -461,6 +461,7 @@ pub(crate) fn line(when: &str) {
         interval_frames: interval,
         totals: std::array::from_fn(|i| now[i].wrapping_sub(base[i])),
         interval_counts: std::array::from_fn(|i| now[i].wrapping_sub(kept.last[i])),
+        start_totals: now,
         thin: crate::list::thin::on(),
     });
     kept.last = now;
@@ -468,6 +469,11 @@ pub(crate) fn line(when: &str) {
     drop(kept);
     tracing::info!("{text} | when={}", when.replace(' ', "_"));
 }
+
+/// The figures whose rule is "zero over the run", not over the film: a
+/// tripwire or a check's miss before the world began counts as much. The line
+/// gives them since the start as well (` | S name_since_start=N`).
+pub(crate) const RUN_RULE: [Fig; 4] = [Fig::UnwatchedAsks, Fig::AnnouncedPartial, Fig::AnnouncedMisses, Fig::TexUnannounced];
 
 /// What one line says.
 pub(crate) struct Snapshot {
@@ -477,6 +483,8 @@ pub(crate) struct Snapshot {
     pub(crate) interval_frames: u64,
     pub(crate) totals: [u64; FIGS],
     pub(crate) interval_counts: [u64; FIGS],
+    /// Every figure since the process began (the line prints [`RUN_RULE`]'s).
+    pub(crate) start_totals: [u64; FIGS],
     pub(crate) thin: bool,
 }
 
@@ -499,7 +507,22 @@ pub(crate) fn format_line(s: &Snapshot) -> String {
         let mean = if s.interval_frames == 0 { 0.0 } else { s.interval_counts[i] as f64 / s.interval_frames as f64 };
         let _ = write!(out, " {name}={}/{}", s.totals[i], mean_text(mean));
     }
+    out.push_str(" | S");
+    for fig in RUN_RULE {
+        let _ = write!(out, " {}_since_start={}", NAMES[fig as usize].0, s.start_totals[fig as usize]);
+    }
     out
+}
+
+/// The title's window was asked to close (the bench harness's `WM_CLOSE`,
+/// which the title answers by drawing on until it is ended from outside):
+/// the line now, once, so that a reader cuts the film here.
+pub(crate) fn close_requested() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!("port conditions: the window was asked to close (WM_CLOSE); the film ends here");
+        line("at the close request");
+    });
 }
 
 /// A mean as the line writes it: enough digits to tell a small figure from
@@ -555,6 +578,7 @@ mod tests {
             interval_frames: 100,
             totals: [0; FIGS],
             interval_counts: [0; FIGS],
+            start_totals: [0; FIGS],
             thin: true,
         };
         s.totals[Fig::TablesMade as usize] = 12345;
@@ -566,7 +590,9 @@ mod tests {
         assert!(line.contains(" tables_made=12345/4.50 "));
         assert!(line.contains(" | B watch_asks=7/0.0300 "));
         assert!(line.contains(" | C lists_submitted=0/0 "));
-        assert!(line.ends_with(" host_lists_submitted=0/0"));
+        assert!(line.contains(" host_lists_submitted=0/0 | S unwatched_asks_since_start=0 "));
+        s.start_totals[Fig::AnnouncedMisses as usize] = 20382;
+        assert!(format_line(&s).ends_with(" announced_misses_since_start=20382 tex_unannounced_since_start=0"));
         // No interval yet: means are 0, not a division by zero.
         s.interval_frames = 0;
         assert!(format_line(&s).contains(" tables_made=12345/0 "));
