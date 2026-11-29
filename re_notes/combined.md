@@ -1412,3 +1412,50 @@ builds, `named.rs` 49-52); 9t gets `VICTORY_OWN_HEAP_NAMED=0` (trial: 129 / 108)
 **Carried into the reading:** the census of what the pool left counts every write-combined region,
 `0x948a00000` (the heap) and `0xac2420000` (1,795 MB); run 8's "card-written 561, small 65.9" are
 sums over both; for the heap alone the account's rows (393.5 refreshes a frame in run 8).
+
+### 15.10 The tenth and eleventh merges: `fast/nativedesc` `3d129a6a1`, `fast/portline` `89e1289ab`
+
+**nativedesc**, merge `6b1af820e`, **no conflict**.
+`shadow.rs`: only cardua2 changed it before (one hunk near 4920), nativedesc's four hunks lie at
+7208-7256: apart. `unregister` now marks the copy gone for the places and then calls
+`landread::released`, both kept, in that order (read). `port_descriptors.rs`: the merged `memcpy`
+wrapper reads in order landread's bring-back, cardua2's `uaheap::copy_out`, then nativedesc's
+marking of the view heap's slots (every slot outside the pool) and the copiers' count (read).
+
+**portline**, merge `9fce31711`. **Conflicts, not pure additions:** both pool0 and portline
+lengthened the whole-run rule: `RUN_RULE` in `portline.rs`, its test's line tail, `RunRule` and the
+B1 verdict's figures in `parse.go`. Resolved as the union in one order: `unwatched_asks`,
+`announced_partial`, `announced_misses`, `tex_unannounced`, `struct_misses` (pool0), `announced_late`,
+`announced_early` (portline); the test asserts the line now ends with the last three in that order.
+No Go test depends on the order (`cut_test.go` checks one name's membership). After it: enum and
+`NAMES` 143 and 143 at the same positions (portline adds `announced_joined_checks`, `announced_late`,
+`announced_early`, `announced_writers_caught`), the reader names the same 143, `go vet` clean.
+
+### 15.11 The sets as written and the turn's rules
+
+`make_env9.py ... places rest hostlists=pass=0x111c540,pass=0x1353d40 textures=observe cardua proof
+pool0 notfilled land=trip announced=check/1 both:VICTORY_CAPTURE_WORLD_ALSO=2690,2700,2785,2800`:
+`combined9-env.txt` 132 switches, `combined9t-env.txt` 110, `combined9tn-env.txt` 109 (9t without
+`VICTORY_VIEW_PLACES_AT_CREATE`). Cross-checked against the coordinator's list item by item: all as
+decided. `VICTORY_PORT_CLASSES=1` stays in 9t: without the class table `port_classes::unread_runs`
+answers nothing (`ANY` false), so `=1` of the land rule would leave nothing on the card (read).
+**`VICTORY_CAPTURE_WORLD_ALSO` (read in `capture.rs` 19-50, 58-110):** frames counted from the
+capture's world (the first frame of 500 draws or more), each saved and its operations written to
+`frame-<n>-ops.txt` (every draw, dispatch, copy and upload with its pipeline, root views, table
+entries by kind and address, the first words of constant buffers): what a diff of inputs needs. Its
+cost is those frames only: the list check per operation runs in every run with
+`VICTORY_CAPTURE_WORLD` already. The capture's world is the port line's world frame (8b 1760 against
+1759, 8c 1735 against 1734, measured from the ops files and the logs), so 2690-2800 covers the shot
+in both runs' clocks; in both runs.
+**9t's form chosen after the judged run:** `checks9.py` reads the places check ("bytes differed,
+twins differed, another resource, not made the old way"), the fill check ("bytes, resource, not
+made, records"; "binds" is the number compared) and the cases line (printed only when a case
+exists, `viewplace.rs` 1086-1117); any difference or a cases line, or no check line, gives 9tn.
+Tried on old logs (measured): run 8 exit 1 (150 of 228 places lines with "another resource", the
+fill's first-second line), 8c exit 0 (239 lines, 8,538 fills compared). Either label counts as the
+time form started; the card-UA table is restored for either.
+**Known list:** `watch::tests::a_refresh_leaves_open_what_the_kernel_is_writing` added (portline's
+second timing-dependent test; `a_block_just_written_rests` was on it); each is run alone once.
+**How the turn is started:** `turn9.sh`'s two steps as two background tasks, `chain9.sh`, then
+`cargo_slot.py --all -- bash run9.sh` (what `turn9.sh` runs), because one task could pass the tool's
+two-hour limit (run 8: chain 9-67 min, machine turn 43 min; run 9 adds a run and maybe a repeat).

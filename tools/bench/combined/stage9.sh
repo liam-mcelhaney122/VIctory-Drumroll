@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # combined9: stage target/diag's binaries in rootlayout-exe (the staged ones, run 8's a832743b8, kept
 # as renamed copies, each checked by sha256 before anything is overwritten), then the plan with
-# each of the two sets (combined9-env.txt, combined9t-env.txt). Run inside run9.sh (every slot
+# each of the three sets (combined9-env.txt, combined9t-env.txt, combined9tn-env.txt). Run inside run9.sh (every slot
 # held). Writes $LOGS/plan9.txt and plan9t.txt; exit 4 if either plan has work.
 #
 # Restartable: the staged victory.exe must be run 8's (sha256 22f8b601...2a49) or one this chain
@@ -60,7 +60,7 @@ step "staged $COMMIT: victory.exe sha256 $(digest "$R/victory.exe")"
 grep -qa 'driver background threads: ' "$R/victory.exe" && step "the staged binary holds the driver line's text (diagnostics)" || { step "no driver line text in the staged binary (not a diagnostics build?): stop"; exit 1; }
 EXE="$(cygpath -w "$R")\\victory.exe"
 work=0
-for set in combined9 combined9t; do
+for set in combined9 combined9t combined9tn; do
   ENVF="$(cygpath -w "$WT/tools/bench/combined/$set-env.txt")"
   python -I "$WT/tools/bench/combined/run3.py" plan "$EXE" "$ENVF" > "$LOGS/plan-$set.txt" 2>&1
   step "plan $set exit $?: $(grep -E 'to make|to put in' "$LOGS/plan-$set.txt" | tr '\n' ' ')"

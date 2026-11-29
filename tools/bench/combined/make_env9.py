@@ -31,9 +31,11 @@ import sys
 from pathlib import Path
 
 source, out, folder, form = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
-assert form in ("judged", "time"), form
+assert form in ("judged", "time", "time-nocreate"), form
 judged = form == "judged"
-label = "combined9" if judged else "combined9t"
+# time-nocreate: the time form without the places made at creation (the coordinator's rule: 9t
+# runs so if run 9's places or fill check, or its cases line, is not 0).
+label = {"judged": "combined9", "time": "combined9t", "time-nocreate": "combined9tn"}[form]
 stages, extra = {}, []
 for arg in sys.argv[5:]:
     if arg.startswith(("judged:", "both:")):
@@ -86,7 +88,8 @@ keep("VICTORY_TABLES_REST", "1")
 keep("VICTORY_TABLES_REST_CHECK", "64")
 keep("VICTORY_PORT_DESCRIPTORS", "1")
 if "places" in stages:
-    put("VICTORY_VIEW_PLACES_AT_CREATE", "1")
+    if form != "time-nocreate":
+        put("VICTORY_VIEW_PLACES_AT_CREATE", "1")
     put("VICTORY_PORT_DESCRIPTORS_COPIERS", "1")
 if "rest" not in stages:
     # A3 not merged in its fixed form: its range read one slot in run 8 (nothing to check).
