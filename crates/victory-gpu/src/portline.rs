@@ -209,6 +209,20 @@ pub(crate) enum Fig {
     TexChangesAnnounced,
     /// `check`: changes the old path found that nothing announced (named in the log).
     TexUnannounced,
+    // ---- (B) the pool of buffers read live by the card (`crate::ownheap`,
+    // `VICTORY_OWN_HEAP_CHECK`; all zero without the check). Not seen: a write
+    // outside any lock to bytes no compared range holds.
+    /// Locks of pool buffers by the title while a submission that read the
+    /// buffer had not run on the card.
+    HeapWindowLocks,
+    /// Pool room handed out again while a submission that read its earlier
+    /// buffer had not run.
+    HeapWindowReuses,
+    /// Fills and ranges read in place whose bytes at the submission's
+    /// preparation were compared with those the card had when it ran it.
+    HeapCompared,
+    /// Of them, the ones that differed with no card copy into them.
+    HeapDiffering,
     // ---- (C) lists (`crate::list::thin`, `crate::queue`).
     /// Lists the title submitted (`ExecuteCommandLists`, non-null entries).
     ListsSubmitted,
@@ -290,6 +304,10 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("tex_looks", 'B'),
     ("tex_changes_announced", 'B'),
     ("tex_unannounced", 'B'),
+    ("heap_window_locks", 'B'),
+    ("heap_window_reuses", 'B'),
+    ("heap_compared", 'B'),
+    ("heap_differing", 'B'),
     ("lists_submitted", 'C'),
     ("lists_replayed", 'C'),
     ("calls_replayed", 'C'),
