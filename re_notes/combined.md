@@ -1817,3 +1817,166 @@ staging because the stub binary lacked the diagnostics text: the guard works.
   inherits `release` (`Cargo.toml` 81-82); that is what is staged (`target\diag`).
 - That `Start-Process` from an agent's tool call leaves the series outside every job the tool may
   stop is **assumed**; it is checked at phase 2 by the series running on after the call returned.
+
+### 16.5 Phase 2: the merges after phase 1, the second chain, the turn (measured unless marked)
+
+**Merges after phase 1:** `fast/tablemoves` `67dc9df5d` as `b2dea4975`, no conflict (base
+`336b00c46`; every merged file adds exactly tablemoves' lines from the base, a scratchpad comparison;
+hostlists1's hunks in `draw.rs`, `host.rs`, `resource.rs` lie apart). Port line enum, `NAMES`, Go
+reader 148 / 148 / 148 in the same order. With `VICTORY_TABLE_MOVES` and `VICTORY_OUTSIDE_REUSE`
+unset (read): the fill's rule gets `moved && !per_copy` = `moved`, the per-copy block is skipped,
+A3 keeps its old branch; every new call is gated (`wanted`, `rule_on`, `reuse_on`) or works on copy
+tokens whose table is made only when on. Left running when off: one more pass over the read slots
+per outside bind (`reach`), a token computed in `AtFill::Copied`, a lock per list reset clearing an
+empty vector. `fast/combined9` `44173a4a4` and `ef5acf1e1` (run 9's readers and notes 15.13, 15.14;
+tools and notes only; the notes' one conflict, both sides appended, resolved keeping both).
+**Second chain on `025854861`** (15:40-15:53 UTC): gpu with diagnostics 1,005 passed, 0 failed;
+plain 875, 0; loader 108 + 2 + 1; hle 1 + 196 + 1; xtask 7 passed, the two known failed; queue 8/8;
+`go test` ok; build exit 0. `chain10.sh` now has chain9's known list and stops on a third xtask
+failure or an xtask that fails without naming a test.
+
+**The turn** (one `--all`, `turn10.sh` started detached through `Start-Process`, 16:14-17:49 UTC;
+a first start picked WSL's `bash.exe` and exited at once, writing nothing). Run 9's binaries kept
+as `victory-*-336b00c46.*` by digest (exe `1d88eb99...c28c`); staged `24d7812b3` (tested
+`025854861`) sha256 `4ac3885ced8a9bd9329b75809b5847fcb8559f60b4818de7345f713306a6ae3f`. Every set
+planned 0 to make, 0 to put in. Every run had folders of its own. Card-UA table: every run began
+with run 9's turn's (`seconds 1483 runs 5`, digest `16c0c6e4...`), put back at the end.
+Library: `host-pipelines.bin` 300,948,748 bytes, written 11-28 16:22, unchanged through every run
+and both warms; the early list rewritten at the same size during the starts of 10a and 11a; the
+slow list 854 -> 860 (10a) -> 863 (11a), then unchanged.
+
+| run | label read | why |
+|---|---|---|
+| 10a | combined10a | the series ended here: oracle kinds |
+| 11a | combined11ar | 11a: 2 dropped being made, all at the start screen (none in the film): repeated by the strict rule |
+| 12a | combined12a | |
+| 10t | combined10t | |
+| 10t2 | combined10t2r | 10t2: 1 dropped being made, before the world (none in the film): repeated by the strict rule |
+| 10u, 10u2 | not run | 11a's `outside_in_flight` not 0 |
+
+**10a, the series' end (judge10, read from its log):** device kept; stage C line clean (left out 0,
+kept in the stream 0, submissions left out whole 0, no error line); host lists 21.3 of 215.1 lists a
+frame (port line; 9r 16.4 of 216.5); textures of host lists decided at submission 22.7 a frame
+(copied 2.0, held 15.8), at the bind 0.0. Oracle: 4,770 lists compared, 95 differ (773 title calls;
+9r 58 of 2,930). By kind: `execute_indirect: SetGraphicsRootShaderResourceView argument 1 has another
+value` 631 (first: host list `0x1659dc49470` against the stream's `0x0`, pass `+0x1353d40`, list 0);
+"a texture upload on one side only" 66 (dispatch) + 19 + 7 + 7 (first, dispatch, pass
+`+0x111c540`: the host side registered many textures the stream did not; the others the stream's
+only); `execute_indirect host calls in number` 18 (SetGraphicsRoot32BitConstants against
+CopyBufferRegion); `dispatch host calls in number` 11 (ResourceBarrier against
+SetComputeRoot32BitConstants); `SetComputeRootShaderResourceView argument 1` 9 + 5 (a host address
+against another, and against 0). Mapped: root SRV slots 40,988, tables' constant buffers 269,514,
+indirect arguments 56,554, target views 6,338, cleared views 934, the list's views of title memory
+214; own work unlike: the indirect light's stand-in 17. Each first instance compares a host address
+on one side with 0 or another host address, i.e. a view the mapping did not turn into its title
+meaning on at least one side (derived): stage C's to explain. hostlists1's notes 6 expected neither
+the root-view kind nor the texture kind. Picture whole (98 % under 14 levels against 9r).
+Census (medians over the film): host lists on the title's threads 1,256 calls, 17.3 ms in 13.4 lists;
+per call host / stream: execute_indirect 54.6 / 42.4 us, dispatch 90.4 / 22.3, dispatch_mesh 58.5 /
+38.5, reset 39.7 / 28.9, draw 29.9 / 45.1, close 19.2 / 59.8, copy_texture_region 348.5 / 252.2;
+passes `+0x111c540` 985 calls 13.8 ms, `+0x1353d40` 397 calls 6.0 ms; the stream on list threads
+26,772 calls 209.2 ms in 194.8 lists. Lists of no known pass: not among the census's 12 costliest
+passes in any second (the census counts no lists by pass).
+
+**11a (`combined11ar`):** start lines as asked (`mode=Decide check_every=64`; the reuse check on).
+Places check 0 in 229 lines (104,767 compared), fill check 0 (16,292 fills, 15,718 binds compared),
+no cases line; `moves_missed` 0; **`outside_in_flight` 0.29 a frame**: 16 warnings named, all "an
+outside table's slot was rewritten by our device between the list's bind and its submission",
+tables at slots 327,680 and 327,880 (186 slots each, the first two outside tables), submissions
+4,538-4,753 with `finished=0`, in the film's first 6 s; the per-second line shows it in 36 seconds
+spread over the whole film (one a frame-second mostly). Device kept, picture whole against 10a.
+Port line a frame, 9r / 10a / 11ar: `tables_at_fill` 1,333 / 1,286 / **4,352**; `tables_fell_back`
+9,074 / 8,722 / 4,931; `fell_moved` 2,815 / 2,772 / **20**; `fell_place_stale` 1,280 / 1,238 / **10**;
+`fell_no_place` 900 / 815 / **1,945**; `outside_at_write` 1,074 / 1,083 / **2,205**; `fell_outside`
+4,079 / 3,897 / 2,956; `moves_copy_kept` - / 0 / 2,350; `moves_copy_only` - / 0 / 296.5 (so
+`fell_moved` fell well below `moves_copy_only`: those tables are counted elsewhere, not read);
+`places_made` 3,195 / 3,067 / 28. A3's outside binds (film means, 9r / 10a / 11ar): binds 5,670 /
+5,527 / 5,540; bound as written 1,043 / 1,070 / **2,271**; fell back moved 2,552 / 2,555 / 1,903,
+place stale 1,261 / 1,144 / 8, no place 815 / 758 / 1,358 (my method gives 9r's published figures).
+Places' misses (film means): no place 23,274 / 21,454 / 9,299; **the epoch moved 9,572 / 9,253 / 0**;
+its copy went 1 / 0 / 118.
+
+**12a (`VICTORY_CARD_UA_HEAP=1`, `VICTORY_OWN_HEAP_MOST=65536`):** device kept, picture whole against
+10a (98 %). The heap form decided 61 buffers (183,271 KB) since the start; refused only "the title's
+other allocator 72 (1,108 KB)", size 0 (10a's check form: size 2, 70,575 KB). The heap
+`0x948a00000` is gone from the by-region line and from the by-maker sums at the close (10a 62.1
+card-written and 3.4 small a frame on the line; by maker 75.07 card-written; 9r 77.07);
+`0xac2420000` stays (215.7 and 10.6). Ask census at the close: no submission row over the heap at
+all (9r 104,032 answered since the world = 36.6 a frame; 10a 35.2). `submissions_asking` 8.08 (9r
+12.01, 10a 11.80); `watch_asks` 47.1 (10a 76.9). Own heap check lag 260 / 85 / 0 / 0;
+`heap_window_reuses` 0; card UA `touches_locks` 0.00 (10a 1.21), "reads the census saw 0";
+`landed_unread` 13.9 a frame (10a 87,301), `left_on_card` 6.3 MB (10a 11.3 MB). The heap form's
+own counts: refreshes and landings since the start 0; locks read-back 2,352, rotating 20,092, memcpy
+reads 2,352 (14.7 MB), differences 0. **Its frame is far slower**: 92.4 / 87.5 / 58.8 ms (10a 60.9 /
+58.1 / 36.0), not explained.
+
+**Frame time by stretch** (the port line reader's intervals up to the close, frame-weighted means,
+which give run 9's published figures; the driver's background frame-weighted, `drvstretch.py`'s
+figure; the load outside the process, `otherbusy.py`, processors, medians). Every run carries
+captures; the judged runs carry every census and check, so no row is a clean time.
+
+| run | form | 21-113 s | 113-155 s | 178 s-close | driver ms a frame (busy intervals) | outside |
+|---|---|---|---|---|---|---|
+| 9 | judged | 61.8 | 53.1 | 39.1 | 0.36 (3) / 0.00 / 0.25 (1) | 1.45 / 1.27 / 1.84 |
+| 9r | judged | 71.0 | 62.4 | 48.1 | 0.36 (2) / 0.00 / 0.23 (1) | 1.54 / 1.19 / 2.25 |
+| 9t | time | 69.5 | 61.6 | 47.6 | 0.29 (3) / 0.00 / 0.00 | 1.58 / 1.54 / 2.21 |
+| 10a | judged | 60.9 | 58.1 | 36.0 | 0.22 (2) / 0.00 / 0.00 | 1.54 / 1.36 / 1.61 |
+| 11a | judged, made pipelines | 59.8 | 64.2 | 35.9 | 0.00 / 0.00 / 0.00 | 1.50 / 1.50 / 1.17 |
+| 11ar | judged | 57.2 | 56.3 | 36.1 | 0.00 / 0.00 / 0.00 | 1.61 / 1.29 / 1.50 |
+| 12a | judged | 92.4 | 87.5 | 58.8 | 0.00 / 0.00 / 0.00 | 1.48 / 1.29 / 1.78 |
+| 10t | time | 70.7 | 61.0 | 47.3 | 0.00 / 0.00 / 0.00 | 1.76 / 1.44 / 1.65 |
+| 10t2 | time, made a pipeline | 70.6 | 58.9 | 46.2 | 0.00 / 0.00 / 0.00 | 1.98 / 1.56 / 1.46 |
+| 10t2r | time | 70.0 | 59.3 | 44.2 | 0.00 / 0.00 / 0.00 | 1.79 / 1.72 / 1.85 |
+
+Driver quiet in every run. The time forms agree with each other and with 9t within 1-3 ms (10t,
+10t2r, 9t); the judged runs 9, 10a, 11a, 11ar are about 10 ms faster in the first stretch than 9r
+and every time form, with the same quiet driver and outside load. Not explained.
+
+**The time forms' timeline windows** (8 frames each; `tlgroups.py` and the summary's chain by
+cause), 10t / 10t2r: frames 59.0 / 65.0 ms at 70 s, 45.9 / 44.1 at 135 s, 42.9 / 35.7 at 185 s. The
+title's threads ran 218 / 253, 195 / 190, 134 / 145 ms a frame (23-28 threads); list threads 136 /
+158, 126 / 122, 100 / 98; the submission thread 30.6 / 35.3, 30.9 / 23.2, 28.2 / 25.0. Our spans on
+the title's threads (summed, a frame), 10t at 70 / 135 / 185 s: list calls 14.2 / 12.1 / 4.3; view
+writes into a descriptor slot 11.9 / 7.2 / 5.3; "one range" (descriptors copied by the device)
+9.0 / 1.8 / 7.9; tables at fill 5.4 / 16.5 / 2.9; the title's Present 4.5 / 0.9 / 11.1 (10t2r
+alike within a few ms). **On the chain back through the frames** (per frame, by cause): the title's
+own work outside our spans about 13 / 8 / 0.5 ms in 10t and 24 / 13 / 0.3 in 10t2r; the card
+running 6.8 / 10.5 / 14.3 and 12.7 / 6.5 / 14.9; our landing (read-backs telling the title, a
+landing's job, spread over threads) 15.4 / 3.4 / 11.2 and 14.7 / 6.8 / 2.4; the bind 3.6 / 3.4 / 2.6
+and 1.3 / 5.6 / 2.9; our spans on the title's threads 1-3 ms. So in these windows the title's own
+work is on the path in the first two stretches, the card in the last, and our spans on the title's
+threads are not what bounds the frame (derived from 8 frames a window).
+
+**Dropped draws "without a host pipeline"** (`dropped.py`, up to the close, median / most a
+frame): 10a 145.5 / 1,539; 11a 159.0 / 962; 11ar 149.5 / 1,331; 12a 174.0 / 866; 10t 145.0 / 1,318;
+10t2 154.0 / 521; 10t2r 140.0 / 772 (9r 164.5 / 1,300, 9t 152.0 / 1,359, 8c 153.5 / 1,627).
+
+**The beach:** in this build's clock the shot falls at film 165-169 s in every run (at 160-163 s
+the dense window shows the marlin card), so it is found by colour (the dense region's red above
+100). Region colour over the shot: 10a 145 / 86 / 46; 11ar 144 / 86 / 45; 12a 144 / 86 / 46; **10t
+135 / 87 / 65** (7c's grade, as 9t 136 / 88 / 65); **10t2 144 / 85 / 45, 10t2r 143 / 85 / 45**
+(orange, as 9r 143 / 85 / 45). So one set and binary gives both grades (10t against 10t2r).
+**The ops captures** (every fifth frame 2,150-2,330 after the capture's world): the shot is at
++2,200-2,225 in 10t and +2,250-2,270 in 10t2r; nearest pose by picture: 10t frame 3,739 (+2,200)
+against 10t2r 5,816 (+2,250), 10.0 levels apart; both are the shot's first frame, so +2,205 against
++2,255 was read too. **The diff names no grade input, because the ops files do not hold one
+frame's work each:** 8,131 against 12,959 records; full-screen records (one 1280x720 or 3840x2160
+target, or a dispatch writing such a view) 387 in 61 pipelines against 815 in 178 (+2,205/+2,255:
+213 in 25 against 515 in 161); passes writing the 3840x2160 output 118 in 3,739, 1 in 3,744, 6 in
+5,816, 0 in 5,821. So a captured frame's file mixes lists recorded in that window, and the last
+full-screen passes cannot be paired. What paired: geometry passes whose constants differ by the
+pose (camera words), and in 5,816 a mesh pass (`9c21ed0b8e1a3435`, pixel `1c3ed4599d089240`) bound to
+1x1 placeholder textures where 3,739 binds 480x272 and 1280x720 ones; placeholders are common in
+both runs (1,316 and 2,769 bindings), so not a sign of the grade. Scripts in the scratchpad
+(`opsdiff.py`, `outpass.py`, `opsframes.py`).
+
+**Concerns found in the turn:**
+- The ops capture (`capture.rs` `listed`) records the lists recorded in a frame's window, not one
+  frame's submissions: an input diff between runs needs a capture tied to one frame's submissions.
+- `fell_moved` with the per-copy rule (20 a frame) is far below `moves_copy_only` (296.5): where the
+  tables the rule calls moved are counted is not read.
+- 12a's frame is 30 ms slower in every stretch with the heap form deciding: a cost of the heap
+  form's buffers in the pool (card memory read by the title through the mapping) is the first
+  candidate (assumed, not measured).
+- My strict repeat rule (since the start) repeated 11a and 10t2 for drops at the start screen only
+  (11a: 2, 10t2: 1, all before the world; by the brief's film rule both were results).
