@@ -190,6 +190,21 @@ MB asked, KB copied, ms; a frame.
   outside the block, the switch removes nothing and this rule does not cover them**: their
   memory is then something else the walkers read, to be named from the row's buffer or region.
 
+### 5.1 As built and tested (through the queue; outputs in the session's scratch folder, not kept)
+
+- `fast/combined8`'s tip was still `5c59adcaf` before the tests: the merge was "already up to
+  date".
+- `test --locked --profile diag -p victory-gpu --features diagnostics`: 958 passed, 1 failed, 50
+  ignored. The failure is `timeline::report::tests::real_waits_are_recorded_with_who_ended_them`
+  (`timeline/report.rs:1232`: it records a real 20 ms lock wait and wants its waker named; it
+  got none), in no file this branch changes; **alone it passed** (1 passed). All seven
+  `pool0::tests` passed, among them the planted write against the kernel.
+- `go test ./...` in `tools/bench/portline`: ok.
+- `build --locked --release -p victory --features diagnostics --bins`: finished (warnings only
+  in `texsites.rs`, `viewstore.rs`, `dstorage_lag.rs`, not this branch's).
+- Not run: the other crates' suites and xtask (the integrator's matrix). The notes name only
+  switches the Rust sources quote (`xtask` switches test).
+
 ## 6. What is not built, and why
 
 - **Pool 0's buffers**: an announcement at our `memcpy` wrapper (`port_descriptors::copied`) in
