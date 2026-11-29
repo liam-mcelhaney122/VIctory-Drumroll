@@ -349,3 +349,30 @@ Read-bound seconds: not shown (the per-second read line is an instrument dropped
 
 The frame lines after film about 200 s come after the harness's WM_CLOSE (`bench.py` 817-822, 45 s
 wait, then kill): the caption froze at 04:29:56, the frame lines went on to 04:30:37. Run 5 alike.
+
+## 11. Combined run 6 (`combined6`, 2026-11-29 night)
+
+Marks as in sections 1-10.
+
+**Merges (read each diff first; no conflicts, `git merge` reported none):**
+
+| merge commit | tip | what |
+|---|---|---|
+| `637f27e61` | `fast/portline` `881415349` (code `e318ec977`, notes section 6 cover it: not mid-work) | the port-conditions line (always on), reader `tools/bench/portline`, `VICTORY_UPLOAD_OWN=1\|check`, `VICTORY_UNWATCHED_CPU=1`, `VICTORY_MEMORY_ANNOUNCED=1\|check` |
+| `12da17ead` | `fast/ownheap` `a7f84b225` (code `a749a1450`; `a7f84b225` adds notes only) | `VICTORY_OWN_HEAP=1`, `_MB`, `_MOST`, `_REST_MB` |
+| `84b29fa6b` | `fast/mergedreads` `d281ac0f2` | a joined read's requests decode across the workers |
+
+Files touched by more than one: `host.rs`, `lib.rs`, `shadow.rs`, `watch.rs` (portline and
+ownheap), in different hunks; `watch::landing` now calls both `ownheap::landing` and the port
+line's landed figure. Tools: `d5169ddda` (`make_env6.py`, `combined6-env.txt`, `chain6a.sh`),
+`f280b7a69` (`stage6.sh`, `run6.sh`).
+
+**The set** (`combined6-env.txt`, 101 switches, from `combined5-env.txt`): `-` `VICTORY_AB`,
+`VICTORY_BIND_SAME_CHECK`, `VICTORY_BIND_SPLIT`, `VICTORY_INDIRECT_COSTS`; `+` `VICTORY_OWN_HEAP=1`,
+`VICTORY_OWN_HEAP_MB=1024`, `VICTORY_UPLOAD_OWN=1`, `VICTORY_UNWATCHED_CPU=1`,
+`VICTORY_MEMORY_ANNOUNCED=1`, `VICTORY_DSTORAGE_MERGE=1`, `VICTORY_DSTORAGE_MERGE_CHECK=100`;
+`~` `VICTORY_READ_SITES=0x900000000+0x48a00000`, `VICTORY_READ_SITES_AT=60,112,177` (20 frames,
+census, world), `VICTORY_TIMELINE=198,8,...tl-combined6` (one window, run 5's arithmetic: asked
+198 began about film 127 s), capture into `frames-combined6` (run 5's seconds).
+`VICTORY_MEMORY_ANNOUNCED=1` is the form `re_notes/portline.md` 6 implies for the next run ("with
+the switch, ours_kib_walked - arena_kib_walked 0"); no run of it, in either form, exists.
