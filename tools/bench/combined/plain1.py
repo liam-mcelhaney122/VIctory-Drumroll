@@ -188,12 +188,17 @@ def main():
               f"{'none' if cw is None else datetime.datetime.fromtimestamp(cw, datetime.timezone.utc).isoformat()}"
               + (f"; the frame-line world {fw - cw:+.1f} s after it" if cw and fw else ""))
         if cw:
+            # A caption is written when its text changes: a text that stood k seconds counts k
+            # times (the runtime sets it once a second), each at its own second.
             points = []
-            for t, fps, ms, draws in caps:
+            for i, (t, fps, ms, draws) in enumerate(caps):
                 if t < cw:
                     continue
-                points.append((t - cw, ms, draws, per_frame(drv_cum, t, fps) if drv_cum else None,
-                               per_frame(cpu_cum, t, fps) if cpu_cum else None))
+                stood = (caps[i + 1][0] - t) if i + 1 < len(caps) else 1.0
+                for k in range(max(1, round(stood))):
+                    s = t + k
+                    points.append((s - cw, ms, draws, per_frame(drv_cum, s, fps) if drv_cum else None,
+                                   per_frame(cpu_cum, s, fps) if cpu_cum else None))
             show("plain: captions (every second), film s from the caption world", stretch_rows(points))
             busy = [(round(p[0]), round(p[3])) for p in points if p[3] is not None and p[3] > QUIET]
             print(f"  seconds with a busy driver (film s, ms a frame): {busy}")
