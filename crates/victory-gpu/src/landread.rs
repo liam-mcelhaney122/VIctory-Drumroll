@@ -407,6 +407,7 @@ fn bring_back(at: usize, why: Why, held: Option<&Shadow>, resend: bool) {
             tracing::warn!(
                 at = format_args!("{at:#x}+{len:#x}"),
                 why = WHY[why as usize],
+                class = ?l.why,
                 "VICTORY_LAND_READ_ONLY: bytes left on the card could not be brought back: title memory keeps its older bytes there"
             );
         }
