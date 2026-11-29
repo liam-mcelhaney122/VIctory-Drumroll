@@ -1020,7 +1020,7 @@ fn prefill_levels(list: &HostList, copy: &crate::resource::HostTexture, levels: 
     }
     copy.prefilled.store(levels, Relaxed);
     // (Views of it made before show fewer levels: `crate::viewplace`.)
-    crate::viewplace::changed();
+    crate::viewplace::copy_gone(&copy.texture);
     crate::texstore::PREFILLED.fetch_add(1, Relaxed);
     true
 }
