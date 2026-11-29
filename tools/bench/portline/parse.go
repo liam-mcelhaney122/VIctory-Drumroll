@@ -116,6 +116,7 @@ var Figs = []Fig{
 	{"announced_extra", "B", "=check: announced pages the kernel did not find written (harmless)", ""},
 	{"ours_kib_walked", "B", "KiB walked by askings touching any memory of ours from upload::reserve (arenas, the directory by address and its arenas)", ""},
 	{"watch_refused_kib", "B", "KiB named by refused askings (not walked)", ""},
+	{"submissions_asking", "B", "submissions whose own asking had any range (those with nothing to refresh by asking are not counted)", ""},
 	{"ask_submission", "B", "answered askings by the submission's one asking (watch::ask_once)", ""},
 	{"ask_ahead", "B", "answered askings by a flush's asking ahead (watch::ask_ahead)", ""},
 	{"ask_settle", "B", "answered askings by the asking again after flights were settled", ""},

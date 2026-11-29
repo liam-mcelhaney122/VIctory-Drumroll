@@ -5,9 +5,12 @@
 //! every kernel asking of the write watch and every guard placed for the
 //! layer is the old means a port does not have. With `=1` each still happens
 //! and is counted, booked to its caller (`crate::askcensus::Caller`) and the
-//! region of its first page, and named: one line per (caller or guard,
-//! region, first page) the first time it is seen, and the whole table with a
-//! count per entry at the run's end. With `=trip` they are refused instead:
+//! region of its first page, in memory only: nothing is written while the
+//! film runs. The table is written at the window's close request (the bench
+//! harness ends the process after it) and again at a normal exit: one line
+//! per (caller or guard, region) with its count and amount, and the blocks it
+//! touched most (at most [`BLOCKS`] distinct 64 KiB blocks kept per row, the
+//! rest counted as such). With `=trip` they are refused instead:
 //! the kernel is not asked and the asking is answered "nothing written"; the
 //! block is not made read-only but noted guarded and clean as if it were, so
 //! a later write through it is never seen. What the picture then shows is
@@ -78,34 +81,45 @@ pub(crate) fn decide(mode: Mode, world: bool) -> (bool, bool) {
 /// The guards' row in the table (after the callers).
 const GUARD: usize = CALLERS;
 
-/// At most this many entries are named one by one; the rest are counted.
-const ENTRIES: usize = 1 << 16;
+/// Distinct first blocks kept per row; the rest of a row's are counted
+/// together (a guard of the tile pages touches thousands).
+pub(crate) const BLOCKS: usize = 32;
 
-/// (caller or guard, place, first 64 KiB block) -> (count, KiB or blocks).
-struct Table {
-    entries: HashMap<(u8, u16, u64), (u64, u64)>,
-    /// Counted after the table was full.
-    over: (u64, u64),
-    /// Entries not yet named in a line.
-    new: Vec<(u8, u16, u64)>,
+/// One row: (caller or guard, place).
+#[derive(Default)]
+pub(crate) struct Row {
+    /// Askings or guards, and KiB or blocks.
+    pub(crate) count: u64,
+    pub(crate) amount: u64,
+    /// First 64 KiB block -> (count, amount), at most [`BLOCKS`].
+    pub(crate) blocks: HashMap<u64, (u64, u64)>,
+    /// Counted at blocks beyond those: askings or guards, and their amount.
+    pub(crate) other: (u64, u64),
 }
 
-static TABLE: Mutex<Option<Table>> = Mutex::new(None);
+impl Row {
+    /// Adds one asking or guard of `amount` at `block`. Bounded memory.
+    pub(crate) fn add(&mut self, block: u64, amount: u64) {
+        self.count += 1;
+        self.amount += amount;
+        if let Some(b) = self.blocks.get_mut(&block) {
+            b.0 += 1;
+            b.1 += amount;
+        } else if self.blocks.len() < BLOCKS {
+            self.blocks.insert(block, (1, amount));
+        } else {
+            self.other.0 += 1;
+            self.other.1 += amount;
+        }
+    }
+}
+
+/// (caller or guard, place) -> row. At most `(CALLERS + 1) * PLACES` rows.
+static TABLE: Mutex<Option<HashMap<(u8, u16), Row>>> = Mutex::new(None);
 
 fn note(who: usize, place: usize, at: usize, amount: u64) {
     let mut t = TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    let t = t.get_or_insert_with(|| Table { entries: HashMap::new(), over: (0, 0), new: Vec::new() });
-    let key = (who as u8, place as u16, (at >> 16) as u64);
-    if let Some(e) = t.entries.get_mut(&key) {
-        e.0 += 1;
-        e.1 += amount;
-    } else if t.entries.len() < ENTRIES {
-        t.entries.insert(key, (1, amount));
-        t.new.push(key);
-    } else {
-        t.over.0 += 1;
-        t.over.1 += amount;
-    }
+    t.get_or_insert_with(HashMap::new).entry((who as u8, place as u16)).or_default().add((at >> 16) as u64, amount);
 }
 
 /// Whether the kernel asking of `[at, at + kib KiB)` by `caller` is refused
@@ -142,44 +156,52 @@ fn who_name(who: u8) -> &'static str {
     if (who as usize) < CALLERS { CALLER_NAMES[who as usize] } else { "guard" }
 }
 
-/// The proof's lines (with the port line): entries seen for the first time,
-/// and at the run's end the whole table.
+/// The proof's table (with the port line), only at the close request and at
+/// a normal exit; silent while the film runs.
 pub(crate) fn line(when: &str) {
-    if mode() == Mode::Off {
+    if mode() == Mode::Off || !(when.contains("close") || when.contains("end")) {
         return;
     }
-    let end = when.contains("end");
-    let (lines, over) = {
-        let mut t = TABLE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(t) = t.as_mut() else {
-            return;
-        };
-        let keys: Vec<(u8, u16, u64)> = if end {
-            t.new.clear();
-            let mut all: Vec<_> = t.entries.keys().copied().collect();
-            all.sort_unstable();
-            all
-        } else {
-            std::mem::take(&mut t.new)
-        };
-        (keys.into_iter().map(|k| (k, t.entries[&k])).collect::<Vec<_>>(), t.over)
+    let text = {
+        let t = TABLE.lock().unwrap_or_else(|e| e.into_inner());
+        match t.as_ref() {
+            Some(t) => table_lines(t, &crate::askcensus::place_name),
+            None => Vec::new(),
+        }
     };
-    for ((who, place, block), (count, amount)) in lines {
-        tracing::warn!(
-            "proof: {} {} at {:#x} (first page's block) in {}: {} times, {} {} since the world{}",
-            if (who as usize) < CALLERS { "write watch asked by" } else { "guard placed:" },
-            who_name(who),
-            block << 16,
-            crate::askcensus::place_name(place as usize),
-            count,
-            amount,
-            if (who as usize) < CALLERS { "KiB" } else { "blocks" },
-            if end { " (the run's end)" } else { "" },
-        );
+    tracing::info!(rows = text.len(), "proof (VICTORY_PROOF): the table since the world began ({when}), one row a line");
+    for line in text {
+        tracing::info!("{line} | when={}", when.replace(' ', "_"));
     }
-    if over.0 != 0 {
-        tracing::warn!("proof: {} more askings and guards ({} KiB or blocks) after the table of {ENTRIES} was full", over.0, over.1);
-    }
+}
+
+/// The table's lines, rows in order, each row's blocks by count. Pure but for
+/// `name`.
+pub(crate) fn table_lines(t: &HashMap<(u8, u16), Row>, name: &dyn Fn(usize) -> String) -> Vec<String> {
+    let mut keys: Vec<_> = t.keys().copied().collect();
+    keys.sort_unstable();
+    keys.into_iter()
+        .map(|(who, place)| {
+            let row = &t[&(who, place)];
+            let mut blocks: Vec<_> = row.blocks.iter().map(|(&b, &v)| (b, v)).collect();
+            blocks.sort_unstable_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+            let named: Vec<String> = blocks.iter().map(|(b, (n, a))| format!("{:#x}:{n}/{a}", b << 16)).collect();
+            format!(
+                "proof row: {}={} place={} count={} {}={} blocks_named={} blocks=[{}] other_blocks_count={} other_blocks_{}={}",
+                if (who as usize) < CALLERS { "caller" } else { "what" },
+                who_name(who),
+                name(place as usize),
+                row.count,
+                if (who as usize) < CALLERS { "kib" } else { "blocks" },
+                row.amount,
+                row.blocks.len(),
+                named.join(" "),
+                row.other.0,
+                if (who as usize) < CALLERS { "kib" } else { "blocks" },
+                row.other.1,
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -204,15 +226,35 @@ mod tests {
     }
 
     #[test]
-    fn entries_count_by_caller_place_and_block() {
-        note(1, 9, 0x9_48a0_1000, 64);
-        note(1, 9, 0x9_48a0_f000, 32);
-        note(GUARD, 5, 0x1_0000_0000, 2);
-        let t = TABLE.lock().unwrap();
-        let t = t.as_ref().unwrap();
-        assert_eq!(t.entries[&(1, 9, 0x9_48a0)], (2, 96), "one block, two askings");
-        assert_eq!(t.entries[&(GUARD as u8, 5, 0x1_0000)], (1, 2));
+    fn a_row_keeps_a_bounded_set_of_blocks_and_counts_the_rest() {
+        let mut row = Row::default();
+        row.add(7, 64);
+        row.add(7, 32);
+        for b in 0..(BLOCKS as u64 + 10) {
+            row.add(1000 + b, 1);
+        }
+        assert_eq!(row.count, 2 + BLOCKS as u64 + 10);
+        assert_eq!(row.blocks.len(), BLOCKS, "bounded");
+        assert_eq!(row.blocks[&7], (2, 96));
+        assert_eq!(row.other, (11, 11), "the blocks beyond the bound, counted");
+        row.add(7, 1);
+        assert_eq!(row.blocks[&7], (3, 97), "a kept block still counts");
+    }
+
+    #[test]
+    fn the_table_is_one_line_a_row_with_its_blocks_by_count() {
+        let mut t: HashMap<(u8, u16), Row> = HashMap::new();
+        t.entry((1, 9)).or_default().add(0x9_48a0, 64);
+        t.entry((1, 9)).or_default().add(0x9_48a1, 8);
+        t.entry((1, 9)).or_default().add(0x9_48a1, 8);
+        t.entry((GUARD as u8, 5)).or_default().add(0x1_0000, 2);
+        let lines = table_lines(&t, &|p| format!("p{p}"));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0],
+            "proof row: caller=submission place=p9 count=3 kib=80 blocks_named=2 blocks=[0x948a10000:2/16 0x948a00000:1/64] other_blocks_count=0 other_blocks_kib=0"
+        );
+        assert!(lines[1].starts_with("proof row: what=guard place=p5 count=1 blocks=2 "), "{}", lines[1]);
         assert_eq!(who_name(GUARD as u8), "guard");
-        assert_eq!(who_name(1), "submission");
     }
 }
