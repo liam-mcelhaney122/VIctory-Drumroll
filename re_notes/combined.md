@@ -616,3 +616,33 @@ world 08:06:21.0, 319.1 s in all. Written: frames 1,356 MB, timeline 20 MB, log 
   a host pipeline", 132.7 a frame of them the ray-tracing structure builder (off) and three refused
   compute pipelines at 1.1 a frame each; runs 6 and 6a alike (9,915 and 10,595 over their world
   lines).
+
+### 13.1 Run 7's warm (`combined7w`, run `20261129-033050-combined7w`; chain `combined7b-chain\chain.txt`)
+
+**Why the drop (read):** the library counts of run 7 say `made=0 loaded=3268`: the mesh pipeline was
+in the library and loaded at its first draw; it is not in `early-pipelines.txt` (3,272 lines), so it
+was not started at load, and one draw was dropped while it loaded. The early list is written only by
+`library::save`, which a bench run never reaches with anything new (the workers' `save(false)` after
+the early batch, then `end()`, which the harness's WM_CLOSE never reaches). So `victory warm --used
+--plan` cannot count it: it plans library entries for early-list keys only.
+
+**Change:** `f3d5a261f` `VICTORY_SAVE_AT_CLOSE=1` (off by default): at a WM_CLOSE to the title's
+window a thread of ours runs `library::save(true)` and the book's flush once, then the title gets the
+message. Suites on `f3d5a261f` (`combined7w-chain`): victory-gpu with diagnostics 918 passed, 1 failed
+(`pooled_lists...`, passed alone); without diagnostics `viewplace...a_fill_copies...` failed once and
+passed alone; loader 108 + 2 + 1; hle 196 + 1 + 1; xtask the two known; go test ok; build exit 0.
+
+**The warm (measured):** staged `36113bba8` = sha256 `cf5b3b2c...0cd3` after run 7's binaries were
+kept as `victory-7babb6c70.*` (checked); plan 0 to make; no rest, no probe; run 08:30:50-08:36:10 UTC,
+world 08:32:02. Device kept; `dropped while being made: 0`; library `made=0 loaded=3268
+dropped_being_made=0 started_early=3275`; driver background 0-3 ms a frame from the world on (96 ms
+once at 08:32:02, the world's first second). The save line came at 08:35:19 with `saved=true ms=0`:
+nothing new had been asked for (no key outside the early list was drawn), so nothing was written;
+`early-pipelines.txt` and the library are unchanged (size and mtime). **The mesh pipeline was not
+drawn in the warm** (no line of `mesh dd7a65a2d5c70fe4, pixel 737a5586bc79fabb`), so it is not booked
+and the chain stopped before the repeat, as written (exit 9). Run 7's binary is still kept; the
+staged binary is the warm's.
+
+What this says of the cause (derived): the warm ran the same tree and set as run 7 (A2 on, pool 144
+blocks) and the title did not draw the pipeline; the first use in run 7 is the title's own variation
+by this one comparison, not a fixed effect of A2.
