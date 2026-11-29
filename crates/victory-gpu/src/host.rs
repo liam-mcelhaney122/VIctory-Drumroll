@@ -10159,6 +10159,8 @@ impl Batch {
         let _account = crate::ownbuf::account::refreshing(shadow.account_kind(), shadow.asked_as());
         let copied = shadow.update(from, to - from);
         crate::ownbuf::account::refreshed(from, to, copied, started);
+        // (With the heap's switch: what the pool did not take, by what the copy is.)
+        crate::ownheap::left(shadow, from, to, copied);
         {
             use crate::portline::{Fig, add};
             add(Fig::Refreshes, 1);

@@ -649,6 +649,54 @@ pub fn streamed_into(at: usize, len: usize, compressed: bool) {
     }
 }
 
+/// What a copy of write-combined title memory is that the processor still refreshes: the
+/// pool did not take its memory. Pure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Left {
+    /// A title buffer's copy the card was declared to write (shaders, or a title copy at its
+    /// place): `VICTORY_CARD_UA`'s kind of buffer, not this switch's.
+    CardWritten = 0,
+    /// A title buffer's copy the card was never declared to write, bigger than the pool's
+    /// biggest buffer.
+    TooBig = 1,
+    /// A title buffer's copy the card was never declared to write, small enough for the pool:
+    /// its creation was refused for another reason, or never reached the pool's decision.
+    Missed = 2,
+    /// A window of title memory outside the buffers the layer knows, card-written.
+    WindowCardWritten = 3,
+    /// Such a window the card was never declared to write: memory that is no buffer object's.
+    Window = 4,
+}
+
+/// [`Left`] of a copy: `window` and `written` as the copy says, `len` its bytes, `most` the
+/// pool's biggest buffer.
+pub(crate) fn left_class(window: bool, written: bool, len: u64, most: u64) -> Left {
+    match (window, written) {
+        (true, true) => Left::WindowCardWritten,
+        (true, false) => Left::Window,
+        (false, true) => Left::CardWritten,
+        (false, false) if len > most => Left::TooBig,
+        (false, false) => Left::Missed,
+    }
+}
+
+/// Per frame-rate line, by [`Left`]: refreshes, bytes asked, bytes copied.
+static LEFT: [[AtomicU64; 3]; 5] = [const { [const { AtomicU64::new(0) }; 3] }; 5];
+
+/// The processor refreshed `[from, to)` of `shadow` and copied `copied` bytes (where the
+/// account books its refresh rows): counted by what the copy is, if the title memory is
+/// write-combined (the heap's).
+pub(crate) fn left(shadow: &Shadow, from: usize, to: usize, copied: usize) {
+    if !wanted() || to <= from || !crate::shadow::is_write_combined(from as u64, (to - from) as u64) {
+        return;
+    }
+    let class = left_class(shadow.is_window(), shadow.written(), shadow.span().1, crate::cardua::heap_most());
+    let cells = &LEFT[class as usize];
+    cells[0].fetch_add(1, Relaxed);
+    cells[1].fetch_add((to - from) as u64, Relaxed);
+    cells[2].fetch_add(copied as u64, Relaxed);
+}
+
 /// Per frame-rate line: lists of copies sent ahead of submissions, and their copies.
 static BATCHES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -795,12 +843,46 @@ pub(crate) fn log(frames: f64) {
         streamed[2],
         kb(streamed[3]),
     );
+    let left: Vec<Vec<f64>> = LEFT.iter().map(|cells| take(cells)).collect();
+    tracing::info!(
+        "own heap, what the pool did NOT take: refreshes the processor still does of copies of write-combined title memory, per frame (KB asked, KB copied): \
+         buffers the card writes (shaders or a title copy at its place: VICTORY_CARD_UA's kind) {:.1} ({:.1}, {:.1}); buffers the card never wrote, bigger than the pool's biggest ({} KB) {:.1} ({:.1}, {:.1}); \
+         buffers the card never wrote, small enough (refused for another reason or never asked at their creation: see the pool's refusals since the start) {:.1} ({:.1}, {:.1}); \
+         windows outside the buffers the layer knows: card-written {:.1} ({:.1}, {:.1}), never {:.1} ({:.1}, {:.1})",
+        left[0][0],
+        kb(left[0][1]),
+        kb(left[0][2]),
+        crate::cardua::heap_most() >> 10,
+        left[1][0],
+        kb(left[1][1]),
+        kb(left[1][2]),
+        left[2][0],
+        kb(left[2][1]),
+        kb(left[2][2]),
+        left[3][0],
+        kb(left[3][1]),
+        kb(left[3][2]),
+        left[4][0],
+        kb(left[4][1]),
+        kb(left[4][2]),
+    );
     check::log(frames);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_the_pool_did_not_take_is_classed_by_what_it_is() {
+        let most = 16 << 20;
+        assert_eq!(left_class(false, true, 4096, most), Left::CardWritten);
+        assert_eq!(left_class(false, true, 64 << 20, most), Left::CardWritten, "its size does not matter: not this switch's kind");
+        assert_eq!(left_class(false, false, most + 1, most), Left::TooBig);
+        assert_eq!(left_class(false, false, most, most), Left::Missed, "the pool takes a buffer of exactly its biggest");
+        assert_eq!(left_class(true, true, 4 << 20, most), Left::WindowCardWritten);
+        assert_eq!(left_class(true, false, 4 << 20, most), Left::Window);
+    }
 
     #[test]
     fn the_budget_holds_the_pool_beside_the_rest_or_it_is_refused() {
