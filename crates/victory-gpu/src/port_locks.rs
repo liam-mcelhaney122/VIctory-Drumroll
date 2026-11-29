@@ -94,6 +94,8 @@ pub extern "system" fn locked(record: *const Record, ok: u8) {
         // SAFETY: as below.
         let r = unsafe { record.read_unaligned() };
         crate::cardua::locked(r.at, r.size as usize);
+        // (The check of the pool's live read, `crate::ownheap`: a lock is a write to come.)
+        crate::ownheap::locked(r.at as u64, u64::from(r.size), r.kind);
     }
     // A buffer the title locks is one it writes (`crate::port_classes`).
     if ok != 0 && !record.is_null() && crate::port_classes::any() {

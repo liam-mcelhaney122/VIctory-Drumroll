@@ -405,3 +405,148 @@ order of the layer's steps (section 5) or a free by another way; the capture's f
 and `stray_frees` tell which. Rows unchanged: the buffers are not made by `title+0x6dc20` or are
 refused; the line's refusals say which. Rows down and the frame not: the stage is still gone
 from the heap's buffers, and the path's next link is the timeline's to name.
+
+## 12. Run 6 and the live read (revision of 2026-11-29)
+
+Run 6 (`20261129-003930-combined6`, `VICTORY_OWN_HEAP=1`, pool 1,024 MB) kept the device and ran
+the film, and its picture broke on one credit card in two bursts (frames 5585 and 5593, film
+164.9 to 165.7 s; 5625 and 5633, 167.2 to 167.5 s; `re_notes/combined.md` 11 on `fast/combined`).
+This stage is one of two candidates. The candidate here is the assumption of section 6 that was
+never measured: that the title does not write a pool buffer again between submitting a list that
+reads it and the card running that list.
+
+### 12.1 What run 6's log says of the window (measured, `run.log`; the world began 05:41:02.320 UTC)
+
+Read from this stage's four lines a second and the pool's line, film second by film second (a
+line covers the second before it):
+
+- **Nothing of this stage's own warnings**: over the whole film 0 early fills, 0 fills left to
+  the processor, 0 copies by the processor, 0 reads of the pool by the layer, 0 stray frees.
+- **The lock rate.** The title locks pool buffers 52 to 57 times a frame through the film (214
+  of 240 lines lie in that band). The three lines at film 160.5 to 163.5 s, the seconds before
+  the card breaks, say **68.0**, the highest of the film but for one line of 69.
+- **Buffers made and given back.** Most seconds make and give back fewer than 2 buffers a frame.
+  The line that covers film 164.6 to 165.6 s, **the first burst**, is the only one of the world
+  with both high: **11.8 made (18.1 KB) and 14.1 given back (16.9 KB) a frame**. A line three
+  seconds earlier makes 16.1 a frame (32.1 KB) and gives back 0.1. The second burst's second
+  shows nothing of the kind (0.0 to 1.6 made, 0.2 to 1.9 given back).
+- **Other modules' warnings in film 158 to 170 s** name no cause: the title's copies on the card
+  compared alike every second (281 of them in the second before the first burst, 11 to 93
+  elsewhere); a texture changed after its upload at 158.4 s; a texture copied back that could
+  not be tiled at 159.9 s; one line of a null unordered texture view at 165.3 s, its 8,192nd.
+- **The log cannot tell** which pool buffers a list of those frames read, which the title locked,
+  or whether any byte changed under a list: no line of this stage is per buffer. That is what
+  the check of 12.3 is for.
+
+### 12.2 How wide the window is (read in the code)
+
+- **Before the pool (run 5's form)** a heap buffer reached the card as a snapshot. A list's use
+  of a range is a deferred step (`Shadow::refresh`, a `Step::Refresh`; a constant buffer bound as
+  a root view is a `Step::Fill`, `host.rs` `root_constants_held`). The steps run when the
+  submission is prepared (`Host::submit`, `run_deferred`): the processor reads the title's
+  bytes then, and they go up in the queue's order. With the set's `VICTORY_THIN=1` the
+  preparing is done by a thread of ours behind the title's submit call
+  (`queue/behind.rs`), at most 64 submissions and one present behind it
+  (`VICTORY_SUBMIT_DEPTH`, `VICTORY_SUBMIT_FRAMES`). So the bytes had to hold still from the
+  title's submit call to our preparing, less than a frame.
+- **With the pool** the card reads the title's own bytes: a fill when it runs the batch ahead of
+  the submission's lists (`ownheap::take_batch`), a view, vertex or index range when it runs the
+  draw. The bytes have to hold still until then: run 5's window plus the time from our
+  preparing to the card's running. Nothing in our code bounds that second part in frames of
+  the title's: a present call returns when the present before it was **sent**
+  (`queue/behind.rs` `frames_most`), not when the card ran it, and the title's frame events
+  are a clock of ours (`frame.rs`: "ticking once per interval ... tie the clock to presentation
+  if a title paces by them", a shortcut the file names). **Not read**: what bound the host's
+  own present puts on the queue.
+- **What the title relies on.** The console's card reads the same memory live, so a correct
+  title orders its writes against the card. By class of buffer:
+  1. written once at its making (an initialiser's bytes): never in the window;
+  2. written again only behind a fence the title waits for: safe here too. Our fences are told
+     when the card has run the lists (`relay_land`: a flight's signals follow it; the early
+     telling of `VICTORY_LAND_READ_ONLY` is of flights the card has run), later than the
+     console's, never earlier;
+  3. **the rotating sets**: the title's lock for buffers written every frame "picks one of the
+     two or three buffers of a set by the frame" (title+0x5121550, 92 direct calls reach it;
+     read by an earlier agent, `victory-loader/src/port_locks.rs`), and `ownbuffer.md` 2 reads
+     the same of the transient arenas: "the title rotates slices without a fence, relying on
+     the frame pacing". A set of two is safe while the card is less than two frames behind
+     the title's frame count. **On the console the frame events are the card's own flips; here
+     they are a clock.** This is where our case can differ from the console's, and it is the
+     class the pool took: no unordered access, made empty, written under the lock (R6 and R7
+     of `ownres.md`);
+  4. appended to where no submitted list reads: safe anywhere;
+  5. written through a pointer the title keeps, outside any lock (`writers-resources.md` 7):
+     not read by me;
+  6. constant buffers the title fills by its own copy commands: ordered in the command
+     stream, safe.
+- **Freed and taken again**: a pool buffer's room goes back to the pool only when every
+  submission the title made before its free has run, and 64 more (`host.rs`
+  `retire_after_submissions`, `bury`). Safe by the code unless the title holds a recorded list
+  for more than that. The check counts it.
+- **Write-combined stores**: the pool's mapping is write-combined, as the title's heap is; a
+  store not yet flushed is not in the card's memory. The console has the same property. Not
+  measured here.
+
+So the window is real by the code and the class at risk is named. Whether run 6's two bursts
+are that class is not shown by anything read: a wrong picture needs the card two frames behind
+on a buffer whose bytes differ frame to frame.
+
+### 12.3 The check (`VICTORY_OWN_HEAP_CHECK`, `ownheap/check.rs`)
+
+With `VICTORY_OWN_HEAP=1`. Level 1 reads no card memory and costs a mutex and a map lookup at
+each event; levels 2 and up read card memory through the bus and are no timing runs.
+
+- **The card's lag**: for every submission, the frames the title began and the milliseconds
+  between its preparation and the card having run it (a histogram 0, 1, 2, 3 or more frames).
+  A set of two needs fewer than two.
+- **Announced writes in the window**: every pool buffer carries the newest submission that read
+  it (fills and title copies out of it, stamped as they are prepared; every range of the pool's
+  copy a list asks for through `Shadow::refresh` or the heap pass, stamped at the list's
+  submission). A lock of the title's (the lock hook, with the record's kind: 2 is the rotating
+  lock), a free, and a room taken again are "in the window" if that submission has not run.
+  Counted per frame by kind, the first 32 said with the buffer, its row and how far behind, and
+  the four most locked buffers of each second named. Room taken again in the window is to be 0.
+- **The bytes** (level n of 2 and up, one in n): a fill's bytes as the processor reads them when
+  the submission is prepared (what run 5's form sent up), against what the card put into the
+  fill's room; the first 1,024 bytes of a range read in place, then and when the card has run
+  the submission, before any fence behind it is told. Not compared where a title copy on the
+  card writes the range in between. A difference is a write of the title's processor that no
+  fence ordered: said with the address, the bytes, the buffer and its row.
+- **What it cannot see**: a write outside any lock to bytes no compared range holds; a read of
+  the pool the layer resolves through none of those places. Short of comparing every byte a
+  list reads no check sees those, and that shadow costs two reads of all of it through the bus:
+  by the heap's rows of run 5 against run 6 at least 0.45 MB of fills and 3.7 MB of refreshed
+  bytes a frame moved to the pool, so 200 to 640 ms a frame at 13 to 42 MB/s (**derived**).
+- The port line carries `heap_window_locks`, `heap_window_reuses`, `heap_compared`,
+  `heap_differing` (all 0 without the check).
+
+### 12.4 What run 6 says of the refusals (correction to the readings of it)
+
+- **"Refused nothing" is not what the lines say.** 36 of the 317 pool lines have "creation not
+  told or no pool" above 0: up to 7.2 a frame before the world and 0.1 to 0.8 a frame in 26
+  seconds of the film (**measured**). In the build that ran, that reason also counted **every
+  buffer with unordered access**, because `VICTORY_CARD_UA` was unset (**read**, `cardua.rs`
+  `allocating`): the two cannot be told apart in run 6. And a mean per frame prints 0.0 for one
+  buffer in a second: a single buffer refused for its size at load cannot be seen.
+- **The 380 refreshes a frame that keep the heap asked** (`heapbufs.md`) are all of copies with a
+  side in the card's memory (**measured**: the account's rows of kind `card-copy`; the kinds
+  `title-buffer` and `window` of run 5, 225 refreshes a frame, are gone). With the set's
+  `VICTORY_CARD_BUFFERS_MIN_KB=64` that is every copy of 64 KiB or more, a buffer's or a
+  window's (**read**, `shadow.rs` `account_kind`: the card side is asked first). So the kind
+  does not say whether a refreshed range is a buffer with unordered access, a buffer over 16
+  MiB, or memory of another taker. **Not known from run 6.**
+- Fixed for the next run: buffers with unordered access have a reason of their own, and the
+  pool's line totals what it made and what it refused since the start, by reason, with bytes.
+
+### 12.5 The other takers of the heap's memory (read in the image)
+
+- `title+0x5b67c80` takes memory for **a texture**: it sizes a texture description of the
+  screen's dimensions (`title+0x51fbd80`), takes that many bytes from the pool and hands them to
+  the texture factory as the texture's memory (`title+0xcc24a0`). It is the texture stage's.
+- `title+0x248e070` takes one block of the bytes at its object's `+0x5b4`, aligned to 256,
+  clears it with the object's other arrays, keeps it at `+0x50`; `title+0x248bf00` gives it
+  back at teardown. What it holds is **not read**.
+- `title+0x75440(bytes, which)` is an allocation routine reached through a pointer; its free is
+  `title+0xbfafb0`. `heapbufs.md` reads its user as the ray-tracing structure builder
+  (`title+0x75480`). Structures are written by the builder's programs on the card and read by
+  address (`memory.rs`), not written by the processor: not this pool's class.

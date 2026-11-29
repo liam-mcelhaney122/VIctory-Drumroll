@@ -76,6 +76,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::shadow::Shadow;
 
+#[path = "ownheap/check.rs"]
+mod check;
+
 const MIB: u64 = 1 << 20;
 
 /// Whether the switch is set (`VICTORY_OWN_HEAP`, read once).
@@ -155,6 +158,60 @@ pub(crate) fn pool_size(bytes: u64) -> Option<u64> {
 #[inline]
 pub(crate) fn holds(address: u64, len: u64) -> bool {
     wanted() && crate::cardua::inside(address, len)
+}
+
+/// The check of the live read (`VICTORY_OWN_HEAP_CHECK`, [`check`]): the submitting thread
+/// begins to prepare submission `number`.
+#[inline]
+pub(crate) fn preparing(number: u64) {
+    check::preparing(number);
+}
+
+/// The check: the card has run submission `number`; no fence behind it is told yet.
+#[inline]
+pub(crate) fn ran(number: u64) {
+    check::ran(number);
+}
+
+/// The check: `list` reads `[address, address + len)` of the pool in place.
+#[inline]
+pub(crate) fn read_by(list: &crate::host::HostList, address: u64, len: u64) {
+    if check::on() {
+        check::read_by(list.key(), address, len);
+    }
+}
+
+/// [`read_by`] for the list with this key.
+#[inline]
+pub(crate) fn read_by_key(key: usize, address: u64, len: u64) {
+    if check::on() {
+        check::read_by(key, address, len);
+    }
+}
+
+/// The check: these lists are submitted now.
+#[inline]
+pub(crate) fn submitting(runs: &[&crate::host::HostList]) {
+    if check::on() {
+        check::submitting(runs.iter().map(|l| l.key()));
+    }
+}
+
+/// The check: a buffer of the pool is made; the title frees one; it locks one to write it
+/// (`kind`: its lock record's, 2 the rotating lock).
+#[inline]
+pub(crate) fn made(at: u64, len: u64) {
+    check::made(at, len);
+}
+
+#[inline]
+pub(crate) fn freed(at: u64) {
+    check::freed(at);
+}
+
+#[inline]
+pub(crate) fn locked(at: u64, len: u64, kind: u8) {
+    check::locked(at, len, kind);
 }
 
 /// Whether `[address, address + len)` meets the pool, with the switch.
@@ -349,17 +406,30 @@ pub(crate) fn fill(data: usize, src: usize, len: usize, to: Option<(&ID3D12Resou
         Plan::Card(from) if from == src => {
             FILLS[0].fetch_add(1, Relaxed);
             FILLS[1].fetch_add(len as u64, Relaxed);
+            // (The check: the card reads these bytes when it runs the batch; one in so
+            // many is taken now, as the submitting thread read them before the pool.)
+            check::read_now(src as u64, len as u64);
+            check::fill_noted(src as u64, len, data, buffer);
             ahead(None)
         }
         // The copy's source on the card, where a copy in place holds it.
         Plan::Card(from) => match in_place(from as u64, len as u64) {
             Some(place) => {
                 FILLS[3].fetch_add(1, Relaxed);
+                if holds(from as u64, len as u64) {
+                    check::read_now(from as u64, len as u64);
+                }
                 Some(place)
             }
-            None => ahead(Some("its copy's source is not in a copy in place")),
+            None => {
+                check::read_now(src as u64, len as u64);
+                ahead(Some("its copy's source is not in a copy in place"))
+            }
         },
-        Plan::Early(why) => ahead(Some(why)),
+        Plan::Early(why) => {
+            check::read_now(src as u64, len as u64);
+            ahead(Some(why))
+        }
         Plan::Bytes(_) => None,
     };
     let Some((from, off)) = from else {
@@ -395,6 +465,7 @@ static COPIES: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 pub(crate) fn copied_into(writes: &mut Vec<Write>, dst: usize, src: usize, len: usize, bytes: Option<Vec<u8>>) {
     COPIES[0].fetch_add(1, Relaxed);
     COPIES[1].fetch_add(len as u64, Relaxed);
+    check::copied_into(dst as u64, len as u64);
     writes.push(Write { dst, len, source: bytes.map_or(Source::Card(src), Source::Bytes) });
 }
 
@@ -408,6 +479,7 @@ pub(crate) fn copied_out(src: usize, len: usize, lands: bool) -> bool {
     let k = if lands { 2 } else { 4 };
     COPIES[k].fetch_add(1, Relaxed);
     COPIES[k + 1].fetch_add(len as u64, Relaxed);
+    check::read_now(src as u64, len as u64);
     true
 }
 
@@ -458,6 +530,7 @@ pub(crate) fn card_refresh(copy: &Arc<Shadow>, from: u64, to: u64) {
         return;
     }
     let Some((pool, off)) = crate::cardua::place(from, n) else { return };
+    check::read_now(from, n);
     push(Entry { to: copy.buffer.clone(), at: copy.offset(from), from: pool, off, n });
     BESIDE[0].fetch_add(1, Relaxed);
     BESIDE[2].fetch_add(n, Relaxed);
@@ -485,6 +558,7 @@ pub(crate) fn from_heap(copy: &Arc<Shadow>, list: &crate::host::HostList, addres
     if !list.refresh_new(copy, address as usize, n as usize) {
         return true;
     }
+    read_by(list, address, n);
     list.keep_copy(copy);
     // SAFETY: an open list; live buffers (the list keeps the copy, the pool stands for
     // good), both ranges inside them.
@@ -717,6 +791,7 @@ pub(crate) fn log(frames: f64) {
         streamed[2],
         kb(streamed[3]),
     );
+    check::log(frames);
 }
 
 #[cfg(test)]
