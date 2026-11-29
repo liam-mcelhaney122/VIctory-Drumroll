@@ -81,6 +81,9 @@ pub mod port_buffers;
 pub mod port_classes;
 #[cfg(windows)]
 pub mod ownres;
+/// Textures brought up to date by announced writes only (`VICTORY_OWN_TEXTURES`).
+#[cfg(windows)]
+mod owntex;
 #[cfg(windows)]
 pub mod cardua;
 /// The title's memory regions by its own declaration (`XMemVirtualAlloc`), for the account.
