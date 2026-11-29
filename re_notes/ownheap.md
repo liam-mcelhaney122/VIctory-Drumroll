@@ -700,3 +700,20 @@ queue's free `+0xbfaea0` (asks whether a pointer is the pool's).
 - **For the next combined run**: `VICTORY_OWN_HEAP_CHECK=1` beside `VICTORY_OWN_HEAP=1` (no read
   of card memory). A level of 8 to 16 for the byte compares is a second run's, and no timing
   run.
+
+### 12.10 Correction to 12.2: the title's own frame fence
+
+12.2 says nothing in our code bounds, in frames of the title's, the time from our preparing a
+submission to the card running it. That is right of our code and leaves out the title's:
+
+- **Read** (`queue/behind.rs` 913-918, an earlier agent's comment, and the image): the title
+  waits for a fence in a loop of its own in every frame. `title+0x4fb0ad0(fence object, value,
+  test, block)` polls the fence's value in memory until it has passed `value`. Our signals are
+  told when the card has run what stood before them (`VICTORY_SIGNAL_EARLY` is not in the
+  combined set), so this wait holds the title's frame back behind the card, as on the console.
+- **Not read**: which value the frame's loop waits for, that is how many frames the card may be
+  behind when the wait lets the title go on (the callers above `title+0x4fb0a90`). If it is the
+  frame before, a set of two is safe here as there.
+- So the window is bounded by the title's wait, by an amount not read. The check's first figure
+  (submissions the card ran with the title 0, 1, 2, 3 or more frames further on than at their
+  preparation) is that amount, measured: a set of two needs the last two columns at 0.
