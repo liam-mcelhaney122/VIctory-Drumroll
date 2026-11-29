@@ -707,3 +707,116 @@ measured: film 202.9 s), 331.4 s in all.
    Timeline, 8 frames from film 136.0 s (asked 135, `VICTORY_TIMELINE_WORLD=1`): 68.9 ms a frame;
    the chain per frame: indirect bind 10.6, a landing's job 7.5, the card running 6.9, the heap
    pass's textures 6.7, woken not running 4.0, recording inside our list calls 3.0.
+
+## 14. Combined run 8 (`combined8`, 2026-11-29; run `20261129-054523-combined8`)
+
+Marks as in sections 1-13. Branch `fast/combined8` (worktree `.worktrees/combined8`), chain log
+`bench\rootlayout-exe\combined8-chain\chain.txt`. Clocks: "world" below is the port line's instant
+("port conditions: the world began", 10:46:32.054 UTC, frame 1776); not `WORLD_AT` or `WORLD_MS`.
+
+**Merges (no conflicts in any; the hunks git merged by itself read where code):**
+
+| merge commit | tip | what |
+|---|---|---|
+| `85126524a` | `fast/portline` `a3b28682c` | announced memory settled in the check form, `=1` answers joined askings (`Ranges::covers`), totals since the start, the close request logged; its `WM_CLOSE` block and `VICTORY_SAVE_AT_CLOSE`'s joined into one in `lifecycle.rs` (port line first) |
+| `7d20681a4` | `fast/owntex` `80f97c92f` | every view of a page stamped, locked tiled-heap memory on the old path, `VICTORY_OWN_TEXTURES=observe` |
+| stage A merge | `fast/nativedesc` `cafebb880` | A2 + A3 + places valid per host copy in sets of four; the sweep rule of `a334b29e4` kept per set (`sweep_sets`: a 256th of the sets, at least 64; 128 at 2^17 places) |
+| C0 merge | `fast/hostlists0` `171c63998` | the revised stage C0 |
+| `873c37352` | `fast/combined` `beaeaa74d` | `03eabc077` (the save-at-close line says what it wrote), run 7's warm and repeat notes |
+| `2c61a3436` | `fast/landread` `a95b914c6` (tested `2c8cf83b7`) | the check marks only the unread runs' pages; census hits judged by byte and decoded instruction; the memcpy wrapper reports its sources |
+| `200f39c8b` | `fast/nativedesc` `3d56507d2` (tested `02639c4ff`) | places made at our device's record write, the fill's early stop, the misses' census |
+| heapbufs merge | `fast/heapbufs` `44e1eb0e3` | ask census by caller and region, guards as attempts and kept, `VICTORY_PROOF` |
+
+Own commits: `ef36350dd` (the process's modules, base, end and path, one line each at the world's
+begin and at the close request: `portline::modules_line`); tools `cc142c4c0`, `7b4824135`,
+`1ef64f734`, `a832743b8` (`make_env8.py`, `combined8-env.txt`, `chain8a.sh`, `stage8.sh`,
+`run8.sh`, `turn8.sh`). `chain8a.sh` is `chain7a.sh` with a mark `KNOWN-FAILS-ALONE` for a known
+failure that fails alone too; its known list drops the viewplace fill test (fixed in
+`7659a4a8d`/`9dbdf1a6f`) and adds `watch::tests::what_the_kernel_writes_through_is_not_guarded_for_another_view`
+and `list::tests::a_list_parked_past_the_bound_gives_its_host_list_to_the_pool`.
+
+**The set** (`combined8-env.txt`, 123 switches, from `combined7-env.txt` by `make_env8.py rest create
+census hostlists=pass=0x111c540,pass=0x1353d40`): `~` `VICTORY_MEMORY_ANNOUNCED=1` (was `check`); `+`
+`VICTORY_OWN_TEXTURES=observe`; `-` `VICTORY_VIEW_PLACES_CELLS` (2^17 places in sets of four); `+`
+`VICTORY_TABLES_REST=1`, `_CHECK=64`; `+` `VICTORY_VIEW_PLACES_AT_CREATE=1`,
+`VICTORY_TABLES_AT_FILL_STOP=1`, `VICTORY_VIEW_PLACES_CENSUS=1`; `+` `VICTORY_ASK_CENSUS=1`,
+`VICTORY_CARD_UA_CENSUS=1`, `VICTORY_PROOF=1` (counting); `+`
+`VICTORY_HOST_LISTS=pass=0x111c540,pass=0x1353d40`, `VICTORY_HOST_LISTS_ORACLE=16`; `+`
+`VICTORY_SAVE_AT_CLOSE=1`; timeline and capture folders `tl-combined8`, `frames-combined8`.
+Nothing in `VICTORY_AB`.
+
+**Suites (measured, diag profile, one slot each).** On `ef36350dd` (port line and textures merged):
+victory-gpu with diagnostics 923 passed, 1 failed (`real_waits_are_recorded_with_who_ended_them`,
+**fails alone too**, passed by the known list); plain 799 passed, 1 failed (the viewplace fill
+test, passed alone); loader 108 + 2 + 1; hle 196 + 1 + 1; xtask the two known; `go test` ok; build
+exit 0; `writers` did not fail. On the run's tip `a832743b8`: victory-gpu with diagnostics **952
+passed, 0 failed**; plain **825 passed, 0 failed**; loader 108 + 2 + 1; hle 196 + 1 + 1 (9 ignored);
+xtask the two known failures (`repository_passes_policy`, `documented_switches_are_read`); `go
+test` ok; build exit 0. No known or flaky test failed on the tip. Two chains before it (on
+`7b4824135` and `1ef64f734`) were ended by PID inside their suites, before any build of theirs, to
+take `fast/landread`, `fast/nativedesc` `3d56507d2` and `fast/heapbufs` on the coordinator's word;
+nothing of theirs was left running, staged or run (the lines are in the chain log).
+
+**Machine turn (measured):** one `--all` entry; build check 0 crates; run 7c's binaries kept as
+`victory-36113bba8.exe/.pdb`, `victory-warm-36113bba8.exe`, `victory-play-36113bba8.exe`, each
+checked by sha256 (exe `cf5b3b2c...0cd3`); staged `a832743b8` = sha256
+`22f8b601cfa6631a48426bd658d14fad01d7221fa3bade698c8ac684f9572a49`, diagnostics text present; plan
+83,619 known, 3,273 made before (`94e57b128fdccbc5`), 0 to make, 0 to put in; rest 10:07:28-10:22:32;
+probes bands 4-8: cold seconds 1, 1, 1, 1, 1 (band 4 worst 147.8 ms, band 7 worst 146.2 ms: tool
+fail; bands 5, 6, 8 passed the tool's one-second verdict): none passed the three-cold-second rule;
+run from 10:45:23, world 10:46:32.05, close request 10:49:48.52 (196.5 s after the world), bench
+exit 0; frames 1,250 MB, timeline 20 MB, log 36.6 MB. The save at the close: "nothing new to
+write: library and early list as on disk"; library files unchanged in size and time.
+
+**Read in the brief's order, stopped at item 4 (measured, `run.log`):**
+1. Pool patch: "at most 144 blocks of 128 KiB" at +0x5c5ff62; `count=950272 dynamic=49727
+   asked_blocks=216 block_bytes=131072 blocks=144 views_below_pool=360448
+   count_is_views_plus_pool=true`. As asked.
+2. Device kept: no ERROR line, no removal text, no panic; "no free dynamic descriptor slots" 0
+   times.
+3. Library `made=0 loaded=3267 dropped_being_made=0 started_early=3274`. Frame lines with draws
+   "being made" 3, all before the world (10:45:31, :36, 10:46:02: 342, 79, 1 being made at the
+   start screen's 1 draw a frame, 0 dropped).
+4. **The checks are not all 0:**
+   - **A2's fill check:** 0 in every line but the world's first (10:46:33.2: fills 289 compared, 576
+     slots, **bytes 53, resource 53** a frame, binds 204, records 5); 0 from the next second to the
+     close.
+   - **The view places' check: "another resource" in 150 of 228 lines** ("a place that outlived
+     its copy"): 20.5 a frame of 600.5 compared in the world's first second, then 0.1 to 1.4 a
+     frame of about 60-280 compared, on and off from 10:46:36 to the close (run 7c: 0 over the
+     film). "Twins" and "not made the old way" 0 throughout. The first warning (10:46:27.09, before
+     the world) shows a descriptor whose named address differs (`...e5 38 a8 07...` placed against
+     `...e5 92 ad 07...` made); only that one is logged, so the views are not named by kind or
+     region.
+   - **The rest tables' check:** writes 0, binds 0, records 0 — nothing to compare: the outside
+     tables' range is **one slot** (`first_slot=341783 end_slot=341784 slots=1`), and every
+     outside, sampler and picked figure is 0 over the film. A3's reading expected 124 tables.
+   - **The host-list oracle:** lists compared 8,332 (221,107 title calls; host calls 316,658 on host
+     lists, 303,776 by the stream), equal 8,114, **with differences 218** (3,080 title calls),
+     expected differences at pieces' starts 9; not compared: none. By kind (title calls): ExecuteIndirect
+     argument 3 (offset) another value 1,437, argument 2 (argument buffer) names something else 590,
+     SetComputeRootShaderResourceView argument 1 510, SetGraphicsRootShaderResourceView argument 1
+     424, execute_indirect host calls in number 46, dispatch host calls in number 45, ResourceBarrier
+     argument 6 6, dispatch_mesh host calls in number 4. 17 first-of-kind warnings, 8 for pass
+     `+0x111c540` and 9 for `+0x1353d40`; besides the indirect ones they name a
+     ClearDepthStencilView and an OMSetRenderTargets whose handle differs (pass `+0x1353d40`), a
+     SetComputeRoot32BitConstants whose words 11 and 17 differ (float bits, pass `+0x1353d40`,
+     `list_in_job=6`), a ResourceBarrier where the stream has a CopyTextureRegion, and draw and
+     dispatch calls in another number.
+
+Items 5 on (picture, port line, frame time) are **not read**, as the brief says. The frames, the
+dense window and the timeline are on disk for a later reading.
+
+**Named from the module lines (derived):** `VCRUNTIME140.dll` lies at `0x7ffbe50b0000` in this run,
+as in run 7's register dumps (landread notes 8), so in this boot `0x7ffbe50caf11` is
+`VCRUNTIME140.dll+0x1af11` (inside its `memcpy`, beside landread's `+0x1af42`); that run 6 had the
+same base is assumed (same boot not shown). `0x7ff7119bed1c` is not named: our executable's base
+moves with each staged binary (`0x7ff6b5290000` here), and run 6's base is in no log.
+
+**Proposed split (no run without the word):** one run of the same binary and set with
+`VICTORY_VIEW_PLACES_AT_CREATE` off (the coordinator's order for a failure with it in). If the
+places check reads 0 there, the creation path serves places that outlive their copy; if not, the
+per-copy validity of `cafebb880` does (run 7c had the global epoch and 0). The oracle's differences
+are stage C0's to explain before any picture reading of the host lists: several are addresses each
+side may own by design (argument copies, staged descriptor handles), but call counts, a copy
+against a barrier and differing root constants are not explained by that.
