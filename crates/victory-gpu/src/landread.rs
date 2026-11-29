@@ -309,6 +309,7 @@ pub(crate) fn to_fetch(copy: &Arc<Shadow>, from: usize, to: usize) -> Vec<(usize
             ACTIVE.fetch_add(1, Relaxed);
             count(stat::LEFT + why as usize, (b - a) as u64);
             left_now.push((a, b));
+            #[cfg(feature = "diagnostics")]
             if mode() == Mode::Trip {
                 crate::readsites::left_out(a, b - a);
             }
@@ -460,7 +461,7 @@ pub(crate) fn released(copy: &Shadow) {
     }
     let (start, len) = copy.span();
     let found = of_copy(copy.id(), start as usize, (start + len) as usize);
-    for a in found {
+    for (a, _) in found {
         bring_back(a, Why::Released, Some(copy), true);
     }
 }
