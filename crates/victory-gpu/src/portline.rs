@@ -117,6 +117,15 @@ pub(crate) enum Fig {
     /// Part `pool`: the view heap's fallback asked the watch with the pool
     /// left out.
     RestPoolAsks,
+    /// Of `fell_not_filled`: tables given from outside (an outside object's
+    /// table, `+0x4fa8620`/`+0x4fa9380`, `crate::notfilled`) that no other
+    /// path took (with `VICTORY_TABLES_REST`'s outside part they are its).
+    NotFilledOutside,
+    /// Of `fell_not_filled`: in no outside object's table (the pool, or
+    /// elsewhere below it): no writer of these is known in the image.
+    NotFilledOther,
+    /// Of `fell_not_filled`: not classed (the outside objects not read yet).
+    NotFilledUnclassed,
     // ---- (B) mirroring of title memory (`crate::watch`, `crate::host`,
     // `crate::seal`, `crate::cardonly`).
     /// Kernel askings of the write watch (`GetWriteWatch`, every caller:
@@ -394,6 +403,9 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("rest_samplers_seen", 'A'),
     ("rest_picked_seen", 'A'),
     ("rest_pool_asks", 'A'),
+    ("notfilled_outside", 'A'),
+    ("notfilled_other", 'A'),
+    ("notfilled_unclassed", 'A'),
     ("watch_asks", 'B'),
     ("watch_kib_walked", 'B'),
     ("watch_refused", 'B'),

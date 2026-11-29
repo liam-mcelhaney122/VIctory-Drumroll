@@ -235,3 +235,25 @@ func TestTheHeapFormsFiguresAreReadAndJudgeNoCondition(t *testing.T) {
 		}
 	}
 }
+
+func TestNotFilledTablesAreSplitByWhereTheyLieAndStayNotZero(t *testing.T) {
+	set := map[string]string{"lists_submitted": "50/5", "host_lists_submitted": "50/5", "tables_at_fill": "9000/90",
+		"tables_fell_back": "5000/50", "fell_not_filled": "5000/50", "notfilled_outside": "4900/49", "notfilled_other": "60/0.6", "notfilled_unclassed": "40/0.4"}
+	l, ok := ParseLine(lineWith("1", 100, set))
+	if !ok {
+		t.Fatal("not parsed")
+	}
+	for _, n := range []string{"notfilled_outside", "notfilled_other", "notfilled_unclassed"} {
+		if _, ok := l.Total[n]; !ok {
+			t.Fatalf("%s not read", n)
+		}
+	}
+	if l.Total["notfilled_outside"]+l.Total["notfilled_other"]+l.Total["notfilled_unclassed"] != l.Total["fell_not_filled"] {
+		t.Fatalf("the split is of fell_not_filled: %+v", l.Total)
+	}
+	v := func(n string) float64 { return float64(l.Total[n]) }
+	has := func(n string) bool { _, ok := l.Total[n]; return ok }
+	if got := Judge(v, has)[0]; got.State != "not zero" {
+		t.Fatalf("not-filled tables went the old way: %+v", got)
+	}
+}

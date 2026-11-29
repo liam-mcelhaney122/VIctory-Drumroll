@@ -4886,11 +4886,17 @@ impl State {
             return Err(Why::Heap);
         }
         let (note, moved) = notes.first(first);
-        crate::tablesfill::rule(
+        if let Err(why) = crate::tablesfill::rule(
             note,
             moved,
             group.entries.iter().map(|u| (notes.slot(first + u.table_offset_dwords / 8), u.kind == ResourceType::Cbv)),
-        )?;
+        ) {
+            // (What a table no fill noted is: `crate::notfilled`.)
+            if why == Why::NotFilled {
+                crate::notfilled::not_filled(table, first, compute, host.shown_key(first));
+            }
+            return Err(why);
+        }
         Self::picks_filled(notes, host, first, note, &picked)?;
         // The check: the table's records as the title has them now against
         // what each slot shows as made.
@@ -7073,6 +7079,7 @@ pub(crate) fn table_line(frames: f64) {
     crate::viewplace::line(frames);
     crate::tablefill::line(frames);
     crate::tablesfill::line(frames);
+    crate::notfilled::line(frames);
     crate::tablesrest::line(frames);
     crate::bindholders::line(frames);
     #[cfg(feature = "diagnostics")]

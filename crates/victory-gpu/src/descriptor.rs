@@ -1773,6 +1773,8 @@ fn record(handle: u64, view: View) {
     // `crate::tablesrest`.)
     #[cfg(windows)]
     crate::tablesrest::device_wrote(handle);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::notfilled::device_wrote(handle);
     #[cfg(windows)]
     mirror(handle);
 }
@@ -2081,6 +2083,8 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             crate::bindholders::record_changed(to);
             if step == 32 {
                 crate::tablesrest::device_wrote(to);
+                #[cfg(feature = "diagnostics")]
+                crate::notfilled::device_wrote(to);
             }
             mirror(to);
         }
