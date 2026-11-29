@@ -1453,6 +1453,7 @@ mod tests {
     /// without one).
     #[test]
     fn a_submission_holds_lists_of_both_forms_in_order() {
+        let _pool = super::super::tests::pool_held();
         if crate::host::host().is_none() {
             return;
         }
@@ -1540,6 +1541,7 @@ mod tests {
     /// closes it) leaves one part that stands at the wait, as its stream does.
     #[test]
     fn a_list_that_holds_only_a_wait_stands_at_it_in_both_forms() {
+        let _pool = super::super::tests::pool_held();
         if crate::host::host().is_none() || !crate::queue::cuts() {
             return;
         }
@@ -1570,6 +1572,7 @@ mod tests {
     #[cfg(feature = "diagnostics")]
     #[test]
     fn a_list_begun_in_the_middle_of_a_pass_inherits_nothing_in_either_form() {
+        let _pool = super::super::tests::pool_held();
         if crate::host::host().is_none() {
             return;
         }
@@ -1606,6 +1609,7 @@ mod tests {
     /// in the title's order.
     #[test]
     fn waits_and_writes_go_with_their_lists_across_the_forms() {
+        let _pool = super::super::tests::pool_held();
         if crate::host::host().is_none() || !crate::queue::cuts() {
             return;
         }
@@ -1660,6 +1664,7 @@ mod tests {
     #[cfg(feature = "diagnostics")]
     #[test]
     fn compute_calls_recorded_both_ways_are_compared() {
+        let _pool = super::super::tests::pool_held();
         if crate::host::host().is_none() {
             return;
         }
@@ -1691,6 +1696,7 @@ mod tests {
     #[cfg(feature = "diagnostics")]
     #[test]
     fn memory_handed_out_both_ways_is_one_title_call() {
+        let _pool = super::super::tests::pool_held();
         if crate::host::host().is_none() {
             return;
         }
