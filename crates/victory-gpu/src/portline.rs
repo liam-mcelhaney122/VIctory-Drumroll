@@ -1,0 +1,546 @@
+//! The port's conditions as one line (plan.md section P, the goal): what of
+//! the console-only stages still runs, counted always, in every build.
+//!
+//! The goal is met by one whole-film run whose log shows (A) no descriptor
+//! table made or converted for a draw, (B) the write watch never asked, no
+//! title page guarded for the layer, nothing copied back that the title's code
+//! does not read, (C) the submitted lists host lists with no second pass on
+//! list threads. This module counts what each of those is made of and prints,
+//! every five seconds and at a run's end, one line:
+//!
+//! ```text
+//! port conditions: world=1 frames=5120 since_world_s=212.4 interval_frames=118 | A tables_made=123/4.5 ... | B ... | C ...
+//! ```
+//!
+//! Every figure is `name=total/mean`: the total since the world began (the
+//! first frame of 500 draws or more, the rule `crate::capture` uses; before
+//! it, since the process began and `world=0`) and the mean per frame over the
+//! interval since the line before. `tools/bench/portline` reads it.
+//!
+//! The counters are the threads' own: a thread adds to cells only it writes
+//! (a load and a store, no locked instruction), and the line's thread sums
+//! every thread's cells. So a figure is exact up to the moment it is read, and
+//! cheap enough to sit on paths taken tens of thousands of times a frame.
+//!
+//! What each figure counts and what it cannot see is said at [`Fig`]; the
+//! reader repeats it.
+
+use std::fmt::Write as _;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// The figures, in the line's order. Each says what it counts and what it
+/// cannot see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum Fig {
+    // ---- (A) descriptor work for draws (`crate::draw::State::tables` and
+    // `crate::descriptor::host`). Not seen: whatever `fast/nativedesc`'s new
+    // paths (`VICTORY_VIEW_PLACES`) do, until that branch counts them here.
+    /// Tables made afresh that draws asked for (`TableCount::Asked`): each
+    /// one's records read and hashed to find it again or make it.
+    FreshAsked,
+    /// Of them, found again by that hash in the list (`TableCount::Again`).
+    FreshAgain,
+    /// Tables made in dynamic slots (`TableCount::Made`).
+    TablesMade,
+    /// Their slots (`TableCount::Slots`).
+    TableSlots,
+    /// Root views bound as one-view tables, made (`TableCount::RootMade`).
+    RootTablesMade,
+    /// Tables of the title's own slots a draw read (`TableCount::OwnAsked`):
+    /// hashed by `own_table` or found by the fill's note (`crate::tablefill`).
+    OwnTablesRead,
+    /// Tables bound by the run the title's fill left (`crate::bindholders`):
+    /// a run of host descriptors copied into dynamic slots for the draw.
+    RunsBound,
+    /// Calls of `HostHeap::mirror` for a draw: a title slot's record turned
+    /// into (or found as) a host descriptor, one slot at a time.
+    SlotsMirrored,
+    /// Views made for a list (`ListViews`, `make_listed` and
+    /// `make_listed_all`): a host descriptor made from a record per list.
+    ListViewsMade,
+    // ---- (B) mirroring of title memory (`crate::watch`, `crate::host`,
+    // `crate::seal`, `crate::cardonly`).
+    /// Kernel askings of the write watch (`GetWriteWatch`, every caller:
+    /// submissions, refreshes, textures, seals, memory by address).
+    WatchAsks,
+    /// KiB those askings walked (the kernel's range, not what was asked for).
+    WatchKibWalked,
+    /// Of the askings, refused by the kernel (memory not watched, or a range
+    /// across reservations).
+    WatchRefused,
+    /// Askings of a range the layer allocated without the write watch
+    /// (`VICTORY_UNWATCHED_CPU`): the tripwire; answered "all written", named
+    /// in the log.
+    UnwatchedAsks,
+    /// KiB of them.
+    UnwatchedKib,
+    /// 64 KiB blocks made read-only for the guards (`protect_alias`,
+    /// `protect_views`); a block made so again counts again. Not counted:
+    /// the diagnostics' guards (`readsites`, `writers`, `ownres` check,
+    /// `cardua` check) and the seals' and card-only closings (below).
+    GuardBlocks,
+    /// Blocks noted guarded without a call, shown by the tile table with no
+    /// view (`crate::tiletable::lazy`).
+    GuardBlocksTabled,
+    /// Guard faults that opened a block (`open_faulted`).
+    GuardFaults,
+    /// Refreshes of host copies (`Prepared::update`: a copy brought up to
+    /// date from title memory at a submission).
+    Refreshes,
+    /// Bytes they copied.
+    RefreshBytes,
+    /// Bytes landed into title memory from what shaders wrote
+    /// (`crate::watch::landing`), by the class of the title buffer there
+    /// (`crate::port_classes`): card-only (by class: the title's processor
+    /// does not read it).
+    LandedCardOnly,
+    /// Written-once (by class: the processor wrote it once and does not read
+    /// it back; shaders writing it means the class is wrong).
+    LandedWrittenOnce,
+    /// Read-back (shaders write it, the processor reads it).
+    LandedReadBack,
+    /// Dynamic (the processor writes it again and again; whether it reads
+    /// what shaders wrote is not known).
+    LandedDynamic,
+    /// No class or no buffer object there (not known whether read).
+    LandedUnknown,
+    /// Seals made (`crate::seal`: a copy's pages made read-only).
+    SealsMade,
+    /// Bytes they made read-only.
+    SealBytes,
+    /// Refreshes a seal answered.
+    SealAnswers,
+    /// Seals taken off (a write, ours or the title's, or the memory changed).
+    SealsOpened,
+    /// Copies closed card-only (`crate::cardonly`, `PAGE_NOACCESS`).
+    CardOnlyClosed,
+    /// Bytes of them.
+    CardOnlyBytes,
+    /// KiB walked by askings that overlap our upload arenas
+    /// (`crate::upload`; the whole asking's walk is booked here when it
+    /// touches an arena).
+    ArenaKibWalked,
+    /// Refreshes of copies of our upload arenas.
+    ArenaRefreshes,
+    /// Bytes they copied.
+    ArenaRefreshBytes,
+    // ---- (C) lists (`crate::list::thin`, `crate::queue`).
+    /// Lists the title submitted (`ExecuteCommandLists`, non-null entries).
+    ListsSubmitted,
+    /// Recordings our list threads replayed to the end (`VICTORY_THIN`).
+    ListsReplayed,
+    /// Calls they replayed.
+    CallsReplayed,
+    /// Submitted lists that were host lists already (no path counts this yet:
+    /// `fast/hostlists` is to call [`add`] with it).
+    HostListsSubmitted,
+}
+
+pub(crate) const FIGS: usize = Fig::HostListsSubmitted as usize + 1;
+
+/// The figures' names in the line, and the condition each belongs to.
+pub(crate) const NAMES: [(&str, char); FIGS] = [
+    ("fresh_asked", 'A'),
+    ("fresh_again", 'A'),
+    ("tables_made", 'A'),
+    ("table_slots", 'A'),
+    ("root_tables_made", 'A'),
+    ("own_tables_read", 'A'),
+    ("runs_bound", 'A'),
+    ("slots_mirrored", 'A'),
+    ("list_views_made", 'A'),
+    ("watch_asks", 'B'),
+    ("watch_kib_walked", 'B'),
+    ("watch_refused", 'B'),
+    ("unwatched_asks", 'B'),
+    ("unwatched_kib", 'B'),
+    ("guard_blocks", 'B'),
+    ("guard_blocks_tabled", 'B'),
+    ("guard_faults", 'B'),
+    ("refreshes", 'B'),
+    ("refresh_bytes", 'B'),
+    ("landed_card_only", 'B'),
+    ("landed_written_once", 'B'),
+    ("landed_read_back", 'B'),
+    ("landed_dynamic", 'B'),
+    ("landed_unknown", 'B'),
+    ("seals_made", 'B'),
+    ("seal_bytes", 'B'),
+    ("seal_answers", 'B'),
+    ("seals_opened", 'B'),
+    ("card_only_closed", 'B'),
+    ("card_only_bytes", 'B'),
+    ("arena_kib_walked", 'B'),
+    ("arena_refreshes", 'B'),
+    ("arena_refresh_bytes", 'B'),
+    ("lists_submitted", 'C'),
+    ("lists_replayed", 'C'),
+    ("calls_replayed", 'C'),
+    ("host_lists_submitted", 'C'),
+];
+
+/// One thread's cells: written by that thread only.
+struct Cells([AtomicU64; FIGS]);
+
+impl Cells {
+    const fn new() -> Cells {
+        Cells([const { AtomicU64::new(0) }; FIGS])
+    }
+}
+
+/// Every thread's cells (kept when a thread ends: its counts stay).
+static THREADS: Mutex<Vec<&'static Cells>> = Mutex::new(Vec::new());
+/// Counts of threads whose cells are gone already (a thread ending).
+static SPILL: Cells = Cells::new();
+
+thread_local! {
+    static MINE: &'static Cells = {
+        let cells: &'static Cells = Box::leak(Box::new(Cells::new()));
+        THREADS.lock().unwrap_or_else(|e| e.into_inner()).push(cells);
+        cells
+    };
+}
+
+/// Adds `n` to `fig`.
+#[inline]
+pub(crate) fn add(fig: Fig, n: u64) {
+    if MINE
+        .try_with(|cells| {
+            let cell = &cells.0[fig as usize];
+            cell.store(cell.load(Relaxed).wrapping_add(n), Relaxed);
+        })
+        .is_err()
+    {
+        SPILL.0[fig as usize].fetch_add(n, Relaxed);
+    }
+}
+
+/// Every figure summed over the threads now.
+pub(crate) fn totals() -> [u64; FIGS] {
+    let mut sum = [0u64; FIGS];
+    for (s, c) in sum.iter_mut().zip(&SPILL.0) {
+        *s = c.load(Relaxed);
+    }
+    for cells in THREADS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        for (s, c) in sum.iter_mut().zip(&cells.0) {
+            *s = s.wrapping_add(c.load(Relaxed));
+        }
+    }
+    sum
+}
+
+/// The landing figure for a title buffer class (`crate::port_classes`
+/// numbers: 0 unknown, 1 card-only, 2 written-once, 3 dynamic, 4 read-back;
+/// none: no buffer object).
+pub(crate) fn landed_fig(class: Option<u8>) -> Fig {
+    match class {
+        Some(1) => Fig::LandedCardOnly,
+        Some(2) => Fig::LandedWrittenOnce,
+        Some(3) => Fig::LandedDynamic,
+        Some(4) => Fig::LandedReadBack,
+        _ => Fig::LandedUnknown,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Address ranges looked up without a lock: our upload arenas, the regions
+// allocated without the write watch.
+
+/// At most this many ranges in a set.
+const RANGES: usize = 256;
+
+/// An append-mostly set of address ranges `[start, end)`: a lookup is a walk
+/// over atomics, no lock; a range is taken out by zeroing its slot.
+pub(crate) struct Ranges {
+    starts: [AtomicU64; RANGES],
+    ends: [AtomicU64; RANGES],
+    /// Slots used so far (a slot once used is looked at for good).
+    used: AtomicU64,
+    /// Whether any range was ever put in (one load on the paths that ask).
+    any: std::sync::atomic::AtomicBool,
+    put: Mutex<()>,
+}
+
+impl Ranges {
+    pub(crate) const fn new() -> Ranges {
+        Ranges {
+            starts: [const { AtomicU64::new(0) }; RANGES],
+            ends: [const { AtomicU64::new(0) }; RANGES],
+            used: AtomicU64::new(0),
+            any: std::sync::atomic::AtomicBool::new(false),
+            put: Mutex::new(()),
+        }
+    }
+
+    /// Puts `[start, end)` in; false if the set is full.
+    pub(crate) fn insert(&self, start: u64, end: u64) -> bool {
+        if end <= start {
+            return false;
+        }
+        let _put = self.put.lock().unwrap_or_else(|e| e.into_inner());
+        let used = self.used.load(Relaxed) as usize;
+        // A free slot first (a range taken out), then a new one.
+        let slot = (0..used).find(|&i| self.ends[i].load(Relaxed) == 0).or((used < RANGES).then_some(used));
+        let Some(slot) = slot else {
+            return false;
+        };
+        // (The end last: a lookup sees a slot whole or with end 0, empty.)
+        self.ends[slot].store(0, Relaxed);
+        self.starts[slot].store(start, Relaxed);
+        self.ends[slot].store(end, std::sync::atomic::Ordering::Release);
+        if slot == used {
+            self.used.store(used as u64 + 1, std::sync::atomic::Ordering::Release);
+        }
+        self.any.store(true, Relaxed);
+        true
+    }
+
+    /// Takes out the range that starts at `start`, if one does: its bounds.
+    pub(crate) fn remove_at(&self, start: u64) -> Option<(u64, u64)> {
+        let _put = self.put.lock().unwrap_or_else(|e| e.into_inner());
+        let used = self.used.load(Relaxed) as usize;
+        let slot = (0..used).find(|&i| self.ends[i].load(Relaxed) != 0 && self.starts[i].load(Relaxed) == start)?;
+        let end = self.ends[slot].swap(0, Relaxed);
+        Some((start, end))
+    }
+
+    /// The range that overlaps `[start, end)`, the first found, and whether
+    /// it holds all of `[start, end)`.
+    #[inline]
+    pub(crate) fn overlap(&self, start: u64, end: u64) -> Option<((u64, u64), bool)> {
+        if !self.any.load(Relaxed) {
+            return None;
+        }
+        let used = self.used.load(std::sync::atomic::Ordering::Acquire) as usize;
+        for i in 0..used {
+            let e = self.ends[i].load(std::sync::atomic::Ordering::Acquire);
+            if e == 0 {
+                continue;
+            }
+            let s = self.starts[i].load(Relaxed);
+            if s < end && start < e {
+                return Some(((s, e), s <= start && end <= e));
+            }
+        }
+        None
+    }
+
+    /// Whether `at` lies in one of the ranges.
+    #[inline]
+    pub(crate) fn holds(&self, at: u64) -> bool {
+        self.overlap(at, at.saturating_add(1)).is_some()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The world, the frames, the line.
+
+/// Frames presented, and the frame the world began at (`u64::MAX`: not yet).
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+static WORLD_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Draws at the last present.
+static LAST_DRAWN: AtomicU64 = AtomicU64::new(0);
+
+/// What the line keeps between prints.
+struct Kept {
+    /// The totals at the world's first frame.
+    world: Option<([u64; FIGS], std::time::Instant)>,
+    /// The totals and frames at the line before.
+    last: [u64; FIGS],
+    last_frames: u64,
+}
+
+static KEPT: Mutex<Kept> = Mutex::new(Kept { world: None, last: [0; FIGS], last_frames: 0 });
+
+/// The draws a frame must run for the world to have begun (as
+/// `crate::capture::frame_drew`).
+const WORLD_DRAWS: u64 = 500;
+
+/// A frame was presented with `drawn` draws run so far (the presenting
+/// thread).
+pub(crate) fn presented(drawn: u64) {
+    let frame = FRAMES.fetch_add(1, Relaxed) + 1;
+    let before = LAST_DRAWN.swap(drawn, Relaxed);
+    if drawn.saturating_sub(before) >= WORLD_DRAWS
+        && WORLD_FRAME.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
+    {
+        let now = totals();
+        KEPT.lock().unwrap_or_else(|e| e.into_inner()).world = Some((now, std::time::Instant::now()));
+        tracing::info!(frame, "port conditions: the world began (the first frame of {WORLD_DRAWS} draws or more); totals count from here");
+    }
+}
+
+/// The line (`when`: "every five seconds" or "at the run's end").
+pub(crate) fn line(when: &str) {
+    let now = totals();
+    let frames = FRAMES.load(Relaxed);
+    let world_frame = WORLD_FRAME.load(Relaxed);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let (base, since) = match kept.world {
+        Some((at, began)) => (at, Some(began.elapsed().as_secs_f64())),
+        None => ([0; FIGS], None),
+    };
+    let world_frames = if world_frame == u64::MAX { frames } else { frames.saturating_sub(world_frame) + 1 };
+    let interval = frames.saturating_sub(kept.last_frames);
+    let text = format_line(&Snapshot {
+        world: since.is_some(),
+        frames: world_frames,
+        since_world_s: since.unwrap_or(0.0),
+        interval_frames: interval,
+        totals: std::array::from_fn(|i| now[i].wrapping_sub(base[i])),
+        interval_counts: std::array::from_fn(|i| now[i].wrapping_sub(kept.last[i])),
+        thin: crate::list::thin::on(),
+    });
+    kept.last = now;
+    kept.last_frames = frames;
+    drop(kept);
+    tracing::info!("{text} | when={}", when.replace(' ', "_"));
+}
+
+/// What one line says.
+pub(crate) struct Snapshot {
+    pub(crate) world: bool,
+    pub(crate) frames: u64,
+    pub(crate) since_world_s: f64,
+    pub(crate) interval_frames: u64,
+    pub(crate) totals: [u64; FIGS],
+    pub(crate) interval_counts: [u64; FIGS],
+    pub(crate) thin: bool,
+}
+
+/// The line's text (pure: the reader's tests and this one's agree on it).
+pub(crate) fn format_line(s: &Snapshot) -> String {
+    let mut out = format!(
+        "port conditions: world={} frames={} since_world_s={:.1} interval_frames={} thin={}",
+        u8::from(s.world),
+        s.frames,
+        s.since_world_s,
+        s.interval_frames,
+        u8::from(s.thin)
+    );
+    let mut part = ' ';
+    for (i, &(name, condition)) in NAMES.iter().enumerate() {
+        if condition != part {
+            part = condition;
+            let _ = write!(out, " | {condition}");
+        }
+        let mean = if s.interval_frames == 0 { 0.0 } else { s.interval_counts[i] as f64 / s.interval_frames as f64 };
+        let _ = write!(out, " {name}={}/{}", s.totals[i], mean_text(mean));
+    }
+    out
+}
+
+/// A mean as the line writes it: enough digits to tell a small figure from
+/// zero, none wasted on large ones.
+fn mean_text(mean: f64) -> String {
+    if mean == 0.0 {
+        "0".to_owned()
+    } else if mean >= 100.0 {
+        format!("{mean:.0}")
+    } else if mean >= 1.0 {
+        format!("{mean:.2}")
+    } else {
+        format!("{mean:.4}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_follow_the_figures_and_the_conditions_in_order() {
+        assert_eq!(NAMES.len(), FIGS);
+        assert_eq!(NAMES[Fig::FreshAsked as usize].0, "fresh_asked");
+        assert_eq!(NAMES[Fig::ListViewsMade as usize], ("list_views_made", 'A'));
+        assert_eq!(NAMES[Fig::WatchAsks as usize], ("watch_asks", 'B'));
+        assert_eq!(NAMES[Fig::ArenaRefreshBytes as usize], ("arena_refresh_bytes", 'B'));
+        assert_eq!(NAMES[Fig::ListsSubmitted as usize], ("lists_submitted", 'C'));
+        assert_eq!(NAMES[Fig::HostListsSubmitted as usize], ("host_lists_submitted", 'C'));
+        let parts: Vec<char> = NAMES.iter().map(|n| n.1).collect();
+        assert!(parts.windows(2).all(|w| w[0] <= w[1]), "A, then B, then C");
+        let mut names: Vec<&str> = NAMES.iter().map(|n| n.0).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), FIGS, "every name once");
+    }
+
+    #[test]
+    fn a_thread_counts_into_its_own_cells_and_the_sum_holds_every_thread() {
+        let before = totals()[Fig::HostListsSubmitted as usize];
+        add(Fig::HostListsSubmitted, 3);
+        std::thread::spawn(|| add(Fig::HostListsSubmitted, 4)).join().unwrap();
+        // (Other tests may count too, never this figure.)
+        assert_eq!(totals()[Fig::HostListsSubmitted as usize] - before, 7);
+    }
+
+    #[test]
+    fn the_line_has_a_total_and_a_mean_per_figure_by_condition() {
+        let mut s = Snapshot {
+            world: true,
+            frames: 1000,
+            since_world_s: 42.04,
+            interval_frames: 100,
+            totals: [0; FIGS],
+            interval_counts: [0; FIGS],
+            thin: true,
+        };
+        s.totals[Fig::TablesMade as usize] = 12345;
+        s.interval_counts[Fig::TablesMade as usize] = 450;
+        s.totals[Fig::WatchAsks as usize] = 7;
+        s.interval_counts[Fig::WatchAsks as usize] = 3;
+        let line = format_line(&s);
+        assert!(line.starts_with("port conditions: world=1 frames=1000 since_world_s=42.0 interval_frames=100 thin=1 | A fresh_asked=0/0 "));
+        assert!(line.contains(" tables_made=12345/4.50 "));
+        assert!(line.contains(" | B watch_asks=7/0.0300 "));
+        assert!(line.contains(" | C lists_submitted=0/0 "));
+        assert!(line.ends_with(" host_lists_submitted=0/0"));
+        // No interval yet: means are 0, not a division by zero.
+        s.interval_frames = 0;
+        assert!(format_line(&s).contains(" tables_made=12345/0 "));
+    }
+
+    #[test]
+    fn landings_are_booked_by_the_class_there() {
+        assert_eq!(landed_fig(Some(1)), Fig::LandedCardOnly);
+        assert_eq!(landed_fig(Some(2)), Fig::LandedWrittenOnce);
+        assert_eq!(landed_fig(Some(3)), Fig::LandedDynamic);
+        assert_eq!(landed_fig(Some(4)), Fig::LandedReadBack);
+        assert_eq!(landed_fig(Some(0)), Fig::LandedUnknown);
+        assert_eq!(landed_fig(None), Fig::LandedUnknown);
+    }
+
+    #[test]
+    fn ranges_are_found_by_overlap_and_taken_out_by_their_start() {
+        let r = Ranges::new();
+        assert_eq!(r.overlap(0, u64::MAX), None);
+        assert!(r.insert(0x1000, 0x3000));
+        assert!(r.insert(0x8000, 0x9000));
+        assert!(!r.insert(5, 5), "empty");
+        assert_eq!(r.overlap(0x2000, 0x2800), Some(((0x1000, 0x3000), true)));
+        assert_eq!(r.overlap(0x2000, 0x4000), Some(((0x1000, 0x3000), false)));
+        assert_eq!(r.overlap(0x3000, 0x8000), None, "ends are open");
+        assert!(r.holds(0x8fff) && !r.holds(0x9000));
+        assert_eq!(r.remove_at(0x1000), Some((0x1000, 0x3000)));
+        assert_eq!(r.remove_at(0x1000), None);
+        assert!(!r.holds(0x2000));
+        // The free slot is used again.
+        assert!(r.insert(0x20000, 0x30000));
+        assert_eq!(r.used.load(Relaxed), 2);
+        assert!(r.holds(0x2ffff));
+        for i in 0..(RANGES as u64 - 2) {
+            assert!(r.insert(0x100000 + i * 16, 0x100000 + i * 16 + 8));
+        }
+        assert!(!r.insert(1, 2), "full");
+    }
+
+    #[test]
+    fn means_keep_small_figures_apart_from_zero() {
+        assert_eq!(mean_text(0.0), "0");
+        assert_eq!(mean_text(0.00012), "0.0001");
+        assert_eq!(mean_text(3.14159), "3.14");
+        assert_eq!(mean_text(13950.4), "13950");
+    }
+}
