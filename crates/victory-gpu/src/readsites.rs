@@ -522,13 +522,20 @@ pub(crate) fn fault(code: i32, parameters: u32, information: &[usize], instructi
     };
     // (`VICTORY_BUFFER_MAP`: the page's first touch of the frame, for its block.)
     crate::bufmap::touched(instruction, at, kind as u8);
+    // A page whose landing `VICTORY_LAND_READ_ONLY` leaves out, or would
+    // (`crate::landread`): named.
+    if kind < 2 && range.landed[page].load(Relaxed) & LEFT_MARK != 0 {
+        // SAFETY: the handler's context of the faulting thread.
+        let rsp = if context.is_null() { 0 } else { unsafe { (*context).Rsp as usize } };
+        crate::landread::hit(at, instruction, kind == 1, rsp);
+    }
     // The census: whose bytes the title reads, and who reads them.
     if census::on() {
         let began = std::time::Instant::now();
         match kind {
             0 => {
                 range.read_ever[word].fetch_or(bit, Relaxed);
-                census::read(instruction, usize::from(range.landed[page].load(Relaxed)), began);
+                census::read(instruction, usize::from(range.landed[page].load(Relaxed) & !LEFT_MARK), began);
             }
             1 => range.landed[page].store(0, Relaxed),
             _ => {}
@@ -1262,7 +1269,12 @@ pub(crate) fn landed() {
 /// (`crate::watch::landing`): for the census, the pages it lies in hold the
 /// card's bytes from now on, by the class of the title buffer there.
 pub(crate) fn landing(at: usize, len: usize) {
-    if !ACTIVE.load(Acquire) || !census::on() || len == 0 {
+    if !ACTIVE.load(Acquire) || len == 0 {
+        return;
+    }
+    // (Only the pages of what `crate::landread` would leave out are marked.)
+    let left = crate::landread::would_leave(at, len);
+    if !census::on() && left.is_empty() {
         return;
     }
     let Some(sites) = sites() else {
@@ -1272,7 +1284,37 @@ pub(crate) fn landing(at: usize, len: usize) {
     let end = at.saturating_add(len);
     for r in sites.ranges.iter().filter(|r| r.start < end && at < r.end) {
         let (first, last) = ((at.max(r.start) - r.start) / KERNEL_PAGE, (end.min(r.end) - r.start).div_ceil(KERNEL_PAGE));
-        r.landed[first..last.min(r.landed.len())].iter().for_each(|p| p.store(whose, Relaxed));
+        // (A page `crate::landread` marked stays marked.)
+        r.landed[first..last.min(r.landed.len())].iter().for_each(|p| p.store(whose | (p.load(Relaxed) & LEFT_MARK), Relaxed));
+    }
+    for (a, b) in left {
+        left_mark(sites, a, b - a);
+    }
+}
+
+/// The mark on a page's [`landing`] byte: `crate::landread` leaves (or
+/// would leave) a landing there out.
+const LEFT_MARK: u8 = 0x80;
+
+/// `crate::landread` (`trip`) leaves what shaders wrote to `[at, at + len)`
+/// on the card: its pages are marked for the fault handler.
+pub(crate) fn left_out(at: usize, len: usize) {
+    if !ACTIVE.load(Acquire) || len == 0 {
+        return;
+    }
+    if let Some(sites) = sites() {
+        left_mark(sites, at, len);
+    }
+}
+
+/// Marks the pages of `[at, at + len)` with [`LEFT_MARK`].
+fn left_mark(sites: &Sites, at: usize, len: usize) {
+    let end = at.saturating_add(len);
+    for r in sites.ranges.iter().filter(|r| r.start < end && at < r.end) {
+        let (first, last) = ((at.max(r.start) - r.start) / KERNEL_PAGE, (end.min(r.end) - r.start).div_ceil(KERNEL_PAGE));
+        r.landed[first..last.min(r.landed.len())].iter().for_each(|p| {
+            p.fetch_or(LEFT_MARK, Relaxed);
+        });
     }
 }
 

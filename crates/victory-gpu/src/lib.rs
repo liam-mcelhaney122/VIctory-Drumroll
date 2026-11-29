@@ -140,6 +140,8 @@ pub mod port_writes;
 mod port_journal;
 #[cfg(windows)]
 mod land;
+#[cfg(windows)]
+mod landread;
 pub mod list;
 pub mod object;
 pub mod pipeline;
@@ -215,6 +217,10 @@ pub mod titlewrite;
 mod upload;
 #[cfg(windows)]
 mod portline;
+/// Who asks the write watch and who guards, by region (`re_notes/heapbufs.md`).
+mod askcensus;
+/// The proof switch of condition (B) (`VICTORY_PROOF`).
+mod proof;
 #[cfg(windows)]
 mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -224,6 +230,13 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+
+/// The title's window was asked to close (`WM_CLOSE`): the port-conditions
+/// line is printed now, once, as the film's end figure.
+#[cfg(windows)]
+pub fn window_close_requested() {
+    portline::close_requested();
+}
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

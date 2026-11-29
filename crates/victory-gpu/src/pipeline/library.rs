@@ -937,6 +937,18 @@ pub(crate) fn save_part(path: &std::path::Path) -> bool {
     }
 }
 
+/// What a save now would write: host pipelines added to the library since its
+/// last save, and whether the early list has keys it does not hold on disk.
+pub(crate) fn pending() -> (u64, bool) {
+    let added = library().map_or(0, |l| l.added.load(Ordering::Relaxed));
+    (added, USED_CHANGED.load(Ordering::Relaxed))
+}
+
+/// Keys in the early list now (this run's and the earlier runs').
+pub(crate) fn early_count() -> usize {
+    used().as_ref().map_or(0, HashSet::len)
+}
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`). False when there is no
 /// library or folder, or what was to be written was not: `victory warm`'s

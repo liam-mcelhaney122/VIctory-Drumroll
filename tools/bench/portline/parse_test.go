@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A line as crates/victory-gpu/src/portline.rs writes it (its test
@@ -86,9 +87,29 @@ func TestTheLastWorldLineIsTheEndFigure(t *testing.T) {
 		lineWith("1", 300, map[string]string{"tables_made": "30/1"}),
 		lineWith("0", 5, nil),
 	}, "\n") + "\n"
-	r := Read(bufio.NewReader(strings.NewReader(log)))
+	r := Read(bufio.NewReader(strings.NewReader(log)), time.Time{})
 	if r.PortSeen != 4 || r.Last == nil || r.Last.Frames != 300 || r.Last.Total["tables_made"] != 30 {
 		t.Fatalf("%+v", r.Last)
+	}
+}
+
+func TestLinesFromTheCloseOnAreLeftOut(t *testing.T) {
+	log := strings.Join([]string{
+		lineWith("1", 200, map[string]string{"tables_made": "10/1"}),
+		strings.Replace(lineWith("1", 300, map[string]string{"tables_made": "30/1"}), "02:07:30.505101Z", "02:08:10.000000Z", 1),
+	}, "\n") + "\n"
+	r := Read(bufio.NewReader(strings.NewReader(log)), time.Date(2026, 11, 29, 2, 8, 0, 0, time.UTC))
+	if r.PortSeen != 1 || r.Dropped != 1 || r.Last == nil || r.Last.Frames != 200 {
+		t.Fatalf("%d %d %+v", r.PortSeen, r.Dropped, r.Last)
+	}
+	r = Read(bufio.NewReader(strings.NewReader(log)), time.Time{})
+	if r.PortSeen != 2 || r.Dropped != 0 || r.Last.Frames != 300 {
+		t.Fatalf("without -close: %d %d", r.PortSeen, r.Dropped)
+	}
+	// A line stamped at the close itself is left out too.
+	r = Read(bufio.NewReader(strings.NewReader(log)), time.Date(2026, 11, 29, 2, 8, 10, 0, time.UTC))
+	if r.PortSeen != 1 || r.Dropped != 1 {
+		t.Fatalf("at the close: %d %d", r.PortSeen, r.Dropped)
 	}
 }
 
@@ -104,7 +125,7 @@ func TestOldLinesGiveWhatTheySay(t *testing.T) {
 		"2026-11-29T02:07:30Z INFO victory_gpu::ownbuf::account: own buffer account [land] per frame (landings into title memory, count/KB by region and the title buffer's class there): x900000000-gfx-coherent.read-back=6.53/193.69; x948a00000-gfx-wc.unknown=138.20/885.05; x948a00000-gfx-wc.card-only=7.20/142.90",
 		"2026-11-29T02:07:30Z INFO victory_gpu::ownbuf::account: own buffer account [watch] per frame (write watch): res-low.none.other=0.13/1.467/0.00/0.000; other.card-copy.other=0.47/29.867/0.00/0.000; other.none.other=0.00/0.000/8.00/320.000; x900000000-gfx-coherent.none.other=1.67/0.053/22.20/26.163",
 	}, "\n") + "\n"
-	r := Read(bufio.NewReader(strings.NewReader(log)))
+	r := Read(bufio.NewReader(strings.NewReader(log)), time.Time{})
 	if !r.World || r.Last != nil {
 		t.Fatal("old lines, with a world")
 	}
@@ -170,5 +191,19 @@ func TestTablesThatFellBackAreNotZeroAndOldLogsAreNotJudgedOnThem(t *testing.T) 
 	delete(l.Total, "tables_fell_back")
 	if got := Judge(v, has)[0]; got.State != "zero" {
 		t.Fatalf("%+v", got)
+	}
+}
+
+func TestAProofRunsTripKeepsItsConditionFromZero(t *testing.T) {
+	l, _ := ParseLine(lineWith("1", 10, map[string]string{"lists_submitted": "50/5", "host_lists_submitted": "50/5", "proof_asks": "7/0.7", "proof_asks_tripped": "7/0.7"}))
+	v := func(n string) float64 { return float64(l.Total[n]) }
+	has := func(n string) bool { _, ok := l.Total[n]; return ok }
+	got := Judge(v, has)
+	if got[1].State != "not zero" || got[2].State != "zero" {
+		t.Fatalf("askings refused by the trip are still askings: %+v", got)
+	}
+	l.Total["proof_guards"] = 2
+	if Judge(v, has)[2].State != "not zero" {
+		t.Fatal("guards refused by the trip are still guards")
 	}
 }

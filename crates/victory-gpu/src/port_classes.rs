@@ -1278,6 +1278,8 @@ pub(crate) fn locked(at: usize, len: usize) {
         let named = if table.kinds[entry.kind as usize].made.usage & UNORDERED != 0 { Class::ReadBack } else { Class::Dynamic };
         let _ = entry.class.compare_exchange(Class::Unknown as u8, named as u8, Relaxed, Relaxed);
     });
+    // Bytes of it left on the card come back before the title goes on (`crate::landread`).
+    crate::landread::locked(at, len);
 }
 
 /// Whether a buffer object the title ever locked (its own lock, which its
@@ -1309,6 +1311,74 @@ pub(crate) fn class_at(at: u64) -> Option<Class> {
         return None;
     }
     with(|table| table.at(at).map(|(_, e)| class_now(table, e))).flatten()
+}
+
+/// Why a buffer object is taken as read by the title's processor, or not
+/// ([`unread_runs`], `crate::landread`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unread {
+    /// Classed card-only (a row: shaders write it, the processor never reads it).
+    CardOnly,
+    /// Classed written once (filled at creation; nothing says it is read).
+    WrittenOnce,
+    /// No class, never locked, nor any buffer made the same way, and no read
+    /// of one seen by the read census.
+    Unknown,
+}
+
+/// Of `[from, to)` (the processor's addresses, as title memory and the
+/// layer's copies have them), the runs that lie inside buffer objects no
+/// code of the title is known to read, with why: the buffer and every
+/// buffer made the same way were never locked by the title (its lock goes
+/// before its reads of what shaders wrote: `+0x524dab0` goes through it),
+/// it is not classed read back or dynamic, and the read census
+/// (`crate::readsites`) saw no read of one. Memory outside every buffer
+/// object, and buffers of the shared kind for the room beyond
+/// [`MOST_KINDS`], are not in it: nothing says who reads them. Empty without
+/// the table, and where the translation to the card's addresses does not
+/// hold for the whole range (the table is keyed by the card's address).
+pub(crate) fn unread_runs(from: usize, to: usize) -> Vec<(usize, usize, Unread)> {
+    if !ANY.load(Relaxed) || from >= to {
+        return Vec::new();
+    }
+    let t = translation();
+    let (cf, cl) = (card_address(from as u64, t), card_address(to as u64 - 1, t));
+    let shift = cf.wrapping_sub(from as u64);
+    if cl.wrapping_sub(to as u64 - 1) != shift {
+        return Vec::new();
+    }
+    with(|table| table.unread_runs(cf, cl + 1, shift)).unwrap_or_default()
+}
+
+impl Table {
+    /// [`unread_runs`] of the card's `[cf, ct)`, given back at the card's
+    /// address less `shift`.
+    fn unread_runs(&self, cf: u64, ct: u64, shift: u64) -> Vec<(usize, usize, Unread)> {
+        let mut out: Vec<(usize, usize, Unread)> = Vec::new();
+        let first = self.by_start.range(..=cf).next_back().map_or(cf, |(&s, _)| s);
+        for (&start, entry) in self.by_start.range(first..ct) {
+            let end = start + u64::from(entry.len);
+            if end <= cf {
+                continue;
+            }
+            let kind = &self.kinds[entry.kind as usize];
+            if kind.made.path == u32::MAX || entry.seen.load(Relaxed) & SEEN_LOCKED != 0 || kind.locks.load(Relaxed) != 0 || kind.reads.load(Relaxed) != 0 {
+                continue;
+            }
+            let why = match class_now(self, entry) {
+                Class::CardOnly => Unread::CardOnly,
+                Class::WrittenOnce => Unread::WrittenOnce,
+                Class::Unknown => Unread::Unknown,
+                Class::ReadBack | Class::Dynamic => continue,
+            };
+            let (a, b) = (start.max(cf).wrapping_sub(shift) as usize, end.min(ct).wrapping_sub(shift) as usize);
+            match out.last_mut() {
+                Some(last) if last.1 == a && last.2 == why => last.1 = b,
+                _ => out.push((a, b, why)),
+            }
+        }
+        out
+    }
 }
 
 /// The end of the title's buffer object that holds `at` (the address the
@@ -1351,6 +1421,29 @@ pub(crate) fn ways_unordered() -> Vec<(Made, u64, u64, u64)> {
             .collect()
     })
     .unwrap_or_default()
+}
+
+/// The title's processor reads `[at, at + n)` (the processor's addresses):
+/// the ways of making of the buffers there count as read from now on
+/// (`crate::landread`: a title copy from bytes it leaves, or would leave).
+pub(crate) fn title_read(at: usize, n: usize) {
+    if !ANY.load(Relaxed) || n == 0 {
+        return;
+    }
+    let t = translation();
+    let (from, to) = (card_address(at as u64, t), card_address((at + n - 1) as u64, t) + 1);
+    with(|table| {
+        for start in table.over(from, to.max(from + 1)) {
+            if let Some(entry) = table.by_start.get(&start) {
+                table.kinds[entry.kind as usize].reads.fetch_add(1, Relaxed);
+            }
+        }
+    });
+}
+
+/// [`way_at`] of the processor's address `at` (translated to the card's).
+pub(crate) fn way_at_processor(at: usize) -> Option<(String, &'static str, u64, u64)> {
+    way_at(card_address(at as u64, translation()))
 }
 
 pub(crate) fn way_at(at: u64) -> Option<(String, &'static str, u64, u64)> {
@@ -2016,6 +2109,42 @@ mod tests {
         assert!(!t.locked_over(0x10_0000, 0x1000), "the other buffer only");
         t.by_start[&0x10_0000].class.store(Class::ReadBack as u8, Relaxed);
         assert!(t.locked_over(0x10_0800, 0x10));
+    }
+
+    /// Runs nobody is known to read: inside buffer objects only, cut to the
+    /// range, given back at the processor's addresses; not a buffer the
+    /// title locked, nor one made the same way as a locked one, nor one of a
+    /// way of making the read census saw read, nor one classed read back.
+    #[test]
+    fn unread_runs_are_buffers_nobody_is_known_to_read() {
+        let mut t = Table::default();
+        let made = Made { path: 0x1234, place: 0x5678, usage: 0x88, flags: 0, init: 0, table: 0 };
+        let other = Made { place: 0x9999, ..made };
+        let third = Made { place: 0x7777, ..made };
+        t.insert(0x10_0000, 0x1000, 1, made, None, 0);
+        t.insert(0x10_1000, 0x1000, 2, made, None, 0);
+        t.insert(0x10_3000, 0x1000, 3, other, None, 0);
+        t.insert(0x10_5000, 0x1000, 4, third, None, 0);
+        // Card addresses 0x1000 above the processor's.
+        let shift = 0x1000u64;
+        let runs = t.unread_runs(0x10_0800, 0x10_6000, shift);
+        assert_eq!(
+            runs,
+            [(0x0f_f800, 0x10_1000, Unread::Unknown), (0x10_2000, 0x10_3000, Unread::Unknown), (0x10_4000, 0x10_5000, Unread::Unknown)],
+            "two neighbours joined, the gap between buffers left out, cut at the range's start"
+        );
+        // A buffer of the first way is locked: both of that way are read.
+        t.by_start[&0x10_1000].seen.fetch_or(SEEN_LOCKED, Relaxed);
+        t.kinds[t.by_start[&0x10_1000].kind as usize].locks.fetch_add(1, Relaxed);
+        assert_eq!(t.unread_runs(0x10_0000, 0x10_6000, 0), [(0x10_3000, 0x10_4000, Unread::Unknown), (0x10_5000, 0x10_6000, Unread::Unknown)]);
+        // The census saw a read of the third way; the second is classed read back.
+        t.kinds[t.by_start[&0x10_5000].kind as usize].reads.fetch_add(1, Relaxed);
+        t.by_start[&0x10_3000].class.store(Class::ReadBack as u8, Relaxed);
+        assert_eq!(t.unread_runs(0x10_0000, 0x10_6000, 0), []);
+        // Classes are said as they are.
+        t.insert(0x20_0000, 0x100, 5, Made { place: 0x1111, ..made }, None, 0);
+        t.by_start[&0x20_0000].class.store(Class::WrittenOnce as u8, Relaxed);
+        assert_eq!(t.unread_runs(0x20_0000, 0x20_0100, 0), [(0x20_0000, 0x20_0100, Unread::WrittenOnce)]);
     }
 
     /// Off (the default): nothing is kept and nothing is answered.

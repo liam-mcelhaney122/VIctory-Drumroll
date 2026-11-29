@@ -792,6 +792,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // (`crate::cardonly`): the texture's refresh asks what the title wrote.
     let (at, n) = staging.memory();
     crate::cardonly::touch(at, n, "a texture of the title's is read from its memory");
+    crate::landread::touch(at, n);
     // (Counted if it is the owned buffer's memory: `crate::ownbuf`.)
     crate::ownbuf::texture_read(at, n);
     // (The same out of the pool of buffers in card memory, with the heap's switch:
@@ -1019,7 +1020,7 @@ fn prefill_levels(list: &HostList, copy: &crate::resource::HostTexture, levels: 
     }
     copy.prefilled.store(levels, Relaxed);
     // (Views of it made before show fewer levels: `crate::viewplace`.)
-    crate::viewplace::changed();
+    crate::viewplace::copy_gone(&copy.texture);
     crate::texstore::PREFILLED.fetch_add(1, Relaxed);
     true
 }
@@ -1530,6 +1531,12 @@ impl Staging {
             return self.refresh_announced(last, size);
         }
         crate::owntex::old_path();
+        // Taken before (and locked since): what it holds is an epoch, which
+        // the old path cannot compare with.
+        if last.hash.is_some_and(|h| crate::owntex::digest_epoch(h.0).is_some()) {
+            last.hash = None;
+            last.asked = 0;
+        }
         // `check`: what a change found below is compared with, read before
         // the bytes (`crate::owntex::changed`).
         let epoch = if crate::owntex::checking() { crate::owntex::generation(start, size) } else { None };
@@ -1539,6 +1546,7 @@ impl Staging {
             }
             last.announced = epoch;
         };
+        let _caller = crate::askcensus::by(crate::askcensus::Caller::Texture);
         if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
             crate::owntex::asked(false);
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
@@ -1787,9 +1795,9 @@ impl Staging {
             self.keep_whole(tiled);
         });
         last.announced = Some(now);
-        // (What the old path compares with, should the texture leave the
-        // switch: not known now.)
-        last.hash = None;
+        // What the host copy holds is told by the epoch, not by a digest
+        // (`unchanged` asks it without reading the memory).
+        last.hash = Some(Digest(crate::owntex::epoch_digest(now)));
         last.asked = 0;
         crate::owntex::detiled(size);
         size
@@ -2072,6 +2080,11 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         return false;
     }
     let size = layout.bytes_from(from) as usize;
+    // A taken texture's copy holds an epoch (`crate::owntex`): unchanged if
+    // nothing was announced over its bytes since.
+    if let Some(epoch) = crate::owntex::digest_epoch(held.0) {
+        return crate::owntex::unchanged_since(memory as usize, size, epoch);
+    }
     with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
             return false;
