@@ -129,6 +129,31 @@ func TestOldLinesGiveWhatTheySay(t *testing.T) {
 	}
 }
 
+func TestTheRestOfTheTablesBoundAreNoWorkAndTheirFallBacksAreNotZero(t *testing.T) {
+	zero := map[string]string{"lists_submitted": "50/5", "host_lists_submitted": "50/5", "tables_at_fill": "9000/90",
+		"outside_at_write": "1700/17", "sampler_tables_bound": "300/3", "picked_bound": "40/0.4"}
+	l, ok := ParseLine(lineWith("1", 10, zero))
+	if !ok {
+		t.Fatal("not parsed")
+	}
+	for _, n := range []string{"fell_index", "outside_at_write", "sampler_tables_bound", "picked_bound", "fell_outside", "fell_samplers"} {
+		if _, ok := l.Total[n]; !ok {
+			t.Fatalf("%s not read", n)
+		}
+	}
+	v := func(n string) float64 { return float64(l.Total[n]) }
+	has := func(n string) bool { _, ok := l.Total[n]; return ok }
+	if got := Judge(v, has)[0]; got.State != "zero" {
+		t.Fatalf("tables bound as written or at the title's offset are no (A) work: %+v", got)
+	}
+	// A fall-back of an outside table is in tables_fell_back too.
+	l.Total["fell_outside"] = 3
+	l.Total["tables_fell_back"] = 3
+	if got := Judge(v, has)[0]; got.State != "not zero" {
+		t.Fatalf("%+v", got)
+	}
+}
+
 func TestTablesThatFellBackAreNotZeroAndOldLogsAreNotJudgedOnThem(t *testing.T) {
 	zero := map[string]string{"lists_submitted": "50/5", "host_lists_submitted": "50/5", "tables_at_fill": "9000/90"}
 	l, _ := ParseLine(lineWith("1", 10, zero))

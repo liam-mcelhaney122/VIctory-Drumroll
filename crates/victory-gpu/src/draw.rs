@@ -24,6 +24,9 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+/// The tables of `crate::tablesrest` (`VICTORY_TABLES_REST`).
+mod rest;
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     /// Without the constant buffers the translation reads through root views
@@ -4825,9 +4828,9 @@ impl State {
         if !plan.rooted || group.has_cbv {
             return Err(Why::Constants);
         }
-        if !group.indexed.is_empty() {
-            return Err(Why::Indexed);
-        }
+        // (Slots picked by an index: computed and checked, `rest`; or the
+        // table goes the old way.)
+        let picked = self.filled_picks(group, compute)?;
         let notes = crate::tablesfill::notes().ok_or(Why::Heap)?;
         let heap = self.heap_of(table).ok_or(Why::Heap)?;
         if heap.samplers() || heap.start != notes.start {
@@ -4845,6 +4848,7 @@ impl State {
             moved,
             group.entries.iter().map(|u| (notes.slot(first + u.table_offset_dwords / 8), u.kind == ResourceType::Cbv)),
         )?;
+        Self::picks_filled(notes, host, first, note, &picked)?;
         // The check: the table's records as the title has them now against
         // what each slot shows as made.
         if crate::tablesfill::check_bind_now() {
@@ -4877,6 +4881,7 @@ impl State {
                 host.slot_tabled(at);
             }
         }
+        self.picks_ready(list, host, first, &picked);
         Ok(true)
     }
 
@@ -5415,6 +5420,16 @@ impl State {
             for group in &plan.groups {
                 if selected_slot(&mapped, group.slot) {
                     continue;
+                }
+                // (Sampler tables and tables given from outside,
+                // `crate::tablesrest`: bound, or counted there why not.)
+                match self.bind_rest(list, plan, group, compute) {
+                    rest::Rest::Not => {}
+                    rest::Rest::Bound => {
+                        mapped[usize::from(group.slot / 64)] |= 1u64 << (group.slot % 64);
+                        continue;
+                    }
+                    rest::Rest::Fell => continue,
                 }
                 match self.bind_filled(list, plan, group, compute) {
                     Ok(false) => {}
@@ -7004,6 +7019,7 @@ pub(crate) fn table_line(frames: f64) {
     crate::viewplace::line(frames);
     crate::tablefill::line(frames);
     crate::tablesfill::line(frames);
+    crate::tablesrest::line(frames);
     crate::bindholders::line(frames);
     #[cfg(feature = "diagnostics")]
     crate::descriptor::views_line(frames);
