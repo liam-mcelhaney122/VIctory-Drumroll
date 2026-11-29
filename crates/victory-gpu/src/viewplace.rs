@@ -594,10 +594,10 @@ mod tests {
         // (A key no other test's views take: a views-table index far out.)
         let words = [VIEW_TAG, 0x7fff_0001, 0x0123_4567];
         let view = View::Shader(0x5151_0000, None);
-        let mut makings = 0;
-        let mut ask = |at: D3D12_CPU_DESCRIPTOR_HANDLE, view: &View| {
+        let makings = std::cell::Cell::new(0);
+        let ask = |at: D3D12_CPU_DESCRIPTOR_HANDLE, view: &View| {
             made(view, words, at, None, false, true, || {
-                makings += 1;
+                makings.set(makings.get() + 1);
                 make_into(at, 4);
                 Some(None)
             })
@@ -609,14 +609,14 @@ mod tests {
         assert_eq!(ask(slot(1), &view).map(|k| k.is_none()), Some(true));
         let served = epoch() == epoch_before;
         if served {
+            assert_eq!(makings.get(), 1);
             assert_eq!(bytes_at(slot(0)), bytes_at(slot(1)));
         }
         // The epoch moved: made again.
-        let before = makings;
+        let before = makings.get();
         changed();
         ask(slot(2), &view);
-        drop(ask);
-        assert_eq!(makings, before + 1);
+        assert_eq!(makings.get(), before + 1);
         // Another view under the same record words (a reused entry): made.
         let other = View::Shader(0x5151_0040, None);
         let mut again = 0;
