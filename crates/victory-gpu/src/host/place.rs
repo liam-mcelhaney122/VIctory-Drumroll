@@ -156,6 +156,74 @@ pub(super) fn cpu_reads(runs: &[&HostList]) -> Vec<(usize, usize)> {
     ranges
 }
 
+/// Diagnostics, since the last frame line: copies at their place whose
+/// destination the list declares written by the card although title memory
+/// took the same bytes at submission (the source taken on the processor, no
+/// flight writing source or destination, the bytes there after the copy), and
+/// their bytes; the other copies at their place prepared; fills blocked by
+/// flights that lie inside such a copy's destination; all fills blocked.
+///
+/// Why: in run `combined2` the submitting thread's waits for flights were
+/// nearly all fills of 0xb0 to 0x230 bytes under a declared write of exactly
+/// their bytes (`re_notes/submitpath.md` 3). If those writes are a copy's
+/// whose bytes title memory already held, the fill read the right bytes
+/// without the wait: the declaration alone made it wait.
+#[cfg(feature = "diagnostics")]
+pub(super) static TAKEN: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// The destinations of the latest copies counted in [`TAKEN`]'s first place,
+/// (start, end), newest last; a copy at its place over the same bytes that
+/// title memory did not take removes its entry.
+#[cfg(feature = "diagnostics")]
+static TAKEN_AT: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+#[cfg(feature = "diagnostics")]
+const TAKEN_MOST: usize = 4096;
+
+/// A copy at its place was prepared at submission; `held`: title memory took
+/// its bytes, so the card's copy puts nothing title memory does not hold.
+#[cfg(feature = "diagnostics")]
+pub(super) fn taken(dst: usize, len: usize, held: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if held {
+        TAKEN[0].fetch_add(1, Relaxed);
+        TAKEN[1].fetch_add(len as u64, Relaxed);
+    } else {
+        TAKEN[2].fetch_add(1, Relaxed);
+    }
+    let mut at = TAKEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    note_taken(&mut at, (dst, dst + len), held);
+}
+
+/// [`taken`]'s list: `range` noted (held) or taken out (not). Pure.
+#[cfg(feature = "diagnostics")]
+fn note_taken(at: &mut Vec<(usize, usize)>, range: (usize, usize), held: bool) {
+    at.retain(|r| !(r.0 < range.1 && range.0 < r.1));
+    if held {
+        if at.len() >= TAKEN_MOST {
+            at.drain(..TAKEN_MOST / 2);
+        }
+        at.push(range);
+    }
+}
+
+/// A fill of `[src, src + len)` waits for flights: counted, and whether it
+/// lies inside the destination of a copy whose bytes title memory took.
+#[cfg(feature = "diagnostics")]
+pub(super) fn fill_blocked(src: usize, len: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    TAKEN[4].fetch_add(1, Relaxed);
+    let at = TAKEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if inside(&at, src, src + len) {
+        TAKEN[3].fetch_add(1, Relaxed);
+    }
+}
+
+/// Whether `[from, to)` lies inside one of `at`. Pure.
+#[cfg(feature = "diagnostics")]
+fn inside(at: &[(usize, usize)], from: usize, to: usize) -> bool {
+    at.iter().any(|r| r.0 <= from && to <= r.1)
+}
+
 /// Whether a copy waits for flights before its submission is prepared: not;
 /// yes, as it takes a source on the CPU that they may write; or only if
 /// another step of the submission reads its destination on the CPU.
@@ -396,6 +464,25 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    /// The destinations of taken copies: a later copy over the same bytes that
+    /// title memory did not take removes the entry; a fill counts only inside.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn taken_destinations_are_kept_and_dropped() {
+        let mut at = Vec::new();
+        super::note_taken(&mut at, (0x100, 0x1d0), true);
+        super::note_taken(&mut at, (0x400, 0x500), true);
+        assert!(super::inside(&at, 0x100, 0x1d0));
+        assert!(!super::inside(&at, 0xf0, 0x1d0));
+        super::note_taken(&mut at, (0x180, 0x190), false);
+        assert!(!super::inside(&at, 0x100, 0x1d0));
+        assert!(super::inside(&at, 0x400, 0x480));
+        for i in 0..super::TAKEN_MOST + 1 {
+            super::note_taken(&mut at, (0x10000 + 16 * i, 0x10000 + 16 * i + 8), true);
+        }
+        assert!(at.len() <= super::TAKEN_MOST);
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.

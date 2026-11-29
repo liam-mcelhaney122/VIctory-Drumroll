@@ -3647,6 +3647,8 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         if count {
                             LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
+                            place::fill_blocked(src, len);
+                            #[cfg(feature = "diagnostics")]
                             blame("a fill of upload memory", written, src, len);
                         }
                         return Some(WHY_READ);
@@ -4444,6 +4446,18 @@ fn late_line(frames: f64) {
             t[2],
             t[3],
         );
+        #[cfg(feature = "diagnostics")]
+        {
+            let k: Vec<f64> = place::TAKEN.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+            tracing::info!(
+                "copies at their place declared written by the card although title memory took their bytes at submission, per frame: {:.1} of {:.1} KB ({:.1} other copies at their place prepared); fills that waited for flights {:.2}, of them inside such a copy's destination {:.2}",
+                k[0],
+                k[1] / 1024.0,
+                k[2],
+                k[4],
+                k[3],
+            );
+        }
     }
     card_steps::log(frames);
     crate::port::log(frames);
@@ -8952,9 +8966,18 @@ impl HostList {
                     if free {
                         batch.title_written();
                     }
-                    if let Some(bytes) = p.prepare(free) {
-                        batch.placed.push((p.shadow.clone(), p.dst, bytes));
-                    }
+                    let held = match p.prepare(free) {
+                        Some(bytes) => {
+                            batch.placed.push((p.shadow.clone(), p.dst, bytes));
+                            true
+                        }
+                        None => false,
+                    };
+                    // (Title memory holds what the card's copy puts: the source
+                    // was read on the processor, nothing in the air writes either side.)
+                    #[cfg(feature = "diagnostics")]
+                    place::taken(p.dst, p.len, held && free && p.source_on_cpu());
+                    let _ = held;
                     crate::ownbuf::account::step(if lands { crate::ownbuf::account::Step::PlacedLands } else { crate::ownbuf::account::Step::Placed }, p.len, Some(started));
                     (started, p.len)
                 }
