@@ -109,7 +109,22 @@ submitted stream.)
 
 ## 2. Tests and checks as run
 
-(filled in below as they run)
+On tip `14a7eef22` (this branch with `fast/combined` `674661b2a` and `fast/portline` merged),
+2026-11-29, through `cargo_slot.py`:
+
+- `cargo check -p victory-gpu --tests`, plain and `--features diagnostics`: no new warnings.
+  `cargo check -p victory --bins`: passes (the TLS plumbing in `run.rs`).
+- `victory-gpu --features diagnostics`: 898 passed, 1 failed, 50 ignored. The failure is
+  `writers::tests::the_first_write_to_each_page_is_noted_with_its_callers` (on the brief's list of
+  known failing tests; this branch does not touch `writers.rs`); run alone it fails too
+  (`writers.rs:609`). New tests, all passing: `list::forms::tests` (3: the selection's grammar
+  and choice, the tally, the line), `list::oracle::tests` (6: equal logs, identities matched one
+  to one, values, methods and numbers of calls, the title's calls, expected differences, a case
+  compared only when both sides are done and not when aborted), `list::thin::tests` (3 new: the
+  host and both-ways tables slot by slot against the direct table, every op named, a submission
+  with a stream list, a host list and a list with nothing, against the host's device).
+- `victory-loader`: 102 + 2 + 1 passed. `victory-hle`: 196 passed, 9 ignored, + 1 + 1.
+- The replay loop: not used (section 5).
 
 ## 3. The proposed C1 run (not made; needs a grant)
 
