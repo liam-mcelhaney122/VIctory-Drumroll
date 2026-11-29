@@ -1126,7 +1126,7 @@ fn set_form(list: &mut List, form: forms::Form) {
     list.form = form;
     // SAFETY: the title's thread that resets or makes the list is the only
     // one calling it now.
-    unsafe { Object::set_table(std::ptr::from_ref(&list.object), table_of(form)) };
+    unsafe { Object::set_table(std::ptr::from_mut(&mut list.object).cast_const(), table_of(form)) };
 }
 
 /// The title resets list `this` with the stream on and `VICTORY_HOST_LISTS`

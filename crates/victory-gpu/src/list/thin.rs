@@ -1034,6 +1034,9 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool, who: &Who) -> 
     }
     FOLLOWS_INDIRECT.set(false);
     if census {
+        if closed {
+            forms::list_closed(forms::STREAM);
+        }
         forms::flush();
     }
     if closed && let Some(case) = &who.case {
@@ -1246,7 +1249,6 @@ fn shadow_takes(this: This, op: u64) -> bool {
 /// The methods of host lists: the direct ones, each through [`host_call`].
 mod host {
     use super::*;
-    pub(super) use super::{list_reset, list_reset_x};
 
     macro_rules! host_plain {
         ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*);)*) => {
@@ -1277,7 +1279,6 @@ mod host {
 /// host list.
 mod both {
     use super::*;
-    pub(super) use super::{list_reset, list_reset_x};
 
     macro_rules! both_plain {
         ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*);)*) => {
@@ -1367,5 +1368,95 @@ mod tests {
         assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    /// The host form's and the both-ways form's tables have a method of
+    /// their own in every slot the stream's has one, and the host form's
+    /// calls are made with the direct table's method of that slot.
+    #[test]
+    fn the_host_forms_methods_are_the_direct_ones_slot_by_slot() {
+        for (i, &(slot, name)) in MINE_NAMES.iter().enumerate() {
+            assert_eq!(MINE[i].0, slot);
+            assert_eq!(host::MINE[i].0, slot, "{name}");
+            assert_eq!(both::MINE[i].0, slot, "{name}");
+            assert_ne!(host::MINE[i].1, MINE[i].1, "{name}: the host form has its own");
+            if !matches!(name, "list_reset" | "list_reset_x") {
+                assert_ne!(both::MINE[i].1, host::MINE[i].1, "{name}");
+            }
+            let was = PLAIN_WAS.iter().chain(MORE_WAS).find(|w| w.0 == name).map(|w| w.1);
+            match name {
+                // (Their own: the choice at a reset, the close with the census.)
+                "list_close" | "list_reset" | "list_reset_x" => assert!(was.is_none()),
+                _ => assert_eq!(was, Some(super::super::list_table(false)[slot]), "{name} in slot {slot}"),
+            }
+        }
+        for (slot, name) in [(146, "barrier_groups"), (148, "allocate_upload")] {
+            let was = MORE_WAS.iter().find(|w| w.0 == name).map(|w| w.1);
+            assert_eq!(was, Some(super::super::list_table(true)[slot]), "{name}");
+            assert_ne!(host_table(true)[slot], table(true)[slot]);
+        }
+        // Slots no form records in are the direct table's in all three.
+        for slot in [0, 2, 7, 8, 33, 99] {
+            assert_eq!(host_table(false)[slot], super::super::list_table(false)[slot]);
+            assert_eq!(both_table(false)[slot], table(false)[slot]);
+        }
+    }
+
+    #[test]
+    fn every_op_has_a_name() {
+        for op in 0..OPS as u64 {
+            assert_ne!(op_name(op), "?", "op {op}");
+        }
+        assert_eq!(op_name(Plain::EXECUTE_INDIRECT as u64), "execute_indirect");
+        assert_eq!(op_name(MARK), "allocate_upload (marked)");
+        assert_eq!(op_name(OPS as u64), "?");
+    }
+
+    /// A submission with a list in the stream, a host list and a list with
+    /// nothing to run: the first two in the title's order, the host list's
+    /// recording finished on a list of ours that holds what it recorded,
+    /// the third left out and counted. Needs the host's device (skipped
+    /// without one).
+    #[test]
+    fn a_submission_holds_lists_of_both_forms_in_order() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let made = |kind: u32, thin: bool| -> This { Box::into_raw(super::super::boxed(kind, std::ptr::null(), thin)).cast_const().cast() };
+        // SAFETY (all below): lists of ours made here, used by this thread only.
+        let list = |l: This| unsafe { &mut *l.cast_mut().cast::<List>() };
+        let streamed = made(0, true);
+        list(streamed).thin.recording = Some(Arc::new(Recording::new(Who { kind: 0, ..Default::default() })));
+        let host_list = made(0, false);
+        list(host_list).form = Form::Host;
+        let recorded = list(host_list).host.as_ref().map(|h| std::ptr::from_ref(h) as usize);
+        assert!(recorded.is_some(), "a host list from the pool");
+        // Closed, as the title closes a list before it submits it.
+        super::super::close(host_list);
+        let empty = made(2, true);
+        let missing = forms::stage_c().missing;
+        let recordings = submitted(&[streamed, std::ptr::null(), host_list, empty]);
+        assert_eq!(recordings.len(), 2);
+        assert!(!recordings[0].done(), "the stream's: translated later");
+        assert!(recordings[1].done(), "the host list's: finished");
+        let back = recordings[1].back();
+        assert_ne!(back, host_list);
+        let held = list(back).host.as_ref().map(|h| std::ptr::from_ref(h) as usize);
+        assert_eq!(held, recorded, "the back list holds what the title's list recorded");
+        assert_ne!(list(host_list).host.as_ref().map(|h| std::ptr::from_ref(h) as usize), recorded);
+        assert!(forms::stage_c().missing > missing, "the empty one is counted");
+        // The title's list takes its next recording on the host list it was
+        // given (closed: a reset succeeds).
+        if let Some(h) = list(host_list).host.as_ref() {
+            h.reset();
+            h.close();
+        }
+        drop(recordings);
+        // SAFETY: made above by `boxed`; nothing refers to them now.
+        unsafe {
+            for l in [streamed, host_list, empty] {
+                drop(Box::from_raw(l.cast_mut().cast::<List>()));
+            }
+        }
     }
 }
