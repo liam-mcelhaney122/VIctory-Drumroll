@@ -56,7 +56,7 @@ pub(crate) fn on() -> bool {
 
 /// Where title memory lies: the fixed rows, then the title's declared
 /// regions (`crate::declared`).
-const FIXED: usize = 8;
+pub(crate) const FIXED: usize = 8;
 pub(crate) const REGIONS: usize = FIXED + crate::declared::ROWS;
 const REGION: [&str; FIXED] = ["res-low", "res-pool", "res-p4", "res-p5", "below-4g", "tiled-cpu", "tiled-card", "other"];
 
@@ -121,6 +121,8 @@ const STEP: [&str; STEPS] = ["title-copy-cpu", "title-copy-card", "fill-single",
 
 /// A host copy's kind, and none (an asking outside a refresh).
 const COPIES: usize = 4;
+/// The copy kind of an asking outside a refresh (`crate::askcensus`).
+pub(crate) const NO_COPY: u8 = COPIES as u8 - 1;
 const COPY: [&str; COPIES] = ["window", "title-buffer", "card-copy", "none"];
 /// The kinds of read (`crate::bufmap::Read`).
 const READS: usize = 9;
@@ -155,7 +157,7 @@ static WATCH_CELLS: [[[Cells<4>; READS]; COPIES]; REGIONS] = [const { [const { [
 /// By (region, class): count, bytes.
 static LAND_CELLS: [[Cells<2>; CLASSES]; REGIONS] = [const { [const { cells!(2) }; CLASSES] }; REGIONS];
 /// By region: blocks made read-only, their bytes, guard faults.
-static GUARD_CELLS: [Cells<3>; REGIONS] = [const { cells!(3) }; REGIONS];
+static GUARD_CELLS: [Cells<4>; REGIONS] = [const { cells!(4) }; REGIONS];
 /// By region: ranges sent up, bytes.
 static SEND_CELLS: [Cells<2>; REGIONS] = [const { cells!(2) }; REGIONS];
 
@@ -255,6 +257,12 @@ pub(crate) fn refreshing(copy: usize, read: u8) -> Refreshing {
     Refreshing(UNDER.replace((copy.min(COPIES - 2) as u8, read.min(READS as u8 - 1))))
 }
 
+/// The copy kind and read kind of the refresh under way on this thread
+/// ([`NO_COPY`]: none), set on every build (`crate::askcensus`).
+pub(crate) fn under() -> (u8, u8) {
+    UNDER.get()
+}
+
 /// The refresh of `[from, to)` begun with [`refreshing`] copied `copied`
 /// bytes since `began`.
 pub(crate) fn refreshed(from: usize, to: usize, copied: usize, began: Instant) {
@@ -296,10 +304,13 @@ pub(crate) fn landed(at: usize, len: usize) {
 /// `len` bytes at `at` were made read-only for a guard.
 #[inline]
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn guarded(at: usize, len: usize) {
+pub(crate) fn guarded(at: usize, len: usize, kept: bool) {
     if on() {
-        // (Blocks of 64 KiB, as the log's own line counts them.)
-        add(&GUARD_CELLS[region(at)], [(len as u64).div_ceil(64 << 10), len as u64, 0]);
+        // (Blocks of 64 KiB, as the log's own line counts them: attempts,
+        // and of them kept, as the port line's `guard_attempts` and
+        // `guard_blocks`.)
+        let blocks = (len as u64).div_ceil(64 << 10);
+        add(&GUARD_CELLS[region(at)], [blocks, if kept { blocks } else { 0 }, len as u64, 0]);
     }
 }
 
@@ -308,7 +319,7 @@ pub(crate) fn guarded(at: usize, len: usize) {
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn guard_fault(at: usize) {
     if on() {
-        add(&GUARD_CELLS[region(at)], [0, 0, 1]);
+        add(&GUARD_CELLS[region(at)], [0, 0, 0, 1]);
     }
 }
 
@@ -418,9 +429,9 @@ pub(crate) fn log(frames: f64) {
     }
     lines.push(("land", "landings into title memory, count/KB by region and the title buffer's class there", std::mem::take(&mut out)));
     for (r, cells) in GUARD_CELLS.iter().enumerate() {
-        out.extend(pair(&region_name(r), &take(cells), &[Count, Mb, Count], f));
+        out.extend(pair(&region_name(r), &take(cells), &[Count, Count, Mb, Count], f));
     }
-    lines.push(("guard", "guards, blocks made read-only/MB/guard faults by region", std::mem::take(&mut out)));
+    lines.push(("guard", "guards, guard_attempts/guard_blocks (kept)/MB attempted/guard faults by region", std::mem::take(&mut out)));
     for (r, cells) in SEND_CELLS.iter().enumerate() {
         out.extend(pair(&region_name(r), &take(cells), &[Count, Kb], f));
     }

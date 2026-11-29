@@ -287,6 +287,7 @@ impl Memory {
             return false;
         }
         let at = (page * PAGE) as usize;
+        let _caller = crate::askcensus::by(crate::askcensus::Caller::Memory);
         let ours = crate::texture::committed(at as *const u8, PAGE as usize)
             && crate::watch::writes(at, at + PAGE as usize, true).is_some();
         if !ours {
@@ -509,6 +510,7 @@ impl Memory {
             return;
         }
         let started = std::time::Instant::now();
+        let _caller = crate::askcensus::by(crate::askcensus::Caller::Memory);
         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
