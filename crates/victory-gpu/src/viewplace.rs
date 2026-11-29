@@ -337,6 +337,9 @@ impl Store {
                 if why > 0 {
                     stale += u64::from(why == 1);
                     aged += u64::from(why == 2);
+                    if let Some(e) = way.as_ref() {
+                        history_now(e.key, if why == 1 { Became::SweptStale } else { Became::SweptUnused });
+                    }
                     gone.extend(way.take());
                 }
             }
@@ -484,6 +487,10 @@ pub(crate) fn made(
                     // (At the epoch read before the making: a change during it
                     // leaves the place unserved.)
                     let entry = Entry { key, form, epoch, copy: copy_at, generation, seen: frame, view: view.clone(), kept: kept.clone() };
+                    if let Some(old) = held[way].as_ref().filter(|e| e.key != key) {
+                        history_now(old.key, Became::PutOut);
+                    }
+                    history_now(key, Became::Placed);
                     Some(held[way].replace(entry))
                 }
                 None => None,
@@ -608,6 +615,226 @@ fn checked(
 }
 
 // ---------------------------------------------------------------------------
+// Places made where the title creates a view (`VICTORY_VIEW_PLACES_AT_CREATE`).
+
+/// Whether our device's `create_*` makes the view's place right after it
+/// writes the record (on the title's thread): the title writes each view once
+/// into its holder's record (a view of the context's own holders anew for each
+/// draw, `title+0x4d9f200` -> our device's `+0x230` with the holder's fixed
+/// record, then the filler copies it), so the fill finds the place made.
+/// `crate::opted!`: `VICTORY_AB` can alternate it.
+pub(crate) fn at_create() -> bool {
+    on() && crate::opted!("VICTORY_VIEW_PLACES_AT_CREATE")
+}
+
+/// Counts of [`at_create`]: asked, placed now, there already, not made (the
+/// view's host resource is not known yet: a texture without its host copy),
+/// and the processor's cycles it took on the title's threads.
+pub(crate) fn created(placed: bool, already: bool, cycles: u64) {
+    count(Count::CreateAsked, 1);
+    count(if already { Count::CreateThere } else if placed { Count::CreatePlaced } else { Count::CreateNotMade }, 1);
+    count(Count::CreateCycles, cycles);
+}
+
+/// What a table's fill would find for `words` now, without a copy or a
+/// count: `None` a valid place of form 0, `Some(false)` none, `Some(true)`
+/// a stale one.
+pub(crate) fn probe(words: [u32; 3]) -> Option<bool> {
+    let (Some(key), Some(store)) = (key_of(words), store()) else {
+        return Some(false);
+    };
+    let set = set_of(key, 0, store.sets.len());
+    let held = store.lock(set);
+    match find(&held, key, 0, epoch()) {
+        Some((_, true)) => None,
+        Some((_, false)) => Some(true),
+        None => Some(false),
+    }
+}
+
+/// Whether a valid place of form 0 stands for `words` now (no copy, no
+/// count): what a table's fill would find.
+pub(crate) fn placed_now(words: [u32; 3]) -> bool {
+    let (Some(key), Some(store)) = (key_of(words), store()) else {
+        return false;
+    };
+    let set = set_of(key, 0, store.sets.len());
+    let held = store.lock(set);
+    matches!(find(&held, key, 0, epoch()), Some((_, true)))
+}
+
+// ---------------------------------------------------------------------------
+// The census of fill-time misses (`VICTORY_VIEW_PLACES_CENSUS=1`, read once,
+// off by default; free when off: one load of a once-read bool).
+
+pub(crate) fn census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_VIEW_PLACES_CENSUS"))
+}
+
+const HISTORY: usize = 1 << 18;
+/// By a hash of the record's key: the key and the frame its record was last
+/// written by our device (`created_now`), and the key and what last became of
+/// its place (`history_now`). Several keys share an entry: the census says
+/// "not seen" then, never another key's history.
+static CREATED: [(AtomicU64, AtomicU64); HISTORY] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; HISTORY];
+static PLACED: [(AtomicU64, AtomicU64); HISTORY] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; HISTORY];
+
+/// What became of a key's place last.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u64)]
+enum Became {
+    Placed = 1,
+    SweptStale = 2,
+    SweptUnused = 3,
+    PutOut = 4,
+}
+
+fn history_slot(key: u64) -> usize {
+    mix(key ^ 0x5851_F42D_4C95_7F2D) as usize & (HISTORY - 1)
+}
+
+/// Our device wrote a record naming `words` (`crate::descriptor` `record`).
+pub(crate) fn created_now(words: [u32; 3]) {
+    if !census_on() {
+        return;
+    }
+    let Some(key) = key_of(words) else { return };
+    let e = &CREATED[history_slot(key)];
+    e.0.store(key, Relaxed);
+    e.1.store(crate::frame::current(), Relaxed);
+}
+
+fn history_now(key: u64, became: Became) {
+    if !census_on() {
+        return;
+    }
+    let e = &PLACED[history_slot(key)];
+    e.0.store(key, Relaxed);
+    e.1.store(became as u64, Relaxed);
+}
+
+/// Kinds of a missed view, in the census line's order.
+const KINDS: [&str; 8] = ["texture view", "buffer view of a resource", "unordered texture", "unordered buffer", "placed texture", "placed buffer", "gone (no view)", "other"];
+
+fn kind_of(view: Option<&View>) -> usize {
+    let Some(view) = view else { return 6 };
+    let texture = crate::descriptor::host::is_texture_view(view);
+    match view {
+        View::Shader(..) => usize::from(!texture),
+        View::Unordered(..) => 2 + usize::from(!texture),
+        View::Placed(..) => 4 + usize::from(!texture),
+        _ => 7,
+    }
+}
+
+/// Regions of the census: `crate::ownbuf::account`'s rows (the moved
+/// reservation's parts, the tiled heap's two sides, the title's declared
+/// regions, below 4 GiB, other), then "no address" (views of texture objects).
+const REGIONS: usize = crate::ownbuf::account::REGIONS + 1;
+
+/// A table's fill found no valid place for `words` (`stale`: a place, stale).
+pub(crate) fn fill_missed(words: [u32; 3], stale: bool) {
+    if !census_on() {
+        return;
+    }
+    let Some(key) = key_of(words) else { return };
+    let view = crate::descriptor::view_of(words);
+    let kind = kind_of(view.as_ref());
+    let region = view
+        .as_ref()
+        .and_then(crate::descriptor::host::view_address)
+        .filter(|&a| a != 0)
+        .map_or(REGIONS - 1, |a| crate::ownbuf::account::region(a as usize).min(REGIONS - 2));
+    let now = crate::frame::current();
+    let created = &CREATED[history_slot(key)];
+    let age = if created.0.load(Relaxed) != key {
+        3
+    } else {
+        match now.saturating_sub(created.1.load(Relaxed)) {
+            0 => 0,
+            1..=3 => 1,
+            _ => 2,
+        }
+    };
+    let placed = &PLACED[history_slot(key)];
+    let history = if placed.0.load(Relaxed) != key {
+        0
+    } else {
+        match placed.1.load(Relaxed) {
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            _ => 4,
+        }
+    };
+    let mut c = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+    c.kinds[kind] += 1;
+    if c.regions.len() < REGIONS {
+        c.regions.resize(REGIONS, 0);
+    }
+    c.regions[region] += 1;
+    c.ages[age] += 1;
+    c.history[history] += 1;
+    c.stale += u64::from(stale);
+    c.missed += 1;
+}
+
+struct Census {
+    missed: u64,
+    stale: u64,
+    kinds: [u64; 8],
+    regions: Vec<u64>,
+    ages: [u64; 4],
+    history: [u64; 5],
+}
+
+static CENSUS: Mutex<Census> = Mutex::new(Census { missed: 0, stale: 0, kinds: [0; 8], regions: Vec::new(), ages: [0; 4], history: [0; 5] });
+
+/// With the places line: the census per frame since the last line.
+fn census_line(frames: f64) {
+    if !census_on() {
+        return;
+    }
+    let c = std::mem::replace(&mut *CENSUS.lock().unwrap_or_else(|e| e.into_inner()), Census { missed: 0, stale: 0, kinds: [0; 8], regions: Vec::new(), ages: [0; 4], history: [0; 5] });
+    if c.missed == 0 {
+        return;
+    }
+    let per = |n: u64| n as f64 / frames;
+    let mut kinds = String::new();
+    for (name, n) in KINDS.iter().zip(c.kinds) {
+        if n > 0 {
+            kinds.push_str(&format!("{name} {:.0}, ", per(n)));
+        }
+    }
+    let mut regions = String::new();
+    for (r, &n) in c.regions.iter().enumerate() {
+        if n > 0 {
+            let name = if r == REGIONS - 1 { "no address".to_owned() } else { crate::ownbuf::account::region_name(r) };
+            regions.push_str(&format!("{name} {:.0}, ", per(n)));
+        }
+    }
+    tracing::info!(
+        "view places census of the fills' misses per frame (VICTORY_VIEW_PLACES_CENSUS): {:.0} missed ({:.0} of them a stale place); by kind: {}by region: {}\
+         by the frames since our device wrote the record: same frame {:.0}, 1-3 {:.0}, 4 or more {:.0}, not seen written {:.0}; by its place before: \
+         never placed {:.0}, placed {:.0}, let go stale {:.0}, let go unused {:.0}, put out for another view {:.0}",
+        per(c.missed),
+        per(c.stale),
+        kinds,
+        regions,
+        per(c.ages[0]),
+        per(c.ages[1]),
+        per(c.ages[2]),
+        per(c.ages[3]),
+        per(c.history[0]),
+        per(c.history[1]),
+        per(c.history[2]),
+        per(c.history[3]),
+        per(c.history[4]),
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Counts: per thread, each cell written by its thread only, summed at the
 // line (exact for the line's interval, up to a count being added while the
 // line reads it).
@@ -636,6 +863,12 @@ enum Count {
     // Condition (A) of `plan.md` P.goal: descriptor work for draws' tables.
     TableMakings,
     TableCopies,
+    // Places made where the title creates a view.
+    CreateAsked,
+    CreatePlaced,
+    CreateThere,
+    CreateNotMade,
+    CreateCycles,
     TablesMade,
     TablesHashed,
     RecordsHashed,
@@ -747,6 +980,19 @@ pub(crate) fn line(frames: f64) {
             at(Count::RecordsHashed),
         );
     }
+    census_line(frames);
+    if at(Count::CreateAsked) > 0.0 {
+        tracing::info!(
+            "view places made where the title creates a view per frame (VICTORY_VIEW_PLACES_AT_CREATE now {}): {:.0} asked, {:.0} placed, \
+             {:.0} there already, {:.0} not made (no host resource known yet); {:.3} ms of the title's threads",
+            if at_create() { "on" } else { "off" },
+            at(Count::CreateAsked),
+            at(Count::CreatePlaced),
+            at(Count::CreateThere),
+            at(Count::CreateNotMade),
+            at(Count::CreateCycles) / crate::tablesfill::per_ms(),
+        );
+    }
     if at(Count::Asked) + at(Count::NotCpuOnly) + at(Count::CopiesGone) == 0.0 {
         return;
     }
@@ -800,6 +1046,45 @@ mod tests {
         // the sets are written whole when the store is made.)
         let per_place = size_of::<Mutex<Set>>() / WAYS;
         assert!(per_place <= 192, "{per_place}");
+    }
+
+    /// The census's kinds of what it cannot name (no view, not a placed kind).
+    #[test]
+    fn the_census_names_a_missing_view_and_other_kinds() {
+        assert_eq!(KINDS[kind_of(None)], "gone (no view)");
+        assert_eq!(KINDS[kind_of(Some(&View::Constant(0x1000, 256)))], "other");
+        assert_eq!(KINDS[kind_of(Some(&View::Sampler([0; 13])))], "other");
+        assert_eq!(REGIONS, crate::ownbuf::account::REGIONS + 1);
+    }
+
+    /// What a fill would find, without a copy: a valid place, none, a stale one.
+    #[test]
+    fn a_probe_says_what_a_fill_would_find() {
+        let _one = one_at_a_time();
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let Some((_heap, start, step)) = scratch(host, 2) else {
+            return;
+        };
+        let slot = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i * step };
+        TEST_ON.set(true);
+        let words = [VIEW_TAG, 0x7ffc_0001, 0x0aaa_0001];
+        let (epoch_then, gone_then) = (epoch(), GONE.load(Relaxed));
+        made(&View::Shader(0x5454_0000, None), words, slot(0), None, false, true, || {
+            null_view(host, slot(0), 4);
+            Some(None)
+        });
+        if epoch() == epoch_then && GONE.load(Relaxed) == gone_then {
+            assert_eq!(probe(words), None);
+            assert!(placed_now(words));
+        }
+        assert_eq!(probe([VIEW_TAG, 0x7ffc_0002, 0x0aaa_0001]), Some(false));
+        assert_eq!(probe([0, 1, 2]), Some(false));
+        changed();
+        assert_eq!(probe(words), Some(true));
+        assert!(!placed_now(words));
+        TEST_ON.set(false);
     }
 
     #[test]

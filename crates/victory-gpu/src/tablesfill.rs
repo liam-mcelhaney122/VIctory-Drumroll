@@ -544,6 +544,9 @@ pub(crate) enum Count {
     SlotsClaimed,
     SlotsOutside,
     FillCycles,
+    /// Fills noted at once at their first slot the fill could not write
+    /// (`VICTORY_TABLES_AT_FILL_STOP`).
+    FillsStopped,
     Binds,
     BindsAtFill,
     EntriesReadied,
@@ -617,7 +620,7 @@ pub(crate) fn cycles() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
-fn per_ms() -> f64 {
+pub(crate) fn per_ms() -> f64 {
     static PER: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *PER.get_or_init(|| {
         let (t, c) = (std::time::Instant::now(), cycles());
@@ -683,6 +686,20 @@ pub(crate) fn line(frames: f64) {
         c(Count::CheckedBinds),
         c(Count::CheckRecords),
     );
+    if stop_at_first() || c(Count::FillsStopped) > 0.0 {
+        tracing::info!(
+            "tables at fill per frame: {:.0} fills stopped at their first slot without a place (VICTORY_TABLES_AT_FILL_STOP now {})",
+            c(Count::FillsStopped),
+            if stop_at_first() { "on" } else { "off" },
+        );
+    }
+}
+
+/// Whether a fill that cannot write one of its slots is noted at once and
+/// does no other work (`VICTORY_TABLES_AT_FILL_STOP`; off by default;
+/// `crate::opted!`, so `VICTORY_AB` can alternate it).
+pub(crate) fn stop_at_first() -> bool {
+    crate::opted!("VICTORY_TABLES_AT_FILL_STOP")
 }
 
 // ---------------------------------------------------------------------------
@@ -720,6 +737,52 @@ pub(crate) fn filled(table: u64, layout: u64, kind: u32) {
     let named = counts.iter().sum::<u32>();
     let serial = Notes::serial();
     let check = check_fill_now();
+    // A table one of whose slots the fill cannot write goes the old way at
+    // its bind (every slot it reads must be the fill's): with
+    // `VICTORY_TABLES_AT_FILL_STOP`, such a table is found by a look at each
+    // slot first (no copy, no hold, no note of a buffer), and noted at once
+    // with the reason at every slot it names, so nothing of the fill's work is
+    // done for a table its bind will make again.
+    if stop_at_first() {
+        let stopped = crate::descriptor::with_heap_at(table, |host| {
+            let mut e = layout + 0x18;
+            for _ in 0..named {
+                // SAFETY: an entry of the layout the filler has just read.
+                let entry = unsafe { (e as *const u32).read_unaligned() };
+                e += 4;
+                let k = entry_slot(entry);
+                if k >= slots {
+                    continue;
+                }
+                let words = crate::ownbuf::record_words(table + u64::from(k) * 32);
+                if let Some(why) = host.fill_probe(first + k, words) {
+                    if matches!(why, Slot::NoPlace | Slot::PlaceStale) {
+                        crate::viewplace::fill_missed(words, why == Slot::PlaceStale);
+                    }
+                    return Some(why);
+                }
+            }
+            None
+        });
+        if let Some(Some(why)) = stopped {
+            let mut e = layout + 0x18;
+            for _ in 0..named {
+                // SAFETY: as above.
+                let entry = unsafe { (e as *const u32).read_unaligned() };
+                e += 4;
+                let k = entry_slot(entry);
+                if k < slots {
+                    notes.put(first + k, note_of(serial, why));
+                }
+            }
+            notes.filled(first, serial);
+            count(Count::FillsNoted, 1);
+            count(Count::FillsStopped, 1);
+            count(Count::SlotsNamed, u64::from(named));
+            count(Count::FillCycles, cycles().wrapping_sub(began));
+            return;
+        }
+    }
     let done = crate::descriptor::with_heap_at(table, |host| {
         let mut e = layout + 0x18;
         for _ in 0..named {

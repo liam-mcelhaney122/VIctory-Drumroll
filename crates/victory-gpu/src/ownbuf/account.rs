@@ -61,7 +61,7 @@ pub(crate) const REGIONS: usize = FIXED + crate::declared::ROWS;
 const REGION: [&str; FIXED] = ["res-low", "res-pool", "res-p4", "res-p5", "below-4g", "tiled-cpu", "tiled-card", "other"];
 
 /// A row's name.
-fn region_name(r: usize) -> String {
+pub(crate) fn region_name(r: usize) -> String {
     if r < FIXED { REGION[r].to_owned() } else { crate::declared::name(r - FIXED) }
 }
 
