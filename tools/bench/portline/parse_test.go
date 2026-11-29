@@ -55,6 +55,17 @@ func TestALineIsReadWithItsTotalsAndMeans(t *testing.T) {
 	if _, ok := ParseLine("some other line"); ok {
 		t.Fatal("not a port line")
 	}
+	// The messages beside the port line share its prefix but are not port
+	// lines (combined8's log; the film is cut at the port line printed with
+	// when=at_the_close_request, not at the message).
+	for _, s := range []string{
+		"2026-11-29T10:49:48.520491Z  INFO victory_gpu::portline: port conditions: the window was asked to close (WM_CLOSE); the film ends here",
+		"2026-11-29T10:46:32.054155Z  INFO victory_gpu::portline: port conditions: the world began (the first frame of 500 draws or more); totals count from here frame=1776",
+	} {
+		if _, ok := ParseLine(s); ok {
+			t.Fatalf("taken for a port line: %s", s)
+		}
+	}
 }
 
 func TestAllZeroIsZeroAndOneFigureIsNot(t *testing.T) {
@@ -191,5 +202,19 @@ func TestTablesThatFellBackAreNotZeroAndOldLogsAreNotJudgedOnThem(t *testing.T) 
 	delete(l.Total, "tables_fell_back")
 	if got := Judge(v, has)[0]; got.State != "zero" {
 		t.Fatalf("%+v", got)
+	}
+}
+
+func TestAProofRunsTripKeepsItsConditionFromZero(t *testing.T) {
+	l, _ := ParseLine(lineWith("1", 10, map[string]string{"lists_submitted": "50/5", "host_lists_submitted": "50/5", "proof_asks": "7/0.7", "proof_asks_tripped": "7/0.7"}))
+	v := func(n string) float64 { return float64(l.Total[n]) }
+	has := func(n string) bool { _, ok := l.Total[n]; return ok }
+	got := Judge(v, has)
+	if got[1].State != "not zero" || got[2].State != "zero" {
+		t.Fatalf("askings refused by the trip are still askings: %+v", got)
+	}
+	l.Total["proof_guards"] = 2
+	if Judge(v, has)[2].State != "not zero" {
+		t.Fatal("guards refused by the trip are still guards")
 	}
 }
