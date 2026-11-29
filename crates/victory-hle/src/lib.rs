@@ -37,6 +37,8 @@ pub use victory_gpu::port_descriptors;
 /// The table fill's switch and hook, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::tablefill;
+#[cfg(windows)]
+pub use victory_gpu::tablesfill;
 pub use victory_gpu::fencewait;
 #[cfg(windows)] pub use victory_gpu::drawcensus;
 /// Where the title's image is, for what the layer records or decides by the

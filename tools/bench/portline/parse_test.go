@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A line as crates/victory-gpu/src/portline.rs writes it (its test
@@ -92,6 +93,24 @@ func TestTheLastWorldLineIsTheEndFigure(t *testing.T) {
 	}
 }
 
+func TestLinesFromTheCloseOnAreLeftOut(t *testing.T) {
+	log := strings.Join([]string{
+		lineWith("1", 200, map[string]string{"tables_made": "10/1"}),
+		strings.Replace(lineWith("1", 300, map[string]string{"tables_made": "30/1"}), "02:07:30.505101Z", "02:08:10.000000Z", 1),
+	}, "\n") + "\n"
+	defer func() { CloseAt = time.Time{} }()
+	CloseAt = time.Date(2026, 11, 29, 2, 8, 0, 0, time.UTC)
+	r := Read(bufio.NewReader(strings.NewReader(log)))
+	if r.PortSeen != 1 || r.AfterClose != 1 || r.Last == nil || r.Last.Frames != 200 {
+		t.Fatalf("%d %d %+v", r.PortSeen, r.AfterClose, r.Last)
+	}
+	CloseAt = time.Time{}
+	r = Read(bufio.NewReader(strings.NewReader(log)))
+	if r.PortSeen != 2 || r.AfterClose != 0 || r.Last.Frames != 300 {
+		t.Fatalf("without -close: %d %d", r.PortSeen, r.AfterClose)
+	}
+}
+
 func TestOldLinesGiveWhatTheySay(t *testing.T) {
 	log := strings.Join([]string{
 		"2026-11-29T02:06:00Z INFO victory_gpu::draw: views of lists' tables per frame: 9999 made, 0 kept",
@@ -126,5 +145,24 @@ func TestOldLinesGiveWhatTheySay(t *testing.T) {
 	}
 	if mean("other_region_kib_walked") != 320*1024 {
 		t.Fatalf("other %v", mean("other_region_kib_walked"))
+	}
+}
+
+func TestTablesThatFellBackAreNotZeroAndOldLogsAreNotJudgedOnThem(t *testing.T) {
+	zero := map[string]string{"lists_submitted": "50/5", "host_lists_submitted": "50/5", "tables_at_fill": "9000/90"}
+	l, _ := ParseLine(lineWith("1", 10, zero))
+	v := func(n string) float64 { return float64(l.Total[n]) }
+	has := func(n string) bool { _, ok := l.Total[n]; return ok }
+	if got := Judge(v, has)[0]; got.State != "zero" {
+		t.Fatalf("tables bound at the fill are no (A) work: %+v", got)
+	}
+	l.Total["tables_fell_back"] = 2
+	if got := Judge(v, has)[0]; got.State != "not zero" {
+		t.Fatalf("%+v", got)
+	}
+	// A line of a build before the figure: judged as before.
+	delete(l.Total, "tables_fell_back")
+	if got := Judge(v, has)[0]; got.State != "zero" {
+		t.Fatalf("%+v", got)
 	}
 }

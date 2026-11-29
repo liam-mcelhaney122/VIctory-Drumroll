@@ -417,3 +417,146 @@ checked by sha256 (exe `beeb71a0...27d8`); staged `victory.exe` sha256
 diagnostics text present. Plan with `combined6-env.txt`: 83,619 known, 3,273 made before,
 fingerprint `94e57b128fdccbc5` (the plain run's), 0 bad, 0 to make, 0 to put in the library: no
 merged branch changed the translation key; no warm.
+
+**The machine turn (measured, `combined6-chain/chain.txt`):** one `--all` entry from 05:01:29 UTC;
+build check 0 crates; staging found its own staged binary (sha256 `c75b8ed7...cd419`), plan 0 to
+make and 0 to put in; rest 05:01:33-05:16:42; probes bands 0-4: cold seconds 1, 2, 1, 1, 1 (band
+1 p95 14.6 ms, worst 269.9; band 3 worst 159.6; bands 0 and 4 passed the tool's verdict on one
+cold second): **none passed the three-cold-second rule; no band gave three cold seconds**; run
+`20261129-003930-combined6` from 05:39:29, world 91.5 s after the process began (press to world
+73.0 s), harness close at film 196.7 s (start + 139 s sampling + 150 s), 340.4 s in all. Written:
+frames 470 MB, timeline 20 MB, log 28 MB.
+
+**Result (measured; readings `combined6-portline.txt`, `combined6-frame.txt`, `combined6-lag.txt`,
+`combined6-account-heap.txt`, `combined6-oldframes.txt`, `combined6-timeline-rank.txt`,
+`sheets-combined6`; means over film 0 to the close unless said):**
+- Device kept (no removal text, no panic, no ERROR line). Library `made=0 loaded=3268
+  dropped_being_made=0`; 0 world frame lines with draws being made.
+- **Picture fault, run 6 only:** the deer credit card shows in four full captures (frames 5585,
+  5593 at film 164.9-165.7 s; 5625, 5633 at 167.2-167.5 s) with the whole picture tinted purple,
+  blue noise over the background and a band of vertical stripes over the top third; frames 5577
+  (163.8 s) and 5601-5617 (166.2-166.8 s) of the same card are whole. No other world capture of
+  run 6 is like it (only these four are over 900 KB), none of run 5 (its frame 4790 shows the same
+  card whole). Cuts at 100, 157, 177 s whole against run 5 (run 6's film runs 1-6 s later by world
+  second: compared by picture). No line of a new switch stands out at 163-169 s (own heap 0 early,
+  0 left to the processor; places check 0 differences; announced misses 0; texture check 27
+  unannounced changes in that interval, its usual rate, unnamed).
+- Driver busy (over 10 ms a frame) at film 0-16 s and 42-62 s; quiet elsewhere up to the close.
+- Read-bound seconds (ab4 rule): 61.3 s (p95 1,074 ms; inside the first census window) and 162.5 s
+  (p95 1,222 ms); run 5: 160.3 s (p95 1,049 ms).
+- Port conditions per frame (5,063 frames over 238.3 s since the world, the reader's total over
+  frames, which includes 41 s after the close): A fresh_asked 3,495, tables_made 2,376 (15,001
+  slots), root_tables_made 1,533, own_tables_read 6,017, slots_mirrored 27,948, list_views_made
+  4,174, places_served 7,544, places_made 4,123; B watch_asks 152.1 walking 804 MiB (7.6 refused),
+  unwatched_asks 0, guard_blocks 37.9 (+12.0 tabled), guard_faults 10.5, refreshes 676 (3.6 MB),
+  landed card-only 61.5 KB, written-once 0, read-back 345.6 KB, unknown 382.7 KB, seals_made 0.12,
+  card_only_closed 0.01, arena_kib_walked 0, ours_kib_walked 494 MiB, announced_checks 6.17,
+  announced_misses 0 since the world; C 212 lists submitted, 211 replayed, 23,628 calls replayed,
+  host lists 0. Every condition not zero.
+- **Own heap:** start line pool_mb=1024, card_memory_in_use_mb=187, budget_mb=11316 (works);
+  refused 0 for size, full, not told; "the title's other allocator" 0.4 a frame at some seconds;
+  pool_used_kb 62,875 of 1,048,576 at film 130 s; stray_frees 0; asked without unordered access
+  since start: heap's allocator 8,194 (93,705 KB), other allocator 6,597 (18,113 KB, left to it).
+  Own heap lines at film 130 s: fills on the card from the pool 584-591 a frame (448-459 KB), from
+  a copy's source 208-216, 0 early, 0 left to the processor; title copies into the pool at their
+  place 22-26 (87-93 KB), 0 by the processor; the layer's reads of the pool 0; texture uploads out
+  of it 0; DirectStorage straight into the pool 0 compressed, 0 uncompressed (whole film).
+  Account of x948a00000 (run 5 by the same mean): fills 0 (585.0); refreshes 380.1, 1.16 MB copied
+  (739.8, 4.82 MB); sends 63.1, 0.57 MB (71.2, 2.20 MB); kernel askings booked to it 123.4 walking
+  287 MB (171.7, 565 MB); landed 658 KB = unknown 415, read-back 168, card-only 75, written-once 0
+  (1,007 KB). Card memory in use median 8,066 MB (run 5 7,706); private median 22,786 MB (21,894).
+- **Our own memory:** 16 upload arenas allocated unwatched; no line says an arena was opened in
+  place and none says one was refused: no host copy of an arena was asked for (arena_kib_walked 0,
+  arena_refreshes 0, unwatched_asks 0), so "in place" is not tested. VICTORY_UNWATCHED_CPU:
+  0x9b4c00000 (20 MB) and 0xabce30000 (13 MB) unwatched, never asked. VICTORY_MEMORY_ANNOUNCED=check:
+  answers, kib, partial 0 (check form), writes 0, checks 6.17 a frame, misses 0 and extra 0 over the
+  film, but **two misses 0.15 s before the world**: the first askings of a 64 MiB arena (0xb363c0000:
+  1,018 pages, 16,288 4 KiB parts unannounced) and of the 16 MiB directory (0xb353c0000: 256 pages,
+  4,094 parts). The other watch row 6.65 askings / 266 MB (run 5 7.55 / 302 MB).
+- **Textures (VICTORY_OWN_TEXTURES=check):** announced 369.6, detiled by announcement 85.9 (3.4 MB),
+  held 6.6, old path 2.9 (watch asks 1.27, guard asks 0.03), hashed 1,517 KiB, looks 8.4; changes
+  announced 0, **unannounced 0.83 a frame (4,196 since the world)**: the log names only its first
+  100 (its limit), all one texture at the start screen (0x54cc00000, 2,211,840 bytes, tiled heap's
+  card view, 34 blocks shown elsewhere, path "a hash, tile table" 99 and "a look after an upload"
+  1, no landing near, no guard fault naming a writer); none in the world is named. Looks after
+  upload 128 a second (run 5 2,251); texture refreshes 7.6 ms a frame on all threads (run 5 6.1), of
+  it watch and guards 0.0 (1.1).
+- **View places:** asked 17,717 a frame, served 10,319, made and placed 5,433; missed empty 4,493,
+  other epoch 1,497, another view 1,245; swept 3,014; the check compared 31,117 hits: 0 bytes, 0
+  twins, 0 resources, 0 not made differed. Condition (A) line: 5,075 descriptors made, 8,437 copied
+  from places, 2,732 tables made afresh, 10,820 tables hashed (104,514 records).
+- **Census of 0x900000000:** windows of 10, 20, 20 frames at film 60, 112, 177 s: the title's first
+  page reads 20,631 / 26,850 / 23,972 a frame (48,530 / 59,981 / 47,031 different pages), the
+  title's own bytes but 0.4-2.0 a frame landed read-back; reads lost to a full table 84,943 /
+  260,487 / 222,629; the census's own work 61.5 / 71.7 / 60.2 ms a frame and re-guarding 62.4 /
+  57.3 / 50.9 ms a frame. "Layer's own" 529 / 420 / 497 a frame, of which VCRUNTIME140 <
+  victory.exe+0x7400cb (port_descriptors::copied, by llvm-symbolizer on the staged pdb) is the
+  title's own memcpy of 512 bytes to its stack, from title+0x4dad18b < +0x4dad0eb < +0x3533d <
+  +0x4e37e8b < +0x43a72f2 < +0x6d8f02 < +0x537f832. Device kept, picture whole in all three windows.
+- **Merged reads:** check 2,265 slices compared (62.3 MB), 0 differed, 0 failed. Film 0-196.7 s:
+  221,494 requests in 121,330 file reads (54,269 joined reads with 154,433 requests, 67,061 single),
+  7,367 MB read for 7,180 MB asked; run 5 222,633 requests in 222,633 reads. Whole-batch
+  submit-to-done is not in the per-second line: not measured.
+- **Frame (port line intervals, quiet driver, up to the close):** film 21-113 s median 49.8 ms (13
+  intervals), 113-155 s 45.9 ms (7), 178-196.7 s 34.7 ms (2). Run 5 by its old lines 45.4-48.0 at
+  113-155 s; plain run 43.3. Slow with a quiet driver: 93-115 s (62-102 ms; run 5's old lines 57-87
+  ms there; the census window at 112 s lies in it) and 156-167 s (65-91 ms).
+- **Timeline:** asked at process 198 s, it fell at about film 107 s (world 91.5 s into the process,
+  not 69): 8 frames, 66.4 ms; behind the present: a title thread outside our spans
+  (title+0x2215ea1) 14.52, a landing's job 10.58, a streaming request 4.62, landing spread 4.23, the
+  card running 3.77, the bind 3.54, woken not running 2.79, a joined read 2.15. Not the quiet
+  stretch: not comparable with run 5's window at film 127 s.
+
+## 12. The split run 6a (`combined6a`, 2026-11-29; run `20261129-014106-combined6a`)
+
+Marks as in sections 1-11. Readings beside the staged binary: `combined6a-chain\`,
+`combined6a-cardnoise.txt` (`tools/bench/combined/cardnoise.py`), `combined6a-portline.txt`,
+`combined6-portline-to-close.txt`, `combined6a-frame.txt`, `sheets-combined6a\`,
+`frames-combined6a\dense.vfr` and `frames-combined6a\png\`.
+
+**What differs from run 6 (read):** the same staged binary (sha256 `c75b8ed7...cd419`, checked
+before the plan and again before the run) and cache folder `cache-place`; the set
+`combined6a-env.txt` (`34590fb26`, 105 switches) is run 6's without `VICTORY_OWN_TEXTURES` and
+`VICTORY_OWN_TEXTURES_SAMPLE`; outputs only beside that: `VICTORY_CAPTURE_DENSE=160-172` with
+`VICTORY_CAPTURE_DENSE_DIV=1` (every presented frame of film 160-172 s at full size, read back in
+the present's own list), its own capture and timeline folders.
+
+**Chain (measured):** one `--all` entry from 06:03:22 UTC; plan 0 to make, 0 to put in (fingerprint
+`94e57b128fdccbc5`); rest 06:03:25-06:18:27; probes bands 5-9: cold seconds 0, 0, 1, 2, 1, none
+passed (no band gave three cold seconds); run from 06:41:05, world at 06:42:19.86, harness close at
+film 195.1 s. Written: frames 1,458 MB (of it `dense.vfr` 1,045 MB: 168 frames 4986-5153, none left
+out, film 160.00-171.85 s; the capture's own cost: those 12 s ran at 71 ms a frame, derived from
+168 frames over 11.85 s), timeline 18 MB.
+
+**Result (measured):**
+- Device kept (no removal text, no panic, no ERROR line). Library `made=0 loaded=3267
+  dropped_being_made=1`: the one dropped draw was at 06:41:17, at the start screen (1 draw a frame),
+  62 s before the world; no world frame line has draws being made.
+- **The deer card is whole.** By numbers (`cardnoise.py`: pixel-to-pixel noise and colour of the
+  right-hand background at x 1150-1900, y 560-900): run 6's faulty full-size frames 5585, 5593, 5625
+  measure noise 19.4-20.6 with blue 98-111; its plain card frames 5577 and 5601 measure 0.00 and RGB
+  32/32/44. All 168 dense frames of 6a measure noise 3.36 at most. By eye (five full-size frames
+  exported with `flashes.py --frames`): 5038 (film 164.5 s) the deer card with "Animation Technology
+  Direction", whole; 5050 (165.6 s) the shark card; 5086 (167.4 s) the shark card with "Graphics and
+  VFX Technology Direction", whole. Run 5's order is the same (deer, then shark with these credits).
+- **What run 6 showed is a stale picture:** in run 6 the shark's art never appears in any saved
+  frame of 163.8-167.9 s: the deer's art stays in its place, with the shark card's credits (frames
+  5585-5633), in four of them tinted purple with blue noise and a striped band; then the next scene.
+  So the fault is a texture of the card not brought up to date (and part-garbage in some frames),
+  which `VICTORY_OWN_TEXTURES=check` allows for the 15 of 16 taken textures that follow
+  announcements only. Read with the stage's own report that video planes are never announced, and
+  the one named unannounced texture of run 6 (0x54cc00000, 2,211,840 bytes = 1,920 x 1,152 at one
+  byte, a padded 1080-line luma plane: the coordinator's derivation): the credits' art is most
+  likely video. **The cause is the texture stage** (one switch differs; derived from this run and
+  run 6, not shown at the code).
+- Elsewhere: sheets against run 5 (early 20-90, cut 100, 155-190, end 195-240) show the same film,
+  1-2 s later by world second; no world capture of 6a is over 900 KB (the faulty frames of run 6
+  were the only ones).
+- **What the texture switch had taken off the old path** (port line, per frame, both up to the
+  close; run 6 / 6a): guard_blocks 43.6 / 69.4, guard_faults 11.4 / 36.9, tex_old_path 3.1 / 39.3,
+  tex_guard_asks 0.01 / 5.44, tex_watch_asks 1.23 / 1.23, tex_hashed_kib 1,406 / 9,815, tex_looks
+  9.7 / 171.4; watch_asks 156.9 / 161.5 (refused 8.4 / 14.1), watch_kib_walked 852 / 857 MiB. The
+  rest within a few per cent.
+- Frame (port line intervals, quiet driver, up to the close; a picture run, not compared): 21-113 s
+  48.8 ms, 113-155 s 43.9 ms, 178-195 s 34.2 ms (2 intervals); the dense window's interval 161-166 s
+  88.5 ms.

@@ -229,6 +229,23 @@ pub fn run(
         );
         victory_hle::port_descriptors::hooked(image.base(), size, patched);
     }
+    // Tables written at the title's fill (VICTORY_TABLES_AT_FILL=1): the
+    // title's frame allocator pool made smaller, so that its view heap is the
+    // host's slot for slot. (The fill's hooks are the table fill's, below.)
+    #[cfg(windows)]
+    if execute && victory_hle::tablesfill::wanted() {
+        let size = image.info().size_of_image as usize;
+        let most = victory_hle::tablesfill::pool_most();
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // stub's notes are a static of the layer's.
+        let done = unsafe { victory_loader::pool_blocks::apply(image.base(), size, most, victory_hle::tablesfill::pool_seen_address()) }
+            == victory_loader::pool_blocks::Hooked::Done;
+        println!(
+            "tables at fill: the title's frame allocator pool {}",
+            if done { format!("at most {most} blocks of 128 KiB") } else { "left as the title sets it, tables go the old way".to_owned() }
+        );
+        victory_hle::tablesfill::pool_patched(image.base(), done);
+    }
     // The table fill (VICTORY_TABLE_FILL): the title's calls of its
     // descriptor table filler tell the layer what they filled.
     #[cfg(windows)]
