@@ -103,3 +103,49 @@ Switch `VICTORY_LAND_READ_ONLY` (`crate::landread`), off by default, read once: 
   leave-out can be lost the same way (derived from the order in `card_before`).
 - Bring-backs fetch synchronously on the thread that asks (a title thread at its lock, the
   submitting thread in `card_take`), behind what is on the queue.
+
+## 4. With `VICTORY_CARD_UA` and `fast/ownheap` (read: `cardua.rs` head, `fast/ownheap` `re_notes/ownheap.md` 4, 9, 10)
+
+- Both use the same signal: a way of making (`Made`) the title never locked is one it does not
+  read. `cardua` acts at the allocation: the buffer's memory is card memory the processor maps,
+  so nothing is landed and a misjudged read is still right (slow). This stage acts on buffers
+  already in title memory: what `cardua` does not take (made before it, bigger than its 1 MiB,
+  pool full, none of its three rules met, not made by `title+0x6dc20`). A pool buffer's copy is
+  a copy in place, which `Shadow::alone_over` refuses, so the two never act on one buffer.
+- Must stay landed (both refuse): buffers of a locked way (the heap's read-back family read
+  through memcpy, the coherent region's 56), dynamic ones, memory with no buffer object.
+- Can live on the card: unordered-access buffers of never-locked ways; better through `cardua`
+  (no copy, reads correct), else with their landings left out here (reads would see older bytes;
+  a later lock brings them back).
+
+## 5. The port-conditions line (`fast/portline`, merged)
+
+Three figures added after `landed_unknown`: `landed_unread` (bytes landed into buffers the rule
+finds unread; counted with the switch off too), `left_on_card`, `brought_back`. The reader's B3
+counts `landed_unread` towards "not zero" when the log has it. What stays "not known" is
+`landed_unknown` and `landed_dynamic` as that line classes them (first byte, untranslated
+address): with this stage, never-locked buffers in them are either left on the card or counted
+in `landed_unread`; the rest is memory with no buffer object and buffers of locked ways, which
+this stage lands and takes as read.
+
+## 6. Tests (run 2026-11-28 night on `1cacb7221` = this branch with `fast/combined` `883569bea`)
+
+`cargo_slot.py test --profile diag --features diagnostics`: victory-gpu 888 passed, 0 failed;
+victory-loader 105 (+2, +1); victory-hle 196 (+1, +1); `check -p victory-gpu` without
+diagnostics clean; `go test` of `tools/bench/portline` ok. On the earlier merge (`28be16bbb`)
+`timeline::report::tests::real_waits_are_recorded_with_who_ended_them` failed once in the suite
+and passed alone on `1cacb7221` (and in the suite there).
+
+## 7. The proposed runs (not made)
+
+On top of `combined5-env.txt` (or whatever the next combined set is):
+1. Timing: `VICTORY_LAND_READ_ONLY=1`. Read: the `landed only where read` line (left by class,
+   not alone, sends cut, bring-backs by cause and their ms, fences told early); the port line's
+   B3 figures; the relay's landing time and "fences set by the relay ... behind flights with
+   something to land"; device not removed; the film whole at 155-190 s; the picture where
+   read-back feeds it (what the 56 buffers feed is not named here; the frames to compare are
+   the full captures of the existing set).
+2. Check: `VICTORY_LAND_READ_ONLY=check` with the census of run 4
+   (`VICTORY_READ_SITES=0x948a00000+0x4fd00000`, `VICTORY_READ_SITES_CENSUS=1`): census hits on
+   marked pages must be 0 reads; any instruction named is a buffer the rule gets wrong.
+3. Trip, only if 2 names something: `VICTORY_LAND_READ_ONLY=trip` with the same census.
