@@ -366,7 +366,7 @@ pub(crate) fn meets(ranges: &[(u64, u64)], at: u64, len: u64) -> bool {
     ranges.get(i).is_some_and(|r| r.0 < end)
 }
 
-fn exclude(at: u64, len: u64, heap: (u64, u64, u64), why: &'static str) {
+pub(crate) fn exclude(at: u64, len: u64, heap: (u64, u64, u64), why: &'static str) {
     let (cpu, size, card) = heap;
     let other = if at >= card && at < card + size { at - card + cpu } else if at >= cpu && at < cpu + size { at - cpu + card } else { return };
     let new = {
@@ -383,7 +383,7 @@ fn exclude(at: u64, len: u64, heap: (u64, u64, u64), why: &'static str) {
                 address = format_args!("{at:#x}"),
                 bytes = len,
                 why,
-                "own textures: tiled-heap memory the title locked stays on the old path"
+                "own textures: tiled-heap memory the title writes on the processor stays on the old path"
             );
         }
     }
@@ -395,6 +395,20 @@ pub(crate) fn locked(at: usize, size: usize, description: usize) {
     if !on() {
         return;
     }
+    // Anywhere, for the comparing log only: whether a change's memory was
+    // ever locked (a texture of the pool written under a lock is one the
+    // lock-to-unlock span can announce).
+    if checking() {
+        let mut r = LOCKED_ANYWHERE.write().unwrap_or_else(|e| e.into_inner());
+        if size != 0 && r.len() < LOCKED_ANYWHERE_MOST {
+            join_in(&mut r, at as u64, size as u64);
+        }
+        if let Some((memory, len)) = crate::ownres::texture_object_memory(description as u64)
+            && r.len() < LOCKED_ANYWHERE_MOST
+        {
+            join_in(&mut r, memory, len);
+        }
+    }
     let Some(heap) = crate::ownres::tiled_heap() else {
         return;
     };
@@ -405,6 +419,30 @@ pub(crate) fn locked(at: usize, size: usize, description: usize) {
         && in_tiled(memory, len, heap)
     {
         exclude(memory, len, heap, "a locked texture's memory");
+    }
+}
+
+/// Every range the title locked, any region (when comparing; bounded).
+static LOCKED_ANYWHERE: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+const LOCKED_ANYWHERE_MOST: usize = 1 << 16;
+
+fn locked_anywhere(at: u64, len: u64) -> bool {
+    meets(&LOCKED_ANYWHERE.read().unwrap_or_else(|e| e.into_inner()), at, len)
+}
+
+/// The title made an instance list (R5: a buffer over memory another object
+/// brought, title+0xad0b5c from title+0x59f9d) at `[at, at + len)`: its
+/// processor writes it every so often with no word (title+0x55c76f0's
+/// half-float per entity, the matrix stores of title+0x4f14830, the float
+/// adds of title+0xa124e0), so its memory stays on the old path for the run.
+pub(crate) fn instance_list(at: u64, len: u64) {
+    if !on() {
+        return;
+    }
+    if let Some(heap) = crate::ownres::tiled_heap()
+        && in_tiled(at, len, heap)
+    {
+        exclude(at, len, heap, "an instance list (R5)");
     }
 }
 
@@ -625,6 +663,13 @@ pub(crate) fn changed(at: usize, len: usize, then: Option<u64>, how: &'static st
             {
                 e.writer = Some(w);
             }
+            // No writer yet for a tiled-heap texture on the old path without
+            // guards (a look, a hash through the tile table): its blocks are
+            // guarded once, so that the next write faults and is named.
+            if first && writer.is_none() && tiled && !excluded(at as u64, len as u64) {
+                let _ = crate::watch::writes(at, at + len, true);
+                add(Fig::TexWriterTraps, 1);
+            }
             if first {
                 let elsewhere = crate::inplace::shown_elsewhere(at & !0xffff, at + len).len();
                 tracing::warn!(
@@ -632,7 +677,8 @@ pub(crate) fn changed(at: usize, len: usize, then: Option<u64>, how: &'static st
                     bytes = len,
                     path = how,
                     in_tiled_heap = tiled,
-                    locked = excluded(at as u64, len as u64),
+                    left_out = excluded(at as u64, len as u64),
+                    locked_anywhere = locked_anywhere(at as u64, len as u64),
                     blocks_shown_elsewhere = elsewhere,
                     // A writer of ours that announces nothing: the relay's
                     // landing of what shaders wrote.
@@ -660,6 +706,25 @@ pub(crate) fn line(when: &str) {
     top.sort_by(|a, b| b.1.count.cmp(&a.1.count).then(a.0.cmp(&b.0)));
     let addresses = top.len();
     let tiled_changes: u64 = top.iter().filter(|t| t.1.tiled).map(|t| t.1.count).sum();
+    let open: Vec<(usize, Unannounced)> = top
+        .iter()
+        .filter(|(a, e)| e.tiled && !excluded(*a as u64, e.bytes as u64))
+        .take(40)
+        .cloned()
+        .collect();
+    let open_changes: u64 = top.iter().filter(|(a, e)| e.tiled && !excluded(*a as u64, e.bytes as u64)).map(|t| t.1.count).sum();
+    let describe = |(a, e): &(usize, Unannounced)| {
+        format!(
+            "{a:#x}:{}x{}B:{}{}{}{}",
+            e.count,
+            e.bytes,
+            e.how.replace(' ', "_"),
+            if e.tiled { ":tiled" } else { "" },
+            if locked_anywhere(*a as u64, e.bytes as u64) { ":locked" } else { "" },
+            e.writer.map(|w| format!(":by_{}", writer_name(w))).unwrap_or_default()
+        )
+    };
+    let open_shown: Vec<String> = open.iter().map(describe).collect();
     let shown: Vec<String> = top
         .iter()
         .take(12)
@@ -675,13 +740,15 @@ pub(crate) fn line(when: &str) {
         })
         .collect();
     tracing::info!(
-        "own textures since the start: announced {} | locked memory left out {} KiB | compared changes: announced {}, unannounced {} ({} of them in the tiled heap) over {} addresses | busiest: {} | when={}",
+        "own textures since the start: announced {} | memory left out (locked, instance lists) {} KiB | compared changes: announced {}, unannounced {} ({} of them in the tiled heap, {} of those not left out) over {} addresses | tiled, not left out: {} | busiest: {} | when={}",
         sources.join(" "),
         EXCLUDED_BYTES.load(Relaxed) / 1024,
         ANNOUNCED_ALL.load(Relaxed),
         UNANNOUNCED_ALL.load(Relaxed),
         tiled_changes,
+        open_changes,
         addresses,
+        if open_shown.is_empty() { "none".to_owned() } else { open_shown.join(" ") },
         if shown.is_empty() { "none".to_owned() } else { shown.join(" ") },
         when.replace(' ', "_")
     );
