@@ -954,6 +954,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool, who: &Who) -> 
                     // (Only whether there is an allocator is looked at.)
                     let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
                     super::reset_own(list, allocator, w[0] as This);
+                    super::set_case(list, who.case.clone());
                     if let Some(case) = &who.case {
                         case.arm(forms::Side::Stream, list);
                     }
@@ -1040,7 +1041,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool, who: &Who) -> 
         forms::flush();
     }
     if closed && let Some(case) = &who.case {
-        case.side_done(forms::Side::Stream);
+        case.side_done(forms::Side::Stream, super::tail_of(list));
+        super::set_case(list, None);
     }
     (calls, closed)
 }
@@ -1202,7 +1204,7 @@ fn host_close(this: This) -> HRESULT {
     }
     // SAFETY: as in `host_call`.
     if let Some(case) = unsafe { &(*this.cast::<List>()).case } {
-        case.side_done(forms::Side::Host);
+        case.side_done(forms::Side::Host, super::tail_of(this));
     }
     closed
 }
@@ -1214,15 +1216,13 @@ fn host_close(this: This) -> HRESULT {
 /// stream is closed and the list is not compared (named by `op`). Memory
 /// handed out is the host list's: the stream has a mark in its place.
 fn shadow_takes(this: This, op: u64) -> bool {
-    const ELSEWHERE: [u64; 14] = [
+    // (Waits, writes at the bottom of the pipe and syncs stay in the list
+    // they are recorded in, with the queue's cuts on, as the line has them:
+    // a wait cuts the stream's own list, a write is held by its host list.)
+    const ELSEWHERE: [u64; 9] = [
         Plain::BEGIN_QUERY as u64,
         Plain::END_QUERY as u64,
         Plain::RESOLVE_QUERIES as u64,
-        Plain::WAIT_VALUE as u64,
-        Plain::WAIT_VALUE64 as u64,
-        Plain::WRITE32 as u64,
-        Plain::WRITE64 as u64,
-        Plain::SYNC as u64,
         Plain::COPY_BUFFER as u64,
         Plain::COPY_RESOURCE as u64,
         Plain::COPY_RESOURCE_X as u64,
@@ -1235,7 +1235,8 @@ fn shadow_takes(this: This, op: u64) -> bool {
         front.put(MARK, &[]);
         return false;
     }
-    if ELSEWHERE.contains(&op) {
+    let waits = [Plain::WAIT_VALUE as u64, Plain::WAIT_VALUE64 as u64];
+    if ELSEWHERE.contains(&op) || (waits.contains(&op) && !crate::queue::cuts()) {
         // SAFETY: as in `host_call`.
         if let Some(case) = unsafe { &(*this.cast::<List>()).case } {
             case.abort(op_name(op));
@@ -1460,5 +1461,192 @@ mod tests {
                 drop(Box::from_raw(l.cast_mut().cast::<List>()));
             }
         }
+    }
+
+    /// A title list of ours for the tests below: of the host form (with a host
+    /// list from the pool, open, as after a reset) or in the stream (its
+    /// recording begun).
+    fn test_list(kind: u32, form: Form) -> This {
+        let host = form != Form::Stream;
+        let l: This = Box::into_raw(super::super::boxed(kind, std::ptr::null(), !host)).cast_const().cast();
+        // SAFETY: made here, used by this thread only.
+        let list = unsafe { &mut *l.cast_mut().cast::<List>() };
+        list.form = form;
+        if !host {
+            list.thin.begin(Who { kind, ..Default::default() }, std::ptr::null());
+        }
+        l
+    }
+
+    /// Lets go of a list `test_list` made.
+    fn drop_list(l: This) {
+        // SAFETY: made by `boxed`; nothing refers to it any more.
+        drop(unsafe { Box::from_raw(l.cast_mut().cast::<List>()) });
+    }
+
+    /// The stream's recording of `l`, run to its end here (the tests have no
+    /// list threads), and the list of ours it went to.
+    fn run_stream(l: This) -> (Arc<Recording>, This) {
+        let recording = front(l).recording.clone().expect("begun");
+        recording.run();
+        assert!(recording.done(), "translated to its close");
+        let back = recording.back();
+        (recording, back)
+    }
+
+    /// A reset as the title's (the direct form's own: the tests do not choose).
+    fn reset_test_list(l: This) {
+        let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+        assert_eq!(super::super::reset_own(l, allocator, std::ptr::null()), S_OK);
+    }
+
+    /// The parts a list of ours leaves for its submission (waits and writes).
+    fn parts_of(back: This) -> Vec<super::super::oracle::Part> {
+        super::super::tail_of(back).parts
+    }
+
+    /// A host list that holds only a wait (the prologue's, before a tag change
+    /// closes it) leaves one part that stands at the wait, as its stream does.
+    #[test]
+    fn a_list_that_holds_only_a_wait_stands_at_it_in_both_forms() {
+        if crate::host::host().is_none() || !crate::queue::cuts() {
+            return;
+        }
+        let value = Box::new(0u64);
+        let at = std::ptr::from_ref(&*value) as u64;
+        let host_list = test_list(0, Form::Host);
+        host::wait_value64(host_list, at, 7, 1);
+        assert_eq!(host::list_close(host_list), S_OK);
+        let recordings = submitted(&[host_list]);
+        let from_host = parts_of(recordings[0].back());
+        let streamed = test_list(0, Form::Stream);
+        wait_value64(streamed, at, 7, 1);
+        let _ = list_close(streamed);
+        let (_r, back) = run_stream(streamed);
+        let from_stream = parts_of(back);
+        assert_eq!(from_host, from_stream);
+        assert_eq!(from_host.len(), 1, "a wait before any work cuts nothing: {from_host:?}");
+        assert_eq!(from_host[0].waits, vec![(at, 7, 1, true)]);
+        assert!(super::super::cut_list(recordings[0].back()) && super::super::cut_list(back));
+        drop(recordings);
+        drop_list(host_list);
+        drop_list(streamed);
+    }
+
+    /// The second list of a job (after a tag change or a size flush): what the
+    /// first set is not carried over in either form; the second records it
+    /// again, and its host calls are the same both ways.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_list_begun_in_the_middle_of_a_pass_inherits_nothing_in_either_form() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let l = test_list(0, Form::Host);
+        host::stencil_ref(l, 5);
+        host::blend_factor(l, [0.5f32; 4].as_ptr().cast());
+        let _ = host::list_close(l);
+        let first = submitted(&[l]);
+        drop(first);
+        // The second list of the job, recorded both ways.
+        reset_test_list(l);
+        let case = super::super::oracle::Case::new(0, None, Some(1));
+        // SAFETY: made by `test_list`, used by this thread only.
+        let list = unsafe { &mut *l.cast_mut().cast::<List>() };
+        list.form = Form::Both;
+        list.case = Some(case.clone());
+        list.thin.begin(Who { kind: 0, pass: 0, case: Some(case.clone()) }, std::ptr::null());
+        case.arm(forms::Side::Host, l);
+        both::stencil_ref(l, 5);
+        both::draw(l, 3, 1, 0, 0);
+        let _ = both::list_close(l);
+        let (_r, _back) = run_stream(l);
+        let (found, calls) = case.found().expect("compared");
+        assert_eq!(found, Vec::<String>::new());
+        assert!(calls[0] >= 1 && calls[0] == calls[1], "the stencil reference recorded again on both sides: {calls:?}");
+        drop_list(l);
+    }
+
+    /// A wait on a host list for what a list in the stream writes at the
+    /// bottom of its pipe, and the other way round, submitted in that order:
+    /// the write is held by the writing list's host list, the wait stands at
+    /// the waiting one's part, both keyed on the list, and the recordings come
+    /// in the title's order.
+    #[test]
+    fn waits_and_writes_go_with_their_lists_across_the_forms() {
+        if crate::host::host().is_none() || !crate::queue::cuts() {
+            return;
+        }
+        let value = Box::new(0u64);
+        let at = std::ptr::from_ref(&*value) as u64;
+        for writer_streams in [true, false] {
+            let (writer, waiter) = if writer_streams {
+                (test_list(0, Form::Stream), test_list(0, Form::Host))
+            } else {
+                (test_list(0, Form::Host), test_list(0, Form::Stream))
+            };
+            // Some work first, so that the wait cuts the waiting list.
+            if writer_streams {
+                write64(writer, at, 9, 0, 0);
+                let _ = list_close(writer);
+                host::stencil_ref(waiter, 1);
+                host::wait_value64(waiter, at, 7, 9);
+                host::stencil_ref(waiter, 2);
+                let _ = host::list_close(waiter);
+            } else {
+                host::write64(writer, at, 9, 0, 0);
+                let _ = host::list_close(writer);
+                stencil_ref(waiter, 1);
+                wait_value64(waiter, at, 7, 9);
+                stencil_ref(waiter, 2);
+                let _ = list_close(waiter);
+            }
+            let recordings = submitted(&[writer, waiter]);
+            assert_eq!(recordings.len(), 2);
+            for r in recordings.iter() {
+                if !r.done() {
+                    r.run();
+                }
+            }
+            let (written, waiting) = (parts_of(recordings[0].back()), parts_of(recordings[1].back()));
+            assert_eq!(written.len(), 1);
+            assert_eq!(written[0].writes, vec![(at, "Value(9)".to_owned(), 8)], "streams: {writer_streams}");
+            assert_eq!(waiting.len(), 2, "cut at the wait: {waiting:?}");
+            assert_eq!((waiting[0].waits.len(), &waiting[1].waits), (0, &vec![(at, 7, 9, true)]));
+            drop(recordings);
+            drop_list(writer);
+            drop_list(waiter);
+        }
+    }
+
+    /// The title's compute calls recorded both ways and compared (with no
+    /// pipeline bound: what our methods make of the calls themselves; a
+    /// translated pipeline is out of a test's reach, see
+    /// `crate::replay::tap`'s test for compute host calls compared).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn compute_calls_recorded_both_ways_are_compared() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let l = test_list(2, Form::Host);
+        let case = super::super::oracle::Case::new(2, None, Some(0));
+        // SAFETY: made by `test_list`, used by this thread only.
+        let list = unsafe { &mut *l.cast_mut().cast::<List>() };
+        list.form = Form::Both;
+        list.case = Some(case.clone());
+        list.thin.begin(Who { kind: 2, pass: 0, case: Some(case.clone()) }, std::ptr::null());
+        case.arm(forms::Side::Host, l);
+        both::compute_constant(l, 0, 7, 0);
+        both::compute_view(l, 1, 0);
+        both::dispatch(l, 4, 2, 1);
+        both::execute_indirect(l, std::ptr::null(), 1, std::ptr::null(), 0, std::ptr::null(), 0);
+        both::execute_indirect(l, std::ptr::null(), 1, std::ptr::null(), 0, std::ptr::null(), 0);
+        both::sync(l, 0, 0, 0, 0);
+        let _ = both::list_close(l);
+        let (_r, _back) = run_stream(l);
+        let (found, _calls) = case.found().expect("compared");
+        assert_eq!(found, Vec::<String>::new());
+        drop_list(l);
     }
 }

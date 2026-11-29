@@ -803,6 +803,48 @@ fn cut(this: This, wait: ValueWait) {
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
     }
+    rearm(this);
+}
+
+/// After list `this`'s host list was replaced by a cut: a list recorded both
+/// ways goes on writing its calls down from the new one ([`oracle`]; the
+/// side is the title's host list, or the stream's list of ours).
+#[cfg(windows)]
+fn rearm(this: This) {
+    // SAFETY: one of our lists, recorded by this thread now.
+    let list = unsafe { &*this.cast::<List>() };
+    if let Some(case) = list.case.clone() {
+        let side = if list.form == forms::Form::Both { forms::Side::Host } else { forms::Side::Stream };
+        case.rearm(side, this);
+    }
+}
+
+/// The case of the oracle list `this` (one of ours, the stream's side) is
+/// part of from its reset on.
+#[cfg(windows)]
+pub(crate) fn set_case(this: This, case: Option<std::sync::Arc<oracle::Case>>) {
+    // SAFETY: a list of ours, recorded by this thread only.
+    unsafe { (*this.cast_mut().cast::<List>()).case = case };
+}
+
+/// What list `this` leaves besides its calls, for the oracle: the writes
+/// its host lists hold for after their run, in order, and the waits each part
+/// stands at (the parts it was cut into, the current one last).
+#[cfg(windows)]
+pub(crate) fn tail_of(this: This) -> oracle::Tail {
+    // SAFETY: one of our lists, closed by this thread just now.
+    let list = unsafe { &*this.cast::<List>() };
+    let wait = |w: &ValueWait| (w.address, w.comparison, w.reference, w.wide);
+    let writes = |h: &crate::host::HostList| {
+        h.deferred_writes().into_iter().map(|(at, what, n)| (at as u64, format!("{what:?}"), n)).collect::<Vec<_>>()
+    };
+    let mut parts: Vec<oracle::Part> =
+        list.earlier.iter().map(|p| oracle::Part { waits: p.waits.iter().map(wait).collect(), writes: writes(&p.host) }).collect();
+    parts.push(oracle::Part {
+        waits: list.gate.iter().map(wait).collect(),
+        writes: list.host.as_ref().map(writes).unwrap_or_default(),
+    });
+    oracle::Tail { parts }
 }
 
 /// Whether list `this` recorded a wait for a memory value (with waits cut
@@ -1144,6 +1186,7 @@ fn reset_title(this: This, allocator: This, pipeline: This) -> HRESULT {
     let kind = list.kind;
     let pass = forms::pass_now();
     let place = forms::pass_place(pass);
+    let fragment = forms::fragment_now();
     let mut form = forms::choose(kind, pass);
     if form != Form::Stream && list.host.is_none() {
         match fresh_closed() {
@@ -1175,7 +1218,7 @@ fn reset_title(this: This, allocator: This, pipeline: This) -> HRESULT {
         }
         Form::Both => {
             let result = reset_own(this, allocator, pipeline);
-            let case = oracle::Case::new(kind, pass);
+            let case = oracle::Case::new(kind, pass, fragment);
             set_form(list, Form::Both);
             list.case = Some(case.clone());
             thin::begin(this, Who { kind, pass: place, case: Some(case.clone()) }, pipeline);
@@ -2908,6 +2951,7 @@ fn value_written(this: This, address: u64, value: u64) {
                 .unwrap_or_else(|e| e.into_inner())
                 .replay(host);
         }
+        rearm(this);
     }
     #[cfg(not(windows))]
     let _ = (this, address, value);
@@ -2932,94 +2976,103 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
 const METHODS: [(usize, *const ()); 52] = [
-    (0, list_query as *const ()),
-    (2, list_release as *const ()),
-    (7, object::parent_device as *const ()),      // 0x38
-    (8, list_type as *const ()),                  // 0x40
-    (9, close as *const ()),                      // 0x48
-    (10, reset as *const ()),                     // 0x50
-    (12, state::draw as *const ()),               // 0x60 instanced
-    (13, state::draw_indexed as *const ()),       // 0x68 indexed
-    (14, state::dispatch as *const ()),           // 0x70
-    (15, copy_buffer_region as *const ()),        // 0x78
-    (16, copy_texture_region as *const ()),       // 0x80
-    (17, copy_resource as *const ()),             // 0x88
-    (19, resolve as *const ()),                   // 0x98
-    (20, state::topology as *const ()),           // 0xa0
-    (21, state::viewports as *const ()),          // 0xa8
-    (22, state::scissors as *const ()),           // 0xb0
-    (23, state::blend_factor as *const ()),       // 0xb8
-    (24, state::stencil_ref as *const ()),        // 0xc0
-    (25, set_pipeline as *const ()),              // 0xc8
-    (26, barrier as *const ()),                   // 0xd0
-    (32, state::heaps as *const ()),              // 0x100
-    (33, ignored_state as *const ()),             // 0x108 compute root signature
-    (34, ignored_state as *const ()),             // 0x110 graphics root signature
-    (35, state::compute_table as *const ()),      // 0x118
-    (36, state::graphics_table as *const ()),     // 0x120
-    (37, state::compute_constant as *const ()),   // 0x128
-    (38, state::graphics_constant as *const ()),  // 0x130
-    (39, state::compute_constants as *const ()),  // 0x138
-    (40, state::graphics_constants as *const ()), // 0x140
-    (41, state::compute_view as *const ()),       // 0x148 CBV
-    (42, state::graphics_view as *const ()),      // 0x150 CBV
-    (43, state::compute_view as *const ()),       // 0x158 SRV
-    (44, state::graphics_view as *const ()),      // 0x160 SRV
-    (45, state::compute_view as *const ()),       // 0x168 UAV
-    (46, state::graphics_view as *const ()),      // 0x170 UAV
-    (47, state::index_buffer as *const ()),       // 0x178
-    (48, state::vertex_buffers as *const ()),     // 0x180
-    (50, state::targets as *const ()),            // 0x190
-    (51, clear_dsv as *const ()),                 // 0x198
-    (52, clear_rtv as *const ()),                 // 0x1a0
-    (59, execute_indirect as *const ()),          // 0x1d8 indirect
-    (60, copy_memory as *const ()),               // 0x1e0
-    (68, state::depth_bounds as *const ()),       // 0x220 depth bounds
-    (69, write32 as *const ()),                   // 0x228
-    (70, write64 as *const ()),                   // 0x230
-    (71, wait_value as *const ()),                // 0x238, 32 bits
-    (72, wait_value64 as *const ()),              // 0x240, 64 bits
-    (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
-    (83, copy_texture_region_x as *const ()),     // 0x298
-    (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
-    (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
+    (0, list_query as *const ()), // 0x0; newer 0x0 QueryInterface (d3d12_xs.h:127)
+    (2, list_release as *const ()), // 0x10; newer 0x10 Release (d3d12_xs.h:135)
+    (7, object::parent_device as *const ()), // 0x38; newer 0x38 GetDevice (d3d12_xs.h:13441)
+    (8, list_type as *const ()), // 0x40; newer 0x40 GetType (d3d12_xs.h:18572)
+    (9, close as *const ()), // 0x48; newer 0x48 Close (d3d12_xs.h:18610)
+    (10, reset as *const ()), // 0x50; newer 0x50 Reset (d3d12_xs.h:18613)
+    (12, state::draw as *const ()), // 0x60; newer 0x60 DrawInstanced (d3d12_xs.h:18622)
+    (13, state::draw_indexed as *const ()), // 0x68; newer 0x68 DrawIndexedInstanced (d3d12_xs.h:18629)
+    (14, state::dispatch as *const ()), // 0x70; newer 0x70 Dispatch (d3d12_xs.h:18637)
+    (15, copy_buffer_region as *const ()), // 0x78; newer 0x78 CopyBufferRegion (d3d12_xs.h:18643)
+    (16, copy_texture_region as *const ()), // 0x80; newer 0x80 CopyTextureRegion (d3d12_xs.h:18651)
+    (17, copy_resource as *const ()), // 0x88; newer 0x88 CopyResource (d3d12_xs.h:18660)
+    (19, resolve as *const ()), // 0x98; newer 0x98 ResolveSubresource (d3d12_xs.h:18674)
+    (20, state::topology as *const ()), // 0xa0; newer 0xa0 IASetPrimitiveTopology (d3d12_xs.h:18682)
+    (21, state::viewports as *const ()), // 0xa8; newer 0xa8 RSSetViewports (d3d12_xs.h:18686)
+    (22, state::scissors as *const ()), // 0xb0; newer 0xb0 RSSetScissorRects (d3d12_xs.h:18691)
+    (23, state::blend_factor as *const ()), // 0xb8; newer 0xb8 OMSetBlendFactor (d3d12_xs.h:18696)
+    (24, state::stencil_ref as *const ()), // 0xc0; newer 0xc0 OMSetStencilRef (d3d12_xs.h:18700)
+    (25, set_pipeline as *const ()), // 0xc8; newer 0xc8 SetPipelineState (d3d12_xs.h:18704)
+    (26, barrier as *const ()), // 0xd0; newer 0xd0 ResourceBarrier (d3d12_xs.h:18708)
+    (32, state::heaps as *const ()), // 0x100; newer 0x100 SetDescriptorHeaps (d3d12_xs.h:18744)
+    (33, ignored_state as *const ()), // 0x108; newer 0x108 SetComputeRootSignature (d3d12_xs.h:18749); compute root signature
+    (34, ignored_state as *const ()), // 0x110; newer 0x110 SetGraphicsRootSignature (d3d12_xs.h:18753); graphics root signature
+    (35, state::compute_table as *const ()), // 0x118; newer 0x118 SetComputeRootDescriptorTable (d3d12_xs.h:18757)
+    (36, state::graphics_table as *const ()), // 0x120; newer 0x120 SetGraphicsRootDescriptorTable (d3d12_xs.h:18762)
+    (37, state::compute_constant as *const ()), // 0x128; newer 0x128 SetComputeRoot32BitConstant (d3d12_xs.h:18767)
+    (38, state::graphics_constant as *const ()), // 0x130; newer 0x130 SetGraphicsRoot32BitConstant (d3d12_xs.h:18773)
+    (39, state::compute_constants as *const ()), // 0x138; newer 0x138 SetComputeRoot32BitConstants (d3d12_xs.h:18779)
+    (40, state::graphics_constants as *const ()), // 0x140; newer 0x140 SetGraphicsRoot32BitConstants (d3d12_xs.h:18786)
+    (41, state::compute_view as *const ()), // 0x148; newer 0x148 SetComputeRootConstantBufferView (d3d12_xs.h:18793); CBV
+    (42, state::graphics_view as *const ()), // 0x150; newer 0x150 SetGraphicsRootConstantBufferView (d3d12_xs.h:18798); CBV
+    (43, state::compute_view as *const ()), // 0x158; newer 0x158 SetComputeRootShaderResourceView (d3d12_xs.h:18803); SRV
+    (44, state::graphics_view as *const ()), // 0x160; newer 0x160 SetGraphicsRootShaderResourceView (d3d12_xs.h:18808); SRV
+    (45, state::compute_view as *const ()), // 0x168; newer 0x168 SetComputeRootUnorderedAccessView (d3d12_xs.h:18813); UAV
+    (46, state::graphics_view as *const ()), // 0x170; newer 0x170 SetGraphicsRootUnorderedAccessView (d3d12_xs.h:18818); UAV
+    (47, state::index_buffer as *const ()), // 0x178; newer 0x178 IASetIndexBuffer (d3d12_xs.h:18823)
+    (48, state::vertex_buffers as *const ()), // 0x180; newer 0x180 IASetVertexBuffers (d3d12_xs.h:18827)
+    (50, state::targets as *const ()), // 0x190; newer 0x190 OMSetRenderTargets (d3d12_xs.h:18839)
+    (51, clear_dsv as *const ()), // 0x198; newer 0x198 ClearDepthStencilView (d3d12_xs.h:18846)
+    (52, clear_rtv as *const ()), // 0x1a0; newer 0x1a0 ClearRenderTargetView (d3d12_xs.h:18855)
+    (59, execute_indirect as *const ()), // 0x1d8; newer 0x1e8 ExecuteIndirect (d3d12_xs.h:18910)
+    (60, copy_memory as *const ()), // 0x1e0; newer 0x1f0 CopyMemoryToMemoryX (d3d12_xs.h:18919)
+    (68, state::depth_bounds as *const ()), // 0x220; newer 0x230 OMSetDepthBoundsX (d3d12_xs.h:18965); depth bounds
+    (69, write32 as *const ()), // 0x228; newer 0x238 Write32BitValueBottomOfPipeX (d3d12_xs.h:18970)
+    (70, write64 as *const ()), // 0x230; newer 0x240 Write64BitValueBottomOfPipeX (d3d12_xs.h:18977)
+    (71, wait_value as *const ()), // 0x238; newer 0x248 Wait32BitValueX (d3d12_xs.h:18984); 32 bits
+    (72, wait_value64 as *const ()), // 0x240; newer 0x250 Wait64BitValueX (d3d12_xs.h:18992); 64 bits
+    (73, ignored_state as *const ()), // 0x248; newer 0x258 SetPixelShaderDepthForceZOrderX (d3d12_xs.h:18999); pixel shader depth order
+    (83, copy_texture_region_x as *const ()), // 0x298; newer 0x2a8 CopyTextureRegionX (d3d12_xs.h:19064)
+    (84, copy_resource_x as *const ()), // 0x2a0; newer 0x2b0 CopyResourceX (d3d12_xs.h:19074)
+    (124, ignored_state as *const ()), // 0x3e0; newer 0x3f0 RSSetShadingRate (d3d12_xs.h:27484); shading rate
+    (127, state::dispatch_mesh as *const ()), // 0x3f8; newer 0x408 DispatchMesh (d3d12_xs.h:27654); mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, begin_query as *const ()),            // 0xe0 BeginQuery
-    (29, end_query as *const ()),              // 0xe8 EndQuery
-    (30, resolve_queries as *const ()),        // 0xf0
-    (78, dispatch_x as *const ()),             // 0x270
-    (98, state::dispatch_mesh_x as *const ()), // 0x310
-    (99, driver_hint as *const ()),            // 0x318
-    // Pipeline syncs at the top and bottom of the pipe, 0x408 and 0x410.
-    (129, sync as *const ()),
-    (130, sync as *const ()),
-    (137, reset_x as *const ()), // 0x448
+    (28, begin_query as *const ()), // 0xe0; newer 0xe0 BeginQuery (d3d12_xs.h:18717)
+    (29, end_query as *const ()), // 0xe8; newer 0xe8 EndQuery (d3d12_xs.h:18723)
+    (30, resolve_queries as *const ()), // 0xf0; newer 0xf0 ResolveQueryData (d3d12_xs.h:18729)
+    (78, dispatch_x as *const ()), // 0x270; newer 0x280 DispatchX (d3d12_xs.h:19035)
+    (98, state::dispatch_mesh_x as *const ()), // 0x310; newer 0x320 DispatchMeshX (d3d12_xs.h:19145)
+    (99, driver_hint as *const ()), // 0x318; newer 0x328 DriverHintX (d3d12_xs.h:19152)
+    // Pipeline syncs at the top and bottom of the pipe.
+    (129, sync as *const ()), // 0x408; newer 0x418 SyncTopOfPipeX (d3d12_xs.h:27666)
+    (130, sync as *const ()), // 0x410; newer 0x420 SyncBottomOfPipeX (d3d12_xs.h:27673)
+    (137, reset_x as *const ()), // 0x448; newer 0x458 ResetX (d3d12_xs.h:27718)
 ];
 
 /// Newer titles' lists have two more methods in the console part of the
 /// base list, after the clears (0x198/0x1a0 as before) and before
 /// ExecuteIndirect, which moved from 0x1d8 to 0x1e8: every slot from 0x1d8
 /// on is two later (taken here as starting exactly at 0x1d8). Inferred from
-/// The title's call shapes: ExecuteIndirect 0x1e8, bottom-of-pipe
-/// writes 0x238/0x240, waits 0x248/0x250, depth bounds 0x230, shading rate
-/// 0x3f0/0x400, syncs 0x418/0x420, ResetX 0x458 (asserts on failure).
+/// the title's call shapes (ExecuteIndirect 0x1e8, bottom-of-pipe writes
+/// 0x238/0x240, waits 0x248/0x250, depth bounds 0x230, shading rate 0x3f0,
+/// syncs 0x418/0x420, ResetX 0x458) and since checked against the console
+/// header: counting `D3D12GraphicsCommandList_Function_Table` (d3d12_xs.h
+/// from line 18606) through `..8_Function_Table` gives `InsertGpuMarker`
+/// and `InsertTimingMarker` at 0x1d8 and 0x1e0 (lines 18900, 18906), the
+/// two slots the older layout lacks, and the newer names in the comments of
+/// [`METHODS`] at every newer slot. Those comments give the older layout's
+/// offset first: read a newer title's call site by the second.
 const fn newer_slot(slot: usize) -> usize {
     if slot >= 59 { slot + 2 } else { slot }
 }
 
-/// Methods only newer titles' lists have. 0x490: the enhanced barrier
+/// Methods only newer titles' lists have (their slots are the header's
+/// count, no shift applies). 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// and 40-byte buffer barriers (title+0x95e0 builds them); by the header's
+/// count `Barrier` is slot 146 = 0x490, as the title calls it (0x488 is
+/// `SetComputeShaderLaunchParametersX`, line 27750). 0x470 is
+/// `OMSetSampleMaskX` by the header's count, called from the title's state
+/// flush.
+/// shortcut: the sample mask is ignored until a title shows it matters.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
-    (146, barrier_groups as *const ()),
-    (148, allocate_upload as *const ()),
+    (142, ignored_state as *const ()), // 0x470 OMSetSampleMaskX (d3d12_xs.h:27738)
+    (146, barrier_groups as *const ()), // 0x490 Barrier (d3d12_xs.h:27956)
+    (148, allocate_upload as *const ()), // 0x4a0 AllocateFromCommandAllocatorX (d3d12_xs.h:27999)
 ];
 
 const fn list_table(newer: bool) -> [*const (); 160] {

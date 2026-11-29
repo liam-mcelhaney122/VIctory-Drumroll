@@ -8527,6 +8527,12 @@ impl HostList {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
 
+    /// The writes [`HostList::defer_write`] holds now, in order (the oracle's
+    /// comparison, tests).
+    pub(crate) fn deferred_writes(&self) -> Vec<(usize, crate::queue::Written, usize)> {
+        self.deferred().writes.clone()
+    }
+
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
         self.deferred().writes.push((dst as usize, what, bytes));
