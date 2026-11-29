@@ -178,3 +178,32 @@ largest piece this branch owns, it is small to build, it can be alternated in on
 what makes 3.B's runs cheap; so it is first. None of it is promised to move the frame: the path
 the present waits on holds 6.52 ms of "indirect: the bind" (run 4), and three earlier fixes of tens
 of milliseconds of thread time moved the frame by a few percent or not at all.
+
+## 4. Built: `VICTORY_VIEW_PLACES` (stage 3.A)
+
+Module `crates/victory-gpu/src/viewplace.rs`; `descriptor/host.rs` `make_placed` (wraps
+`make_twinned`) at the four makings that know their record: `HostHeap::mirror` (a slot of a draw),
+`mirror_buffers`, `make_listed`, `make_listed_all`; `texture.rs`: a texture made whole from the
+store moves the places' epoch (`viewplace::changed`: none of the layer's counts said it);
+`draw.rs` `table_line`: the frame line.
+
+- Switch `VICTORY_VIEW_PLACES` (off by default; `crate::opted!` at every making, so
+  `VICTORY_AB=<s>,VICTORY_VIEW_PLACES` alternates it). Off: one `opted!` a making, nothing else.
+- Store: a CPU-only view heap of two descriptors a cell, 2^16 cells unless
+  `VICTORY_VIEW_PLACES_CELLS` (4 MiB at 32 bytes a descriptor); direct-mapped by the record's two
+  words and the form; each cell a mutex held only to compare and copy, never while a view is made.
+- Served when: the same record words, the same form (twin wanted; twin in the thread's staged
+  place), the same view (compared whole), the same epoch as at the making (`copies_gone +
+  promotions + answers_moved + forgets + ours`, read before the making). Not placed: constant
+  buffers, samplers, makings whose destination is not in a heap the card does not see.
+- A place holds the resource its descriptor names, and is let go after 4 unused frames or once its
+  epoch is stale (a sweep of 256 cells every 256 makings a thread), retired through
+  `host::retire_resource`. Why 4 frames: the layer lets a buffer window or a texture copy go only
+  when nothing but the copy holds its resource and it was idle 4 frames (`shadow::let_go_idle`,
+  `resource::let_go_idle`); a place kept longer would keep copies alive that would have gone.
+- Check `VICTORY_VIEW_PLACES_CHECK=<n>`: every n-th hit on a thread is made the old way into the
+  caller's destination; view bytes, twin bytes and resource compared with the place's; counted, the
+  first of each logged; the old making is what the caller gets.
+- Line: `view places per frame (VICTORY_VIEW_PLACES now on|off): asked, served by a copy, made and
+  placed; missed: empty cell, the same view at another epoch, another view in the cell; not asked;
+  places swept; the epoch moved n times; check: compared, bytes, twins, resource, not made`.

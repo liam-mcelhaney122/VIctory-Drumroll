@@ -6878,6 +6878,7 @@ pub(crate) fn table_line(frames: f64) {
     crate::indirectcall::line(frames);
     crate::bindsplit::line(frames);
     crate::viewstore::line(frames);
+    crate::viewplace::line(frames);
     crate::tablefill::line(frames);
     crate::bindholders::line(frames);
     #[cfg(feature = "diagnostics")]
