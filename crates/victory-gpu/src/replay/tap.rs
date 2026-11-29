@@ -552,3 +552,101 @@ pub(crate) fn disarm(list: Ptr, case: &Arc<Case>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A root signature with one root constant, made on `device`.
+    fn root_signature(device: &ID3D12Device) -> ID3D12RootSignature {
+        let parameter = D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 1 },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 1, pParameters: &parameter, ..Default::default() };
+        let mut blob = None;
+        // SAFETY: a valid description, plain D3D12 object creation.
+        unsafe {
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut blob, None).unwrap();
+            let blob = blob.unwrap();
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            device.CreateRootSignature(0, bytes).unwrap()
+        }
+    }
+
+    /// A command signature of one dispatch, and a buffer for its arguments.
+    fn indirect_parts(device: &ID3D12Device) -> (ID3D12CommandSignature, ID3D12Resource, ID3D12Resource) {
+        let arg = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+        let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &arg, NodeMask: 0 };
+        let buffer = || {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let resource = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: a valid buffer description.
+            unsafe {
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &resource, D3D12_RESOURCE_STATE_COMMON, None, &mut out)
+                    .unwrap();
+            }
+            out.unwrap()
+        };
+        let mut sig: Option<ID3D12CommandSignature> = None;
+        // SAFETY: a valid single-argument command signature description.
+        unsafe { device.CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut sig).unwrap() };
+        (sig.unwrap(), buffer(), buffer())
+    }
+
+    /// Compute host calls on two lists armed for the two sides of a case:
+    /// the same calls compare equal (each side's own argument buffer matched
+    /// to the other's), a constant of another value differs, named by the
+    /// title's call and the host method.
+    #[test]
+    fn compute_host_calls_are_written_down_and_compared() {
+        use crate::list::oracle::Case;
+        let Some(host) = crate::host::host() else { return };
+        let root = root_signature(&host.device);
+        let (signature, args_a, args_b) = indirect_parts(&host.device);
+        for (constant_b, equal) in [(5u32, true), (6, false)] {
+            let case = Case::new(2, Some(0x657280), Some(3));
+            let (a, b) = (host.new_list().unwrap(), host.new_list().unwrap());
+            for (side, list, args, constant) in [(Side::Host, &a, &args_a, 5u32), (Side::Stream, &b, &args_b, constant_b)] {
+                assert!(arm(list.list.raw(), &case, side));
+                case.title(side, 0, false);
+                // SAFETY: open lists, live objects.
+                unsafe {
+                    let l = list.list.raw();
+                    l.SetComputeRootSignature(&root);
+                    l.SetComputeRoot32BitConstant(0, constant, 0);
+                    l.Dispatch(2, 3, 4);
+                }
+                case.title(side, 1, false);
+                // SAFETY: as above.
+                unsafe { list.list.raw().ExecuteIndirect(&signature, 1, args, 0, None, 0) };
+                disarm(list.list.raw().as_raw(), &case);
+                case.side_done(side, Default::default());
+                // SAFETY: an open list of ours.
+                unsafe { list.list.raw().Close().unwrap() };
+            }
+            let (found, calls) = case.found().expect("compared");
+            assert_eq!(calls, [4, 4]);
+            if equal {
+                assert_eq!(found, Vec::<String>::new());
+            } else {
+                assert_eq!(found.len(), 1, "{found:?}");
+                assert!(found[0].contains("SetComputeRoot32BitConstant argument 1 has another value"), "{found:?}");
+            }
+        }
+    }
+}

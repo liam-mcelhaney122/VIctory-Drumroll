@@ -88,6 +88,24 @@ pub(crate) enum Fig {
     /// Of them: a record not ours, a slot a list has, a slot changed since the
     /// fill, another heap.
     FellOther,
+    /// Of them: a slot picked by an index that the fill did not write (or the
+    /// bind that computes the index off, `VICTORY_TABLES_REST`).
+    FellIndex,
+    /// Tables given from outside (`+0x4fd29e0`'s) bound as our device wrote
+    /// them where the title copied into them (`crate::tablesrest`): nothing
+    /// read, made or hashed.
+    OutsideAtWrite,
+    /// Sampler tables bound at the title's offset (`crate::tablesrest`): the
+    /// host's sampler made where the title wrote its slot, nothing at the draw.
+    SamplerTablesBound,
+    /// Tables bound as filled or written whose shader picks slots by an index
+    /// (the index computed, its slot's note checked).
+    PickedBound,
+    /// Tables given from outside that went the old way although
+    /// `VICTORY_TABLES_REST` was on (also in `tables_fell_back`).
+    FellOutside,
+    /// Sampler tables that went the old way (also in `tables_fell_back`).
+    FellSamplers,
     // ---- (B) mirroring of title memory (`crate::watch`, `crate::host`,
     // `crate::seal`, `crate::cardonly`).
     /// Kernel askings of the write watch (`GetWriteWatch`, every caller:
@@ -309,6 +327,12 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("fell_moved", 'A'),
     ("fell_shader", 'A'),
     ("fell_other", 'A'),
+    ("fell_index", 'A'),
+    ("outside_at_write", 'A'),
+    ("sampler_tables_bound", 'A'),
+    ("picked_bound", 'A'),
+    ("fell_outside", 'A'),
+    ("fell_samplers", 'A'),
     ("watch_asks", 'B'),
     ("watch_kib_walked", 'B'),
     ("watch_refused", 'B'),
