@@ -128,3 +128,22 @@ func TestOldLinesGiveWhatTheySay(t *testing.T) {
 		t.Fatalf("other %v", mean("other_region_kib_walked"))
 	}
 }
+
+func TestTablesThatFellBackAreNotZeroAndOldLogsAreNotJudgedOnThem(t *testing.T) {
+	zero := map[string]string{"lists_submitted": "50/5", "host_lists_submitted": "50/5", "tables_at_fill": "9000/90"}
+	l, _ := ParseLine(lineWith("1", 10, zero))
+	v := func(n string) float64 { return float64(l.Total[n]) }
+	has := func(n string) bool { _, ok := l.Total[n]; return ok }
+	if got := Judge(v, has)[0]; got.State != "zero" {
+		t.Fatalf("tables bound at the fill are no (A) work: %+v", got)
+	}
+	l.Total["tables_fell_back"] = 2
+	if got := Judge(v, has)[0]; got.State != "not zero" {
+		t.Fatalf("%+v", got)
+	}
+	// A line of a build before the figure: judged as before.
+	delete(l.Total, "tables_fell_back")
+	if got := Judge(v, has)[0]; got.State != "zero" {
+		t.Fatalf("%+v", got)
+	}
+}

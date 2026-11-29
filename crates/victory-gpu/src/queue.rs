@@ -474,6 +474,7 @@ pub(crate) fn behind_line(frames: f64) {
     crate::tiletable::line(frames);
     if behind::on() {
         crate::list::thin::line(frames);
+        crate::list::forms::line(frames);
         behind::line(frames);
     }
 }
@@ -1026,6 +1027,7 @@ extern "system" fn present(
         );
         called.end();
         crate::cardonly::frame();
+        crate::landread::frame();
         #[cfg(feature = "diagnostics")]
         frame_ends();
         return S_OK;
@@ -1072,6 +1074,8 @@ extern "system" fn present(
     called.end();
     #[cfg(windows)]
     crate::cardonly::frame();
+    #[cfg(windows)]
+    crate::landread::frame();
     #[cfg(all(windows, feature = "diagnostics"))]
     frame_ends();
     S_OK

@@ -24,6 +24,17 @@ const TLS64_ADDRESS_OF_INDEX: usize = 16;
 const LOAD_LEN: usize = 9;
 const THUNK_SIZE: usize = 32;
 
+/// The TLS index the OS gave the title's image (its `_tls_index` reads 0
+/// after [`redirect`]): its thread-local block on a thread is entry `index`
+/// of the thread's TLS array.
+static TITLE_INDEX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// The title image's TLS index, once it is mapped (none for an image without
+/// static TLS, or mapped as a DLL).
+pub fn title_index() -> Option<u32> {
+    TITLE_INDEX.get().copied()
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///
@@ -38,6 +49,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     } as *mut u32;
     // SAFETY: as above.
     let index = unsafe { index_at.read() };
+    let _ = TITLE_INDEX.set(index);
     if index == 0 {
         return Ok(0);
     }

@@ -3106,6 +3106,51 @@ static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atom
 /// most, and how often there is anything to land at all.
 static SIGNAL_LAG: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Whether a flight that has run has nothing to put into title memory:
+/// no range of a card copy to fetch, no declared write of a copy in the
+/// PC's memory, no texture or buffer to read back.
+fn lands_nothing(flight: &Flight) -> bool {
+    flight.card.as_ref().is_none_or(|c| c.ranges.iter().all(|r| r.picked))
+        && flight.back.iter().all(|(shadow, ranges)| ranges.is_empty() || shadow.carded())
+        && flight.texture_back_ranges.is_empty()
+        && flight.order.iter().all(|&i| {
+            let deferred = flight.lists[i].host().deferred();
+            deferred.texture_backs.is_empty() && deferred.backs.is_empty()
+        })
+}
+
+/// With [`crate::landread::early_fences`]: of the line's first things that
+/// are landed now, the bottom-of-pipe writes and fence signals behind the
+/// leading flights that land nothing ([`lands_nothing`]) are told at once,
+/// in order; which ones were. Nothing of a later flight is ahead of them.
+fn tell_early(items: &[Late], landing: std::time::Instant) -> Vec<bool> {
+    let mut early = vec![false; items.len()];
+    if !crate::landread::early_fences() {
+        return early;
+    }
+    let mut told = 0u64;
+    for (k, item) in items.iter().enumerate() {
+        match item {
+            Late::Run(flight) if !lands_nothing(flight) => break,
+            Late::Run(_) => {}
+            Late::Write(at, what, bytes) => {
+                what.write(*at as *mut u8, *bytes);
+                early[k] = true;
+            }
+            Late::Signal(fence, value) => {
+                crate::fence::set(*fence as crate::object::This, *value);
+                let slot = signal_lag_slot(false);
+                SIGNAL_LAG[slot].fetch_add(1, Ordering::Relaxed);
+                SIGNAL_LAG[slot + 1].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
+                early[k] = true;
+                told += 1;
+            }
+        }
+    }
+    crate::landread::told_early(told);
+    early
+}
+
 /// [`SIGNAL_LAG`]'s place for a fence behind a landing that `landed`
 /// something or not.
 const fn signal_lag_slot(landed: bool) -> usize {
@@ -4437,6 +4482,7 @@ fn late_line(frames: f64) {
         }
     }
     crate::land::log(frames);
+    crate::landread::log(frames);
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -4464,6 +4510,7 @@ fn late_line(frames: f64) {
     crate::port_alloc::log(frames);
     crate::port_alloc::log_heap(frames);
     crate::ownbuf::log(frames);
+    crate::ownheap::log(frames);
     #[cfg(feature = "diagnostics")]
     crate::chainsample::log(frames);
     crate::pool_cpu::log(frames);
@@ -5379,6 +5426,8 @@ impl Host {
             // (`VICTORY_NARROW_DECLARED`: of a copy named, the pieces shaders were
             // found to write and this frame's share of the others.)
             let spans = spans.into_iter().flat_map(|(from, to)| crate::cardonly::to_fetch(shadow, from, to));
+            // (`VICTORY_LAND_READ_ONLY`: nor what lies in title buffers no code of the title reads, `crate::landread`.)
+            let spans = spans.flat_map(|(from, to)| crate::landread::to_fetch(shadow, from, to));
             for (from, to) in spans.flat_map(|(from, to)| crate::narrow::spans(shadow, from, to)) {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
@@ -5833,6 +5882,10 @@ impl Host {
         let landing = std::time::Instant::now();
         // SAFETY: a plain query on this queue's fence.
         release_completed_tables(&mut items, unsafe { self.fence.GetCompletedValue() });
+        // (`VICTORY_LAND_READ_ONLY`: the first flights land nothing the
+        // title reads, so their bottom-of-pipe writes and fences are told
+        // now, before the others' landing.)
+        let early = tell_early(&items, landing);
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         // ([`SIGNAL_LAG`]: whether anything of these flights is landed.)
         let landed_any = items.iter().any(|l| match l {
@@ -5904,7 +5957,10 @@ impl Host {
         let mut last = 0;
         let mut landed = Vec::new();
         let mut telling = std::time::Instant::now();
-        for item in items {
+        for (k, item) in items.into_iter().enumerate() {
+            if early.get(k).copied().unwrap_or(false) {
+                continue;
+            }
             telling = match item {
                 Late::Run(flight) => {
                     last = flight.number;
@@ -6764,6 +6820,19 @@ impl Host {
             }
             crate::ownbuf::sent(batch, *submitted + 1);
         }
+        // The pool of buffers in card memory, with the heap's switch
+        // (`crate::ownheap`): the fills and copies the card does out of it for
+        // this submission, in a submission of their own behind the owned
+        // buffer's and ahead of the lists: behind everything submitted before,
+        // by the queue's order.
+        // SAFETY: a plain query.
+        if let Some(batch) = crate::ownheap::take_batch(&self.device, unsafe { self.fence.GetCompletedValue() }) {
+            if let Ok(copies) = batch.list.cast::<ID3D12CommandList>() {
+                // SAFETY: a closed list of ours; live buffers.
+                unsafe { self.queue.ExecuteCommandLists(&[Some(copies)]) };
+            }
+            crate::ownheap::sent(batch, *submitted + 1);
+        }
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
@@ -7572,16 +7641,26 @@ impl HostList {
         // `B`'s mapping, `crate::ownbuf::coming`: `B` itself needs nothing,
         // a copy beside it gets its bytes from `B` on the card, ahead of the
         // submission's lists; neither is read out of the mapping.)
+        // (The same over the pool of buffers in card memory, with the heap's
+        // switch, `crate::ownheap::coming`, asked first: the two never share an
+        // address.)
         deferred.copies.splice(
             at..at,
-            found.into_iter().filter_map(|(shadow, from, to)| match crate::ownbuf::coming(&shadow, from, to) {
-                crate::ownbuf::Coming::Refresh => {
-                    // (The heap pass asks without `Shadow::refresh`.)
-                    shadow.ask_as(crate::ownbuf::account::READ_HEAP);
-                    Some(Step::Refresh(shadow, from as usize, (to - from) as usize))
+            found.into_iter().filter_map(|(shadow, from, to)| {
+                match crate::ownheap::coming(&shadow, from, to) {
+                    Some(crate::ownheap::Coming::Nothing) => return None,
+                    Some(crate::ownheap::Coming::Card) => return Some(Step::Host(Box::new(move || crate::ownheap::card_refresh(&shadow, from, to)), (0, 0))),
+                    None => {}
                 }
-                crate::ownbuf::Coming::Nothing => None,
-                crate::ownbuf::Coming::Card => Some(Step::Host(Box::new(move || crate::ownbuf::card_refresh(&shadow, from, to)), (0, 0))),
+                match crate::ownbuf::coming(&shadow, from, to) {
+                    crate::ownbuf::Coming::Refresh => {
+                        // (The heap pass asks without `Shadow::refresh`.)
+                        shadow.ask_as(crate::ownbuf::account::READ_HEAP);
+                        Some(Step::Refresh(shadow, from as usize, (to - from) as usize))
+                    }
+                    crate::ownbuf::Coming::Nothing => None,
+                    crate::ownbuf::Coming::Card => Some(Step::Host(Box::new(move || crate::ownbuf::card_refresh(&shadow, from, to)), (0, 0))),
+                }
             }),
         );
     }
@@ -8325,7 +8404,10 @@ impl HostList {
         let pooled = size > 0 && crate::pool_cpu::early(src as usize, size as usize);
         // (Out of the owned buffer's memory that shaders write: on the card
         // at the submission, `crate::ownbuf::card_fill`.)
-        let owned = crate::ownbuf::card_fill_wanted(src as usize, size as usize, shared);
+        // (Out of the pool of buffers in card memory, with the heap's switch,
+        // `crate::ownheap`: never now, which would read card memory through the bus on
+        // this thread; at the submission, on the card, `crate::ownheap::fill`.)
+        let owned = crate::ownbuf::card_fill_wanted(src as usize, size as usize, shared) || crate::ownheap::holds(src as u64, u64::from(size));
         if size > 0 && !owned && (pooled || crate::rootcb::early_on()) {
             // Now, on the thread that records the list, and no step at the
             // submission (`crate::rootcb::early_on` says what that leans on).
@@ -8886,6 +8968,9 @@ impl HostList {
                         crate::ownbuf::account::step(crate::ownbuf::account::Step::CopyCard, len, None);
                         continue;
                     }
+                    // (Counted where it reads or writes the pool of buffers in card
+                    // memory, with the heap's switch: `crate::ownheap` wants none.)
+                    crate::ownheap::step_copy(dst, src, len);
                     batch.fill();
                     batch.title_written();
                     crate::port::copied(dst, src, len);
@@ -8897,6 +8982,8 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     crate::bufmap::copied(dst, src, len);
                     let bus = crate::ownbuf::bus_begin(src);
+                    // (Bytes left on the card there come back first, `crate::landread`.)
+                    crate::landread::touch(src, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     crate::ownbuf::bus_end(crate::ownbuf::Bus::Copy, len, bus);
                     // (Into the view heap: its records beside it get the
@@ -8935,6 +9022,13 @@ impl HostList {
                         crate::ownbuf::account::fill(src, len, None, true);
                         continue;
                     }
+                    // Out of the pool of buffers in card memory, with the heap's
+                    // switch (`crate::ownheap`): on the card ahead of the lists, or
+                    // from what a copy of this submission puts there.
+                    if crate::ownheap::fill(dst, src, len, card, &batch.heap_writes) {
+                        crate::ownbuf::account::fill(src, len, None, true);
+                        continue;
+                    }
                     crate::port::filled(src, len);
                     #[cfg(feature = "diagnostics")]
                     crate::bufmap::filled(src, len);
@@ -8953,6 +9047,20 @@ impl HostList {
                     crate::ownbuf::account::fill(src, len, Some(started), false);
                     (started, len)
                 }
+                // Into the pool of buffers in card memory, with the heap's switch
+                // (`crate::ownheap`): the card's copy at its place in the list is
+                // all of it. Title memory there is card memory, which lists in the
+                // air still read: it is not written now. The list's upload memory
+                // takes the source if the card copies from there; what the copy
+                // puts is noted for the fills behind it.
+                Step::Placed(p) if crate::ownheap::holds(p.dst as u64, p.len as u64) => {
+                    let started = std::time::Instant::now();
+                    batch.fill();
+                    let bytes = p.take_source();
+                    crate::ownheap::copied_into(&mut batch.heap_writes, p.dst, p.src, p.len, bytes);
+                    crate::ownbuf::account::step(crate::ownbuf::account::Step::Placed, p.len, Some(started));
+                    (started, p.len)
+                }
                 Step::Placed(p) => {
                     let started = std::time::Instant::now();
                     if crate::descriptor::in_shader_heap(p.dst, p.len) {
@@ -8964,7 +9072,10 @@ impl HostList {
                     // submission reads it on the processor.
                     let lands = p.source_on_card() && {
                         let lands = !touches(cpu_reads, p.dst, p.dst + p.len);
-                        crate::ownbuf::placed_counted(p.len, lands);
+                        // (Out of the pool with the heap's switch: counted there.)
+                        if !crate::ownheap::copied_out(p.src, p.len, lands) {
+                            crate::ownbuf::placed_counted(p.len, lands);
+                        }
                         lands
                     };
                     let free = !lands && !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
@@ -9435,6 +9546,10 @@ struct Batch {
     placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
     /// Fills not done yet (destination, source, bytes): [`wide_fills`].
     fills: Vec<(usize, usize, usize)>,
+    /// The title copies at their place so far whose destination lies in the pool of
+    /// buffers in card memory, with the heap's switch (`crate::ownheap`): title memory
+    /// is not written for them at the submission, so a fill behind one takes its source.
+    heap_writes: Vec<crate::ownheap::Write>,
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
@@ -10640,8 +10755,24 @@ fn copy_mapped_as(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, str
     // (`VICTORY_OWN_BUFFER_REDIRECT`): a read through the bus, counted and
     // timed (one load of a flag when nothing is moved).
     let bus = crate::ownbuf::bus_begin(src as usize);
+    // The same out of the pool of buffers in card memory, with the heap's
+    // switch (`VICTORY_OWN_HEAP`, `crate::ownheap`).
+    let heap = crate::ownheap::read_begin(src as usize);
     copy_mapped_now(dst, src, len, title_dst, stream);
+    crate::ownheap::read_end(len, heap);
     crate::ownbuf::bus_end(crate::ownbuf::Bus::Copied, len, bus);
+}
+
+/// For `crate::ownheap`: whether the card's steps do fills (`VICTORY_CARD_STEPS`): a
+/// root constants' copy then lies in a buffer the card can write.
+pub(crate) fn card_steps_on() -> bool {
+    card_steps::stage() != 0
+}
+
+/// For `crate::ownheap`: whether title copies are done on the card at their place in the
+/// list (`VICTORY_COPIES_IN_PLACE`, on unless `0`).
+pub(crate) fn copies_at_their_place() -> bool {
+    place::on()
 }
 
 fn copy_mapped_now(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, stream: bool) {
@@ -10833,7 +10964,12 @@ fn zero(to: *mut u8, n: usize) {
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
-    read(src, dst.as_mut_ptr(), dst.len())
+    // (Out of the pool of buffers in card memory, with the heap's switch: a read
+    // through the bus, counted, `crate::ownheap`.)
+    let heap = crate::ownheap::read_begin(src as usize);
+    let whole = read(src, dst.as_mut_ptr(), dst.len());
+    crate::ownheap::read_end(dst.len(), heap);
+    whole
 }
 
 /// Reads what is there of the `dst.len()` bytes of title memory at `src`,

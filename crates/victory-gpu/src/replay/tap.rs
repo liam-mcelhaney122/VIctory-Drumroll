@@ -1,0 +1,554 @@
+//! Host calls on one D3D12 list written down for the oracle of stage C0
+//! (`crate::list::oracle`): the list's object gets a method table of its own
+//! (`super::hook`, as the recorder does), whose methods, while the list is
+//! armed for a case, encode each call as words (method slot, then its
+//! arguments, with what names an object marked as such) and pass it on.
+//! Off unless a case arms a list; a list once given the table keeps it
+//! (through its resets, as the recorder's do), and its calls cost one load
+//! of a flag while it is not armed.
+//!
+//! What is encoded: the methods below. Calls of any other method are not
+//! seen (the list's own method runs, nothing is written down): among them
+//! `ResolveSubresourceRegion`, `SetSamplePositions`, `ExecuteBundle`,
+//! `SetPredication`, render passes, ray tracing.
+
+use std::ffi::c_void;
+use std::mem::transmute_copy;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::{BOOL, HRESULT, Interface};
+
+use super::hook::{self, orig};
+use crate::list::oracle::{Call, Case};
+use crate::list::forms::Side;
+
+type Ptr = *mut c_void;
+
+/// What a list's table holds besides its methods: the case it is armed for.
+struct Tap {
+    armed: AtomicBool,
+    to: Mutex<Option<(Arc<Case>, Side)>>,
+}
+
+/// The slot of a method in its table.
+macro_rules! slot {
+    ($vtbl:ident . $name:ident) => {
+        (std::mem::offset_of!($vtbl, $name) / 8) as u16
+    };
+}
+
+/// A call being encoded.
+pub(crate) struct Enc(Call);
+
+impl Enc {
+    fn v(&mut self, value: u64) {
+        self.0.words.push(value);
+    }
+    /// A word that names something (an object, an address, a descriptor):
+    /// compared by what it names (`oracle`).
+    fn id(&mut self, value: u64) {
+        let at = self.0.words.len();
+        if at < 64 {
+            self.0.ids |= 1 << at;
+        }
+        self.0.words.push(value);
+    }
+    fn ptr<T>(&mut self, p: &T) {
+        // SAFETY: an interface pointer field (`ManuallyDrop<Option<_>>`), read as its address.
+        self.id(unsafe { transmute_copy::<T, usize>(p) } as u64);
+    }
+    fn f(&mut self, value: f32) {
+        self.v(u64::from(value.to_bits()));
+    }
+    /// Marks that a pointer argument was null.
+    fn none(&mut self) {
+        self.v(u64::MAX);
+    }
+}
+
+/// Writes down a call of method `slot` on `this` with `encode`, if the list
+/// is armed.
+///
+/// # Safety
+/// `this` points at one of our tables (it is called from them).
+unsafe fn note(this: Ptr, slot: u16, encode: impl FnOnce(&mut Enc)) {
+    // SAFETY: the caller's.
+    let tap = unsafe { hook::state::<Tap>(this) };
+    if !tap.armed.load(Ordering::Acquire) {
+        return;
+    }
+    let Some((case, side)) = tap.to.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return;
+    };
+    let mut e = Enc(Call { slot, words: Vec::with_capacity(8), ids: 0 });
+    encode(&mut e);
+    case.host(side, e.0);
+}
+
+/// Makes a method of the table: `$f` encodes its call, then the list's own
+/// method runs.
+macro_rules! tapped {
+    ($fname:ident, $vtbl:ident . $method:ident, ($($a:ident: $t:ty),*) $(-> $r:ty)?, |$e:ident| $body:block) => {
+        unsafe extern "system" fn $fname(this: Ptr $(, $a: $t)*) $(-> $r)? {
+            // SAFETY: the caller's arguments, read as the method's are, then
+            // passed on.
+            unsafe {
+                note(this, slot!($vtbl.$method), |$e| $body);
+                (orig::<$vtbl>(this).$method)(this $(, $a)*)
+            }
+        }
+    };
+}
+
+tapped!(draw, ID3D12GraphicsCommandList_Vtbl.DrawInstanced, (a: u32, b: u32, c: u32, d: u32), |e| {
+    [a, b, c, d].into_iter().for_each(|x| e.v(u64::from(x)));
+});
+tapped!(draw_indexed, ID3D12GraphicsCommandList_Vtbl.DrawIndexedInstanced, (a: u32, b: u32, c: u32, d: i32, f: u32), |e| {
+    [a, b, c, d as u32, f].into_iter().for_each(|x| e.v(u64::from(x)));
+});
+tapped!(dispatch, ID3D12GraphicsCommandList_Vtbl.Dispatch, (x: u32, y: u32, z: u32), |e| {
+    [x, y, z].into_iter().for_each(|v| e.v(u64::from(v)));
+});
+tapped!(dispatch_mesh, ID3D12GraphicsCommandList6_Vtbl.DispatchMesh, (x: u32, y: u32, z: u32), |e| {
+    [x, y, z].into_iter().for_each(|v| e.v(u64::from(v)));
+});
+tapped!(copy_buffer, ID3D12GraphicsCommandList_Vtbl.CopyBufferRegion, (dst: Ptr, dst_at: u64, src: Ptr, src_at: u64, len: u64), |e| {
+    e.id(dst as u64);
+    e.v(dst_at);
+    e.id(src as u64);
+    e.v(src_at);
+    e.v(len);
+});
+
+/// A copy location.
+unsafe fn location(e: &mut Enc, l: *const D3D12_TEXTURE_COPY_LOCATION) {
+    // SAFETY: the caller's: a location or null.
+    let Some(l) = (unsafe { l.as_ref() }) else { return e.none() };
+    e.ptr(&l.pResource);
+    e.v(l.Type.0 as u64);
+    // SAFETY: the member `Type` names.
+    unsafe {
+        if l.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
+            let p = &l.Anonymous.PlacedFootprint;
+            e.v(p.Offset);
+            let f = &p.Footprint;
+            [f.Format.0 as u32, f.Width, f.Height, f.Depth, f.RowPitch].into_iter().for_each(|x| e.v(u64::from(x)));
+        } else {
+            e.v(u64::from(l.Anonymous.SubresourceIndex));
+        }
+    }
+}
+
+tapped!(copy_texture, ID3D12GraphicsCommandList_Vtbl.CopyTextureRegion,
+    (dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, part: *const D3D12_BOX), |e| {
+    location(e, dst);
+    [x, y, z].into_iter().for_each(|v| e.v(u64::from(v)));
+    location(e, src);
+    match part.as_ref() {
+        Some(b) => [b.left, b.top, b.front, b.right, b.bottom, b.back].into_iter().for_each(|v| e.v(u64::from(v))),
+        None => e.none(),
+    }
+});
+tapped!(copy_resource, ID3D12GraphicsCommandList_Vtbl.CopyResource, (dst: Ptr, src: Ptr), |e| {
+    e.id(dst as u64);
+    e.id(src as u64);
+});
+tapped!(resolve, ID3D12GraphicsCommandList_Vtbl.ResolveSubresource, (dst: Ptr, dst_sub: u32, src: Ptr, src_sub: u32, format: DXGI_FORMAT), |e| {
+    e.id(dst as u64);
+    e.v(u64::from(dst_sub));
+    e.id(src as u64);
+    e.v(u64::from(src_sub));
+    e.v(format.0 as u64);
+});
+tapped!(topology, ID3D12GraphicsCommandList_Vtbl.IASetPrimitiveTopology, (kind: D3D_PRIMITIVE_TOPOLOGY), |e| {
+    e.v(kind.0 as u64);
+});
+tapped!(viewports, ID3D12GraphicsCommandList_Vtbl.RSSetViewports, (n: u32, all: *const D3D12_VIEWPORT), |e| {
+    e.v(u64::from(n));
+    for i in 0..n as usize {
+        let v = &*all.add(i);
+        [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth].into_iter().for_each(|x| e.f(x));
+    }
+});
+tapped!(scissors, ID3D12GraphicsCommandList_Vtbl.RSSetScissorRects, (n: u32, all: *const RECT), |e| {
+    e.v(u64::from(n));
+    for i in 0..n as usize {
+        let r = &*all.add(i);
+        [r.left, r.top, r.right, r.bottom].into_iter().for_each(|x| e.v(x as u32 as u64));
+    }
+});
+tapped!(blend_factor, ID3D12GraphicsCommandList_Vtbl.OMSetBlendFactor, (factor: *const f32), |e| {
+    match factor.cast::<[f32; 4]>().as_ref() {
+        Some(f) => f.iter().for_each(|&x| e.f(x)),
+        None => e.none(),
+    }
+});
+tapped!(stencil_ref, ID3D12GraphicsCommandList_Vtbl.OMSetStencilRef, (value: u32), |e| {
+    e.v(u64::from(value));
+});
+tapped!(depth_bounds, ID3D12GraphicsCommandList1_Vtbl.OMSetDepthBounds, (min: f32, max: f32), |e| {
+    e.f(min);
+    e.f(max);
+});
+tapped!(set_pipeline, ID3D12GraphicsCommandList_Vtbl.SetPipelineState, (pso: Ptr), |e| {
+    e.id(pso as u64);
+});
+tapped!(barrier, ID3D12GraphicsCommandList_Vtbl.ResourceBarrier, (n: u32, all: *const D3D12_RESOURCE_BARRIER), |e| {
+    e.v(u64::from(n));
+    for i in 0..n as usize {
+        let b = &*all.add(i);
+        e.v(b.Type.0 as u64);
+        e.v(b.Flags.0 as u64);
+        match b.Type {
+            D3D12_RESOURCE_BARRIER_TYPE_ALIASING => {
+                let a = &b.Anonymous.Aliasing;
+                e.ptr(&a.pResourceBefore);
+                e.ptr(&a.pResourceAfter);
+            }
+            D3D12_RESOURCE_BARRIER_TYPE_UAV => e.ptr(&b.Anonymous.UAV.pResource),
+            _ => {
+                let t = &b.Anonymous.Transition;
+                e.ptr(&t.pResource);
+                e.v(u64::from(t.Subresource));
+                e.v(t.StateBefore.0 as u64);
+                e.v(t.StateAfter.0 as u64);
+            }
+        }
+    }
+});
+tapped!(set_heaps, ID3D12GraphicsCommandList_Vtbl.SetDescriptorHeaps, (n: u32, all: *const Ptr), |e| {
+    e.v(u64::from(n));
+    (0..n as usize).for_each(|i| e.id(*all.add(i) as u64));
+});
+tapped!(root_compute, ID3D12GraphicsCommandList_Vtbl.SetComputeRootSignature, (root: Ptr), |e| {
+    e.id(root as u64);
+});
+tapped!(root_graphics, ID3D12GraphicsCommandList_Vtbl.SetGraphicsRootSignature, (root: Ptr), |e| {
+    e.id(root as u64);
+});
+tapped!(table_compute, ID3D12GraphicsCommandList_Vtbl.SetComputeRootDescriptorTable, (param: u32, at: D3D12_GPU_DESCRIPTOR_HANDLE), |e| {
+    e.v(u64::from(param));
+    e.id(at.ptr);
+});
+tapped!(table_graphics, ID3D12GraphicsCommandList_Vtbl.SetGraphicsRootDescriptorTable, (param: u32, at: D3D12_GPU_DESCRIPTOR_HANDLE), |e| {
+    e.v(u64::from(param));
+    e.id(at.ptr);
+});
+tapped!(constant_compute, ID3D12GraphicsCommandList_Vtbl.SetComputeRoot32BitConstant, (param: u32, value: u32, offset: u32), |e| {
+    [param, value, offset].into_iter().for_each(|x| e.v(u64::from(x)));
+});
+tapped!(constant_graphics, ID3D12GraphicsCommandList_Vtbl.SetGraphicsRoot32BitConstant, (param: u32, value: u32, offset: u32), |e| {
+    [param, value, offset].into_iter().for_each(|x| e.v(u64::from(x)));
+});
+
+/// `n` root constants.
+unsafe fn constants(e: &mut Enc, param: u32, n: u32, data: *const c_void, offset: u32) {
+    [param, n, offset].into_iter().for_each(|x| e.v(u64::from(x)));
+    // SAFETY: the caller's: `n` values, of any alignment.
+    (0..n as usize).for_each(|i| e.v(u64::from(unsafe { data.cast::<u32>().add(i).read_unaligned() })));
+}
+
+tapped!(constants_compute, ID3D12GraphicsCommandList_Vtbl.SetComputeRoot32BitConstants, (param: u32, n: u32, data: *const c_void, offset: u32), |e| {
+    constants(e, param, n, data, offset);
+});
+tapped!(constants_graphics, ID3D12GraphicsCommandList_Vtbl.SetGraphicsRoot32BitConstants, (param: u32, n: u32, data: *const c_void, offset: u32), |e| {
+    constants(e, param, n, data, offset);
+});
+
+macro_rules! root_view {
+    ($($fname:ident = $method:ident;)*) => {$(
+        tapped!($fname, ID3D12GraphicsCommandList_Vtbl.$method, (param: u32, at: u64), |e| {
+            e.v(u64::from(param));
+            e.id(at);
+        });
+    )*};
+}
+root_view! {
+    cbv_compute = SetComputeRootConstantBufferView;
+    cbv_graphics = SetGraphicsRootConstantBufferView;
+    srv_compute = SetComputeRootShaderResourceView;
+    srv_graphics = SetGraphicsRootShaderResourceView;
+    uav_compute = SetComputeRootUnorderedAccessView;
+    uav_graphics = SetGraphicsRootUnorderedAccessView;
+}
+
+tapped!(index_buffer, ID3D12GraphicsCommandList_Vtbl.IASetIndexBuffer, (view: *const D3D12_INDEX_BUFFER_VIEW), |e| {
+    match view.as_ref() {
+        Some(v) => {
+            e.id(v.BufferLocation);
+            e.v(u64::from(v.SizeInBytes));
+            e.v(v.Format.0 as u64);
+        }
+        None => e.none(),
+    }
+});
+tapped!(vertex_buffers, ID3D12GraphicsCommandList_Vtbl.IASetVertexBuffers, (start: u32, n: u32, views: *const D3D12_VERTEX_BUFFER_VIEW), |e| {
+    e.v(u64::from(start));
+    e.v(u64::from(n));
+    if views.is_null() {
+        e.none();
+    } else {
+        for i in 0..n as usize {
+            let v = &*views.add(i);
+            e.id(v.BufferLocation);
+            e.v(u64::from(v.SizeInBytes));
+            e.v(u64::from(v.StrideInBytes));
+        }
+    }
+});
+tapped!(targets, ID3D12GraphicsCommandList_Vtbl.OMSetRenderTargets,
+    (n: u32, colors: *const D3D12_CPU_DESCRIPTOR_HANDLE, range: BOOL, depth: *const D3D12_CPU_DESCRIPTOR_HANDLE), |e| {
+    e.v(u64::from(n));
+    e.v(u64::from(range.as_bool()));
+    if colors.is_null() {
+        e.none();
+    } else {
+        // (A range is named by its first handle.)
+        let named = if range.as_bool() { n.min(1) } else { n };
+        (0..named as usize).for_each(|i| e.id((*colors.add(i)).ptr as u64));
+    }
+    match depth.as_ref() {
+        Some(d) => e.id(d.ptr as u64),
+        None => e.none(),
+    }
+});
+
+/// `n` rectangles (none if null).
+unsafe fn rects(e: &mut Enc, n: u32, all: *const RECT) {
+    e.v(u64::from(n));
+    if all.is_null() {
+        return e.none();
+    }
+    for i in 0..n as usize {
+        // SAFETY: the caller's: `n` rectangles.
+        let r = unsafe { &*all.add(i) };
+        [r.left, r.top, r.right, r.bottom].into_iter().for_each(|x| e.v(x as u32 as u64));
+    }
+}
+
+tapped!(clear_depth, ID3D12GraphicsCommandList_Vtbl.ClearDepthStencilView,
+    (view: D3D12_CPU_DESCRIPTOR_HANDLE, flags: D3D12_CLEAR_FLAGS, depth: f32, stencil: u8, n: u32, all: *const RECT), |e| {
+    e.id(view.ptr as u64);
+    e.v(flags.0 as u64);
+    e.f(depth);
+    e.v(u64::from(stencil));
+    rects(e, n, all);
+});
+tapped!(clear_target, ID3D12GraphicsCommandList_Vtbl.ClearRenderTargetView,
+    (view: D3D12_CPU_DESCRIPTOR_HANDLE, color: *const f32, n: u32, all: *const RECT), |e| {
+    e.id(view.ptr as u64);
+    match color.cast::<[f32; 4]>().as_ref() {
+        Some(c) => c.iter().for_each(|&x| e.f(x)),
+        None => e.none(),
+    }
+    rects(e, n, all);
+});
+tapped!(clear_uav_uint, ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewUint,
+    (gpu: D3D12_GPU_DESCRIPTOR_HANDLE, cpu: D3D12_CPU_DESCRIPTOR_HANDLE, res: Ptr, values: *const u32, n: u32, all: *const RECT), |e| {
+    e.id(gpu.ptr);
+    e.id(cpu.ptr as u64);
+    e.id(res as u64);
+    match values.cast::<[u32; 4]>().as_ref() {
+        Some(v) => v.iter().for_each(|&x| e.v(u64::from(x))),
+        None => e.none(),
+    }
+    rects(e, n, all);
+});
+tapped!(clear_uav_float, ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewFloat,
+    (gpu: D3D12_GPU_DESCRIPTOR_HANDLE, cpu: D3D12_CPU_DESCRIPTOR_HANDLE, res: Ptr, values: *const f32, n: u32, all: *const RECT), |e| {
+    e.id(gpu.ptr);
+    e.id(cpu.ptr as u64);
+    e.id(res as u64);
+    match values.cast::<[f32; 4]>().as_ref() {
+        Some(v) => v.iter().for_each(|&x| e.f(x)),
+        None => e.none(),
+    }
+    rects(e, n, all);
+});
+tapped!(discard, ID3D12GraphicsCommandList_Vtbl.DiscardResource, (res: Ptr, region: *const D3D12_DISCARD_REGION), |e| {
+    e.id(res as u64);
+    match region.as_ref() {
+        Some(r) => {
+            e.v(u64::from(r.FirstSubresource));
+            e.v(u64::from(r.NumSubresources));
+            rects(e, r.NumRects, r.pRects);
+        }
+        None => e.none(),
+    }
+});
+tapped!(begin_query, ID3D12GraphicsCommandList_Vtbl.BeginQuery, (heap: Ptr, kind: D3D12_QUERY_TYPE, index: u32), |e| {
+    e.id(heap as u64);
+    e.v(kind.0 as u64);
+    e.v(u64::from(index));
+});
+tapped!(end_query, ID3D12GraphicsCommandList_Vtbl.EndQuery, (heap: Ptr, kind: D3D12_QUERY_TYPE, index: u32), |e| {
+    e.id(heap as u64);
+    e.v(kind.0 as u64);
+    e.v(u64::from(index));
+});
+tapped!(resolve_query, ID3D12GraphicsCommandList_Vtbl.ResolveQueryData,
+    (heap: Ptr, kind: D3D12_QUERY_TYPE, first: u32, count: u32, dst: Ptr, at: u64), |e| {
+    e.id(heap as u64);
+    e.v(kind.0 as u64);
+    e.v(u64::from(first));
+    e.v(u64::from(count));
+    e.id(dst as u64);
+    e.v(at);
+});
+tapped!(indirect, ID3D12GraphicsCommandList_Vtbl.ExecuteIndirect,
+    (signature: Ptr, most: u32, args: Ptr, at: u64, count: Ptr, count_at: u64), |e| {
+    e.id(signature as u64);
+    e.v(u64::from(most));
+    e.id(args as u64);
+    e.v(at);
+    e.id(count as u64);
+    e.v(count_at);
+});
+tapped!(write_immediate, ID3D12GraphicsCommandList2_Vtbl.WriteBufferImmediate,
+    (n: u32, all: *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, modes: *const D3D12_WRITEBUFFERIMMEDIATE_MODE), |e| {
+    e.v(u64::from(n));
+    for i in 0..n as usize {
+        let p = &*all.add(i);
+        e.id(p.Dest);
+        e.v(u64::from(p.Value));
+        e.v(if modes.is_null() { u64::MAX } else { (*modes.add(i)).0 as u64 });
+    }
+});
+
+/// A reset gives the list's table pointer anew (the recorder found so):
+/// ours again after it.
+unsafe extern "system" fn reset(this: Ptr, allocator: Ptr, pso: Ptr) -> HRESULT {
+    // SAFETY: the caller's arguments, passed on; the table it had was ours.
+    unsafe {
+        let table = hook::table(this);
+        let hr = (orig::<ID3D12GraphicsCommandList_Vtbl>(this).Reset)(this, allocator, pso);
+        hook::again(this, table, patch);
+        hr
+    }
+}
+
+/// The methods of the table, and their names (for the oracle's report).
+macro_rules! methods {
+    ($($vtbl:ident . $method:ident = $fname:ident;)*) => {
+        fn patch(t: &mut [usize; hook::SLOTS]) {
+            $(t[slot!($vtbl.$method) as usize] = $fname as *const () as usize;)*
+            t[slot!(ID3D12GraphicsCommandList_Vtbl.Reset) as usize] = reset as *const () as usize;
+        }
+        /// The name of the D3D12 method in `slot`.
+        pub(crate) fn name(slot: u16) -> &'static str {
+            $(if slot == slot!($vtbl.$method) { return stringify!($method); })*
+            "a method not seen"
+        }
+    };
+}
+methods! {
+    ID3D12GraphicsCommandList_Vtbl.DrawInstanced = draw;
+    ID3D12GraphicsCommandList_Vtbl.DrawIndexedInstanced = draw_indexed;
+    ID3D12GraphicsCommandList_Vtbl.Dispatch = dispatch;
+    ID3D12GraphicsCommandList6_Vtbl.DispatchMesh = dispatch_mesh;
+    ID3D12GraphicsCommandList_Vtbl.CopyBufferRegion = copy_buffer;
+    ID3D12GraphicsCommandList_Vtbl.CopyTextureRegion = copy_texture;
+    ID3D12GraphicsCommandList_Vtbl.CopyResource = copy_resource;
+    ID3D12GraphicsCommandList_Vtbl.ResolveSubresource = resolve;
+    ID3D12GraphicsCommandList_Vtbl.IASetPrimitiveTopology = topology;
+    ID3D12GraphicsCommandList_Vtbl.RSSetViewports = viewports;
+    ID3D12GraphicsCommandList_Vtbl.RSSetScissorRects = scissors;
+    ID3D12GraphicsCommandList_Vtbl.OMSetBlendFactor = blend_factor;
+    ID3D12GraphicsCommandList_Vtbl.OMSetStencilRef = stencil_ref;
+    ID3D12GraphicsCommandList1_Vtbl.OMSetDepthBounds = depth_bounds;
+    ID3D12GraphicsCommandList_Vtbl.SetPipelineState = set_pipeline;
+    ID3D12GraphicsCommandList_Vtbl.ResourceBarrier = barrier;
+    ID3D12GraphicsCommandList_Vtbl.SetDescriptorHeaps = set_heaps;
+    ID3D12GraphicsCommandList_Vtbl.SetComputeRootSignature = root_compute;
+    ID3D12GraphicsCommandList_Vtbl.SetGraphicsRootSignature = root_graphics;
+    ID3D12GraphicsCommandList_Vtbl.SetComputeRootDescriptorTable = table_compute;
+    ID3D12GraphicsCommandList_Vtbl.SetGraphicsRootDescriptorTable = table_graphics;
+    ID3D12GraphicsCommandList_Vtbl.SetComputeRoot32BitConstant = constant_compute;
+    ID3D12GraphicsCommandList_Vtbl.SetGraphicsRoot32BitConstant = constant_graphics;
+    ID3D12GraphicsCommandList_Vtbl.SetComputeRoot32BitConstants = constants_compute;
+    ID3D12GraphicsCommandList_Vtbl.SetGraphicsRoot32BitConstants = constants_graphics;
+    ID3D12GraphicsCommandList_Vtbl.SetComputeRootConstantBufferView = cbv_compute;
+    ID3D12GraphicsCommandList_Vtbl.SetGraphicsRootConstantBufferView = cbv_graphics;
+    ID3D12GraphicsCommandList_Vtbl.SetComputeRootShaderResourceView = srv_compute;
+    ID3D12GraphicsCommandList_Vtbl.SetGraphicsRootShaderResourceView = srv_graphics;
+    ID3D12GraphicsCommandList_Vtbl.SetComputeRootUnorderedAccessView = uav_compute;
+    ID3D12GraphicsCommandList_Vtbl.SetGraphicsRootUnorderedAccessView = uav_graphics;
+    ID3D12GraphicsCommandList_Vtbl.IASetIndexBuffer = index_buffer;
+    ID3D12GraphicsCommandList_Vtbl.IASetVertexBuffers = vertex_buffers;
+    ID3D12GraphicsCommandList_Vtbl.OMSetRenderTargets = targets;
+    ID3D12GraphicsCommandList_Vtbl.ClearDepthStencilView = clear_depth;
+    ID3D12GraphicsCommandList_Vtbl.ClearRenderTargetView = clear_target;
+    ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewUint = clear_uav_uint;
+    ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewFloat = clear_uav_float;
+    ID3D12GraphicsCommandList_Vtbl.DiscardResource = discard;
+    ID3D12GraphicsCommandList_Vtbl.BeginQuery = begin_query;
+    ID3D12GraphicsCommandList_Vtbl.EndQuery = end_query;
+    ID3D12GraphicsCommandList_Vtbl.ResolveQueryData = resolve_query;
+    ID3D12GraphicsCommandList_Vtbl.ExecuteIndirect = indirect;
+    ID3D12GraphicsCommandList2_Vtbl.WriteBufferImmediate = write_immediate;
+}
+
+/// Whether the host's lists answer every interface the layer uses with the
+/// same object (then one table sees every call), checked on the first list.
+fn one_object(list: &ID3D12GraphicsCommandList) -> bool {
+    static ONE: OnceLock<bool> = OnceLock::new();
+    *ONE.get_or_init(|| {
+        let p = list.as_raw();
+        let same = [
+            list.cast::<ID3D12GraphicsCommandList1>().ok().map(|q| q.as_raw()),
+            list.cast::<ID3D12GraphicsCommandList2>().ok().map(|q| q.as_raw()),
+            list.cast::<ID3D12GraphicsCommandList4>().ok().map(|q| q.as_raw()),
+            list.cast::<ID3D12GraphicsCommandList6>().ok().map(|q| q.as_raw()),
+        ]
+        .iter()
+        .all(|q| q.is_none_or(|q| q == p));
+        if !same {
+            tracing::warn!("the host's lists answer their newer interfaces with other objects: the oracle cannot see every call and stays off");
+        }
+        same
+    })
+}
+
+/// Arms host list `list` (its D3D12 object) for `case`'s `side`: from now
+/// on its calls go to the case. False if it cannot be (another table than
+/// ours is there, the recorder's for one).
+pub(crate) fn arm(list: &ID3D12GraphicsCommandList, case: &Arc<Case>, side: Side) -> bool {
+    let p = list.as_raw();
+    if crate::replay::record::on() || !one_object(list) {
+        return false;
+    }
+    // SAFETY: a live list of ours, recorded by this thread only.
+    unsafe {
+        if !hook::ours(p) {
+            let tap: &'static Tap = Box::leak(Box::new(Tap { armed: AtomicBool::new(false), to: Mutex::new(None) }));
+            if !hook::install(p, std::ptr::from_ref(tap).cast(), patch) {
+                return false;
+            }
+        }
+        let tap = hook::state::<Tap>(p);
+        *tap.to.lock().unwrap_or_else(|e| e.into_inner()) = Some((case.clone(), side));
+        tap.armed.store(true, Ordering::Release);
+    }
+    true
+}
+
+/// The list is armed no more (if it still is for `case`).
+pub(crate) fn disarm(list: Ptr, case: &Arc<Case>) {
+    // SAFETY: a live list whose table is ours (it was armed).
+    unsafe {
+        if !hook::ours(list) {
+            return;
+        }
+        let tap = hook::state::<Tap>(list);
+        let mut to = tap.to.lock().unwrap_or_else(|e| e.into_inner());
+        if to.as_ref().is_some_and(|(c, _)| Arc::ptr_eq(c, case)) {
+            tap.armed.store(false, Ordering::Release);
+            *to = None;
+        }
+    }
+}

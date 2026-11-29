@@ -113,6 +113,8 @@ pub mod port_descriptors;
 #[cfg(windows)]
 pub mod tablefill;
 #[cfg(windows)]
+pub mod tablesfill;
+#[cfg(windows)]
 mod bindholders;
 #[cfg(windows)]
 mod tablereads;
@@ -121,6 +123,11 @@ mod tablereads;
 pub mod port_alloc;
 #[cfg(windows)]
 pub mod ownbuf;
+/// The buffers of the title's write-combined general heap in the pool in card
+/// memory, and the layer's own steps for them in the queue's order
+/// (`VICTORY_OWN_HEAP`).
+#[cfg(windows)]
+pub mod ownheap;
 #[cfg(windows)]
 mod pool_cpu;
 mod refreshcut;
@@ -131,6 +138,8 @@ pub mod port_writes;
 mod port_journal;
 #[cfg(windows)]
 mod land;
+#[cfg(windows)]
+mod landread;
 pub mod list;
 pub mod object;
 pub mod pipeline;
@@ -184,6 +193,8 @@ mod indirectcall;
 mod bindsplit;
 #[cfg(windows)]
 mod viewstore;
+#[cfg(windows)]
+mod viewplace;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;

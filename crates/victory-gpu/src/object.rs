@@ -57,6 +57,21 @@ impl Object {
             refs: AtomicU32::new(0),
         }
     }
+
+    /// Gives the object `table`'s methods from its next call on. The title's
+    /// inline methods read the object's table member at each call that is not
+    /// a packet (Scarlett `d3d12_xs.h`: the member `m_pFunction` at line 148,
+    /// `CommandListFunction()` at 19403-19406, its use in `DrawInstanced` at
+    /// 19433); a call through the table may change the object, so a compiler
+    /// reads it again after one (assumed of the title's build, not read in
+    /// its code).
+    ///
+    /// # Safety
+    /// No other thread calls a method of the object while this runs.
+    pub(crate) unsafe fn set_table<const N: usize>(this: This, table: &'static Table<N>) {
+        // SAFETY: the caller's; the first word is the table's address.
+        unsafe { (*this.cast_mut()).functions = table.0.as_ptr() };
+    }
 }
 
 pub(crate) type This = *const Object;

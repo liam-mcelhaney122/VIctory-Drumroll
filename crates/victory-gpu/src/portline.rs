@@ -60,6 +60,34 @@ pub(crate) enum Fig {
     /// Views made for a list (`ListViews`, `make_listed` and
     /// `make_listed_all`): a host descriptor made from a record per list.
     ListViewsMade,
+    /// Of the host descriptors a draw's tables asked for, copied from a
+    /// view's place (`crate::viewplace`, `VICTORY_VIEW_PLACES`): no making,
+    /// but still a copy per slot or list view at the draw.
+    PlacesServed,
+    /// Made by a draw's tables and put in a view's place (a place missed).
+    PlacesMade,
+    /// Tables bound as the title's fill wrote them (`crate::tablesfill`,
+    /// `VICTORY_TABLES_AT_FILL`): no record read, nothing made or hashed.
+    TablesAtFill,
+    /// Tables that went the old way although written at the fill was on:
+    /// all reasons. Not seen: tables bound while the switch is off.
+    TablesFellBack,
+    /// Of them: no fill noted at the table (tables given from outside).
+    FellNotFilled,
+    /// Of them: a slot whose view had no place at the fill.
+    FellNoPlace,
+    /// Of them: a slot whose place was of another epoch at the fill (host
+    /// copies let go: stage B).
+    FellPlaceStale,
+    /// Of them: a buffer gone to the card or another buffer over the memory
+    /// between the fill and the bind (stage B).
+    FellMoved,
+    /// Of them: the shader reads constants through the table or picks slots
+    /// by an index.
+    FellShader,
+    /// Of them: a record not ours, a slot a list has, a slot changed since the
+    /// fill, another heap.
+    FellOther,
     // ---- (B) mirroring of title memory (`crate::watch`, `crate::host`,
     // `crate::seal`, `crate::cardonly`).
     /// Kernel askings of the write watch (`GetWriteWatch`, every caller:
@@ -106,6 +134,18 @@ pub(crate) enum Fig {
     LandedDynamic,
     /// No class or no buffer object there (not known whether read).
     LandedUnknown,
+    /// Bytes landed into title buffers no code of the title is known to read
+    /// (`crate::port_classes::unread_runs`: never locked, nor any buffer
+    /// made the same way, not read back or dynamic, no read seen by the read
+    /// census; counted at `crate::land::piece` by `crate::landread`, at the
+    /// card's address). Not seen: a read with no lock outside the census.
+    LandedUnread,
+    /// Bytes of declared shader writes left on the card instead of landed
+    /// (`VICTORY_LAND_READ_ONLY`, `crate::landread`).
+    LeftOnCard,
+    /// Bytes `crate::landread` brought back from the card (a write, a lock,
+    /// another copy, a release, a reader of ours, a tripwire).
+    BroughtBack,
     /// Seals made (`crate::seal`: a copy's pages made read-only).
     SealsMade,
     /// Bytes they made read-only.
@@ -144,7 +184,7 @@ pub(crate) enum Fig {
     /// `check`: announced pages the kernel did not find written.
     AnnouncedExtra,
     /// KiB walked by askings that overlap any memory of ours from
-    /// `crate::upload::reserve`: the upload arenas and the directory of title
+    /// `crate::upload::reserve_with`: the upload arenas and the directory of title
     /// memory by address with its arenas (`crate::memory`, 16 and 64 MiB).
     OursKibWalked,
     // ---- (B) textures (`crate::owntex`, `VICTORY_OWN_TEXTURES`).
@@ -196,6 +236,16 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("runs_bound", 'A'),
     ("slots_mirrored", 'A'),
     ("list_views_made", 'A'),
+    ("places_served", 'A'),
+    ("places_made", 'A'),
+    ("tables_at_fill", 'A'),
+    ("tables_fell_back", 'A'),
+    ("fell_not_filled", 'A'),
+    ("fell_no_place", 'A'),
+    ("fell_place_stale", 'A'),
+    ("fell_moved", 'A'),
+    ("fell_shader", 'A'),
+    ("fell_other", 'A'),
     ("watch_asks", 'B'),
     ("watch_kib_walked", 'B'),
     ("watch_refused", 'B'),
@@ -211,6 +261,9 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("landed_read_back", 'B'),
     ("landed_dynamic", 'B'),
     ("landed_unknown", 'B'),
+    ("landed_unread", 'B'),
+    ("left_on_card", 'B'),
+    ("brought_back", 'B'),
     ("seals_made", 'B'),
     ("seal_bytes", 'B'),
     ("seal_answers", 'B'),
