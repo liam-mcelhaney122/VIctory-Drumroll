@@ -202,6 +202,17 @@ pub(crate) enum Fig {
     AnnouncedMisses,
     /// `check`: announced pages the kernel did not find written.
     AnnouncedExtra,
+    /// `check`: of the askings compared, those over regions side by side
+    /// (the joined asking `=1` answers whole).
+    AnnouncedJoinedChecks,
+    /// `check`: missed parts announced later (`=1` sends them late).
+    AnnouncedLate,
+    /// `check`: parts `=1` answered that the kernel found written only at a
+    /// later asking, with no announcement between (sent early, or a second
+    /// write not announced).
+    AnnouncedEarly,
+    /// `check`: writers caught at guarded missed parts (named at the close).
+    AnnouncedWritersCaught,
     /// KiB walked by askings that overlap any memory of ours from
     /// `crate::upload::reserve_with`: the upload arenas and the directory of title
     /// memory by address with its arenas (`crate::memory`, 16 and 64 MiB).
@@ -377,6 +388,10 @@ pub(crate) const NAMES: [(&str, char); FIGS] = [
     ("announced_checks", 'B'),
     ("announced_misses", 'B'),
     ("announced_extra", 'B'),
+    ("announced_joined_checks", 'B'),
+    ("announced_late", 'B'),
+    ("announced_early", 'B'),
+    ("announced_writers_caught", 'B'),
     ("ours_kib_walked", 'B'),
     ("watch_refused_kib", 'B'),
     ("ask_submission", 'B'),
@@ -724,7 +739,8 @@ pub(crate) fn line(when: &str) {
 /// The figures whose rule is "zero over the run", not over the film: a
 /// tripwire or a check's miss before the world began counts as much. The line
 /// gives them since the start as well (` | S name_since_start=N`).
-pub(crate) const RUN_RULE: [Fig; 4] = [Fig::UnwatchedAsks, Fig::AnnouncedPartial, Fig::AnnouncedMisses, Fig::TexUnannounced];
+pub(crate) const RUN_RULE: [Fig; 6] =
+    [Fig::UnwatchedAsks, Fig::AnnouncedPartial, Fig::AnnouncedMisses, Fig::TexUnannounced, Fig::AnnouncedLate, Fig::AnnouncedEarly];
 
 /// What one line says.
 pub(crate) struct Snapshot {
@@ -775,6 +791,8 @@ pub(crate) fn close_requested() {
         line("at the close request");
         #[cfg(windows)]
         modules_line("at the close request");
+        #[cfg(windows)]
+        crate::watch::announced_report("at the close request");
     });
 }
 
@@ -850,7 +868,8 @@ mod tests {
         assert!(line.contains(" | C lists_submitted=0/0 "));
         assert!(line.contains(" host_lists_submitted=0/0 | S unwatched_asks_since_start=0 "));
         s.start_totals[Fig::AnnouncedMisses as usize] = 20382;
-        assert!(format_line(&s).ends_with(" announced_misses_since_start=20382 tex_unannounced_since_start=0"));
+        assert!(format_line(&s).contains(" announced_misses_since_start=20382 tex_unannounced_since_start=0 "));
+        assert!(format_line(&s).ends_with(" announced_late_since_start=0 announced_early_since_start=0"));
         // No interval yet: means are 0, not a division by zero.
         s.interval_frames = 0;
         assert!(format_line(&s).contains(" tables_made=12345/0 "));

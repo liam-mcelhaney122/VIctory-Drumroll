@@ -719,15 +719,12 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             }
         }
         2 => {
-            if let Some((region, true)) = ANNOUNCED.overlap(start, end) {
-                let kernel = kernel_walk(first, last);
-                let announced = take_announced(first, last);
-                let landed = take_landed_ours(first, last);
-                let kernel = kernel?;
-                let (misses, extra) = announced_compare(&kernel, &announced, &landed);
-                announced_checked(first, last, region, &misses, extra);
-                // (The kernel's answer, with every announcement in it.)
-                return Some(merge_parts(&kernel, &announced));
+            // `=1`'s own answer, cut as `=1` cuts, compared with the kernel's
+            // for the same range (`oneform`); the caller is told both.
+            if ANNOUNCED.overlap(start, end).is_some() {
+                let c = oneform::check(&ANNOUNCED, &ANNOUNCED_PARTS, &LANDED_OURS, &oneform::STATE, first, last, crate::askcensus::tag(), crate::frame::current());
+                one_form_checked(first, last, &c);
+                return c.answer;
             }
         }
         _ => {}
@@ -928,6 +925,10 @@ pub(crate) fn announce(at: usize, len: usize) {
     }
     crate::portline::add(crate::portline::Fig::AnnouncedWrites, 1);
     mark(&ANNOUNCED_PARTS, at, len);
+    if announced_mode() == 2 {
+        let late = oneform::announced(&oneform::STATE, at, len, crate::frame::current());
+        crate::portline::add(crate::portline::Fig::AnnouncedLate, late);
+    }
 }
 
 fn take_announced(first: usize, last: usize) -> Vec<(usize, u16)> {
@@ -971,29 +972,62 @@ fn announced_place(page: usize, region: (u64, u64)) -> String {
     format!("{:#x}, offset {:#x} of {:#x}+{:#x}", at, at as u64 - region.0, region.0, region.1 - region.0)
 }
 
-/// `check`: the kernel's answer compared (see [`announced_compare`]).
-fn announced_checked(first: usize, last: usize, region: (u64, u64), misses: &[(usize, u16)], extra: usize) {
+/// The check of `=1`'s answers (`VICTORY_MEMORY_ANNOUNCED=check`).
+mod oneform;
+
+/// `check`: one asking's comparison counted and, the first times, named;
+/// missed parts guarded to name their next writer.
+fn one_form_checked(first: usize, last: usize, c: &oneform::Checked) {
     use crate::portline::{Fig, add};
-    add(Fig::AnnouncedChecks, 1);
-    add(Fig::AnnouncedExtra, extra as u64);
-    if misses.is_empty() {
+    static TOLD: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+    let first_times = |i: usize| {
+        let n = TOLD[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        (n <= 16 || n.is_power_of_two()).then_some(n)
+    };
+    let asked = || format!("{:#x}+{:#x}", first * PAGE, (last - first) * PAGE);
+    let caller = crate::askcensus::CALLER_NAMES.get(usize::from(crate::askcensus::tag())).copied().unwrap_or("?");
+    if c.partial {
+        add(Fig::AnnouncedPartial, 1);
+        if let Some(n) = first_times(0) {
+            tracing::warn!(asked = %asked(), caller, n, "an asking crosses announced memory of ours and other memory: =1 would refuse it (VICTORY_MEMORY_ANNOUNCED=check)");
+        }
         return;
     }
-    let parts: u64 = misses.iter().map(|m| u64::from(m.1.count_ones())).sum();
+    add(Fig::AnnouncedChecks, 1);
+    add(Fig::AnnouncedJoinedChecks, u64::from(c.joined));
+    add(Fig::AnnouncedExtra, c.extra as u64);
+    add(Fig::AnnouncedEarly, c.early);
+    if c.early > 0
+        && let Some(n) = first_times(1)
+    {
+        tracing::warn!(asked = %asked(), caller, parts_4k = c.early, n, "announced parts the kernel found written only after =1 had answered them (VICTORY_MEMORY_ANNOUNCED=check): an announcement ahead of its write, or a second write unannounced");
+    }
+    if c.misses.is_empty() {
+        return;
+    }
+    let parts = oneform::parts_in(&c.misses);
     add(Fig::AnnouncedMisses, parts);
-    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    if n <= 16 || n.is_power_of_two() {
-        // (The kernel names no writer: an unannounced write is one of the
-        // directory's or arenas' writers that does not call `announce`.)
+    oneform::arm(&c.misses);
+    if let Some(n) = first_times(2) {
+        // (The kernel names no writer: the part is guarded, and its next
+        // writer is named at the close request.)
         tracing::warn!(
-            asked = format_args!("{:#x}+{:#x}", first * PAGE, (last - first) * PAGE),
-            first_missed = %announced_place(misses[0].0, region),
-            pages = misses.len(),
+            asked = %asked(),
+            caller,
+            joined = c.joined,
+            first_missed = %announced_place(c.misses[0].0, c.region),
+            pages = c.misses.len(),
             parts_4k = parts,
             n,
-            "memory of ours written with no announcement (VICTORY_MEMORY_ANNOUNCED=check): a writer of crate::memory does not announce"
+            "memory of ours the kernel found written and =1's announcements do not hold (VICTORY_MEMORY_ANNOUNCED=check)"
         );
+    }
+}
+
+/// The check's tables, said (`oneform::report`).
+pub(crate) fn announced_report(when: &str) {
+    if announced_mode() == 2 {
+        oneform::report(when);
     }
 }
 
@@ -4571,6 +4605,11 @@ pub(crate) fn install() {
         // A page of a sealed copy (`crate::seal`): the seal goes off, and
         // the write is made. (Ours too: a landing that was not told.)
         if crate::seal::fault(at, r.ExceptionAddress as usize) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // A missed part of announced memory guarded to name its writer
+        // (`oneform`, VICTORY_MEMORY_ANNOUNCED=check).
+        if oneform::trap(at, r.ExceptionAddress as usize) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         // A page made read-only to find who writes it (`crate::writers`).
