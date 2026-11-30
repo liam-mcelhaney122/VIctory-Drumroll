@@ -20,7 +20,7 @@ The title's x86-64 code runs on the host; VIctory supplies services it expects a
 
 ## What we are changing
 
-Today, a frame goes through extra steps: commands are recorded, read again and converted; memory changes are tracked and copied; then the GPU runs the work. The project aims to remove these stages one by one.
+Today, a frame goes through extra steps: commands are recorded, read again and converted; memory changes are tracked and copied; then the GPU runs the work. The project aims to remove these stages one by one. The terms used here and in the notes are explained in the [dictionary](#dictionary) below.
 
 ```mermaid
 flowchart TD
@@ -68,6 +68,67 @@ scripts\play.ps1 -Exe <path to your executable>
 ```
 
 For the ahead-of-time shader and pipeline preparation commands, run conditions, and the switches used in measurements, see [how to run it](docs/port-plan-2026-11-29.md#how-to-run-it). Stage switches are off by default, so a plain launch does not reproduce benchmark configurations.
+
+## Dictionary
+
+The words this page, the port plan and the notes use, in plain terms.
+
+**The machines**
+
+- **Title.** The game, as the program that runs. "Title code" is the game's own code, as opposed to this project's.
+- **Layer.** This project: the code between the title and Windows. It answers the calls the title makes to the console's system and graphics interface.
+- **Host.** The PC the title runs on. A "host" thing is the PC's native form of it: a host command list, a host descriptor, a host texture.
+- **Card.** The graphics card (GPU) and its own memory (VRAM).
+- **Unified memory (shared memory).** On the console the processor and the graphics chip use the same memory. The title writes a texture or a buffer into ordinary memory and the graphics chip sees it at once; nothing is ever sent anywhere. A PC has two memories, system RAM and the card's, so the layer has to fake the shared one. Most of the stages above are parts of that fake.
+
+**Memory (work B)**
+
+- **Page.** Memory is handled in pieces of 4 KB called pages. Protection and tracking work per page.
+- **Write watch.** A Windows service that keeps a list of the pages a program has written since it was last asked. The layer uses it to find out what the title changed, because the title never says.
+- **Asking (write-watch query).** One question to the write watch: "which pages in this range were written?" Each is a call into Windows.
+- **Guard (guarded page).** A lock the layer puts on a title page, by marking it read-only or no-access, so that it is told the moment the title touches it.
+- **Guard fault.** What happens when the title touches a guarded page: the processor stops the title's thread, the layer notes the change, lifts the guard and lets the thread go on. This takes thousands of times longer than the write itself.
+- **Refresh.** Copying a range of title memory to its copy on the card again, because it changed or might have.
+- **Landing (read-back, copy-back).** The opposite direction: bytes the card wrote, such as a compute shader's output, are copied back into title memory. It is needed only where title code reads them.
+- **Owned memory.** Memory taken out of the fake: it lives on the card, or the layer is told of every write to it, so it needs no watch, no guard and no refresh.
+- **Card-only.** A buffer or texture that only shaders read and write. It can stay on the card with no copy in title memory.
+- **Announce.** The layer learns of a write from a call the title already makes (an unlock, a write-back, a "done" mark) instead of finding it by watch or guard.
+
+**Descriptors (work A)**
+
+- **View (descriptor).** A small record that tells a shader how to see a resource: which texture or buffer, which format, which part of it.
+- **Descriptor table.** A row of views that a draw binds in one go. The title writes its tables straight into memory in the console's layout; the PC needs them in its own layout.
+- **Made or converted.** Building the PC's version of a view or a table from the console's bytes. The cost of work A is doing this at every draw.
+- **Fill.** The title's own loops that write views into a table. "At the fill" means the layer does its part once, when the title fills the table, and not again at each draw that uses it.
+- **Fallen back.** A table that could not be taken at the fill and was made at the draw after all, the old way.
+- **Place.** The slot in the layer's own store where the host version of one view lives. A view with a place does not have to be made again.
+- **Root view.** A view bound directly, outside any table.
+
+**Command lists (work C)**
+
+- **Command list.** The batch of instructions for part of a frame: use this shader, bind these tables, draw these triangles. A frame of this title is about 216 lists, recorded on several threads.
+- **Submission.** The moment the title hands finished lists to the card, in order.
+- **Stream.** The old way: when the title records a command, the layer only writes it down in a format of its own.
+- **Second pass.** Threads of the layer walk the stream again and turn every command into a real host command. Each list is so produced twice.
+- **Host list.** A list recorded straight into the PC's graphics system at the moment the title makes each call, on the title's own thread. It is submitted as it is; no second pass exists for it.
+- **Pass.** One kind of work in the frame, such as shadows, the depth pre-pass or lighting. Passes are moved to host lists one kind at a time.
+- **Oracle.** A checker that records a list both ways and compares the two.
+
+**How the work is done and judged**
+
+- **Stage.** A whole piece of work the console's design forces on the layer and a PC renderer does not have. The unit of work here is a stage removed, not made faster.
+- **Form.** One way of removing one cause inside a stage, for example "video textures are announced by the title's own write-back call".
+- **Switch.** An environment variable named `VICTORY_...` that turns a form on. Stage switches are off by default.
+- **Check mode.** A form run beside the old path with every disagreement counted. A form goes from `check` to `1` only after a whole film with no disagreement.
+- **Census.** A run that changes nothing and only counts who does what, to decide a rule.
+- **Hook, title patch.** A small change to the title's code made in memory when it is loaded, so that the title calls the layer at a chosen point. The bytes are checked first and nothing on disk is changed. Patches fit one build of the title.
+- **Pipeline, pipeline library.** A pipeline is a compiled set of shaders with its drawing state. Making one takes long, so they are kept in a library on disk. A run counts only if every pipeline was in the library before it started.
+- **Film.** The title's opening cutscene, used as a fixed test piece. A "stretch" is a fixed span of it over which frame time is compared.
+- **The world.** The first frame of real 3D content after loading.
+- **Device kept or lost.** Whether the graphics device survived the run. A lost device means the driver gave up, and the run does not count.
+- **Picture intact (whole).** The frames the layer captured show the film's content in the right order, compared with an earlier good run.
+- **Counter.** The layer counts what each stage still does. A stage is finished when its counters read zero over a whole film.
+- **Frame time.** Milliseconds from one frame to the next. 33.3 ms is 30 frames a second.
 
 ## Explore the project
 
