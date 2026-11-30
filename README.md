@@ -67,7 +67,89 @@ cargo build --locked --profile diag -p victory --features diagnostics
 scripts\play.ps1 -Exe <path to your executable>
 ```
 
-For the ahead-of-time shader and pipeline preparation commands, run conditions, and the switches used in measurements, see [how to run it](docs/port-plan-2026-11-29.md#how-to-run-it). Stage switches are off by default, so a plain launch does not reproduce benchmark configurations.
+For the ahead-of-time shader and pipeline preparation commands, run conditions, and the switches used in measurements, see [how to run it](docs/port-plan-2026-11-29.md#how-to-run-it). Stage switches are off by default, so a plain launch does not reproduce benchmark configurations. What each switch does is under [Flags](#flags).
+
+## Flags
+
+Everything optional is set through environment variables named `VICTORY_...`. This tree reads 724 of them. The tables below describe the 46 a person is most likely to set or to meet in the notes; **every flag, with its values, its default and what it does, is in the [complete flag reference](docs/switches.md).**
+
+- **Setting one.** Set it in the shell before starting `victory.exe` (PowerShell: `$env:VICTORY_NAME = "1"`). The launcher also reads lines of the form `VICTORY_NAME=value` from its `launch-settings.txt`.
+- **Values.** `1` turns a flag on. `check` runs the new path beside the old one and counts every disagreement. `census` and `look` only count or report. A few flags are on by default and take `0` to turn them off; the tables say so.
+- **Defaults.** "Default" is what happens when the flag is not set. The launcher's own settings can differ, and the description says so where that is known.
+- **A warning.** The flags of work A, B and C are off by default and most were built to be measured in one run. Many need each other, and a set put together by hand can cost speed, break the picture or lose the graphics device. The set of every measured run is kept in `tools/bench/combined/` as `combined<run>-env.txt`. A plain start with none of them is the supported way to run.
+
+**Everyday settings**
+
+| Flag | Values | Default | What it does |
+| --- | --- | --- | --- |
+| `VICTORY_CONFIG` | a path | ./victory.toml | The config file the layer reads its folders from. An empty value means unset. |
+| `VICTORY_GAME_DIR` | a path | the config file's | The folder of the game, overriding the config file. An empty value means unset. |
+| `VICTORY_CACHE_DIR` | a path | the config file's, else a default cache folder | The layer's cache folder, overriding the config file. The installed launcher reads it as a folder inside its install folder and passes its own cache folder to the title run. |
+| `VICTORY_DATA_DIR` | a path | the config file's, else a default data folder | The layer's data folder (saves and state), overriding the config file. The installed launcher sets it to its own state folder and ignores it in launch-settings.txt. |
+| `VICTORY_CONSOLE` | series-s | series-x | Which console model the launcher tells the title it runs on: series-s for the smaller one, anything else the larger one. Also read from launch-settings.txt. |
+| `VICTORY_D3D12_ADAPTER` | an adapter index or name | a high-performance SM 6.6 adapter | Chooses the graphics adapter the layer makes its device on. |
+| `VICTORY_DISPLAY_MODE` | WxH (for example 1920x1080) | 3840x2160 | The display size the layer reports to the title as the console's display. |
+| `VICTORY_OUTPUT` | a size WIDTHxHEIGHT (1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160) | off | Sets the title's output size by changing its code at load; left alone if the title's code differs from the expected build. |
+| `VICTORY_WINDOW_MAX` | a size WIDTHxHEIGHT | the screen's work area | Limits the window to a smaller size than the work area without changing the title's render targets; the picture is scaled to fit. |
+| `VICTORY_UPSCALER` | 6 / 7 | off (the title's choice) | Makes the title use its own upscaler (6) or FidelityFX (7). |
+| `VICTORY_RENDER_SCALE` | a scale (0.5 to 1.0) | off (the title's 2/3) | Sets the render scale of the title's own upscaler by changing its code at load. |
+| `VICTORY_FFX_SCALE` | a scale (0.5 to 1.0) | off | Sets the render scale of the FidelityFX upscaler by changing the title's code at load. |
+| `VICTORY_PREPARE` | 0 | on | 0 (in the environment or launch-settings.txt) makes the launcher skip the preparation step (making missing pipelines) before it starts the title, like --no-prepare. |
+| `VICTORY_PIPELINE_BOOK` | 1 | off | Keeps every pipeline the title creates on disk in the cache folder, so victory warm can make their host pipelines ahead of a run. |
+| `VICTORY_ONE_PAD` | 0 | on | The title sees one controller that is always there, fed by the keyboard and every host pad; 0 shows each host pad as its own device. |
+| `VICTORY_WORKING_SET_MAX_MB` | a size in MB | 0 (none) | Sets a hard ceiling on the process's working set when the title first asks for memory; Windows then pages out the least used pages beyond it. |
+| `VICTORY_BVH_BUILDER` | 1 | off (play launcher ray-tracing option: 1) | Lets the console's ray-tracing structure builder pipelines run, all or none; also keeps windows of title memory in shared PC memory only. |
+
+**Work A: descriptors**
+
+| Flag | Values | Default | What it does |
+| --- | --- | --- | --- |
+| `VICTORY_VIEW_PLACES` | 1 | off | Host descriptors that draws' tables ask for are copied from a stored place of the view instead of being made again. |
+| `VICTORY_VIEW_PLACES_AT_CREATE` | 1 | off | With view places on, the layer's device makes a view's place as soon as the title creates the view, so the table fill finds it made. |
+| `VICTORY_TABLE_FILL` | set (any value), or named in VICTORY_AB | off | Patches the title so the layer notes each descriptor table as the title fills it; a draw that binds a noted table then needs its records neither read nor hashed. |
+| `VICTORY_TABLES_AT_FILL` | 1 (or named in VICTORY_AB) | off | Descriptor tables are written into host slots when the title fills them, so a draw binds the title's own offset without reading records or making descriptors. Needs VICTORY_VIEW_PLACES. |
+| `VICTORY_TABLES_REST` | 1 / all / a list of outside, samplers, picked, pool | off | Takes the tables VICTORY_TABLES_AT_FILL leaves on the old path the same way: tables given from outside, sampler tables, slots picked by index and the pool. Needs VICTORY_TABLES_AT_FILL. |
+| `VICTORY_TABLE_MOVES` | 1 (or on) / check | off | Tables taken as they stand are judged out of date by the host copy each slot names, not by one global count of moved buffers; check only counts what the rule would keep. |
+| `VICTORY_OUTSIDE_REUSE` | check | off | Counts writes of the layer's device into a slot of a table given from outside while a list that bound the table is not yet submitted or not yet finished; should be zero. |
+| `VICTORY_TITLE_ROOTS` | 1 (or named in VICTORY_AB) | off | Draws bind through fixed root layouts made from the title's own root signatures instead of the layer's usual layout; shader translation changes to match. |
+
+**Work B: memory**
+
+| Flag | Values | Default | What it does |
+| --- | --- | --- | --- |
+| `VICTORY_OWN_BUFFER` | 1 | off | Makes the title's 174 MB graphics buffer a buffer of the layer's on the card; processor writes go up when the title hands blocks back or writes ranges back, and nothing of it is refreshed or watched. |
+| `VICTORY_OWN_HEAP` | 1 | off | Puts title buffers without unordered access from the title's write-combined heap into a pool of card memory the processor maps, so the card reads the title's own bytes. |
+| `VICTORY_CARD_UA` | 0 / 1 / check | off | Unordered-access buffers the title never reads back are given memory in a pool of the layer's in card memory the processor maps, so nothing is refreshed, watched or landed for them. A further value adds a check. |
+| `VICTORY_CARD_UA_HEAP` | 1 / check | off | Buffers of the write-combined heap that have unordered access are placed in the own heap's pool; needs VICTORY_OWN_HEAP=1, else it stays off. check (diagnostics builds) keeps the old path and counts. |
+| `VICTORY_CARD_ONLY` | 0 / auto / a list of address+length | off | Title buffers whose card copy becomes the only current one: auto picks them by watching frames, a list names them. Their title memory is made inaccessible and a first touch brings the card's bytes back. |
+| `VICTORY_LAND_READ_ONLY` | 1 / check | off | 1: what shaders write into title buffers that no title code is known to read is not fetched or landed in title memory. check: everything lands, and title code touching such places first in a frame is counted. |
+| `VICTORY_OWN_RESOURCES` | 1 / census | off | Tracks the title's loaded and streamed resources from the moments its code names; copies and textures lying wholly in final units are taken once per generation with no refresh or watch. census only counts. |
+| `VICTORY_PORT_CLASSES` | 1 / look | off | Classes every title buffer by what it is for where the title makes it, and acts on the class; look keeps the table and reports what it would do without acting. |
+| `VICTORY_OWN_TEXTURES` | 1 / check | off | Brings title textures up to date only when the runtime or the title announces that their bytes changed, with no watch, guard or hash; check keeps a sample of them on the old path. |
+| `VICTORY_MEMORY_ANNOUNCED` | 1 / check | off | Memory of the layer's whose writers announce their writes is not write-watched and queries about it are answered from the announcements; check keeps it watched and compares both answers. |
+| `VICTORY_UPLOAD_OWN` | 1 / check | off | Upload arenas become plain upload memory that the processor writes and the card reads in place, with nothing watched or refreshed; check keeps them in place but watched. |
+
+**Work C: command lists**
+
+| Flag | Values | Default | What it does |
+| --- | --- | --- | --- |
+| `VICTORY_THIN` | 1 | off (on in the play launcher unless -Safe) | Records title lists into a stream that layer threads translate into host lists. |
+| `VICTORY_HOST_LISTS` | a selection: all, kind=<n>, pass=<offset>, set=<name>, terms after ! left out, comma-separated | none | Records the chosen title lists straight onto host lists on the title's own threads, instead of into the stream that layer threads translate. |
+| `VICTORY_HOST_LISTS_ORACLE` | a number n (0: off) | off | Records every n-th host list both ways and compares the host calls the two forms make. Needs a diagnostics build. |
+| `VICTORY_LIST_CENSUS` | 1 | off | Keeps a census of the title's list calls by method, kind of list and pass. |
+
+**Measuring a run**
+
+| Flag | Values | Default | What it does |
+| --- | --- | --- | --- |
+| `VICTORY_AB` | seconds,switch[,switch...] (switches joined by +) | off | Diagnostics: the named switches are turned on and off at presents every so many seconds, through every combination, and each phase's frame times are logged, so one run measures both sides. Named switches stop following their own variable. |
+| `VICTORY_CAPTURE` | a folder | none | Diagnostics builds: presented frames are saved as half-size PNG files in the folder (every frame whose number is a power of two, plus those other capture switches ask for). |
+| `VICTORY_TIMELINE` | a file path, or <from s>[+<from s>..],<frames>,<file> | off | Records a timeline of a few frames across all threads (spans, waits and wake-ups, long kernel calls, card work) and writes a Chrome trace and a text summary of what each present waited on. |
+| `VICTORY_GPU_TIMING` | 1 (diagnostics builds) | off | Each list of a submission runs and is timed on its own and slow ones are logged with their commands; also turns VICTORY_LATE_WAIT off. |
+| `VICTORY_STREAM_LAG` | 0 / 1 / 2 | 0 (off) | Logs once a second what the title's DirectStorage requests met (times, outstanding requests, worker steps, reads); 2 adds a census of the machine's processes. |
+| `VICTORY_SAVE_AT_CLOSE` | 1 | off | When the bench harness closes the title's window, first saves the pipeline library, the early list and the book, so a bench run serves as its own warm. |
+
+The notes of newer work can name flags that are not in this tree yet; a flag exists here only if the reference lists it.
 
 ## Dictionary
 
@@ -137,6 +219,7 @@ The words this page, the port plan and the notes use, in plain terms.
 - [`tools/bench/`](tools/bench/) — benchmark harness and run configurations.
 - [`docs/architecture.md`](docs/architecture.md) — components and how they fit together.
 - [`docs/port-plan-2026-11-29.md`](docs/port-plan-2026-11-29.md) — detailed original plan, results, build instructions and credits.
+- [`docs/switches.md`](docs/switches.md) — every `VICTORY_...` flag: values, default and what it does.
 - [`docs/commit-map.txt`](docs/commit-map.txt) — maps commit IDs in older notes to this repository's rebuilt history.
 
 Keep game files and derived data outside this repository; see the [asset policy](docs/asset-policy.md) for the precise rules and its documented BCPack table exception.
